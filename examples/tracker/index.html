@@ -246,6 +246,18 @@ footer code{font-family:var(--mono);color:var(--muted)}
       <div class="card" id="cookiecard" style="margin-top:16px"></div>
     </div></section>
 
+    <section class="block" id="pw-sec"><div class="wrap">
+      <h2>E-Mail &amp; Passwort – teste dich selbst</h2>
+      <p class="sub">Freiwillig, lokal. Eine Webseite kann deine E-Mail <b>nicht</b> automatisch auslesen – aber wenn du sie eingibst, zeigt sich, was ein Tracker daraus macht. Das Passwort bleibt im Browser; nur ein anonymer 5-Zeichen-Hash geht zum Leak-Check.</p>
+      <div style="display:grid;gap:10px;max-width:420px;margin-top:14px">
+        <input id="mailin" type="email" autocomplete="off" placeholder="deine@mail.de (optional)" style="background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;color:var(--fg);font-family:var(--body)">
+        <input id="pwin" type="password" autocomplete="off" placeholder="ein Passwort zum Testen" style="background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;color:var(--fg);font-family:var(--body)">
+        <div class="row"><button class="btn sm" id="pwcheck">Prüfen</button><span class="mini" id="pwstat"></span></div>
+      </div>
+      <div class="kv" id="pwkv" style="margin-top:14px"></div>
+      <div class="note red">Das Passwort verlässt den Browser nie. Der Leak-Check nutzt k-Anonymität (HaveIBeenPwned): nur die ersten 5 Zeichen des SHA-1-Hashes werden gesendet. Die E-Mail wird – falls eingegeben – als Hash an Gravatar geprüft (Identitäts-Verknüpfung). Nichts wird gespeichert.</div>
+    </div></section>
+
     <section class="block"><div class="wrap">
       <div class="row" style="justify-content:space-between">
         <div><h2>Und jetzt?</h2><p class="sub">Du entscheidest, was dein Browser preisgibt.</p></div>
@@ -383,7 +395,7 @@ async function runScan(d){
   $('#barfill').style.width=Math.round(bits/max*100)+'%';$('#oneinn').innerHTML=`geschätzt <b style="color:var(--fg)">1 von ${one.toLocaleString('de-DE')}</b> Browsern teilt genau diese Kombination`;
   renderServer(d);renderGeo(d);buildGrid(d);
   $('#dossier').classList.remove('hide');
-  if(FULL){startLive(d);renderLogins();renderCookies()}else{['#live-sec','#login-sec','#super-sec','#autofill-sec'].forEach(s=>$(s).classList.add('hide'))}
+  if(FULL){startLive(d);renderLogins();renderCookies()}else{['#live-sec','#login-sec','#super-sec','#autofill-sec','#pw-sec'].forEach(s=>$(s).classList.add('hide'))}
 }
 function renderServer(d){const s=d.server;const kv=$('#srvkv');kv.innerHTML='';
   if(!s){$('#srvip').textContent='im Vorschaurahmen nicht erreichbar';kv.appendChild(rowEl('Hinweis','Live auf bunsenbrenner liefert /api/spur hier IP, TLS-Chiffre und alle Kopfzeilen – ohne ein einziges Skript.','na'));return}
@@ -475,6 +487,14 @@ function buildGrid(d){const grid=$('#grid');grid.innerHTML='';const s=d.server;
 
 $('#go').addEventListener('click',async()=>{FULL=document.querySelector('input[name=level]:checked').value==='full';$('#consent').style.opacity='.5';$('#go').disabled=true;$('#stage').classList.remove('hide');$('#stage').scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});$('#log').innerHTML='<div class="ln ok" style="opacity:1;transform:none"><span class="ts">[0,0 s]</span><span class="tx">Scan gestartet<span class="cursor"></span></span></div>';const d=await collect();await runScan(d)});
 $('#reset').addEventListener('click',()=>{liveTimers.forEach(t=>t.disconnect?t.disconnect():clearInterval(t));location.reload()});
+async function sha1hex(s){const b=await crypto.subtle.digest('SHA-1',new TextEncoder().encode(s));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('').toUpperCase()}
+async function sha256hex(s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}
+function pwStrength(p){const pool=(/[a-z]/.test(p)?26:0)+(/[A-Z]/.test(p)?26:0)+(/[0-9]/.test(p)?10:0)+(/[^A-Za-z0-9]/.test(p)?33:0);const cls=[/[a-z]/,/[A-Z]/,/[0-9]/,/[^A-Za-z0-9]/].filter(r=>r.test(p)).length;const bits=p?Math.round(p.length*Math.log2(pool||1)):0;const iss=[];const common=['123456','password','passwort','qwertz','qwerty','111111','123456789','iloveyou','admin','welcome','abc123','000000','letmein'];if(common.includes(p.toLowerCase()))iss.push('steht auf Standard-Listen');if(/(.)\1\1/.test(p))iss.push('Wiederholungen');if(/0123|1234|2345|3456|abcd|qwer|asdf|wasd/i.test(p))iss.push('Tastatur-/Zahlenfolge');if(p.length<8)iss.push('zu kurz (<8)');return{bits,cls,iss,label:bits>=70?'stark':bits>=50?'mittel':bits>=30?'schwach':'sehr schwach'}}
+async function pwCheck(){const pw=$('#pwin').value,mail=$('#mailin').value.trim();const kv=$('#pwkv');kv.innerHTML='';$('#pwstat').textContent='prüfe…';
+  if(pw){const s=pwStrength(pw);kv.appendChild(rowEl('Länge',pw.length+' Zeichen',pw.length<8?'warn':'ok'));kv.appendChild(rowEl('Zeichenklassen',s.cls+' / 4'));kv.appendChild(rowEl('Stärke (geschätzt)',s.label+' · ~'+s.bits+' Bit',s.bits<50?'warn':'ok'));if(s.iss.length)kv.appendChild(rowEl('Probleme',s.iss.join('; '),'warn'));
+    try{const h=await sha1hex(pw),pre=h.slice(0,5),suf=h.slice(5),r=await fetch('https://api.pwnedpasswords.com/range/'+pre),t=await r.text();const ln=t.split('\n').find(l=>l.split(':')[0].trim()===suf);const c=ln?parseInt(ln.split(':')[1]):0;kv.appendChild(rowEl('In Daten-Leaks',c?('JA – '+c.toLocaleString('de-DE')+'× geleakt'):'nicht gefunden',c?'warn':'ok'))}catch(e){kv.appendChild(rowEl('Leak-Check','nicht erreichbar','na'))}}
+  if(mail&&/^\S+@\S+\.\S+$/.test(mail)){try{const mh=await sha256hex(mail.toLowerCase());const img=new Image();let done=false;const to=setTimeout(()=>{if(!done){done=true;kv.appendChild(rowEl('Gravatar/Identität','unklar','na'))}},3000);img.onload=()=>{if(!done){done=true;clearTimeout(to);kv.appendChild(rowEl('Gravatar/Identität','öffentliches Profil/Bild gefunden → verknüpfbar','warn'))}};img.onerror=()=>{if(!done){done=true;clearTimeout(to);kv.appendChild(rowEl('Gravatar/Identität','kein öffentliches Gravatar','ok'))}};img.referrerPolicy='no-referrer';img.src='https://gravatar.com/avatar/'+mh+'?d=404&s=80'}catch(e){}}
+  $('#pwstat').textContent='fertig – nichts gespeichert';}
 function requestGPS(){if(!navigator.geolocation){$('#gpssub').textContent='Geolocation nicht verfügbar';return}$('#gpssub').textContent='warte auf Erlaubnis…';navigator.geolocation.getCurrentPosition(p=>{const la=p.coords.latitude,lo=p.coords.longitude,acc=Math.round(p.coords.accuracy);$('#gpssub').textContent=`metergenau: ${la.toFixed(5)}, ${lo.toFixed(5)} (±${acc} m)`;$('#gpssub').style.color='var(--warn)';drawMap({lat:la,lon:lo,city:'dein genauer Standort',org:'±'+acc+' m (WiFi/GPS)'});$('#gpsnote').innerHTML='<b>Siehst du?</b> Metergenau – über die WiFi-Access-Point-Datenbank bzw. GPS. Genau diese Präzision bekommt jede Seite, der du „Standort erlauben" sagst.';},err=>{$('#gpssub').textContent='abgelehnt/fehlgeschlagen';$('#gpssub').style.color='var(--muted)'},{enableHighAccuracy:true,timeout:10000,maximumAge:0})}
-$('#superset').addEventListener('click',superSet);$('#superdel').addEventListener('click',superDel);$('#aftest').addEventListener('click',afTest);$('#gpsbtn').addEventListener('click',requestGPS);
+$('#superset').addEventListener('click',superSet);$('#superdel').addEventListener('click',superDel);$('#aftest').addEventListener('click',afTest);$('#gpsbtn').addEventListener('click',requestGPS);$('#pwcheck').addEventListener('click',pwCheck);
 </script>
