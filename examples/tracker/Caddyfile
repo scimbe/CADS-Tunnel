@@ -1,0 +1,17 @@
+tracker.bunsenbrenner.org {
+	tls /certs/fullchain.pem /certs/privkey.pem
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Accept-CH "Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Model, Sec-CH-UA-Bitness"
+	}
+	@api path /api/*
+	reverse_proxy @api spur:8099 {
+		header_up X-TLS-Version {http.request.tls.version}
+		header_up X-TLS-Cipher {http.request.tls.cipher_suite}
+	}
+	root * /srv
+	file_server
+}

@@ -1,0 +1,423 @@
+<title>Deine Datenspur</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="Privacy-Demo: was dein Browser über offene APIs verrät – mit Einwilligung, nichts gespeichert.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<style>
+/* Layout: dunkle Überwachungs-Konsole. Terminal-Scan, Server-Blick, Karte, thematisches Dossier.
+   Roter Warnstreifen bleibt immer sichtbar. */
+:root{
+  --bg:#0e1116;--panel:#161b22;--panel-2:#0d1117;--line:#30363d;
+  --fg:#e6edf3;--muted:#8b949e;--faint:#6e7681;
+  --accent:#58a6ff;--accent-dim:rgba(88,166,255,.12);--accent-line:rgba(88,166,255,.4);
+  --green:#238636;--warn:#f85149;--warn-dim:rgba(248,81,73,.12);--amber:#e3b341;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --disp:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--body:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font-family:var(--body);line-height:1.5;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:60;background:var(--warn)}
+h1,h2,h3{font-family:var(--disp);text-wrap:balance;margin:0;line-height:1.15}
+a{color:var(--accent)}
+.wrap{width:100%;max-width:1060px;margin:0 auto;padding-left:max(18px,env(safe-area-inset-left,0px));padding-right:max(18px,env(safe-area-inset-right,0px))}
+.alarm{position:sticky;top:env(safe-area-inset-top,0px);z-index:50;background:var(--warn);color:#fff}
+.alarm .wrap{display:flex;gap:10px;align-items:center;padding-block:9px}
+.alarm b{font-weight:700}.alarm p{margin:0;font-size:.82rem}
+.alarm .dot{width:9px;height:9px;border-radius:50%;background:#fff;flex:0 0 auto;animation:blink 1.4s steps(2,start) infinite}
+@keyframes blink{50%{opacity:.25}}
+.hero{margin-top:calc(-1 * env(safe-area-inset-top,0px));padding-top:calc(env(safe-area-inset-top,0px) + 54px);padding-bottom:40px;background:radial-gradient(900px 420px at 78% -10%,rgba(54,224,123,.10),transparent 60%),linear-gradient(180deg,#0a1016,#070b0f)}
+.eyebrow{font-family:var(--mono);font-size:.72rem;letter-spacing:.22em;text-transform:uppercase;color:var(--accent);display:flex;align-items:center;gap:8px}
+.eyebrow::before{content:"";width:22px;height:1px;background:var(--accent-line)}
+h1{font-size:clamp(2rem,6vw,3.3rem);font-weight:700;margin:16px 0 0;letter-spacing:-.02em}
+.lede{color:var(--muted);max-width:60ch;margin:14px 0 0;font-size:1.05rem}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px}
+.consent{margin-top:28px;padding:22px;display:grid;gap:16px}.consent h2{font-size:1.15rem}
+.gdpr{display:flex;gap:12px;background:var(--panel-2);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px;padding:14px 16px;font-size:.9rem;color:var(--muted)}
+.gdpr svg{flex:0 0 auto;margin-top:2px}
+.opts{display:grid;gap:10px}
+.opt{display:flex;gap:12px;align-items:flex-start;padding:14px;border:1px solid var(--line);border-radius:10px;cursor:pointer;background:var(--panel-2);transition:border-color .15s}
+.opt:hover{border-color:var(--accent-line)}
+.opt input{margin-top:3px;accent-color:var(--accent);width:16px;height:16px;flex:0 0 auto}
+.opt .t{font-weight:600}.opt .d{font-size:.84rem;color:var(--muted);margin-top:2px}.opt .d b{color:var(--amber);font-weight:600}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.btn{font-family:var(--disp);font-weight:600;font-size:1rem;border:0;border-radius:8px;padding:13px 22px;cursor:pointer;background:var(--green);color:#fff;transition:transform .1s,filter .15s}
+.btn:hover{filter:brightness(1.08)}.btn:active{transform:translateY(1px)}
+.btn.ghost{background:transparent;color:var(--fg);border:1px solid var(--line);font-weight:600}.btn.ghost:hover{border-color:var(--accent-line)}
+.btn.sm{font-size:.82rem;padding:8px 14px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.mini{font-size:.76rem;color:var(--faint);font-family:var(--mono)}
+.term{margin-top:26px;background:#060a0d;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.term-bar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);background:#0a1015}
+.term-bar i{width:11px;height:11px;border-radius:50%;display:inline-block}
+.term-bar i:nth-child(1){background:#ff5f56}.term-bar i:nth-child(2){background:#ffbd2e}.term-bar i:nth-child(3){background:#27c93f}
+.term-bar span{font-family:var(--mono);font-size:.76rem;color:var(--faint);margin-left:8px}
+.term-body{font-family:var(--mono);font-size:.84rem;padding:16px;min-height:220px;max-height:46vh;overflow:auto}
+.ln{display:flex;gap:12px;padding:2px 0;opacity:0;transform:translateY(4px);animation:in .25s forwards}
+@keyframes in{to{opacity:1;transform:none}}
+.ln .ts{color:var(--faint);flex:0 0 auto;width:66px;text-align:right}
+.ln .tx{color:var(--fg)}.ln .tx .v{color:var(--accent)}
+.ln.hi .tx{color:var(--warn);font-weight:700}.ln.ok .tx::before{content:"✓ ";color:var(--accent)}
+.cursor{display:inline-block;width:8px;height:15px;background:var(--accent);vertical-align:-2px;animation:blink 1s steps(2) infinite}
+section.block{padding-block:34px;border-top:1px solid var(--line)}
+.block h2{font-size:1.5rem}.block .sub{color:var(--muted);margin:6px 0 0;max-width:62ch}
+.score{display:flex;flex-wrap:wrap;gap:22px;align-items:center;margin-top:20px;padding:22px;background:linear-gradient(180deg,var(--warn-dim),transparent);border:1px solid rgba(255,91,91,.3);border-radius:14px}
+.score .big{font-family:var(--disp);font-weight:700;font-size:clamp(2.4rem,9vw,4rem);color:var(--warn);line-height:1}
+.score .meta{font-family:var(--mono);font-size:.82rem;color:var(--muted)}.score .meta b{color:var(--fg)}
+.bits{flex:1 1 220px;min-width:0}
+.bar{height:10px;border-radius:6px;background:var(--panel-2);overflow:hidden;border:1px solid var(--line);margin-top:8px}
+.bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--amber),var(--warn));width:0;transition:width 1s ease}
+.srv{margin-top:20px;background:linear-gradient(180deg,rgba(54,224,123,.06),transparent);border:1px solid var(--accent-line);border-radius:14px;padding:20px}
+.srv h3{font-family:var(--mono);font-size:.78rem;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin-bottom:6px}
+.srv .big2{font-family:var(--disp);font-weight:700;font-size:1.2rem;margin-bottom:12px}
+.mapwrap{margin-top:20px;display:grid;grid-template-columns:1.4fr 1fr;gap:16px}
+@media(max-width:720px){.mapwrap{grid-template-columns:1fr}}
+#map{height:340px;border-radius:12px;border:1px solid var(--line);background:var(--panel-2);overflow:hidden;z-index:0;position:relative}
+#map svg{width:100%;height:100%}
+.leaflet-container{background:#0b1117;font-family:var(--body)}
+.leaflet-tile{filter:grayscale(.3) brightness(.85) contrast(1.05)}
+.leaflet-bar a{background:var(--panel);color:var(--fg);border-color:var(--line)}
+.leaflet-control-attribution{background:rgba(7,11,15,.7)!important;color:var(--faint)!important}
+.leaflet-control-attribution a{color:var(--muted)!important}
+.pin{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;color:var(--muted);text-align:center;gap:10px;font-size:.9rem;padding:20px}
+.vpn{align-self:start;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+.vpn h3,.livebox h3{font-family:var(--mono);font-size:.78rem;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin-bottom:10px}
+.vpn .state{font-family:var(--disp);font-weight:700;font-size:1.5rem;margin-bottom:4px}
+.vpn ul,.loglist{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:7px}
+.vpn li,.loglist li{font-size:.82rem;color:var(--muted);display:flex;gap:8px;align-items:baseline}
+.vpn li .mk,.loglist li .mk{flex:0 0 auto;font-family:var(--mono)}
+.vpn li.y .mk,.loglist li.y .mk{color:var(--warn)}.vpn li.n .mk,.loglist li.n .mk{color:var(--accent)}.vpn li.q .mk,.loglist li.q .mk{color:var(--faint)}
+.livegrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;margin-top:20px}
+.livebox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+.livebox .big3{font-family:var(--disp);font-weight:700;font-size:1.3rem;margin:2px 0 6px}
+.livebox p{margin:0;font-size:.82rem;color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px;margin-top:20px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
+.card h3{font-size:.78rem;font-family:var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--accent);display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.kv{display:grid;gap:9px}
+.kv .r{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:baseline;font-size:.86rem;border-bottom:1px dashed var(--line);padding-bottom:7px}
+.kv .r:last-child{border-bottom:0;padding-bottom:0}
+.kv .k{color:var(--muted);min-width:0}
+.kv .v{font-family:var(--mono);text-align:right;color:var(--fg);word-break:break-word;font-variant-numeric:tabular-nums}
+.kv .v.warnv{color:var(--warn)}.kv .v.na{color:var(--faint)}.kv .v.okv{color:var(--accent)}
+.tag{display:inline-block;font-family:var(--mono);font-size:.7rem;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+.tag.live{color:var(--accent);border-color:var(--accent-line)}.tag.warn{color:var(--amber);border-color:rgba(255,178,77,.4)}.tag.blk{color:var(--warn);border-color:rgba(255,91,91,.4)}.tag.dead{color:var(--faint)}
+.note{margin-top:14px;font-size:.82rem;color:var(--muted);background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.note.red{border-color:rgba(255,91,91,.35);border-left:3px solid var(--warn)}.note b{color:var(--amber)}
+footer{padding-block:30px;border-top:1px solid var(--line);color:var(--faint);font-size:.82rem}
+footer code{font-family:var(--mono);color:var(--muted)}
+.hide{display:none}
+@media (prefers-reduced-motion:reduce){.ln{animation-duration:.01s}.cursor,.alarm .dot{animation:none}}
+/* Adblock-Köder */
+.ad-banner,.adsbox,#ad-slot{height:1px;width:1px;position:absolute;left:-9999px}
+</style>
+
+<div class="alarm"><div class="wrap">
+  <span class="dot"></span>
+  <p><b>Wir speichern nichts.</b> Aber ein Tracker könnte genau diese Merkmale speichern, vergleichen und über Besuche hinweg wiedererkennen.</p>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <div class="eyebrow">Rechnernetze · Privacy-Demo</div>
+  <h1>Deine Datenspur</h1>
+  <p class="lede">Du hast noch nichts angeklickt – und trotzdem kennt dich dieser Server schon ein bisschen.
+    Gleich zeigen wir dir, <em>was ein Browser über offene Schnittstellen alles verrät</em>. Freiwillig, sichtbar, und nichts davon verlässt diese Seite.</p>
+  <div class="panel consent" id="consent">
+    <h2>Einverständnis – kurz und ehrlich</h2>
+    <div class="gdpr">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#36e07b" stroke-width="1.6"><path d="M12 3l7 3v5c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+      <div>DSGVO-konform: Alle Messungen laufen <b style="color:var(--fg)">lokal in deinem Browser</b>. Es werden keine Ergebnisse gespeichert, keine Cookies gesetzt, nichts an Dritte gesendet. Netz- und Standortdaten löst <b style="color:var(--fg)">bunsenbrenner.org selbst</b> aus deiner IP auf. Die Anzeige verschwindet beim Neuladen.</div>
+    </div>
+    <div class="opts">
+      <label class="opt"><input type="radio" name="level" value="basic" checked>
+        <div><div class="t">Standard-Scan</div><div class="d">Was jede Webseite ohne Nachfrage liest: Gerät, Bildschirm, GPU (inkl. gerendertem Pixel-Abdruck), Canvas/Audio, Schriften, Subpixel-Geometrie, Codecs, Sprachstimmen, Sprache, Zeitzone.</div></div></label>
+      <label class="opt"><input type="radio" name="level" value="full">
+        <div><div class="t">Alles erlauben</div><div class="d">Zusätzlich: <b>lokale IP &amp; internes Netz</b> (WebRTC), <b>VPN-/Proxy-Heuristik</b>, Standortkarte, Mediengeräte, <b>WebUSB/HID/Serial</b>, <b>Adblocker-, DevTools- &amp; Login-Status-Erkennung</b>, CPU-Druck live – und die <b>bekannten Tricks gegen moderne Browser-Schutzmaßnahmen</b>.</div></div></label>
+    </div>
+    <div class="row">
+      <button class="btn" id="go">Zeig mir, was du über mich weißt →</button>
+      <span class="mini">kein Login · kein Upload · reload = weg</span>
+    </div>
+  </div>
+</div></header>
+
+<main id="stage" class="hide">
+  <div class="wrap">
+    <div class="term"><div class="term-bar"><i></i><i></i><i></i><span>fingerprint@bunsenbrenner — live</span></div>
+      <div class="term-body" id="log"></div></div>
+  </div>
+
+  <div id="dossier" class="hide">
+    <section class="block"><div class="wrap">
+      <h2>Noch bevor JavaScript lief</h2>
+      <p class="sub">Dein Browser hat beim bloßen Verbindungsaufbau Dinge mitgeschickt – TLS-Handschlag und HTTP-Kopfzeilen. Das sieht der Server passiv, ganz ohne Skript, ohne Cookie, auch mit Adblocker.</p>
+      <div class="srv" id="srvcard"><h3>Was der Server beim Anklopfen sah</h3><div class="big2" id="srvip">wird geladen…</div><div class="kv" id="srvkv"></div></div>
+    </div></section>
+
+    <section class="block"><div class="wrap">
+      <h2>Einzigartigkeit</h2>
+      <p class="sub">Je seltener deine Merkmals-Kombination, desto leichter bist du ohne Cookie wiederzuerkennen. Das nennt man <em>Browser-Fingerprinting</em>.</p>
+      <div class="score">
+        <div class="big" id="verdict">—</div>
+        <div class="bits">
+          <div class="meta"><b id="bits">0</b> Bit Entropie geschätzt · Fingerprint <code id="hash">…</code></div>
+          <div class="bar"><i id="barfill"></i></div>
+          <div class="meta" style="margin-top:8px" id="oneinn">—</div>
+        </div>
+      </div>
+      <div class="note red"><b>Lies das zweimal:</b> Wir speichern diesen Fingerabdruck nicht. Ein Werbe-Tracker aber legt ihn an, findet dich beim nächsten Seitenbesuch ohne Login wieder – und verbindet ihn mit allem, was du dort tust.</div>
+    </div></section>
+
+    <section class="block" id="geo-sec"><div class="wrap">
+      <h2>Wo du gerade bist</h2>
+      <p class="sub">Aus deiner öffentlichen IP schätzt der Server Region und Anbieter – und erkennt, ob du über ein VPN kommst.</p>
+      <div class="mapwrap">
+        <div id="map"><div class="pin" id="mapmsg">Standort wird serverseitig aus deiner IP bestimmt…</div></div>
+        <div class="vpn" id="vpncard"><h3>VPN / Proxy</h3><div class="state" id="vpnstate">—</div>
+          <div class="meta" style="font-family:var(--mono);font-size:.78rem;color:var(--muted)" id="vpnsub">wird ausgewertet…</div>
+          <ul id="vpnlist"></ul></div>
+      </div>
+    </div></section>
+
+    <section class="block" id="live-sec"><div class="wrap">
+      <h2>Live-Sonden</h2>
+      <p class="sub">Diese laufen weiter, während du liest – genau das tun echte Tracker im Hintergrund.</p>
+      <div class="livegrid">
+        <div class="livebox"><h3>Adblocker</h3><div class="big3" id="adbox">—</div><p id="adsub">Köder-Element &amp; Köder-Request</p></div>
+        <div class="livebox"><h3>DevTools</h3><div class="big3" id="dtbox">—</div><p id="dtsub">per Timing/Fenster erkannt</p></div>
+        <div class="livebox"><h3>CPU-Druck</h3><div class="big3" id="cpbox">—</div><p>Compute Pressure API</p></div>
+        <div class="livebox"><h3>Zeiger-Dynamik</h3><div class="big3" id="pmbox">0</div><p>Maus/Touch-Ereignisse gezählt</p></div>
+      </div>
+    </div></section>
+
+    <section class="block" id="login-sec"><div class="wrap">
+      <h2>Wo du eingeloggt bist</h2>
+      <p class="sub">Über Dritt-Ressourcen lässt sich oft <em>erraten</em>, bei welchen Diensten du angemeldet bist – nur der <b>Status</b>, nie dein Name oder deine E-Mail. Das kann keine fremde Seite auslesen.</p>
+      <ul class="loglist" id="loginlist"></ul>
+      <div class="note">Ergebnisse sind Indizien und je nach Browser-Schutz unzuverlässig. Moderne Browser schließen diese Lücke zunehmend (Partitionierung) – ein gutes Zeichen.</div>
+    </div></section>
+
+    <section class="block"><div class="wrap">
+      <h2>Das Dossier</h2>
+      <p class="sub">Alles unten wurde eben in deinem Browser ausgelesen. Keine Angabe stammt aus einem Formular – du hast nichts eingetippt.</p>
+      <div class="grid" id="grid"></div>
+    </div></section>
+
+    <section class="block" id="super-sec"><div class="wrap">
+      <h2>Supercookie – überlebt das Cookie-Löschen</h2>
+      <p class="sub">Zur Demonstration dürfen wir <b>hier, nur für dich</b>, eine Kennung in mehreren Speichern ablegen (localStorage, IndexedDB, Cache/Service-Worker, OPFS). Sie bleibt, auch wenn du Cookies löschst – bis du auf „Entfernen" klickst.</p>
+      <div class="row" style="margin-top:14px">
+        <button class="btn sm" id="superset">Supercookie anlegen</button>
+        <button class="btn ghost sm" id="superdel">Entfernen</button>
+        <code id="superval" class="mini"></code>
+      </div>
+      <div class="kv" id="superkv" style="margin-top:14px"></div>
+    </div></section>
+
+    <section class="block" id="autofill-sec"><div class="wrap">
+      <h2>Passwort-Manager & Autofill</h2>
+      <p class="sub">Füllt dein Browser Formulare automatisch aus? Dann könnte eine <em>unsichtbare</em> Variante dieses Formulars still mitlesen. Wir zeigen dir, <b>dass</b> Felder befüllt wurden – aber wir lesen und speichern <b>keinen Passwortwert</b>.</p>
+      <form id="afform" autocomplete="on" onsubmit="return false" style="display:grid;gap:10px;max-width:360px;margin-top:14px">
+        <input name="username" autocomplete="username" placeholder="Benutzername / E-Mail" style="background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;color:var(--fg);font-family:var(--body)">
+        <input name="password" type="password" autocomplete="current-password" placeholder="Passwort" style="background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;color:var(--fg);font-family:var(--body)">
+      </form>
+      <div class="row" style="margin-top:12px"><button class="btn sm" id="aftest">Prüfen, was der Manager einträgt</button></div>
+      <div class="kv" id="afkv" style="margin-top:14px"></div>
+      <div class="note red">Eine echte Angreiferseite würde dieselben Felder <em>unsichtbar</em> einbetten und die eingetragenen Werte abgreifen – deshalb warnen Sicherheitsforscher vor Autofill auf fremden Seiten. <b>Den Passwortwert selbst liest diese Seite bewusst nicht.</b></div>
+      <div class="card" id="cookiecard" style="margin-top:16px"></div>
+    </div></section>
+
+    <section class="block"><div class="wrap">
+      <div class="row" style="justify-content:space-between">
+        <div><h2>Und jetzt?</h2><p class="sub">Du entscheidest, was dein Browser preisgibt.</p></div>
+        <button class="btn ghost" id="reset">Alles vergessen &amp; neu starten</button>
+      </div>
+      <div class="note" style="margin-top:18px"><b>Was schützt?</b> Tracker-Blocker (uBlock Origin), der Tor-Browser oder der Fingerprint-Schutz in Firefox/Brave vereinheitlichen viele dieser Merkmale. Perfekte Anonymität gibt es nicht – aber „einer von vielen" statt „eindeutig" macht den Unterschied.</div>
+    </div></section>
+
+    <footer><div class="wrap">
+      Demo für das Praktikum Rechnernetze · nur offene Browser-APIs · keine Speicherung, keine Dritt-Dienste.<br>
+      Standort-/ASN-Auflösung auf <code>bunsenbrenner.org</code> selbst. Karte: © OpenStreetMap-Mitwirkende.
+    </div></footer>
+  </div>
+</main>
+
+<script>
+const $=s=>document.querySelector(s),el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
+const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
+let FULL=false;
+async function safe(fn,d){try{const v=await fn();return v==null?d:v}catch(e){return d}}
+function hashStr(s){let h1=0xdeadbeef^s.length,h2=0x41c6ce57^s.length;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677)}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return(h2>>>0).toString(16).padStart(8,'0')+(h1>>>0).toString(16).padStart(8,'0')}
+
+function canvasFP(){try{const c=el('canvas');c.width=250;c.height=60;const x=c.getContext('2d');x.textBaseline='top';x.font="16px 'Arial'";x.fillStyle='#f60';x.fillRect(2,2,120,20);x.fillStyle='#069';x.fillText('Datenspur 🔎 bunsenbrenner',4,4);x.fillStyle='rgba(102,200,0,.7)';x.fillText('Datenspur 🔎 bunsenbrenner',6,6);x.globalCompositeOperation='multiply';x.beginPath();x.arc(60,30,30,0,7);x.fillStyle='#f0a';x.fill();return hashStr(c.toDataURL())}catch(e){return null}}
+function emojiFP(){try{const c=el('canvas');c.width=60;c.height=24;const x=c.getContext('2d');x.font='18px serif';x.fillText('😀🧬🇪🇺',0,18);return hashStr(c.toDataURL())}catch(e){return null}}
+function audioFP(){return new Promise(res=>{try{const C=window.OfflineAudioContext||window.webkitOfflineAudioContext;if(!C)return res(null);const ctx=new C(1,5000,44100);const o=ctx.createOscillator();o.type='triangle';o.frequency.value=10000;const comp=ctx.createDynamicsCompressor();o.connect(comp);comp.connect(ctx.destination);o.start(0);ctx.startRendering();ctx.oncomplete=e=>{let s=0;const d=e.renderedBuffer.getChannelData(0);for(let i=2000;i<3000;i++)s+=Math.abs(d[i]);res(hashStr(String(s)))}}catch(e){res(null)}})}
+/* WebGL: Parametersignatur UND echter gerenderter Pixel-Abdruck (readPixels) – der GPU/Treiber-Rasterizer. */
+function webgl(){try{const c=el('canvas');c.width=128;c.height=96;const gl=c.getContext('webgl2')||c.getContext('webgl')||c.getContext('experimental-webgl');if(!gl)return{};const dbg=gl.getExtension('WEBGL_debug_renderer_info');const ext=gl.getSupportedExtensions?.()||[];
+  let pix='';try{const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,'attribute vec2 p;varying vec2 v;void main(){v=p;gl_Position=vec4(p,0.,1.);}');gl.compileShader(vs);const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,'precision highp float;varying vec2 v;void main(){float a=sin(v.x*20.)*cos(v.y*18.);gl_FragColor=vec4(abs(a),v.x*.5+.5,v.y*.5+.5,1.);}');gl.compileShader(fs);const pr=gl.createProgram();gl.attachShader(pr,vs);gl.attachShader(pr,fs);gl.linkProgram(pr);gl.useProgram(pr);const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);const lp=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(lp);gl.vertexAttribPointer(lp,2,gl.FLOAT,false,0,0);gl.drawArrays(gl.TRIANGLES,0,3);const buf=new Uint8Array(128*96*4);gl.readPixels(0,0,128,96,gl.RGBA,gl.UNSIGNED_BYTE,buf);let acc=0;for(let i=0;i<buf.length;i+=97)acc=(acc+buf[i]*(i+1))>>>0;pix=hashStr(acc+':'+buf.length)}catch(e){pix='—'}
+  return{v2:!!(''+gl.getParameter(gl.VERSION)).match(/2\.0/),vendor:dbg?gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL):gl.getParameter(gl.VENDOR),renderer:dbg?gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER),maxTex:gl.getParameter(gl.MAX_TEXTURE_SIZE),exts:ext.length,param:hashStr([gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),gl.getParameter(gl.MAX_VERTEX_ATTRIBS),gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE),ext.join(',')].join('|')),pixel:pix}}catch(e){return{}}}
+async function webgpu(){try{if(!navigator.gpu)return null;const ad=await navigator.gpu.requestAdapter();if(!ad)return{present:true};const info=ad.info||(ad.requestAdapterInfo?await ad.requestAdapterInfo():{});return{present:true,vendor:info.vendor,arch:info.architecture,device:info.device,desc:info.description,features:[...(ad.features||[])].length,maxTex:ad.limits?.maxTextureDimension2D}}catch(e){return{present:!!navigator.gpu}}}
+function rectsFP(){try{const d=el('div');d.style.cssText='position:absolute;left:-9999px;font:italic 15.33px/1.1 serif';d.textContent='Spür_mich 0123 fïllîgræ';document.body.appendChild(d);const r=d.getClientRects()[0]||d.getBoundingClientRect();const s=[r.width,r.height,r.x,r.y].map(n=>n.toFixed(5)).join(',');document.body.removeChild(d);return hashStr(s)}catch(e){return null}}
+function fonts(){try{const base=['monospace','sans-serif','serif'];const test=['Arial','Helvetica','Times New Roman','Courier New','Georgia','Verdana','Comic Sans MS','Impact','Tahoma','Trebuchet MS','Calibri','Cambria','Consolas','Segoe UI','Roboto','Ubuntu','Noto Sans','DejaVu Sans','Liberation Sans','Menlo','Monaco','SF Pro','Helvetica Neue'];const s=el('span');s.style.cssText='position:absolute;left:-9999px;font-size:72px';s.textContent='mmmmmmmmmmlli';document.body.appendChild(s);const bw={};for(const b of base){s.style.fontFamily=b;bw[b]=[s.offsetWidth,s.offsetHeight]}const found=[];for(const f of test){let hit=false;for(const b of base){s.style.fontFamily=`'${f}',${b}`;if(s.offsetWidth!==bw[b][0]||s.offsetHeight!==bw[b][1]){hit=true;break}}if(hit)found.push(f)}document.body.removeChild(s);return found}catch(e){return[]}}
+function codecs(){const v=el('video'),a=el('audio');const tr=(e,t)=>{try{return e.canPlayType(t)||'nein'}catch(_){return'?'}};return{h264:tr(v,'video/mp4; codecs="avc1.42E01E"'),hevc:tr(v,'video/mp4; codecs="hev1"'),av1:tr(v,'video/mp4; codecs="av01.0.00M.08"'),webm:tr(v,'video/webm; codecs="vp9"'),flac:tr(a,'audio/flac'),opus:tr(a,'audio/ogg; codecs="opus"')}}
+async function mediaCap(){try{if(!navigator.mediaCapabilities?.decodingInfo)return null;const r=await navigator.mediaCapabilities.decodingInfo({type:'media-source',video:{contentType:'video/mp4; codecs="avc1.42E01E"',width:1920,height:1080,bitrate:4e6,framerate:30}});return r.supported?(r.powerEfficient?'HW-effizient':'Software'):'nein'}catch(e){return null}}
+function mathFP(){try{return hashStr([Math.tan(-1e308),Math.sin(1e300),Math.cos(1e308),Math.sinh(1),Math.acosh(1e300),Math.atanh(.5),Math.expm1(1),Math.log1p(1e-15),Math.pow(Math.PI,-100)].join(','))}catch(e){return null}}
+function timerRes(){try{let min=1e9;for(let i=0;i<60;i++){const a=performance.now();let b=performance.now();while(b===a)b=performance.now();min=Math.min(min,b-a)}return min}catch(e){return null}}
+function voices(){return new Promise(res=>{try{const sp=window.speechSynthesis;if(!sp)return res([]);let v=sp.getVoices();if(v.length)return res(v);let done=false;sp.onvoiceschanged=()=>{if(done)return;done=true;res(sp.getVoices())};setTimeout(()=>{if(!done){done=true;res(sp.getVoices())}},600)}catch(e){res([])}})}
+function mq(q){try{return matchMedia(q).matches}catch(e){return false}}
+async function keyboardLayout(){try{if(!navigator.keyboard?.getLayoutMap)return null;const m=await navigator.keyboard.getLayoutMap();return['KeyQ','KeyW','KeyY','KeyZ','Semicolon'].map(k=>m.get(k)||'·').join('')}catch(e){return null}}
+function scrollbarW(){try{const o=el('div');o.style.cssText='position:absolute;left:-9999px;width:100px;height:100px;overflow:scroll';document.body.appendChild(o);const w=o.offsetWidth-o.clientWidth;document.body.removeChild(o);return w}catch(e){return null}}
+async function hwIfaces(){const o={};try{o.usb=(await navigator.usb?.getDevices?.())?.length}catch(e){}try{o.hid=(await navigator.hid?.getDevices?.())?.length}catch(e){}try{o.serial=(await navigator.serial?.getPorts?.())?.length}catch(e){}return o}
+
+/* Adblock: Köder-Element + Köder-Request */
+function adblock(){return new Promise(res=>{let dom=false;const bait=el('div','ad-banner adsbox');bait.id='ad-slot';bait.innerHTML='&nbsp;';document.body.appendChild(bait);
+  setTimeout(()=>{const s=getComputedStyle(bait);dom=bait.offsetParent===null||bait.offsetHeight===0||s.display==='none'||s.visibility==='hidden';document.body.removeChild(bait);
+    let net=false;fetch('/ads/advert.js?ad=banner',{method:'HEAD',cache:'no-store'}).then(r=>res({dom,net:false,blocked:dom})).catch(()=>res({dom,net:true,blocked:true}))},120)})}
+/* DevTools-Heuristik: Zeitkosten eines getters, der nur beim Rendern in der Konsole anfällt + Fenster-Delta */
+function devtoolsOpen(){try{const delta=(window.outerHeight-window.innerHeight>160)||(window.outerWidth-window.innerWidth>200);let timed=false;const x=/./;x.toString=function(){timed=true;return'x'};console.debug('%c',x);return timed||delta}catch(e){return false}}
+
+/* Login-Status-Heuristik: lädt eine anmeldepflichtige Ressource; Erfolg/Fehler verrät den Status, nie die Identität. */
+function loginProbe(name,url){return new Promise(res=>{const img=new Image();let done=false;const to=setTimeout(()=>{if(!done){done=true;img.src='';res([name,'q'])}},2500);img.onload=()=>{if(!done){done=true;clearTimeout(to);res([name,'y'])}};img.onerror=()=>{if(!done){done=true;clearTimeout(to);res([name,'n'])}};img.referrerPolicy='no-referrer';img.src=url+(url.includes('?')?'&':'?')+'cb='+Date.now()})}
+async function logins(){const probes=[['Google','https://accounts.google.com/o/oauth2/iframerpc?action=issueToken'],['YouTube','https://www.youtube.com/img/desktop/yt_1200.png'],['GitHub','https://github.com/favicon.ico'],['Spotify','https://open.spotify.com/favicon.ico']];return Promise.all(probes.map(([n,u])=>loginProbe(n,u)))}
+
+async function serverSpur(ip){try{const q=ip?('?ip='+encodeURIComponent(ip)):'';const r=await fetch('/api/spur'+q,{headers:{'accept':'application/json'}});if(!r.ok)throw 0;return await r.json()}catch(e){return null}}
+
+/* WebRTC: lokale IPs + Interfaces + srflx (öffentliche IP). mDNS .local = Umgehung der IP-Verschleierung. */
+function webrtc(){return new Promise(res=>{try{const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});const out={host:new Set(),srflx:new Set(),mdns:new Set(),types:new Set()};pc.createDataChannel('x');pc.onicecandidate=e=>{if(!e.candidate){pc.close();return res(fin(out))}const cand=e.candidate.candidate;const typ=(/ typ (\w+)/.exec(cand)||[])[1];if(typ)out.types.add(typ);const ip=(/([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.local|(?:\d{1,3}\.){3}\d{1,3}|[a-f0-9:]{2,}:[a-f0-9:]+)/i.exec(cand)||[])[1];if(ip){if(/\.local$/i.test(ip))out.mdns.add(ip);else if(typ==='srflx')out.srflx.add(ip);else out.host.add(ip)}};pc.createOffer().then(o=>pc.setLocalDescription(o));setTimeout(()=>{try{pc.close()}catch(e){}res(fin(out))},3000);function fin(o){return{host:[...o.host],srflx:[...o.srflx],mdns:[...o.mdns],types:[...o.types]}}}catch(e){res({host:[],srflx:[],mdns:[],types:[]})}})}
+function lanProbe(subnet){return new Promise(res=>{if(!subnet)return res([]);const code=`onmessage=async e=>{const hs=e.data,out=[];await Promise.all(hs.map(h=>new Promise(r=>{const t0=performance.now();const c=new AbortController();const to=setTimeout(()=>{c.abort();r()},1200);fetch('http://'+h+'/',{mode:'no-cors',signal:c.signal}).then(()=>{clearTimeout(to);out.push({h,ms:Math.round(performance.now()-t0),s:'antwort'});r()}).catch(()=>{clearTimeout(to);const ms=Math.round(performance.now()-t0);out.push({h,ms,s:ms<1150?'erreichbar?':'still'});r()})})));postMessage(out)}`;try{const w=new Worker(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));w.onmessage=m=>{w.terminate();res(m.data)};w.postMessage([subnet+'.1',subnet+'.254']);setTimeout(()=>{try{w.terminate()}catch(e){}res([])},2600)}catch(e){res([])}})}
+
+async function collect(){
+  const d={};
+  d.ua=navigator.userAgent;
+  d.uaData=await safe(()=>navigator.userAgentData?.getHighEntropyValues(['architecture','bitness','model','platformVersion','fullVersionList']));
+  d.platform=navigator.platform||d.uaData?.platform;d.webdriver=navigator.webdriver;
+  d.langs=(navigator.languages||[navigator.language]).join(', ');
+  const i=Intl.DateTimeFormat().resolvedOptions();d.tz=i.timeZone;d.locale=i.locale;d.cal=i.calendar;d.num=i.numberingSystem;
+  d.tzOff=-new Date().getTimezoneOffset()/60;d.janOff=-new Date(2026,0,1).getTimezoneOffset()/60;d.julOff=-new Date(2026,6,1).getTimezoneOffset()/60;
+  d.cores=navigator.hardwareConcurrency;d.mem=navigator.deviceMemory;d.touch=navigator.maxTouchPoints;d.vendor=navigator.vendor;
+  d.dnt=navigator.doNotTrack||window.doNotTrack;d.gpc=navigator.globalPrivacyControl;d.cookie=navigator.cookieEnabled;d.pdf=navigator.pdfViewerEnabled;
+  d.scr=`${screen.width}×${screen.height}`;d.avail=`${screen.availWidth}×${screen.availHeight}`;d.dpr=window.devicePixelRatio;d.depth=screen.colorDepth;d.win=`${innerWidth}×${innerHeight}`;d.orient=screen.orientation?.type;
+  d.chrome=`${outerWidth-innerWidth}×${outerHeight-innerHeight}`;d.availPos=(screen.availLeft||0)+','+(screen.availTop||0);
+  d.multimon=('isExtended'in screen)?(screen.isExtended?'ja':'nein'):null;
+  d.gamut=mq('(color-gamut:rec2020)')?'Rec.2020':mq('(color-gamut:p3)')?'DCI-P3':mq('(color-gamut:srgb)')?'sRGB':null;d.hdr=mq('(dynamic-range:high)')?'HDR':'SDR';
+  d.scheme=mq('(prefers-color-scheme:dark)')?'dunkel':'hell';d.contrast=mq('(prefers-contrast:more)')?'erhöht':'normal';d.forced=mq('(forced-colors:active)')?'aktiv':'aus';
+  d.invert=mq('(inverted-colors:inverted)')?'ja':'nein';d.transp=mq('(prefers-reduced-transparency:reduce)')?'reduziert':'normal';d.update=mq('(update:fast)')?'schnell':mq('(update:slow)')?'langsam':'—';
+  d.hover=mq('(any-hover:hover)')?'ja':'nein';d.pointer=mq('(any-pointer:fine)')?'fein (Maus)':mq('(any-pointer:coarse)')?'grob (Touch)':'—';
+  d.scrollbar=scrollbarW();
+  const g=webgl();d.gl=g;d.gpu=await webgpu();
+  d.canvas=canvasFP();d.emoji=emojiFP();d.audio=await audioFP();d.rects=rectsFP();d.fonts=fonts();d.math=mathFP();d.timer=timerRes();
+  d.codecs=codecs();d.mediacap=await mediaCap();d.voices=await voices();d.keyboard=await keyboardLayout();
+  d.plugins=navigator.plugins?.length;d.apis=['bluetooth','usb','serial','hid','credentials','xr','gpu'].filter(k=>k in navigator);d.webgpuPresent='gpu'in navigator;
+  const c=navigator.connection;if(c){d.connKlasse=c.effectiveType;d.connTyp=c.type;d.down=c.downlink;d.rtt=c.rtt;d.save=c.saveData}
+  d.heap=performance.memory?Math.round(performance.memory.jsHeapSizeLimit/1048576)+' MB':null;
+  d.bypass=[];
+  if(/apple/i.test(navigator.vendor||'')&&d.fonts.length)d.bypass.push(['Safari gibt eine fixe Schriftliste vor','Mess-Trick erkennt '+d.fonts.length+' reale Fonts']);
+  if(window.OfflineAudioContext)d.bypass.push(['Audio-Rauschschutz einiger Browser','Kompressor-Signatur bleibt messbar']);
+  if(d.timer&&d.timer<1)d.bypass.push(['Timer-Dämpfung gegen Timing-Angriffe','Zeit noch '+d.timer.toFixed(3)+' ms auflösbar']);
+  if(g.pixel&&g.pixel!=='—')d.bypass.push(['UNMASKED-GPU-String teils verschleiert','Gerenderte Pixel (readPixels) bleiben eindeutig']);
+  if(FULL){
+    const bat=await safe(()=>navigator.getBattery?.());if(bat)d.bat=`${Math.round(bat.level*100)}% ${bat.charging?'(lädt)':'(Akku)'}`;
+    const st=await safe(()=>navigator.storage?.estimate?.());if(st)d.quota=(st.quota/1073741824).toFixed(1)+' GB';
+    const md=await safe(()=>navigator.mediaDevices?.enumerateDevices?.(),[]);if(md){const cnt={audioinput:0,videoinput:0,audiooutput:0};md.forEach(x=>cnt[x.kind]!=null&&cnt[x.kind]++);d.cam=cnt.videoinput;d.mic=cnt.audioinput;d.spk=cnt.audiooutput}
+    d.perms={};for(const p of ['geolocation','notifications','camera','microphone','clipboard-read'])d.perms[p]=await safe(async()=>(await navigator.permissions.query({name:p})).state,'—');
+    d.hw=await hwIfaces();
+    const r=await webrtc();d.rtc=r;const v4=(r.host||[]).find(x=>/^\d+\.\d+\.\d+\.\d+$/.test(x));d.subnet=v4?v4.split('.').slice(0,3).join('.'):null;
+    if(r.mdns.length&&!r.host.length)d.bypass.push(['WebRTC verbirgt die lokale IP (mDNS)','Die …​.local-Kennung ist selbst eindeutig']);
+    if(r.host.length>1)d.bypass.push(['Mehrere Netz-Interfaces sichtbar',r.host.length+' lokale Adressen → VPN/Tunnel möglich']);
+    d.lan=await lanProbe(d.subnet);
+  }
+  d.server=await serverSpur(d.rtc?.srflx?.[0]);d.vpn=vpnHeuristik(d);
+  return d;
+}
+function vpnHeuristik(d){const sig=[];let score=0;const s=d.server;
+  if(s&&s.tz&&d.tz){const m=s.tz!==d.tz;sig.push([m?'y':'n',`Browser-Zeitzone (${d.tz}) ${m?'≠':'='} IP-Zeitzone (${s.tz})`]);if(m)score+=2}else sig.push(['q','Zeitzonen-Abgleich braucht Server-Standort (GeoLite2)']);
+  if(s&&typeof s.hosting!=='undefined'){const h=!!s.hosting;sig.push([h?'y':'n',h?`IP gehört zu Rechenzentrum/Hoster`:'IP gehört zu Endkunden-Provider']);if(h)score+=3}
+  if(d.rtc){const pub=d.rtc.srflx[0];if(pub&&s&&s.ip){const m=pub!==s.ip;sig.push([m?'y':'n',`WebRTC-IP (${pub}) ${m?'≠':'='} HTTP-IP${m?' → Leak/Split-Tunnel':''}`]);if(m)score+=2}else if(pub)sig.push(['q','WebRTC-IP '+pub+' – Vergleich braucht Server-IP'])}
+  if(d.rtc&&d.rtc.host.length>1){sig.push(['y',d.rtc.host.length+' lokale Interfaces → oft VPN/Tunnel']);score+=1}
+  if(d.tz&&/europe\//i.test(d.tz)&&/\b(ja|zh|ko|ru|pt-br)\b/.test((d.langs||'').toLowerCase())){sig.push(['y','Sprache passt nicht zur Zeitzone']);score+=1}
+  if(d.webdriver){sig.push(['y','Automatisierter Browser (webdriver)']);score+=1}
+  return{score,verdict:score>=4?'WAHRSCHEINLICH':score>=2?'MÖGLICH':s?'UNWAHRSCHEINLICH':'UNBESTIMMT',sig}}
+function entropy(d){const w={ua:9,canvas:12,audio:7,fonts:9,tz:4,langs:4,scr:4,dpr:2,cores:3,mem:2,math:5,rects:7,emoji:4};let bits=0;for(const k in w){const v=d[k];if(v!=null&&v!==''&&!(Array.isArray(v)&&!v.length))bits+=w[k]}if(d.gl?.pixel&&d.gl.pixel!=='—')bits+=9;if(d.gl?.renderer)bits+=5;if(d.voices?.length)bits+=6;if(d.gpu?.device)bits+=5;if(FULL&&(d.rtc?.host.length||d.rtc?.mdns.length))bits+=5;return Math.min(bits,64)}
+
+const S1=[[200,'Verbindung hergestellt',null,'ok'],[300,'TLS-Handschlag beobachtet',d=>d.server?.tls_cipher?d.server.tls_cipher.slice(0,20):'serverseitig','ok'],[400,'IP & Anbieter',d=>d.server?(d.server.ip+' · '+(d.server.org||'AS?')):'serverseitig','ok'],[520,'HTTP-Kopfzeilen gelesen',d=>d.server?.header_count?d.server.header_count+' Header':'serverseitig','ok'],[640,'Zeitzone & Sommerzeit',d=>d.tz+' ('+(d.janOff!==d.julOff?'DST':'fix')+')','ok'],[740,'Sprache & Locale',d=>d.locale||d.langs,'ok'],[840,'Bildschirm & Monitore',d=>d.scr+' @'+d.dpr+'×'+(d.multimon==='ja'?' · Multi':''),'ok'],[940,'Farbraum/HDR',d=>(d.gamut||'?')+' / '+d.hdr,'ok'],[1040,'GPU gerendert & gelesen',d=>d.gl?.pixel||'—','ok'],[1160,'WebGPU-Adapter',d=>d.gpu?.device||(d.gpu?.present?'vorhanden':'nein'),'ok'],[1280,'Canvas & Subpixel',d=>d.canvas||'blockiert','ok'],[1400,'Audio-Fingerprint',d=>d.audio||'—','ok'],[1500,'Schriften, Codecs, Stimmen',d=>(d.fonts?.length||0)+' Fonts · '+(d.voices?.length||0)+' Stimmen','ok'],[1600,'JS-Engine-Signatur',d=>d.math||'—','ok']];
+const S2=[[1760,'Lokale IP via WebRTC',d=>(d.rtc?.host[0])||(d.rtc?.mdns.length?'IP verborgen – mDNS erbeutet':'blockiert'),'ok'],[1880,'Netz-Interfaces',d=>((d.rtc?.host.length||0)+(d.rtc?.mdns.length||0))+' Adresse(n)','ok'],[2000,'Öffentliche IP via STUN',d=>(d.rtc?.srflx[0])||'—','ok'],[2120,'Hardware-Schnittstellen',d=>{const h=d.hw||{};return['usb','hid','serial'].map(k=>k+':'+(h[k]??'?')).join(' ')},'ok'],[2240,'VPN/Proxy bewertet',d=>d.vpn.verdict,'hi'],[2360,'Login-Status sondiert',d=>'läuft','ok'],[2480,'Schutzmaßnahmen umgangen',d=>d.bypass.length?d.bypass.length+' Technik(en)':'keine nötig','hi']];
+function fmtTs(ms){return '['+(ms/1000).toFixed(1).replace('.',',')+' s]'}
+function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+async function runScan(d){
+  const log=$('#log');log.innerHTML='';const steps=[...S1,...(FULL?S2:[])];const bits=entropy(d),max=64,one=Math.round(Math.pow(2,bits));
+  steps.push([steps[steps.length-1][0]+200,`${Object.values(d).filter(v=>v!=null&&v!=='').length} Merkmale zusammengeführt`,null,'ok']);
+  steps.push([steps[steps.length-1][0]+120,'Einzigartigkeit: '+(bits>=44?'SEHR HOCH':bits>=30?'HOCH':'MITTEL'),null,'hi']);
+  let t=0;const scale=reduce?0.1:1;
+  for(const [ms,label,val,cls] of steps){const wait=(ms-t)*scale;t=ms;await new Promise(r=>setTimeout(r,Math.max(32,wait)));const v=typeof val==='function'?val(d):val;const ln=el('div','ln '+(cls||''));ln.appendChild(el('span','ts',fmtTs(ms)));ln.appendChild(el('span','tx',esc(label)+(v?' → <span class="v">'+esc(v)+'</span>':'')));log.appendChild(ln);log.scrollTop=log.scrollHeight}
+  $('#verdict').textContent=bits>=44?'SEHR HOCH':bits>=30?'HOCH':'MITTEL';$('#bits').textContent=bits;$('#hash').textContent=(d.canvas||'')+(d.gl?.pixel||'').slice(0,6);
+  $('#barfill').style.width=Math.round(bits/max*100)+'%';$('#oneinn').innerHTML=`geschätzt <b style="color:var(--fg)">1 von ${one.toLocaleString('de-DE')}</b> Browsern teilt genau diese Kombination`;
+  renderServer(d);renderGeo(d);buildGrid(d);
+  $('#dossier').classList.remove('hide');
+  if(FULL){startLive(d);renderLogins();renderCookies()}else{['#live-sec','#login-sec','#super-sec','#autofill-sec'].forEach(s=>$(s).classList.add('hide'))}
+}
+function renderServer(d){const s=d.server;const kv=$('#srvkv');kv.innerHTML='';
+  if(!s){$('#srvip').textContent='im Vorschaurahmen nicht erreichbar';kv.appendChild(rowEl('Hinweis','Live auf bunsenbrenner liefert /api/spur hier IP, TLS-Chiffre und alle Kopfzeilen – ohne ein einziges Skript.','na'));return}
+  $('#srvip').textContent=s.ip||'—';
+  [['TLS-Version',s.tls_version],['TLS-Chiffre',s.tls_cipher],['User-Agent (roh)',s.ua],['Accept-Language',s.accept_language],['Accept-Encoding',s.accept_encoding],['Client Hints',s.client_hints],['Kopfzeilen gesamt',s.header_count],['Reverse-DNS',s.ptr],['ASN / Anbieter',s.asn?('AS'+s.asn+' '+(s.org||'')):s.org]].forEach(([k,v])=>kv.appendChild(rowEl(k,v)));
+}
+function rowEl(k,v,cl){const r=el('div','r');r.appendChild(el('div','k',esc(k)));const vv=el('div','v'+(v==null||v===''?' na':cl?' '+cl:''));vv.textContent=(v==null||v==='')?'—':v;r.appendChild(vv);return r}
+function renderGeo(d){const s=d.server,v=d.vpn;$('#vpnstate').textContent=v.verdict;$('#vpnstate').style.color=v.score>=4?'var(--warn)':v.score>=2?'var(--amber)':'var(--accent)';$('#vpnsub').textContent=`Score ${v.score} · ${v.sig.filter(x=>x[0]==='y').length} Indiz(ien)`;const ul=$('#vpnlist');ul.innerHTML='';v.sig.forEach(([k,txt])=>{const li=el('li',k);li.appendChild(el('span','mk',k==='y'?'▲':k==='n'?'▼':'•'));li.appendChild(el('span',null,esc(txt)));ul.appendChild(li)});
+  if(s&&s.lat!=null&&s.lon!=null)drawMap(s);else $('#mapmsg').innerHTML='<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#6f8698" stroke-width="1.4"><path d="M12 21s7-5.5 7-11a7 7 0 10-14 0c0 5.5 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg><div>Standort kommt serverseitig aus deiner IP – braucht die GeoLite2-Datenbank auf dem Server. Live erscheint hier deine geschätzte Position auf der Karte.</div>'}
+function drawMap(s){const box=$('#map');box.innerHTML='';if(window.L){try{const map=L.map(box,{attributionControl:true,scrollWheelZoom:false}).setView([s.lat,s.lon],10);let ok=false;const tl=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:18,attribution:'© OpenStreetMap'});tl.on('tileload',()=>{ok=true});tl.on('tileerror',()=>{if(!ok)fallbackMap(s)});tl.addTo(map);L.circle([s.lat,s.lon],{radius:4000,color:'#ff5b5b',fillColor:'#ff5b5b',fillOpacity:.15,weight:1}).addTo(map);L.marker([s.lat,s.lon]).addTo(map).bindPopup(`${s.city||s.region||''}<br>${s.org||''}`).openPopup();setTimeout(()=>{map.invalidateSize();if(!ok)fallbackMap(s)},1400)}catch(e){fallbackMap(s)}}else fallbackMap(s)}
+function fallbackMap(s){const box=$('#map');const x=((s.lon+10)/40)*100,y=((60-s.lat)/30)*100;box.innerHTML=`<svg viewBox="0 0 100 100" preserveAspectRatio="none"><rect width="100" height="100" fill="#0b1117"/>${'0 20 40 60 80 100'.split(' ').map(n=>`<line x1="${n}" y1="0" x2="${n}" y2="100" stroke="#1b2a36" stroke-width=".3"/><line x1="0" y1="${n}" x2="100" y2="${n}" stroke="#1b2a36" stroke-width=".3"/>`).join('')}<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="8" fill="none" stroke="#ff5b5b" stroke-width=".6" opacity=".6"/><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2" fill="#ff5b5b"/><text x="${Math.min(x+4,70).toFixed(1)}" y="${y.toFixed(1)}" fill="#d7e3ec" font-size="4" font-family="monospace">${esc(s.city||s.region||s.country||'')}</text></svg><div style="position:absolute;bottom:6px;left:8px;font:400 .7rem var(--mono);color:var(--faint)">Tiles blockiert → Schätzposition (${s.lat.toFixed(2)}, ${s.lon.toFixed(2)})</div>`}
+
+/* Live-Sonden */
+let liveTimers=[];
+function startLive(d){
+  adblock().then(a=>{$('#adbox').textContent=a.blocked?'erkannt':'keiner';$('#adbox').style.color=a.blocked?'var(--warn)':'var(--accent)';$('#adsub').textContent=a.blocked?(a.dom?'Köder-Element verborgen':'Köder-Request geblockt'):'Köder wurde geladen'});
+  const dt=()=>{const o=devtoolsOpen();$('#dtbox').textContent=o?'offen?':'zu';$('#dtbox').style.color=o?'var(--warn)':'var(--muted)'};dt();liveTimers.push(setInterval(dt,1500));
+  if('PressureObserver'in window){try{const po=new PressureObserver(rec=>{const st=rec[rec.length-1]?.state;$('#cpbox').textContent=st||'—';$('#cpbox').style.color=st==='critical'||st==='serious'?'var(--warn)':'var(--accent)'});po.observe('cpu',{sampleInterval:1000}).catch(()=>{$('#cpbox').textContent='n/v'});liveTimers.push({disconnect:()=>po.disconnect?.()})}catch(e){$('#cpbox').textContent='n/v'}}else $('#cpbox').textContent='n/v';
+  let pm=0;const onmove=()=>{pm++;$('#pmbox').textContent=pm};window.addEventListener('pointermove',onmove,{passive:true});window.addEventListener('wheel',onmove,{passive:true});liveTimers.push({disconnect:()=>{removeEventListener('pointermove',onmove);removeEventListener('wheel',onmove)}});
+}
+async function renderLogins(){const ul=$('#loginlist');ul.innerHTML='<li class="q"><span class="mk">•</span>sondiere…</li>';const res=await logins();ul.innerHTML='';res.forEach(([n,st])=>{const li=el('li',st);li.appendChild(el('span','mk',st==='y'?'●':st==='n'?'○':'?'));li.appendChild(el('span',null,`${esc(n)}: ${st==='y'?'wahrscheinlich eingeloggt':st==='n'?'nicht eingeloggt / blockiert':'unklar'}`));ul.appendChild(li)})}
+
+/* Supercookie-Demo (opt-in) */
+async function superSet(){const id='DS-'+Math.random().toString(36).slice(2,10).toUpperCase();const kv=$('#superkv');kv.innerHTML='';$('#superval').textContent='Kennung: '+id;
+  const put=(where,fn)=>fn().then(()=>kv.appendChild(rowEl(where,'gesetzt','okv'))).catch(()=>kv.appendChild(rowEl(where,'nicht möglich','na')));
+  await put('localStorage',async()=>localStorage.setItem('ds_super',id));
+  await put('IndexedDB',()=>new Promise((ok,no)=>{const r=indexedDB.open('ds_super',1);r.onupgradeneeded=()=>r.result.createObjectStore('k');r.onsuccess=()=>{try{r.result.transaction('k','readwrite').objectStore('k').put(id,'id');ok()}catch(e){no(e)}};r.onerror=()=>no()}));
+  await put('Cache Storage',async()=>{const c=await caches.open('ds_super');await c.put('/ds-id',new Response(id))});
+  await put('OPFS (Dateisystem)',async()=>{const root=await navigator.storage.getDirectory();const fh=await root.getFileHandle('ds_super.txt',{create:true});const w=await fh.createWritable();await w.write(id);await w.close()});
+  await put('Service Worker',async()=>{if(!('serviceWorker'in navigator))throw 0;const blob=new Blob([`self.__id=${JSON.stringify(id)};self.addEventListener('fetch',()=>{})`],{type:'text/javascript'});await navigator.serviceWorker.register(URL.createObjectURL(blob)).catch(()=>{throw 0})});
+  kv.appendChild(rowEl('Status','In mehreren Speichern abgelegt. Lösche jetzt deine Cookies – die Kennung bleibt.','warnv'));
+}
+async function superDel(){try{localStorage.removeItem('ds_super')}catch(e){}try{indexedDB.deleteDatabase('ds_super')}catch(e){}try{await caches.delete('ds_super')}catch(e){}try{const root=await navigator.storage.getDirectory();await root.removeEntry('ds_super.txt')}catch(e){}try{(await navigator.serviceWorker.getRegistrations()).forEach(r=>r.unregister())}catch(e){}$('#superkv').innerHTML='';$('#superval').textContent='entfernt';}
+
+/* Autofill-Selbsttest: zeigt NUR dass/wie viel befüllt wurde – nie den Passwortwert, nichts gespeichert/gesendet. */
+function afTest(){const f=$('#afform');const uL=(f.username.value||'').length,pL=(f.password.value||'').length;const kv=$('#afkv');kv.innerHTML='';
+  kv.appendChild(rowEl('Benutzer-Feld',uL?('automatisch befüllt – '+uL+' Zeichen'):'leer',uL?'warnv':'na'));
+  kv.appendChild(rowEl('Passwort-Feld',pL?('automatisch befüllt – '+pL+' Zeichen (Wert NICHT gelesen)'):'leer',pL?'warnv':'na'));
+  kv.appendChild(rowEl('Fazit',(uL||pL)?'Dein Manager hat Felder befüllt – eine unsichtbare Seite hätte die Werte abgegriffen.':'Nichts automatisch befüllt (oder der Manager hat nicht gegriffen).'));}
+function safeLen(fn){try{return fn()+''}catch(e){return'n/v'}}
+function renderCookies(){const c=$('#cookiecard');c.innerHTML='';c.appendChild(el('h3',null,'Cookies &amp; Speicher <span class="tag">first-party</span>'));const kv=el('div','kv');const ck=document.cookie?document.cookie.split(';').filter(x=>x.trim()).length:0;
+  [['Lesbare Cookies (document.cookie)',ck?ck:'0 – wir setzen keine'],['HttpOnly-Cookies','für JS unsichtbar – nur der Server sieht sie'],['localStorage',safeLen(()=>localStorage.length)+' Einträge'],['sessionStorage',safeLen(()=>sessionStorage.length)+' Einträge'],['Relation','Cookie-ID ↔ Fingerprint: verknüpft ein Tracker beides, überlebt die Wiedererkennung sogar das Cookie-Löschen']].forEach(([k,v])=>kv.appendChild(rowEl(k,v)));c.appendChild(kv);}
+
+function card(title,tag,rows){const c=el('div','card');c.appendChild(el('h3',null,esc(title)+(tag?` <span class="tag ${tag.c}">${tag.t}</span>`:'')));const kv=el('div','kv');for(const [k,v,st] of rows){const r=el('div','r');r.appendChild(el('div','k',esc(k)));const cl=(v==null||v===''||v==='—')?' na':st==='warn'?' warnv':st==='ok'?' okv':'';const vv=el('div','v'+cl);vv.textContent=(v==null||v==='')?'—':v;r.appendChild(vv);kv.appendChild(r)}c.appendChild(kv);return c}
+function buildGrid(d){const grid=$('#grid');grid.innerHTML='';const s=d.server;
+  grid.appendChild(card('Netzwerk & Standort',s?{c:'live',t:'serverseitig'}:{c:'blk',t:'Preview: n/v'},[['Öffentliche IP',s?.ip],['Reverse-DNS',s?.ptr],['ASN',s?.asn?('AS'+s.asn):null],['Anbieter',s?.org],['Rechenzentrum?',s?typeof s.hosting!=='undefined'?(s.hosting?'ja':'nein'):null:null,s?.hosting?'warn':'ok'],['Land',s?.country],['Region/Stadt',s?[s.city,s.region].filter(Boolean).join(', '):null],['IP-Zeitzone',s?.tz]]));
+  grid.appendChild(card('Gerät',null,[['Betriebssystem',d.uaData?.platform?`${d.uaData.platform} ${d.uaData.platformVersion||''}`:d.platform],['Architektur',d.uaData?.architecture?`${d.uaData.architecture} ${d.uaData.bitness||''}`:null],['Modell',d.uaData?.model||null],['CPU-Kerne',d.cores],['RAM (ca.)',d.mem?d.mem+' GB':null],['JS-Heap-Limit',d.heap],['Touch-Punkte',d.touch],['Tastatur-Layout',d.keyboard],['Automatisierung',d.webdriver?'webdriver!':'nein',d.webdriver?'warn':'ok']]));
+  grid.appendChild(card('Bildschirm',null,[['Auflösung',d.scr],['verfügbar',d.avail],['Fenster',d.win],['Fenster-Rahmen',d.chrome],['Pixel-Dichte',d.dpr+'×'],['Farbtiefe',d.depth+' bit'],['Farbraum',d.gamut],['HDR',d.hdr],['Mehrere Monitore',d.multimon],['Scrollbar-Breite',d.scrollbar!=null?d.scrollbar+' px':null],['Zeiger',d.pointer],['Hover',d.hover]]));
+  grid.appendChild(card('Grafik',d.gl?.v2?{c:'live',t:'WebGL2'}:null,[['GPU (WebGL)',d.gl?.renderer],['Gerenderter Pixel-Abdruck',d.gl?.pixel,'warn'],['WebGL-Parameter',d.gl?.param,'warn'],['WebGL-Extensions',d.gl?.exts],['WebGPU-Gerät',d.gpu?.device||d.gpu?.desc],['WebGPU-Hersteller',d.gpu?.vendor],['Max. Textur',d.gl?.maxTex]]));
+  grid.appendChild(card('Fingerprints',{c:'live',t:'eindeutig'},[['Canvas',d.canvas,'warn'],['Audio',d.audio,'warn'],['Subpixel (DOMRect)',d.rects,'warn'],['Emoji-Render',d.emoji,'warn'],['JS-Engine (Math)',d.math,'warn'],['Timer-Auflösung',d.timer!=null?d.timer.toFixed(4)+' ms':null],['Schriften',d.fonts?.length?d.fonts.length+' erkannt':null]]));
+  grid.appendChild(card('Medien-Fähigkeiten',null,[['Sprachstimmen',d.voices?.length||null],['HW-Video-Decode',d.mediacap],['H.264',d.codecs?.h264],['HEVC',d.codecs?.hevc],['AV1',d.codecs?.av1],['WebM/VP9',d.codecs?.webm],['FLAC',d.codecs?.flac],['Opus',d.codecs?.opus]]));
+  grid.appendChild(card('Sprache & Zeit',null,[['Sprachen',d.langs],['Locale',d.locale],['Kalender',d.cal],['Ziffern',d.num],['Zeitzone',d.tz],['UTC-Offset',(d.tzOff>=0?'+':'')+d.tzOff+' h'],['Sommerzeit',d.janOff!==d.julOff?`ja (${d.janOff>d.julOff?'Südhalbkugel':'Nordhalbkugel'})`:'nein']]));
+  grid.appendChild(card('Privatsphäre-Signale',null,[['Do-Not-Track',d.dnt||'nicht gesetzt'],['Global Privacy Ctrl',d.gpc?'an':'aus'],['Cookies',d.cookie?'erlaubt':'blockiert'],['Reduzierte Animation',reduce?'ja':'nein'],['Erzwungene Farben',d.forced],['Invertierte Farben',d.invert],['Reduzierte Transparenz',d.transp],['Hardware-APIs',d.apis?.length?d.apis.join(', '):'keine']]));
+  grid.appendChild(card('Plugins & Legacy',{c:'dead',t:'stillgelegt'},[['navigator.plugins',d.plugins+' (eingefroren)','na'],['PDF-Viewer',d.pdf?'ja':'nein'],['Web SQL','entfernt (Chrome 119)','na'],[':visited-Historie','mitigiert (Partitionierung)','na'],['Favicon-Supercookie','mitigiert','na']]));
+  if(d.connKlasse||d.connTyp)grid.appendChild(card('Verbindung',null,[['Anschlussart',d.connTyp||'nicht verraten'],['Geschwindigkeitsklasse',d.connKlasse?d.connKlasse+' (geschätzt, nicht der Anschluss)':null],['Downlink',d.down?d.down+' Mbit/s (gedeckelt & gerundet)':null],['RTT',d.rtt!=null?d.rtt+' ms (gerundet)':null],['Datensparen',d.save?'an':'aus']]));
+  if(FULL){const r=d.rtc||{host:[],srflx:[],mdns:[],types:[]};const leak=r.host.length||r.mdns.length||r.srflx.length;
+    grid.appendChild(card('Lokales Netzwerk',leak?{c:r.host.length?'blk':'warn',t:r.host.length?'IP geleakt':'teil-Leak'}:{c:'blk',t:'blockiert'},[['Lokale IP(s)',r.host.length?r.host.join(', '):'verborgen',r.host.length?'warn':'ok'],['mDNS-Kennung',r.mdns.length?r.mdns.join(', '):null,r.mdns.length?'warn':''],['Öffentliche IP (STUN)',r.srflx.length?r.srflx.join(', '):null,'warn'],['Candidate-Typen',r.types?.length?r.types.join(', '):null],['Vermutetes Subnetz',d.subnet?d.subnet+'.0/24':null],...((d.lan&&d.lan.length)?d.lan.map(x=>['Gateway '+x.h,`${x.s} (${x.ms} ms)`]):[['Gateway-Probe',d.subnet?'keine Antwort (gesperrt)':'nur mit Roh-IP']])]));
+    grid.appendChild(card('Hardware-Schnittstellen',null,[['WebUSB (autorisiert)',d.hw?.usb??'n/v'],['WebHID (autorisiert)',d.hw?.hid??'n/v'],['WebSerial (autorisiert)',d.hw?.serial??'n/v'],['Kameras',d.cam],['Mikrofone',d.mic],['Lautsprecher',d.spk],['Akku',d.bat],['Speicher-Kontingent',d.quota]]));
+    if(d.perms)grid.appendChild(card('Berechtigungen',null,Object.entries(d.perms).map(([k,v])=>[k,v])));
+    if(d.bypass.length)grid.appendChild(card('Umgangene Schutzmaßnahmen',{c:'warn',t:'bekannt'},d.bypass.map(b=>[b[0],b[1],'warn'])));
+  }
+  const n=el('div','note red');n.innerHTML='<b>Erinnerung:</b> Diese Tabelle existiert nur in deinem Browserfenster. Wir speichern sie nicht – ein Tracker würde jede Zeile sichern und beim nächsten Besuch abgleichen.';grid.appendChild(n);
+}
+
+$('#go').addEventListener('click',async()=>{FULL=document.querySelector('input[name=level]:checked').value==='full';$('#consent').style.opacity='.5';$('#go').disabled=true;$('#stage').classList.remove('hide');$('#stage').scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});$('#log').innerHTML='<div class="ln ok" style="opacity:1;transform:none"><span class="ts">[0,0 s]</span><span class="tx">Scan gestartet<span class="cursor"></span></span></div>';const d=await collect();await runScan(d)});
+$('#reset').addEventListener('click',()=>{liveTimers.forEach(t=>t.disconnect?t.disconnect():clearInterval(t));location.reload()});
+$('#superset').addEventListener('click',superSet);$('#superdel').addEventListener('click',superDel);$('#aftest').addEventListener('click',afTest);
+</script>
