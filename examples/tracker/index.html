@@ -107,6 +107,20 @@ footer{padding-block:30px;border-top:1px solid var(--line);color:var(--faint);fo
 footer code{font-family:var(--mono);color:var(--muted)}
 .hide{display:none}
 @media (prefers-reduced-motion:reduce){.ln{animation-duration:.01s}.cursor,.alarm .dot{animation:none}}
+@media (max-width:560px){
+  .wrap{padding-left:max(14px,env(safe-area-inset-left,0px));padding-right:max(14px,env(safe-area-inset-right,0px))}
+  .hero{padding-top:calc(env(safe-area-inset-top,0px) + 40px);padding-bottom:28px}
+  h1{font-size:2rem}.lede{font-size:.98rem}
+  section.block{padding-block:24px}.block h2{font-size:1.3rem}
+  .grid,.livegrid{grid-template-columns:1fr;gap:12px}
+  .card{padding:14px}.srv{padding:16px}
+  .score{padding:16px;gap:14px}.score .big{font-size:2.3rem}
+  #map{height:260px}.mapwrap{gap:12px}
+  .term{margin-top:18px}.term-body{font-size:.76rem;padding:13px;max-height:54vh}
+  .kv .r{font-size:.84rem}.kv .v{font-size:.82rem}
+  .consent{padding:16px}.btn{width:100%;text-align:center}.consent .row{flex-direction:column;align-items:stretch}
+  .alarm p{font-size:.78rem}
+}
 /* Adblock-Köder */
 .ad-banner,.adsbox,#ad-slot{height:1px;width:1px;position:absolute;left:-9999px}
 </style>
@@ -186,6 +200,10 @@ footer code{font-family:var(--mono);color:var(--muted)}
         <div class="livebox"><h3>DevTools</h3><div class="big3" id="dtbox">—</div><p id="dtsub">per Timing/Fenster erkannt</p></div>
         <div class="livebox"><h3>CPU-Druck</h3><div class="big3" id="cpbox">—</div><p>Compute Pressure API</p></div>
         <div class="livebox"><h3>Zeiger-Dynamik</h3><div class="big3" id="pmbox">0</div><p>Maus/Touch-Ereignisse gezählt</p></div>
+        <div class="livebox"><h3>Tastatur-Dynamik</h3><div class="big3" id="kdbox">—</div><p>Anschlagrhythmus (nur Zeiten)</p></div>
+        <div class="livebox"><h3>Zwischenablage</h3><div class="big3" id="pvbox">—</div><p id="pvsub">Einfügen ist ohne Prompt lesbar</p></div>
+        <div class="livebox"><h3>Lesetempo</h3><div class="big3" id="rdbox">—</div><p>Scroll-Fortschritt über Zeit</p></div>
+        <div class="livebox"><h3>Aufmerksamkeit</h3><div class="big3" id="visbox">aktiv</div><p id="vissub">Tab-Wechsel gezählt</p></div>
       </div>
     </div></section>
 
@@ -279,6 +297,16 @@ function devtoolsOpen(){try{const delta=(window.outerHeight-window.innerHeight>1
 function loginProbe(name,url){return new Promise(res=>{const img=new Image();let done=false;const to=setTimeout(()=>{if(!done){done=true;img.src='';res([name,'q'])}},2500);img.onload=()=>{if(!done){done=true;clearTimeout(to);res([name,'y'])}};img.onerror=()=>{if(!done){done=true;clearTimeout(to);res([name,'n'])}};img.referrerPolicy='no-referrer';img.src=url+(url.includes('?')?'&':'?')+'cb='+Date.now()})}
 async function logins(){const probes=[['Google','https://accounts.google.com/o/oauth2/iframerpc?action=issueToken'],['YouTube','https://www.youtube.com/img/desktop/yt_1200.png'],['GitHub','https://github.com/favicon.ico'],['Spotify','https://open.spotify.com/favicon.ico']];return Promise.all(probes.map(([n,u])=>loginProbe(n,u)))}
 
+/* Mehrmethoden-Dienstsonde gegen das Gateway: fetch/Image/WebSocket-Timing.
+   Von HTTPS aus blockt der Browser http→LAN meist als Mixed Content / per LNA – ehrlich beschriftet. */
+function multiProbe(ip){return new Promise(res=>{if(!ip)return res(null);const out={};let n=0;const done=()=>{if(++n>=3)res(out)};
+  const t0=performance.now(),im=new Image(),to1=setTimeout(()=>{im.src='';out.img='still/blockiert';done()},1400);
+  im.onerror=()=>{clearTimeout(to1);out.img=(performance.now()-t0<1200)?'Host da (schnelle Antwort)':'still/blockiert';done()};
+  im.onload=()=>{clearTimeout(to1);out.img='Host antwortet';done()};im.src='http://'+ip+'/favicon.ico?'+Date.now();
+  const t1=performance.now(),c=new AbortController(),to2=setTimeout(()=>{c.abort();out.fetch='Timeout';done()},1400);
+  fetch('http://'+ip+'/',{mode:'no-cors',signal:c.signal}).then(()=>{clearTimeout(to2);out.fetch='erreichbar';done()}).catch(()=>{clearTimeout(to2);out.fetch=(performance.now()-t1<1200)?'schnell abgelehnt (Host da?)':'still/blockiert';done()});
+  try{const t2=performance.now(),ws=new WebSocket('ws://'+ip+'/'),to3=setTimeout(()=>{try{ws.close()}catch(e){}out.ws='Timeout';done()},1400);
+    ws.onopen=()=>{clearTimeout(to3);try{ws.close()}catch(e){}out.ws='offen';done()};ws.onerror=()=>{clearTimeout(to3);out.ws=(performance.now()-t2<1200)?'Host da (schnell)':'still/blockiert';done()}}catch(e){out.ws='n/v';done()}})}
 async function serverSpur(ip){try{const q=ip?('?ip='+encodeURIComponent(ip)):'';const r=await fetch('/api/spur'+q,{headers:{'accept':'application/json'}});if(!r.ok)throw 0;return await r.json()}catch(e){return null}}
 
 /* WebRTC: lokale IPs + Interfaces + srflx (öffentliche IP). mDNS .local = Umgehung der IP-Verschleierung. */
@@ -324,6 +352,7 @@ async function collect(){
     if(r.mdns.length&&!r.host.length)d.bypass.push(['WebRTC verbirgt die lokale IP (mDNS)','Die …​.local-Kennung ist selbst eindeutig']);
     if(r.host.length>1)d.bypass.push(['Mehrere Netz-Interfaces sichtbar',r.host.length+' lokale Adressen → VPN/Tunnel möglich']);
     d.lan=await lanProbe(d.subnet);
+    d.multi=await multiProbe(d.subnet?d.subnet+'.1':null);
   }
   d.server=await serverSpur(d.rtc?.srflx?.[0]);d.vpn=vpnHeuristik(d);
   return d;
@@ -372,6 +401,20 @@ function startLive(d){
   const dt=()=>{const o=devtoolsOpen();$('#dtbox').textContent=o?'offen?':'zu';$('#dtbox').style.color=o?'var(--warn)':'var(--muted)'};dt();liveTimers.push(setInterval(dt,1500));
   if('PressureObserver'in window){try{const po=new PressureObserver(rec=>{const st=rec[rec.length-1]?.state;$('#cpbox').textContent=st||'—';$('#cpbox').style.color=st==='critical'||st==='serious'?'var(--warn)':'var(--accent)'});po.observe('cpu',{sampleInterval:1000}).catch(()=>{$('#cpbox').textContent='n/v'});liveTimers.push({disconnect:()=>po.disconnect?.()})}catch(e){$('#cpbox').textContent='n/v'}}else $('#cpbox').textContent='n/v';
   let pm=0;const onmove=()=>{pm++;$('#pmbox').textContent=pm};window.addEventListener('pointermove',onmove,{passive:true});window.addEventListener('wheel',onmove,{passive:true});liveTimers.push({disconnect:()=>{removeEventListener('pointermove',onmove);removeEventListener('wheel',onmove)}});
+  // Tastatur-Dynamik (Dwell) – keine Tasteninhalte, nur Zeiten
+  const down={};let dwell=[];
+  const kd=e=>{if(down[e.code]==null)down[e.code]=e.timeStamp};
+  const ku=e=>{if(down[e.code]!=null){dwell.push(e.timeStamp-down[e.code]);delete down[e.code]}const md=dwell.length?Math.round(dwell.reduce((a,b)=>a+b,0)/dwell.length):0;$('#kdbox').textContent=dwell.length<3?'tippe…':md+' ms';$('#kdbox').style.color=dwell.length>=3?'var(--warn)':'var(--muted)'};
+  addEventListener('keydown',kd);addEventListener('keyup',ku);liveTimers.push({disconnect:()=>{removeEventListener('keydown',kd);removeEventListener('keyup',ku)}});
+  // Paste-Inhalt: ohne Prompt lesbar – nur Länge/Typ, nichts gespeichert
+  const onpaste=e=>{try{const t=((e.clipboardData||window.clipboardData).getData('text')||'').trim();const kind=/^\S+@\S+\.\S+$/.test(t)?'E-Mail':/^https?:\/\//.test(t)?'URL':/^[0-9 ._-]{6,}$/.test(t)?'Nummer/IBAN?':'Text';$('#pvbox').textContent=t.length+' Zeichen';$('#pvbox').style.color='var(--warn)';$('#pvsub').textContent='Typ: '+kind+' – Wert NICHT gespeichert'}catch(_){}};
+  addEventListener('paste',onpaste);liveTimers.push({disconnect:()=>removeEventListener('paste',onpaste)});
+  // Sichtbarkeit / Tab-Wechsel
+  let tabs=0;const onvis=()=>{if(document.visibilityState==='hidden'){tabs++;$('#visbox').textContent='weg';$('#visbox').style.color='var(--amber)'}else{$('#visbox').textContent='aktiv';$('#visbox').style.color='var(--muted)'}$('#vissub').textContent=tabs+' Tab-Wechsel'};
+  document.addEventListener('visibilitychange',onvis);liveTimers.push({disconnect:()=>document.removeEventListener('visibilitychange',onvis)});
+  // Lesetempo
+  const t0=performance.now();let maxs=0;const onscroll=()=>{const h=document.documentElement;const p=Math.min(1,(h.scrollTop+innerHeight)/(h.scrollHeight||1));if(p>maxs)maxs=p;const secs=(performance.now()-t0)/1000;$('#rdbox').textContent=secs>1?Math.round(maxs*100/secs)+' %/s':'…'};
+  addEventListener('scroll',onscroll,{passive:true});liveTimers.push({disconnect:()=>removeEventListener('scroll',onscroll)});
 }
 async function renderLogins(){const ul=$('#loginlist');ul.innerHTML='<li class="q"><span class="mk">•</span>sondiere…</li>';const res=await logins();ul.innerHTML='';res.forEach(([n,st])=>{const li=el('li',st);li.appendChild(el('span','mk',st==='y'?'●':st==='n'?'○':'?'));li.appendChild(el('span',null,`${esc(n)}: ${st==='y'?'wahrscheinlich eingeloggt':st==='n'?'nicht eingeloggt / blockiert':'unklar'}`));ul.appendChild(li)})}
 
@@ -409,11 +452,22 @@ function buildGrid(d){const grid=$('#grid');grid.innerHTML='';const s=d.server;
   grid.appendChild(card('Plugins & Legacy',{c:'dead',t:'stillgelegt'},[['navigator.plugins',d.plugins+' (eingefroren)','na'],['PDF-Viewer',d.pdf?'ja':'nein'],['Web SQL','entfernt (Chrome 119)','na'],[':visited-Historie','mitigiert (Partitionierung)','na'],['Favicon-Supercookie','mitigiert','na']]));
   if(d.connKlasse||d.connTyp)grid.appendChild(card('Verbindung',null,[['Anschlussart',d.connTyp||'nicht verraten'],['Geschwindigkeitsklasse',d.connKlasse?d.connKlasse+' (geschätzt, nicht der Anschluss)':null],['Downlink',d.down?d.down+' Mbit/s (gedeckelt & gerundet)':null],['RTT',d.rtt!=null?d.rtt+' ms (gerundet)':null],['Datensparen',d.save?'an':'aus']]));
   if(FULL){const r=d.rtc||{host:[],srflx:[],mdns:[],types:[]};const leak=r.host.length||r.mdns.length||r.srflx.length;
-    grid.appendChild(card('Lokales Netzwerk',leak?{c:r.host.length?'blk':'warn',t:r.host.length?'IP geleakt':'teil-Leak'}:{c:'blk',t:'blockiert'},[['Lokale IP(s)',r.host.length?r.host.join(', '):'verborgen',r.host.length?'warn':'ok'],['mDNS-Kennung',r.mdns.length?r.mdns.join(', '):null,r.mdns.length?'warn':''],['Öffentliche IP (STUN)',r.srflx.length?r.srflx.join(', '):null,'warn'],['Candidate-Typen',r.types?.length?r.types.join(', '):null],['Vermutetes Subnetz',d.subnet?d.subnet+'.0/24':null],...((d.lan&&d.lan.length)?d.lan.map(x=>['Gateway '+x.h,`${x.s} (${x.ms} ms)`]):[['Gateway-Probe',d.subnet?'keine Antwort (gesperrt)':'nur mit Roh-IP']])]));
+    grid.appendChild(card('Lokales Netzwerk',leak?{c:r.host.length?'blk':'warn',t:r.host.length?'IP geleakt':'teil-Leak'}:{c:'blk',t:'blockiert'},[['Lokale IP(s)',r.host.length?r.host.join(', '):'verborgen',r.host.length?'warn':'ok'],['mDNS-Kennung',r.mdns.length?r.mdns.join(', '):null,r.mdns.length?'warn':''],['Öffentliche IP (STUN)',r.srflx.length?r.srflx.join(', '):null,'warn'],['Candidate-Typen',r.types?.length?r.types.join(', '):null],['Vermutetes Subnetz',d.subnet?d.subnet+'.0/24':null],...((d.lan&&d.lan.length)?d.lan.map(x=>['Gateway '+x.h,`${x.s} (${x.ms} ms)`]):[['Gateway-Probe',d.subnet?'keine Antwort (gesperrt)':'nur mit Roh-IP']]),['Methode fetch',d.multi?.fetch],['Methode Image',d.multi?.img],['Methode WebSocket',d.multi?.ws],['Mixed-Content / LNA','HTTPS→HTTP ins LAN blockiert bzw. per Local-Network-Access gedrosselt – nur Indizien','warn']]));
     grid.appendChild(card('Hardware-Schnittstellen',null,[['WebUSB (autorisiert)',d.hw?.usb??'n/v'],['WebHID (autorisiert)',d.hw?.hid??'n/v'],['WebSerial (autorisiert)',d.hw?.serial??'n/v'],['Kameras',d.cam],['Mikrofone',d.mic],['Lautsprecher',d.spk],['Akku',d.bat],['Speicher-Kontingent',d.quota]]));
     if(d.perms)grid.appendChild(card('Berechtigungen',null,Object.entries(d.perms).map(([k,v])=>[k,v])));
     if(d.bypass.length)grid.appendChild(card('Umgangene Schutzmaßnahmen',{c:'warn',t:'bekannt'},d.bypass.map(b=>[b[0],b[1],'warn'])));
   }
+  const tier=(d.cores>=12||d.mem>=16)?'High-End / teuer':(d.cores>=8||d.mem>=8)?'Mittelklasse':(d.cores&&d.cores<=4)?'Budget / älter':'unklar';
+  const expat=(/europe\//i.test(d.tz||'')&&/\b(tr|ar|ru|fa|zh|ja|ko|pt-br|uk|hi)\b/.test((d.langs||'').toLowerCase()))?'Sprache ≠ Zeitzone → Migration/Expat möglich':'kein Sprache/Zeitzone-Konflikt';
+  const umfeld=(d.fonts||[]).some(f=>/calibri|cambria|segoe/i.test(f))?'Windows/Office':(d.fonts||[]).some(f=>/helvetica neue|sf pro|menlo|monaco/i.test(f))?'Apple':'unspezifisch';
+  grid.appendChild(card('Was ein Profiler folgert',{c:'warn',t:'Social Engineering'},[['Geräteklasse → Kaufkraft',tier,'warn'],['Herkunft/Expat-Hinweis',expat,/möglich/.test(expat)?'warn':''],['Umfeld (aus Fonts)',umfeld],['Tastatur → Region',d.keyboard],['Mehrmonitor → Büro',d.multimon==='ja'?'wahrscheinlich Desktop-Arbeitsplatz':'nein'],['Mögliche Masche','Standort-/Anbieter-/Geräte-genauer Phishing-Köder','warn']]));
+  const a11y=[];
+  if(reduce)a11y.push(['Reduzierte Bewegung','aktiv → evtl. Migräne/vestibuläre Empfindlichkeit','warn']);
+  if(d.forced==='aktiv')a11y.push(['Erzwungene Farben','aktiv → oft Sehbehinderung','warn']);
+  if(d.contrast==='erhöht')a11y.push(['Erhöhter Kontrast','gewünscht → Sehhilfe-Hinweis','warn']);
+  if(d.transp==='reduziert')a11y.push(['Reduzierte Transparenz','aktiv','warn']);
+  if(d.invert==='ja')a11y.push(['Invertierte Farben','aktiv → Sehhilfe','warn']);
+  grid.appendChild(card('Barrierefreiheit – WARNUNG',{c:'blk',t:'diskriminierend'},a11y.length?[...a11y,['Warum heikel','Ein Werbe-/Betrugsnetz könnte dich als wahrscheinlich behindert/älter markieren – deshalb ist das Schaden, kein Feature.','warn']]:[['Keine Signale aktiv','dein Browser verrät hier gerade keine Barrierefreiheits-Einstellung']]));
   const n=el('div','note red');n.innerHTML='<b>Erinnerung:</b> Diese Tabelle existiert nur in deinem Browserfenster. Wir speichern sie nicht – ein Tracker würde jede Zeile sichern und beim nächsten Besuch abgleichen.';grid.appendChild(n);
 }
 
