@@ -19,6 +19,7 @@ services:
       - ./index.html:/srv/index.html:ro
       - ./i18n.js:/srv/i18n.js:ro
       - ./viz.js:/srv/viz.js:ro
+      - ./malware.pack.js:/srv/malware.pack.js:ro  # Obfuskierter Build (Quelle: malware.js → pack-malware.sh)
       - ./ads/advert.js:/srv/ads/advert.js:ro
       # #226: this agent's own signed AgentCard, so it can be a real (not fabricated)
       # entry in /registry/agents — proof the auto-discoverability path works end to

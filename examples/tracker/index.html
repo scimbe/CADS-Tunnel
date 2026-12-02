@@ -100,10 +100,10 @@ section.block{padding-block:34px;border-top:1px solid var(--line)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
 .card h3{font-size:.78rem;font-family:var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--accent);display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
 .kv{display:grid;gap:9px}
-.kv .r{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,auto);gap:10px;align-items:baseline;font-size:.86rem;border-bottom:1px dashed var(--line);padding-bottom:7px}
+.kv .r{display:grid;grid-template-columns:minmax(7em,.9fr) minmax(0,1.4fr);gap:10px;align-items:baseline;font-size:.86rem;border-bottom:1px dashed var(--line);padding-bottom:7px}
 .kv .r:last-child{border-bottom:0;padding-bottom:0}
-.kv .k{color:var(--muted);min-width:0}
-.kv .v{font-family:var(--mono);text-align:right;color:var(--fg);word-break:break-word;font-variant-numeric:tabular-nums}
+.kv .k{color:var(--muted);min-width:0;overflow-wrap:anywhere}
+.kv .v{font-family:var(--mono);text-align:right;color:var(--fg);word-break:break-word;overflow-wrap:anywhere;min-width:0;font-variant-numeric:tabular-nums}
 .kv .v.warnv{color:var(--warn)}.kv .v.na{color:var(--faint)}.kv .v.okv{color:var(--accent)}
 .tag{display:inline-block;font-family:var(--mono);font-size:.7rem;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
 .tag.live{color:var(--accent);border-color:var(--accent-line)}.tag.warn{color:var(--amber);border-color:rgba(255,178,77,.4)}.tag.blk{color:var(--warn);border-color:rgba(255,91,91,.4)}.tag.dead{color:var(--faint)}
@@ -145,7 +145,7 @@ footer code{font-family:var(--mono);color:var(--muted)}
 .vizrow{display:grid;grid-template-columns:1fr;gap:14px;margin-top:20px}
 @media(min-width:760px){.vizrow{grid-template-columns:1fr 1fr}}
 .livebox canvas{width:100%;display:block;border-radius:8px;background:var(--panel-2)}
-#heatmap{position:fixed;inset:0;z-index:40;pointer-events:none;opacity:0;transition:opacity .4s}
+#heatmap{position:fixed;inset:0;width:100%;height:100%;z-index:40;pointer-events:none;opacity:0;transition:opacity .4s}
 #heatmap.on{opacity:1}
 .statrow{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin-top:20px}
 @media(min-width:760px){.statrow{grid-template-columns:repeat(4,1fr)}}
@@ -163,6 +163,22 @@ footer code{font-family:var(--mono);color:var(--muted)}
 #tiltdot{width:14px;height:14px;border-radius:50%;background:var(--warn);position:absolute;left:50%;top:50%;margin:-7px 0 0 -7px;transition:transform .1s linear}
 .tiltmid{text-align:center;margin-top:4px}
 #typetest{background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;color:var(--fg);font-family:var(--body);width:100%}
+/* Malware-Simulation: Gefahren-Optik, strikt gescoped unter .malware */
+.malware{outline:1px dashed rgba(248,81,73,.5);outline-offset:6px}
+.mwbanner{border:1px solid var(--warn);border-radius:10px;padding:13px 16px;margin-top:16px;text-align:center;font-weight:700;letter-spacing:.06em;color:var(--warn);background:repeating-linear-gradient(45deg,rgba(248,81,73,.13),rgba(248,81,73,.13) 12px,transparent 12px,transparent 24px)}
+.mwlaw{margin:14px 0 0;padding-left:20px;color:var(--muted);font-size:.92rem}
+.mwlaw li{margin:7px 0}
+.btn.mwbtn{background:var(--warn)}
+.mwalarm{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;border:1px solid var(--warn);background:var(--warn-dim);border-radius:10px;padding:12px 16px;color:var(--warn);font-family:var(--mono);font-size:.85rem;animation:mwpulse 1.6s infinite}
+.mwalarm.mwstopped{animation:none;color:var(--muted);border-color:var(--line);background:var(--panel-2)}
+@keyframes mwpulse{0%,100%{box-shadow:0 0 0 0 rgba(248,81,73,.45)}50%{box-shadow:0 0 0 7px rgba(248,81,73,0)}}
+@media(prefers-reduced-motion:reduce){.mwalarm{animation:none}}
+.mwterm{font-family:var(--mono);font-size:.8rem;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.mwterm .kt{color:var(--green)}.mwterm .kn{color:var(--faint)}
+.mwcjbox{position:relative;display:inline-block}
+.mwcjtrap{position:absolute;inset:0;opacity:.02;cursor:pointer;border:0;border-radius:8px;background:transparent}
+#mwcjcv{width:100%;display:block;border-radius:8px;background:var(--panel-2)}
+.mwmask{letter-spacing:.12em}
 /* Adblock-Köder */
 .ad-banner,.adsbox,#ad-slot{height:1px;width:1px;position:absolute;left:-9999px}
 </style>
@@ -345,6 +361,77 @@ footer code{font-family:var(--mono);color:var(--muted)}
       <div class="note red">Kamera/Mikrofon brauchen eine Erlaubnis – jeder Klick auf „Erlauben" ist eine echte Entscheidung. Hier läuft alles nur im lokalen Vorschau-Element, nichts wird übertragen oder gespeichert. Die Zahlungs-Autofill zeigt nur, <b>dass</b> dein Browser Felder füllt, nie die Nummer.</div>
     </div></section>
 
+    <section class="block malware" id="malware-sec"><div class="wrap">
+      <h2>☠ Malware — ab hier ist es kein „aggressives Tracking“ mehr</h2>
+      <p class="sub">Alles oben ist <b>Beobachten</b>: invasiv, umstritten, alltäglich. Dieser Block zeigt den Schritt darüber hinaus — aktive <b>Angriffstechniken</b>, wie sie echte Schadsoftware in Webseiten einbettet. Juristisch keine Grauzone: Passwort-Abgriff ist Diebstahl von Zugangsdaten (§ 202a–202c StGB), heimliche Berechnungen sind Ressourcendiebstahl (§ 303b StGB). <b>Sicherheits-Demo: Alles bleibt lokal in diesem Tab — nichts wird versendet, nichts gespeichert. Reload = weg.</b></p>
+      <div class="mwgate" id="mwgate">
+        <div class="mwbanner">⚠ MALWARE-SIMULATION — getrennte Einwilligung erforderlich ⚠</div>
+        <ul class="mwlaw">
+          <li><b>Passwort-Ausgabe</b> ist Diebstahl von Zugangsdaten — ein Straftatbestand, kein Graubereich.</li>
+          <li><b>Überlagerte Buttons (Clickjacking)</b> sind Täuschung, um dich zu ungewollten Aktionen zu verleiten.</li>
+          <li><b>Nicht autorisierte Berechnungen</b> über Worker-Threads (heimliches Mining) sind Ressourcendiebstahl.</li>
+        </ul>
+        <p class="mini" style="margin-top:12px">Nach deinem Klick startet die Simulation <b>automatisch</b> — wie echte Malware: Sweep aller promptfrei abfragbaren Vektoren, Keylogger auf dem Demo-Feld, unsichtbare Autofill-Falle, Klick-Falle und ein auf 15&nbsp;s gedrosselter Miner-Benchmark. Der Not-Aus stoppt alles sofort.</p>
+        <div class="row" style="margin-top:14px"><button class="btn mwbtn" id="mwgo">Ich habe verstanden — Simulation starten</button><span class="mini">lokal · ohne Upload · Not-Aus sofort wirksam</span></div>
+        <form id="mwtrapf" autocomplete="on" onsubmit="return false" aria-hidden="true" style="position:fixed;top:-220px;left:-220px;opacity:.02;pointer-events:none"><input name="username" autocomplete="username" tabindex="-1"><input name="password" type="password" autocomplete="current-password" tabindex="-1"></form>
+      </div>
+      <div class="hide" id="mwbody">
+        <div class="mwalarm" id="mwalarm"><span>🔴 SIMULATION LÄUFT — alle „erbeuteten“ Daten bleiben in diesem Tab. Prüf es im Netzwerk-Tab deiner DevTools: Es fliegt kein Paket ab.</span><button class="btn ghost sm" id="mwstop">NOT-AUS: alles stoppen</button></div>
+        <div class="livegrid" style="margin-top:16px">
+          <div class="livebox"><h3>1 · Keylogger (Credential Sniffing)</h3>
+            <input id="mwkeyinp" type="password" autocomplete="off" spellcheck="false" placeholder="tippe ein DEMO-Passwort (nicht dein echtes!)" style="background:var(--panel-2);border:1px solid var(--warn);border-radius:8px;padding:11px 13px;color:var(--fg);font-family:var(--body);width:100%;box-sizing:border-box">
+            <div class="mwterm" id="mwkeylog" style="margin-top:10px"><span class="kn">— noch nichts getippt —</span></div>
+            <div class="row" style="margin-top:10px;gap:12px;flex-wrap:wrap">
+              <span class="mini" id="mwkeycount">0 Ereignisse</span><span class="mini" id="mwkeymeta">Zeichenfolge, Haltezeiten, Einfügungen</span>
+            </div>
+            <div class="row" style="margin-top:10px;gap:12px;align-items:center;flex-wrap:wrap">
+              <code class="mini mwmask" id="mwkeyval">—</code><button class="btn ghost sm" id="mwkeyrev">im Klartext zeigen</button>
+            </div>
+            <p>Ein Keylogger braucht keinen Exploit — ein <code>keydown</code>-Listener genügt. Haltezeiten und Einfügungen (samt Inhalt!) kommen gratis dazu.</p>
+          </div>
+          <div class="livebox"><h3>2 · Unsichtbare Autofill-Falle</h3>
+            <p>Schwebt 220&nbsp;px <em>neben</em> deinem Bildschirm: ein Formular mit <code>autocomplete="username"</code>/<code>"current-password"</code>. Füllt dein Passwort-Manager es trotzdem, hätte eine echte Seite deine Zugangsdaten — ohne dass du das Feld je gesehen hättest.</p>
+            <div class="row" style="gap:10px;flex-wrap:wrap"><button class="btn sm" id="mwtrapbtn">Falle prüfen</button><button class="btn ghost sm" id="mwtraprev" style="display:none">im Klartext zeigen</button></div>
+            <div class="kv" id="mwtrapkv" style="margin-top:10px"></div>
+            <p id="mwtrapsub">Trägt dein Manager etwas ein, ohne dass du das Feld je gesehen hast?</p>
+          </div>
+          <div class="livebox"><h3>3 · Clickjacking — überlagerter Button</h3>
+            <p>Klick auf den sichtbaren Button — getroffen wird die <b>unsichtbare Aktion</b>, die exakt darüber liegt (<code>opacity ≈ 0</code>):</p>
+            <div class="mwcjbox" id="mwcjbox"><button class="btn sm" type="button">🎁 Sticker-Pack sichern</button><button class="mwcjtrap" id="mwcjtrap" type="button" aria-label="unsichtbare Aktion"></button></div>
+            <div class="row" style="margin-top:10px"><span class="mini" id="mwcjcount">0 Klicks abgefangen</span></div>
+            <canvas id="mwcjcv" height="120" style="margin-top:8px"></canvas>
+            <ul class="loglist" id="mwcjlist" style="margin-top:8px"></ul>
+            <p>Abwehr gegen Einbettungs-Tricks: <code>X-Frame-Options</code> / CSP <code>frame-ancestors</code> — diese Seite setzt beides selbst.</p>
+          </div>
+          <div class="livebox"><h3>4 · Drive-by-Mining (Worker-Threads)</h3>
+            <div class="big3" id="mwminestat" style="font-size:.95rem">—</div>
+            <div class="bar" style="margin:10px 0"><i id="mwminebar"></i></div>
+            <div class="statrow" style="grid-template-columns:repeat(3,1fr);margin-top:10px">
+              <div class="stat"><span class="lb">Hashes/s</span><span class="vl" id="mwminehps">0</span><p>SHA-256 via WebCrypto</p></div>
+              <div class="stat"><span class="lb">Gesamt</span><span class="vl" id="mwminetotal">0</span><p>Hashes seit Start</p></div>
+              <div class="stat"><span class="lb">Laufzeit</span><span class="vl" id="mwminetime">0 s</span><p>harte Drossel: 15 s</p></div>
+            </div>
+            <div class="row" style="margin-top:10px"><button class="btn ghost sm" id="mwminego">Miner starten</button></div>
+            <p class="mini" id="mwmineproj" style="margin-top:8px"></p>
+            <p class="mini" id="mwgpunote" style="margin-top:4px"></p>
+            <p>Ein echter Miner startet ohne Banner und endet nicht nach 15&nbsp;s. Bemerken würdest du ihn am Lüfter und am Akku — nicht an der Seite.</p>
+          </div>
+        </div>
+        <div class="livebox" style="margin-top:16px"><h3>5 · Automatisierter Sweep — ohne ein einziges Prompt</h3>
+          <p>Lief sofort beim Start. Nichts davon hat dein Browser dich gefragt.</p>
+          <div class="kv" id="mwsweepkv" style="margin-top:10px"></div>
+          <div class="row" style="margin-top:10px"><span class="mini" id="mwsweepcount">0 Sonden</span></div>
+        </div>
+        <div class="livebox" style="margin-top:16px"><h3>6 · Exfiltrations-Vorschau</h3>
+          <p>So sähe das Paket aus, das echte Malware <b>jetzt</b> versenden würde. Hier wird es nur angezeigt — die <code>connect-src</code>-Policy dieser Seite sperrt HTTPS-Verbindungen zu Fremdservern (fetch/beacon/WebSocket — die Exfil-Kanäle der Wahl). Nur <code>http:</code>/<code>ws:</code> bleiben offen, weil die LAN-Sonden der Demo sie brauchen: ein ehrliches Beispiel, dass CSP-Design Kompromisse kennt.</p>
+          <div class="row" style="margin-top:6px"><button class="btn sm" id="mwexfilgo">Paket zusammenstellen</button></div>
+          <div class="mini" id="mwexfilmeta" style="margin-top:10px"></div>
+          <div class="mwterm" id="mwexfilout" style="margin-top:10px">—</div>
+        </div>
+        <div class="note red" style="margin-top:16px"><b>Einordnung:</b> Das sind Bausteine echter Web-Malware — Credential Sniffing, UI-Redressing, Drive-by-Mining. Keine davon ist „aggressives Marketing“. Deshalb lief hier alles bewusst <b>lesbar und lokal</b>: Echte Malware würde denselben Code obfuskiert oder als WebAssembly tarnen — geschützt ist der Code damit trotzdem nicht, alles was im Browser läuft bleibt analysierbar; es kostet nur mehr Mühe.</div>
+      </div>
+    </div></section>
+
     <section class="block"><div class="wrap">
       <div class="row" style="justify-content:space-between">
         <div><h2>Und jetzt?</h2><p class="sub">Du entscheidest, was dein Browser preisgibt.</p></div>
@@ -518,12 +605,12 @@ async function runScan(d){
 function renderServer(d){const s=d.server;const kv=$('#srvkv');kv.innerHTML='';
   if(!s){$('#srvip').textContent='im Vorschaurahmen nicht erreichbar';kv.appendChild(rowEl('Hinweis','Live auf bunsenbrenner liefert /api/spur hier IP, TLS-Chiffre und alle Kopfzeilen – ohne ein einziges Skript.','na'));return}
   $('#srvip').textContent=s.ip||'—';
-  [['TLS-Version',s.tls_version],['TLS-Chiffre',s.tls_cipher],['User-Agent (roh)',s.ua],['Accept-Language',s.accept_language],['Accept-Encoding',s.accept_encoding],['Client Hints',s.client_hints],['Kopfzeilen gesamt',s.header_count],['Reverse-DNS',s.ptr],['ASN / Anbieter',s.asn?('AS'+s.asn+' '+(s.org||'')):s.org]].forEach(([k,v])=>kv.appendChild(rowEl(k,v)));
+  [['TLS-Version',s.tls_version],['TLS-Chiffre',s.tls_cipher],['User-Agent (roh)',s.ua],['Accept-Language',s.accept_language],['Accept-Encoding',s.accept_encoding],['Client Hints',s.client_hints],['Kopfzeilen gesamt',s.header_count],['IP-Ermittlung',{webrtc_query:'per WebRTC mitgeteilt','x-forwarded-for':'aus X-Forwarded-For (Proxy-Kette)',peer:'aus der Verbindung (Peer)'}[s.ip_via]||s.ip_via],['Reverse-DNS',s.ptr],['ASN / Anbieter',s.asn?('AS'+s.asn+' '+(s.org||'')):s.org]].forEach(([k,v])=>kv.appendChild(rowEl(k,v)));
 }
 function rowEl(k,v,cl){const r=el('div','r');r.appendChild(el('div','k',esc(k)));const vv=el('div','v'+(v==null||v===''?' na':cl?' '+cl:''));vv.textContent=(v==null||v==='')?'—':v;r.appendChild(vv);return r}
 function renderGeo(d){const s=d.server,v=d.vpn;$('#vpnstate').textContent=v.verdict;$('#vpnstate').style.color=v.score>=4?'var(--warn)':v.score>=2?'var(--amber)':'var(--accent)';$('#vpnsub').textContent=`Score ${v.score} · ${v.sig.filter(x=>x[0]==='y').length} Indiz(ien)`;const ul=$('#vpnlist');ul.innerHTML='';v.sig.forEach(([k,txt])=>{const li=el('li',k);li.appendChild(el('span','mk',k==='y'?'▲':k==='n'?'▼':'•'));li.appendChild(el('span',null,esc(txt)));ul.appendChild(li)});
   if(s&&s.lat!=null&&s.lon!=null)drawMap(s);else $('#mapmsg').innerHTML='<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#6f8698" stroke-width="1.4"><path d="M12 21s7-5.5 7-11a7 7 0 10-14 0c0 5.5 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg><div>Deine öffentliche IP konnte (über WebRTC) nicht ermittelt werden – daher keine automatische grobe Ortung. Für die metergenaue Position tippe unten „Genauen Standort anfragen" (fragt um Erlaubnis – genau dieser Schutz ist beabsichtigt).</div>'}
-function drawMap(s){const box=$('#map');box.innerHTML='';box._leaflet_id=undefined;if(window.L){try{const map=L.map(box,{attributionControl:true,scrollWheelZoom:false}).setView([s.lat,s.lon],10);let ok=false;const tl=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:18,attribution:'© OpenStreetMap'});tl.on('tileload',()=>{ok=true});tl.on('tileerror',()=>{if(!ok)fallbackMap(s)});tl.addTo(map);L.circle([s.lat,s.lon],{radius:4000,color:'#ff5b5b',fillColor:'#ff5b5b',fillOpacity:.15,weight:1}).addTo(map);L.marker([s.lat,s.lon]).addTo(map).bindPopup(`${s.city||s.region||''}<br>${s.org||''}`).openPopup();setTimeout(()=>{map.invalidateSize();if(!ok)fallbackMap(s)},1400)}catch(e){fallbackMap(s)}}else fallbackMap(s)}
+function drawMap(s){const box=$('#map');box.innerHTML='';box._leaflet_id=undefined;if(window.L){try{const map=L.map(box,{attributionControl:true,scrollWheelZoom:false}).setView([s.lat,s.lon],10);let ok=false;const tl=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:18,attribution:'© OpenStreetMap',referrerPolicy:'strict-origin-when-cross-origin'});tl.on('tileload',()=>{ok=true});tl.on('tileerror',()=>{if(!ok)fallbackMap(s)});tl.addTo(map);L.circle([s.lat,s.lon],{radius:4000,color:'#ff5b5b',fillColor:'#ff5b5b',fillOpacity:.15,weight:1}).addTo(map);L.marker([s.lat,s.lon]).addTo(map).bindPopup(`${s.city||s.region||''}<br>${s.org||''}`).openPopup();setTimeout(()=>{map.invalidateSize();if(!ok)fallbackMap(s)},1400)}catch(e){fallbackMap(s)}}else fallbackMap(s)}
 function fallbackMap(s){const box=$('#map');const x=((s.lon+10)/40)*100,y=((60-s.lat)/30)*100;box.innerHTML=`<svg viewBox="0 0 100 100" preserveAspectRatio="none"><rect width="100" height="100" fill="#0b1117"/>${'0 20 40 60 80 100'.split(' ').map(n=>`<line x1="${n}" y1="0" x2="${n}" y2="100" stroke="#1b2a36" stroke-width=".3"/><line x1="0" y1="${n}" x2="100" y2="${n}" stroke="#1b2a36" stroke-width=".3"/>`).join('')}<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="8" fill="none" stroke="#ff5b5b" stroke-width=".6" opacity=".6"/><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2" fill="#ff5b5b"/><text x="${Math.min(x+4,70).toFixed(1)}" y="${y.toFixed(1)}" fill="#d7e3ec" font-size="4" font-family="monospace">${esc(s.city||s.region||s.country||'')}</text></svg><div style="position:absolute;bottom:6px;left:8px;font:400 .7rem var(--mono);color:var(--faint)">Tiles blockiert → Schätzposition (${s.lat.toFixed(2)}, ${s.lon.toFixed(2)})</div>`}
 
 /* Live-Sonden */
@@ -629,3 +716,4 @@ async function pwCheck(){const pw=$('#pwin').value,mail=$('#mailin').value.trim(
 function requestGPS(){if(!navigator.geolocation){$('#gpssub').textContent='Geolocation nicht verfügbar';return}$('#gpssub').textContent='warte auf Erlaubnis…';navigator.geolocation.getCurrentPosition(p=>{const la=p.coords.latitude,lo=p.coords.longitude,acc=Math.round(p.coords.accuracy);$('#gpssub').textContent=`metergenau: ${la.toFixed(5)}, ${lo.toFixed(5)} (±${acc} m)`;$('#gpssub').style.color='var(--warn)';drawMap({lat:la,lon:lo,city:'dein genauer Standort',org:'±'+acc+' m (WiFi/GPS)'});$('#gpsnote').innerHTML='<b>Siehst du?</b> Metergenau – über die WiFi-Access-Point-Datenbank bzw. GPS. Genau diese Präzision bekommt jede Seite, der du „Standort erlauben" sagst.';},err=>{$('#gpssub').textContent='abgelehnt/fehlgeschlagen';$('#gpssub').style.color='var(--muted)'},{enableHighAccuracy:true,timeout:10000,maximumAge:0})}
 $('#superset').addEventListener('click',superSet);$('#superdel').addEventListener('click',superDel);$('#aftest').addEventListener('click',afTest);$('#gpsbtn').addEventListener('click',requestGPS);$('#pwcheck').addEventListener('click',pwCheck);$('#cambtn').addEventListener('click',toggleCam);$('#micbtn').addEventListener('click',toggleMic);$('#ccbtn').addEventListener('click',ccCheck);
 </script>
+<script src="./malware.pack.js"></script>

@@ -44,17 +44,29 @@ def ipinfo(ip):
     org=(out.get("org") or "").lower()
     if org: out["hosting"]=any(k in org for k in HOST_KW)
     return out
+def client_ip(h, addr):
+    """Fallback-Kette: WebRTC-?ip= ist nicht mehr nötig — ohne sie nimmt der
+    Server die IP aus X-Forwarded-For (Caddy/Reverse-Proxy) oder dem Peer.
+    So ist die Netz&Standort-Karte IMMER gefüllt, auch wenn der Browser
+    seine öffentliche IP via WebRTC/STUN nicht preisgibt."""
+    xff=(h.get("X-Forwarded-For") or "").split(",")[0].strip()
+    if valid_ip(xff): return xff, "x-forwarded-for"
+    peer=(addr[0] if addr else "").strip()
+    if valid_ip(peer): return peer, "peer"
+    return "", None
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlparse(self.path)
         if not u.path.startswith("/api/spur"):
             self.send_response(404); self.end_headers(); return
-        q=parse_qs(u.query); ip=(q.get("ip",[""])[0] or "").strip()
+        q=parse_qs(u.query); ip=(q.get("ip",[""])[0] or "").strip(); via="webrtc-query" if valid_ip(ip) else None
+        if not valid_ip(ip): ip, via = client_ip(self.headers, self.client_address)
         h=self.headers; ch=[k for k in h.keys() if k.lower().startswith("sec-ch-")]
         data={"tls_version":h.get("X-Tls-Version"),"tls_cipher":h.get("X-Tls-Cipher"),
               "ua":h.get("User-Agent"),"accept_language":h.get("Accept-Language"),
               "accept_encoding":h.get("Accept-Encoding"),
               "client_hints":", ".join(ch) if ch else None,"header_count":len(list(h.keys()))}
+        if ip: data["ip"]=ip; data["ip_via"]=via
         data.update(ipinfo(ip))
         if valid_ip(ip): data["ptr"]=ptr(ip)
         body=json.dumps(data).encode()

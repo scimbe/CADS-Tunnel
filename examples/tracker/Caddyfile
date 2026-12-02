@@ -5,7 +5,13 @@ tracker.bunsenbrenner.org {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
 		Accept-CH "Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Model, Sec-CH-UA-Bitness"
+		# Malware-Block: connect-src sperrt HTTPS-Exfiltration (fetch/beacon/ws zu
+		# Fremdservern). http:/ws: bleiben für die LAN-Sonden offen — ehrlicher
+		# Kompromiss, im Demo-Text benannt. img-src muss wegen der
+		# Login-Status-Sonden (Dritt-Bilder) weit bleiben.
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; img-src * data:; connect-src 'self' https://api.pwnedpasswords.com http: ws:; font-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 	}
 	@api path /api/*
 	reverse_proxy @api spur:8099 {
