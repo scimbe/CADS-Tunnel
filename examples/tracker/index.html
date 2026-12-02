@@ -4,6 +4,8 @@
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="Privacy-Demo: was dein Browser über offene APIs verrät – mit Einwilligung, nichts gespeichert.">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script>if(window.L&&L.Icon&&L.Icon.Default){try{L.Icon.Default.imagePath='https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/'}catch(e){}}</script>
 <style>
 /* Layout: dunkle Überwachungs-Konsole. Terminal-Scan, Server-Blick, Karte, thematisches Dossier.
    Roter Warnstreifen bleibt immer sichtbar. */
@@ -139,6 +141,28 @@ footer code{font-family:var(--mono);color:var(--muted)}
   .vpn{padding:18px}.vpn li,.loglist li{font-size:.9rem}
   .note{font-size:.9rem;padding:14px 15px}
 }
+/* Verhaltens- & Viz-Module (mobile-first) */
+.vizrow{display:grid;grid-template-columns:1fr;gap:14px;margin-top:20px}
+@media(min-width:760px){.vizrow{grid-template-columns:1fr 1fr}}
+.livebox canvas{width:100%;display:block;border-radius:8px;background:var(--panel-2)}
+#heatmap{position:fixed;inset:0;z-index:40;pointer-events:none;opacity:0;transition:opacity .4s}
+#heatmap.on{opacity:1}
+.statrow{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin-top:20px}
+@media(min-width:760px){.statrow{grid-template-columns:repeat(4,1fr)}}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:grid;gap:6px;justify-items:start}
+.stat .lb{font-family:var(--mono);font-size:.72rem;letter-spacing:.14em;text-transform:uppercase;color:var(--accent)}
+.stat .vl{font-family:var(--disp);font-weight:700;font-size:1.6rem;line-height:1}
+.stat p{margin:0;font-size:.76rem;color:var(--muted)}
+.ringwrap{position:relative;display:inline-grid;place-items:center}
+.ringwrap svg{display:block}
+.ringval{position:absolute;font-family:var(--disp);font-weight:700;font-size:.9rem}
+#entchart{width:100%;margin-top:16px;border-radius:12px;background:var(--panel-2);border:1px solid var(--line)}
+.tiltwrap{width:96px;height:96px;margin:8px auto;border-radius:50%;border:1px solid var(--line);position:relative;background:radial-gradient(circle at 50% 40%,rgba(88,166,255,.08),transparent 70%)}
+.tiltwrap::before{content:"";position:absolute;inset:50% 12px auto;height:1px;background:var(--line)}
+.tiltwrap::after{content:"";position:absolute;left:12px;right:12px;top:50%;height:1px;background:var(--line)}
+#tiltdot{width:14px;height:14px;border-radius:50%;background:var(--warn);position:absolute;left:50%;top:50%;margin:-7px 0 0 -7px;transition:transform .1s linear}
+.tiltmid{text-align:center;margin-top:4px}
+#typetest{background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:11px 13px;color:var(--fg);font-family:var(--body);width:100%}
 /* Adblock-Köder */
 .ad-banner,.adsbox,#ad-slot{height:1px;width:1px;position:absolute;left:-9999px}
 </style>
@@ -163,7 +187,7 @@ footer code{font-family:var(--mono);color:var(--muted)}
       <label class="opt"><input type="radio" name="level" value="basic" checked>
         <div><div class="t">Standard-Scan</div><div class="d">Was jede Webseite ohne Nachfrage liest: Gerät, Bildschirm, GPU (inkl. gerendertem Pixel-Abdruck), Canvas/Audio, Schriften, Subpixel-Geometrie, Codecs, Sprachstimmen, Sprache, Zeitzone.</div></div></label>
       <label class="opt"><input type="radio" name="level" value="full">
-        <div><div class="t">Alles erlauben</div><div class="d">Zusätzlich: <b>lokale IP &amp; internes Netz</b> (WebRTC), <b>VPN-/Proxy-Heuristik</b>, Standortkarte, Mediengeräte, <b>WebUSB/HID/Serial</b>, <b>Adblocker-, DevTools- &amp; Login-Status-Erkennung</b>, CPU-Druck live – und die <b>bekannten Tricks gegen moderne Browser-Schutzmaßnahmen</b>.</div></div></label>
+        <div><div class="t">Alles erlauben</div><div class="d">Zusätzlich: <b>lokale IP &amp; internes Netz</b> (WebRTC), <b>VPN-/Proxy-Heuristik</b>, Standortkarte, Mediengeräte, <b>WebUSB/HID/Serial</b>, <b>Adblocker-, DevTools- &amp; Login-Status-Erkennung</b>, <b>Bewegungs-Heatmap &amp; Tipp-Rhythmus</b>, Lage-Sensoren (Handy), Transport-/QUIC-Analyse, CPU-Druck live – und die <b>bekannten Tricks gegen moderne Browser-Schutzmaßnahmen</b>.</div></div></label>
     </div>
     <div class="row">
       <button class="btn" id="go">Zeig mir, was du über mich weißt →</button>
@@ -183,6 +207,7 @@ footer code{font-family:var(--mono);color:var(--muted)}
       <h2>Noch bevor JavaScript lief</h2>
       <p class="sub">Dein Browser hat beim bloßen Verbindungsaufbau Dinge mitgeschickt – TLS-Handschlag und HTTP-Kopfzeilen. Das sieht der Server passiv, ganz ohne Skript, ohne Cookie, auch mit Adblocker.</p>
       <div class="srv" id="srvcard"><h3>Was der Server beim Anklopfen sah</h3><div class="big2" id="srvip">wird geladen…</div><div class="kv" id="srvkv"></div></div>
+      <div class="note" style="margin-top:14px"><b>Und über QUIC / HTTP-3?</b> Diese Seite erreicht dich über TLS-über-TCP (h2) – der Tunnel schleust Byteströme, kein UDP. Ein QUIC-Server sähe zusätzlich: <em>RTT-Schätzungen, Paketverlust-Profile und deine NAT-Reflexivadresse</em> (jeder Server weiß, hinter welchem NAT du sitzt). QUIC rotiert aber Connection-IDs – das macht passive Verlinkung <em>schwerer</em> als bei TCP. Adresse-Validierung (Retry-Tokens) und abschaltbares 0-RTT sind genau die Schrauben, an denen Transport-Protokolle Tracking erlauben oder verhindern.</div>
     </div></section>
 
     <section class="block"><div class="wrap">
@@ -194,8 +219,10 @@ footer code{font-family:var(--mono);color:var(--muted)}
           <div class="meta"><b id="bits">0</b> Bit Entropie geschätzt · Fingerprint <code id="hash">…</code></div>
           <div class="bar"><i id="barfill"></i></div>
           <div class="meta" style="margin-top:8px" id="oneinn">—</div>
+          <div class="meta" style="margin-top:8px" id="dpcount">—</div>
         </div>
       </div>
+      <canvas id="entchart" height="320" role="img" aria-label="Entropie-Anteil der einzelnen Datenquellen"></canvas>
       <div class="note red"><b>Lies das zweimal:</b> Wir speichern diesen Fingerabdruck nicht. Ein Werbe-Tracker aber legt ihn an, findet dich beim nächsten Seitenbesuch ohne Login wieder – und verbindet ihn mit allem, was du dort tust.</div>
     </div></section>
 
@@ -224,7 +251,38 @@ footer code{font-family:var(--mono);color:var(--muted)}
         <div class="livebox"><h3>Zwischenablage</h3><div class="big3" id="pvbox">—</div><p id="pvsub">Einfügen ist ohne Prompt lesbar</p></div>
         <div class="livebox"><h3>Lesetempo</h3><div class="big3" id="rdbox">—</div><p>Scroll-Fortschritt über Zeit</p></div>
         <div class="livebox"><h3>Aufmerksamkeit</h3><div class="big3" id="visbox">aktiv</div><p id="vissub">Tab-Wechsel gezählt</p></div>
+        <div class="livebox"><h3>Lokale Schriften</h3><div class="big3" id="lfbox" style="font-size:.95rem">—</div><div class="row" style="margin-top:8px"><button class="btn ghost sm" id="lfbtn">Alle aufzählen</button></div><p id="lfsub">queryLocalFonts – fragt um Erlaubnis (Chrome/Edge)</p></div>
       </div>
+    </div></section>
+
+    <section class="block" id="beh-sec"><div class="wrap">
+      <h2>Deine Bewegungen — live aufgezeichnet</h2>
+      <p class="sub">Während du das hier liest, zeichnen wir auf, wohin du zeigst und tippst und wie du dein Gerät hältst. Bewegungs-Profile sind so einzigartig, dass man Personen daran wiedererkennen kann – genau so arbeiten Verhaltens-Biometrie-Dienste. Alles bleibt in deinem Browser.</p>
+      <div class="row" style="margin-top:14px">
+        <button class="btn sm" id="hmbtn">Heatmap einblenden</button>
+        <span class="mini" id="hmstat">0 Zeiger-/Touch-Punkte</span>
+      </div>
+      <div class="statrow">
+        <div class="stat"><span class="lb">Zeiger / Touch</span><span class="vl" id="pmstat">0</span><p>Punkte seit Scan-Start</p></div>
+        <div class="stat"><span class="lb">Anschläge</span><span class="vl" id="kdstat">0</span><p>im Tipp-Test unten</p></div>
+        <div class="stat"><span class="lb">Fokus-Quote</span><span class="ringwrap" id="focusring"></span><p id="focussub">Zeit im Tab vs. insgesamt</p></div>
+        <div class="stat"><span class="lb">Pinch-Zoom</span><span class="vl" id="zbox">—</span><p id="zsub">visualViewport</p></div>
+      </div>
+      <div class="vizrow">
+        <div class="livebox"><h3>Zeiger-Weg</h3><canvas id="pathcv" height="170"></canvas><p>Bewegungsspur der letzten 9 Sekunden – auch bei Touch</p></div>
+        <div class="livebox"><h3>Tipp-Rhythmus (Biometrie)</h3>
+          <input id="typetest" type="text" autocomplete="off" spellcheck="false" placeholder="tipp einfach irgendwas (z. B. deinen Vornamen)…">
+          <canvas id="kdsv" height="150" style="margin-top:10px"></canvas>
+          <p id="kdsvsub">Haltezeiten pro Taste (ms) – nur Rhythmus, nie Inhalte</p></div>
+        <div class="livebox"><h3>Scroll-Kurve</h3><canvas id="scsv" height="150"></canvas><p>Lesetempo: Seitenfortschritt über Zeit</p></div>
+        <div class="livebox"><h3>Lage-/Bewegungs-Sensor</h3>
+          <div class="tiltwrap"><div id="tiltdot"></div></div>
+          <div class="tiltmid mini" id="tiltval">warte auf Sensordaten…</div>
+          <p id="tiltsub">Neigung α/β/γ – nur Mobil; iOS fragt um Erlaubnis</p>
+          <div class="row" style="margin-top:8px"><button class="btn ghost sm" id="tiltbtn" style="display:none">Sensoren erlauben</button><button class="btn ghost sm" id="vibbtn">Vibrationstest</button></div>
+        </div>
+      </div>
+      <div class="note">Maus- und Tipp-Rhythmus gelten als <b>biometrisches Merkmal</b> (Art. 14 DSGVO „biometrische Daten"). Echte Anbieter leiten daraus ab: bist du ein Bot, bist du gestresst, bist du dieselbe Person wie beim letzten Besuch – ohne ein einziges Cookie.</div>
     </div></section>
 
     <section class="block" id="login-sec"><div class="wrap">
@@ -302,10 +360,11 @@ footer code{font-family:var(--mono);color:var(--muted)}
   </div>
 </main>
 
+<script src="./viz.js"></script>
 <script>
 const $=s=>document.querySelector(s),el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
 const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
-let FULL=false;
+let FULL=false,scanT0=0;
 async function safe(fn,d){try{const v=await fn();return v==null?d:v}catch(e){return d}}
 function hashStr(s){let h1=0xdeadbeef^s.length,h2=0x41c6ce57^s.length;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677)}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return(h2>>>0).toString(16).padStart(8,'0')+(h1>>>0).toString(16).padStart(8,'0')}
 
@@ -316,9 +375,9 @@ function audioFP(){return new Promise(res=>{try{const C=window.OfflineAudioConte
 function webgl(){try{const c=el('canvas');c.width=128;c.height=96;const gl=c.getContext('webgl2')||c.getContext('webgl')||c.getContext('experimental-webgl');if(!gl)return{};const dbg=gl.getExtension('WEBGL_debug_renderer_info');const ext=gl.getSupportedExtensions?.()||[];
   let pix='';try{const vs=gl.createShader(gl.VERTEX_SHADER);gl.shaderSource(vs,'attribute vec2 p;varying vec2 v;void main(){v=p;gl_Position=vec4(p,0.,1.);}');gl.compileShader(vs);const fs=gl.createShader(gl.FRAGMENT_SHADER);gl.shaderSource(fs,'precision highp float;varying vec2 v;void main(){float a=sin(v.x*20.)*cos(v.y*18.);gl_FragColor=vec4(abs(a),v.x*.5+.5,v.y*.5+.5,1.);}');gl.compileShader(fs);const pr=gl.createProgram();gl.attachShader(pr,vs);gl.attachShader(pr,fs);gl.linkProgram(pr);gl.useProgram(pr);const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);const lp=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(lp);gl.vertexAttribPointer(lp,2,gl.FLOAT,false,0,0);gl.drawArrays(gl.TRIANGLES,0,3);const buf=new Uint8Array(128*96*4);gl.readPixels(0,0,128,96,gl.RGBA,gl.UNSIGNED_BYTE,buf);let acc=0;for(let i=0;i<buf.length;i+=97)acc=(acc+buf[i]*(i+1))>>>0;pix=hashStr(acc+':'+buf.length)}catch(e){pix='—'}
   return{v2:!!(''+gl.getParameter(gl.VERSION)).match(/2\.0/),vendor:dbg?gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL):gl.getParameter(gl.VENDOR),renderer:dbg?gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER),maxTex:gl.getParameter(gl.MAX_TEXTURE_SIZE),exts:ext.length,param:hashStr([gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),gl.getParameter(gl.MAX_VERTEX_ATTRIBS),gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE),ext.join(',')].join('|')),pixel:pix}}catch(e){return{}}}
-async function webgpu(){try{if(!navigator.gpu)return null;const ad=await navigator.gpu.requestAdapter();if(!ad)return{present:true};const info=ad.info||(ad.requestAdapterInfo?await ad.requestAdapterInfo():{});return{present:true,vendor:info.vendor,arch:info.architecture,device:info.device,desc:info.description,features:[...(ad.features||[])].length,maxTex:ad.limits?.maxTextureDimension2D}}catch(e){return{present:!!navigator.gpu}}}
+async function webgpu(){try{if(!navigator.gpu)return null;const ad=await navigator.gpu.requestAdapter();if(!ad)return{present:true};const info=ad.info||{};return{present:true,vendor:info.vendor,arch:info.architecture,device:info.device,desc:info.description,features:[...(ad.features||[])].length,maxTex:ad.limits?.maxTextureDimension2D}}catch(e){return{present:!!navigator.gpu}}}
 function rectsFP(){try{const d=el('div');d.style.cssText='position:absolute;left:-9999px;font:italic 15.33px/1.1 serif';d.textContent='Spür_mich 0123 fïllîgræ';document.body.appendChild(d);const r=d.getClientRects()[0]||d.getBoundingClientRect();const s=[r.width,r.height,r.x,r.y].map(n=>n.toFixed(5)).join(',');document.body.removeChild(d);return hashStr(s)}catch(e){return null}}
-function fonts(){try{const base=['monospace','sans-serif','serif'];const test=['Arial','Helvetica','Times New Roman','Courier New','Georgia','Verdana','Comic Sans MS','Impact','Tahoma','Trebuchet MS','Calibri','Cambria','Consolas','Segoe UI','Roboto','Ubuntu','Noto Sans','DejaVu Sans','Liberation Sans','Menlo','Monaco','SF Pro','Helvetica Neue'];const s=el('span');s.style.cssText='position:absolute;left:-9999px;font-size:72px';s.textContent='mmmmmmmmmmlli';document.body.appendChild(s);const bw={};for(const b of base){s.style.fontFamily=b;bw[b]=[s.offsetWidth,s.offsetHeight]}const found=[];for(const f of test){let hit=false;for(const b of base){s.style.fontFamily=`'${f}',${b}`;if(s.offsetWidth!==bw[b][0]||s.offsetHeight!==bw[b][1]){hit=true;break}}if(hit)found.push(f)}document.body.removeChild(s);return found}catch(e){return[]}}
+function fonts(){try{const base=['monospace','sans-serif','serif'];const test=['Arial','Helvetica','Times New Roman','Courier New','Georgia','Verdana','Comic Sans MS','Impact','Tahoma','Trebuchet MS','Calibri','Cambria','Consolas','Segoe UI','Roboto','Ubuntu','Noto Sans','DejaVu Sans','Liberation Sans','Menlo','Monaco','SF Pro','Helvetica Neue','Franklin Gothic','Gill Sans','Optima','Baskerville','Palatino','Book Antiqua','Rockwell','Century Gothic','Papyrus','Chalkboard','Marker Felt','Skia','Hoefler Text','Futura','Garamond','Wingdings','Webdings','Microsoft YaHei','Hiragino Sans','PingFang SC','Noto Sans CJK','Fira Code','Source Code Pro','Roboto Slab','Lato','Open Sans','Inter','DIN Alternate','Segoe UI Emoji','SF Mono'];const s=el('span');s.style.cssText='position:absolute;left:-9999px;font-size:72px';s.textContent='mmmmmmmmmmlli';document.body.appendChild(s);const bw={};for(const b of base){s.style.fontFamily=b;bw[b]=[s.offsetWidth,s.offsetHeight]}const found=[];for(const f of test){let hit=false;for(const b of base){s.style.fontFamily=`'${f}',${b}`;if(s.offsetWidth!==bw[b][0]||s.offsetHeight!==bw[b][1]){hit=true;break}}if(hit)found.push(f)}document.body.removeChild(s);return found}catch(e){return[]}}
 function codecs(){const v=el('video'),a=el('audio');const tr=(e,t)=>{try{return e.canPlayType(t)||'nein'}catch(_){return'?'}};return{h264:tr(v,'video/mp4; codecs="avc1.42E01E"'),hevc:tr(v,'video/mp4; codecs="hev1"'),av1:tr(v,'video/mp4; codecs="av01.0.00M.08"'),webm:tr(v,'video/webm; codecs="vp9"'),flac:tr(a,'audio/flac'),opus:tr(a,'audio/ogg; codecs="opus"')}}
 async function mediaCap(){try{if(!navigator.mediaCapabilities?.decodingInfo)return null;const r=await navigator.mediaCapabilities.decodingInfo({type:'media-source',video:{contentType:'video/mp4; codecs="avc1.42E01E"',width:1920,height:1080,bitrate:4e6,framerate:30}});return r.supported?(r.powerEfficient?'HW-effizient':'Software'):'nein'}catch(e){return null}}
 function mathFP(){try{return hashStr([Math.tan(-1e308),Math.sin(1e300),Math.cos(1e308),Math.sinh(1),Math.acosh(1e300),Math.atanh(.5),Math.expm1(1),Math.log1p(1e-15),Math.pow(Math.PI,-100)].join(','))}catch(e){return null}}
@@ -351,6 +410,18 @@ function multiProbe(ip){return new Promise(res=>{if(!ip)return res(null);const o
   try{const t2=performance.now(),ws=new WebSocket('ws://'+ip+'/'),to3=setTimeout(()=>{try{ws.close()}catch(e){}out.ws='Timeout';done()},1400);
     ws.onopen=()=>{clearTimeout(to3);try{ws.close()}catch(e){}out.ws='offen';done()};ws.onerror=()=>{clearTimeout(to3);out.ws=(performance.now()-t2<1200)?'Host da (schnell)':'still/blockiert';done()}}catch(e){out.ws='n/v';done()}})}
 async function serverSpur(ip){try{const q=ip?('?ip='+encodeURIComponent(ip)):'';const r=await fetch('/api/spur'+q,{headers:{'accept':'application/json'}});if(!r.ok)throw 0;return await r.json()}catch(e){return null}}
+/* Transport-Layer: Protokoll (h2 vs. h3/QUIC), Handschlag-Zeiten, Kompressionsrate – Performance-API */
+function transportProbe(){try{const e=performance.getEntriesByType('navigation')[0];if(!e)return null;const r={};
+  let proto=e.nextHopProtocol;
+  if(!proto){for(const x of performance.getEntriesByType('resource')){if(x.nextHopProtocol){proto=x.nextHopProtocol;break}}}
+  r.proto=proto||null;
+  r.dns=(e.domainLookupEnd>e.domainLookupStart)?Math.round(e.domainLookupEnd-e.domainLookupStart):null;
+  r.tcp=(e.secureConnectionStart>e.connectStart)?Math.round(e.secureConnectionStart-e.connectStart):null;
+  r.tls=(e.secureConnectionStart>0&&e.connectEnd>e.secureConnectionStart)?Math.round(e.connectEnd-e.secureConnectionStart):null;
+  r.ttfb=(e.responseStart>0)?Math.round(e.responseStart-(e.requestStart||e.startTime)):null;
+  r.decoded=e.decodedBodySize||null;r.encoded=e.encodedBodySize||null;
+  if(r.decoded&&r.encoded&&r.decoded>r.encoded)r.ratio=Math.round(r.decoded/r.encoded*10)/10;
+  return r}catch(err){return null}}
 
 /* WebRTC: lokale IPs + Interfaces + srflx (öffentliche IP). mDNS .local = Umgehung der IP-Verschleierung. */
 function webrtc(){return new Promise(res=>{try{const pc=new RTCPeerConnection({iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302','stun:stun.cloudflare.com:3478']}]});const out={host:new Set(),srflx:new Set(),mdns:new Set(),types:new Set()};pc.createDataChannel('x');pc.onicecandidate=e=>{if(!e.candidate){pc.close();return res(fin(out))}const cand=e.candidate.candidate;const typ=(/ typ (\w+)/.exec(cand)||[])[1];if(typ)out.types.add(typ);const ip=(/([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.local|(?:\d{1,3}\.){3}\d{1,3}|[a-f0-9:]{2,}:[a-f0-9:]+)/i.exec(cand)||[])[1];if(ip){if(/\.local$/i.test(ip))out.mdns.add(ip);else if(typ==='srflx')out.srflx.add(ip);else out.host.add(ip)}};pc.createOffer().then(o=>pc.setLocalDescription(o));setTimeout(()=>{try{pc.close()}catch(e){}res(fin(out))},3000);function fin(o){return{host:[...o.host],srflx:[...o.srflx],mdns:[...o.mdns],types:[...o.types]}}}catch(e){res({host:[],srflx:[],mdns:[],types:[]})}})}
@@ -397,6 +468,15 @@ async function collect(){
     d.lan=await lanProbe(d.subnet);
     d.multi=await multiProbe(d.subnet?d.subnet+'.1':null);
   }
+  d.transport=transportProbe();d.hourCycle=(()=>{try{return new Intl.DateTimeFormat(undefined,{hour:'numeric'}).resolvedOptions().hourCycle}catch(e){return null}})();
+  d.vvZoom=window.visualViewport?Math.round(visualViewport.scale*100)/100:null;d.vvSize=window.visualViewport?Math.round(visualViewport.width)+'×'+Math.round(visualViewport.height):null;
+  d.gamepad=(()=>{try{const g=navigator.getGamepads?navigator.getGamepads():[];return g?g.filter(Boolean).length:null}catch(e){return null}})();
+  d.coi=window.crossOriginIsolated?true:false;
+  d.stackFmt=(()=>{try{const l=(new Error().stack||'').split('\n')[1]||'';return /@/.test(l)&&!/at /.test(l)?'SpiderMonkey (fn@file)':'V8/JSC (at fn)'}catch(e){return null}})();
+  d.bioHW=await safe(()=>PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable());
+  d.audioRate=(()=>{try{const a=new(window.AudioContext||window.webkitAudioContext)();const r={rate:a.sampleRate,lat:a.baseLatency!=null?Math.round(a.baseLatency*1000)+' ms':null};a.close();return r}catch(e){return null}})();
+  d.sensors={accel:'Accelerometer'in window,gyro:'Gyroscope'in window,orient:'AbsoluteOrientationSensor'in window||'RelativeOrientationSensor'in window,magnet:'Magnetometer'in window,idle:'IdleDetector'in window,wakelock:!!navigator.wakeLock,vibrate:!!navigator.vibrate,ambient:'AmbientLightSensor'in window};
+  if(FULL){d.btAvail=await safe(()=>navigator.bluetooth?.getAvailability?.())}
   d.server=await serverSpur(d.rtc?.srflx?.[0]);d.vpn=vpnHeuristik(d);
   return d;
 }
@@ -408,23 +488,32 @@ function vpnHeuristik(d){const sig=[];let score=0;const s=d.server;
   if(d.tz&&/europe\//i.test(d.tz)&&/\b(ja|zh|ko|ru|pt-br)\b/.test((d.langs||'').toLowerCase())){sig.push(['y','Sprache passt nicht zur Zeitzone']);score+=1}
   if(d.webdriver){sig.push(['y','Automatisierter Browser (webdriver)']);score+=1}
   return{score,verdict:score>=4?'WAHRSCHEINLICH':score>=2?'MÖGLICH':s?'UNWAHRSCHEINLICH':'UNBESTIMMT',sig}}
-function entropy(d){const w={ua:9,canvas:12,audio:7,fonts:9,tz:4,langs:4,scr:4,dpr:2,cores:3,mem:2,math:5,rects:7,emoji:4};let bits=0;for(const k in w){const v=d[k];if(v!=null&&v!==''&&!(Array.isArray(v)&&!v.length))bits+=w[k]}if(d.gl?.pixel&&d.gl.pixel!=='—')bits+=9;if(d.gl?.renderer)bits+=5;if(d.voices?.length)bits+=6;if(d.gpu?.device)bits+=5;if(FULL&&(d.rtc?.host.length||d.rtc?.mdns.length))bits+=5;return Math.min(bits,64)}
+const ENT_LBL={ua:'User-Agent',canvas:'Canvas-Pixel',audio:'Audio-Stack',fonts:'Schriften-Set',tz:'Zeitzone',langs:'Sprachen',scr:'Bildschirm',dpr:'Pixel-Dichte',cores:'CPU-Kerne',mem:'RAM-Angabe',math:'JS-Engine (Math)',rects:'Subpixel-Geometrie',emoji:'Emoji-Render'};
+function entropy(d){const w={ua:9,canvas:12,audio:7,fonts:9,tz:4,langs:4,scr:4,dpr:2,cores:3,mem:2,math:5,rects:7,emoji:4};const rows=[];let bits=0;
+  for(const k in w){const v=d[k];const ok=v!=null&&v!==''&&!(Array.isArray(v)&&!v.length);if(ok)bits+=w[k];rows.push({label:ENT_LBL[k]||k,bits:ok?w[k]:0})}
+  const extra=[['GPU-Pixel (readPixels)',d.gl?.pixel&&d.gl.pixel!=='—'?9:0],['GPU-String',d.gl?.renderer?5:0],['Sprachstimmen',d.voices?.length?6:0],['WebGPU-Gerät',d.gpu?.device?5:0],['Lokales Netz (WebRTC)',FULL&&(d.rtc?.host.length||d.rtc?.mdns.length)?5:0]];
+  for(const[label,b]of extra){if(b>0)bits+=b;rows.push({label,bits:b})}
+  return{bits:Math.min(bits,64),rows:rows.filter(r=>r.bits>0)}}
 
-const S1=[[200,'Verbindung hergestellt',null,'ok'],[300,'TLS-Handschlag beobachtet',d=>d.server?.tls_cipher?d.server.tls_cipher.slice(0,20):'serverseitig','ok'],[400,'IP & Anbieter',d=>d.server?(d.server.ip+' · '+(d.server.org||'AS?')):'serverseitig','ok'],[520,'HTTP-Kopfzeilen gelesen',d=>d.server?.header_count?d.server.header_count+' Header':'serverseitig','ok'],[640,'Zeitzone & Sommerzeit',d=>d.tz+' ('+(d.janOff!==d.julOff?'DST':'fix')+')','ok'],[740,'Sprache & Locale',d=>d.locale||d.langs,'ok'],[840,'Bildschirm & Monitore',d=>d.scr+' @'+d.dpr+'×'+(d.multimon==='ja'?' · Multi':''),'ok'],[940,'Farbraum/HDR',d=>(d.gamut||'?')+' / '+d.hdr,'ok'],[1040,'GPU gerendert & gelesen',d=>d.gl?.pixel||'—','ok'],[1160,'WebGPU-Adapter',d=>d.gpu?.device||(d.gpu?.present?'vorhanden':'nein'),'ok'],[1280,'Canvas & Subpixel',d=>d.canvas||'blockiert','ok'],[1400,'Audio-Fingerprint',d=>d.audio||'—','ok'],[1500,'Schriften, Codecs, Stimmen',d=>(d.fonts?.length||0)+' Fonts · '+(d.voices?.length||0)+' Stimmen','ok'],[1600,'JS-Engine-Signatur',d=>d.math||'—','ok']];
-const S2=[[1760,'Lokale IP via WebRTC',d=>(d.rtc?.host[0])||(d.rtc?.mdns.length?'IP verborgen – mDNS erbeutet':'blockiert'),'ok'],[1880,'Netz-Interfaces',d=>((d.rtc?.host.length||0)+(d.rtc?.mdns.length||0))+' Adresse(n)','ok'],[2000,'Öffentliche IP via STUN',d=>(d.rtc?.srflx[0])||'—','ok'],[2120,'Hardware-Schnittstellen',d=>{const h=d.hw||{};return['usb','hid','serial'].map(k=>k+':'+(h[k]??'?')).join(' ')},'ok'],[2240,'VPN/Proxy bewertet',d=>d.vpn.verdict,'hi'],[2360,'Login-Status sondiert',d=>'läuft','ok'],[2480,'Schutzmaßnahmen umgangen',d=>d.bypass.length?d.bypass.length+' Technik(en)':'keine nötig','hi']];
+const S1=[[200,'Verbindung hergestellt',null,'ok'],[300,'TLS-Handschlag beobachtet',d=>d.server?.tls_cipher?d.server.tls_cipher.slice(0,20):'serverseitig','ok'],[400,'IP & Anbieter',d=>d.server?(d.server.ip+' · '+(d.server.org||'AS?')):'serverseitig','ok'],[520,'HTTP-Kopfzeilen gelesen',d=>d.server?.header_count?d.server.header_count+' Header':'serverseitig','ok'],[580,'Transport-Protokoll',d=>{const p=d.transport?.proto;return p?(/^h3/.test(p)?'HTTP/3 über QUIC':p==='h2'?'HTTP/2':p):'—'},'ok'],[640,'Zeitzone & Sommerzeit',d=>d.tz+' ('+(d.janOff!==d.julOff?'DST':'fix')+')','ok'],[740,'Sprache & Locale',d=>d.locale||d.langs,'ok'],[840,'Bildschirm & Monitore',d=>d.scr+' @'+d.dpr+'×'+(d.multimon==='ja'?' · Multi':''),'ok'],[940,'Farbraum/HDR',d=>(d.gamut||'?')+' / '+d.hdr,'ok'],[1040,'GPU gerendert & gelesen',d=>d.gl?.pixel||'—','ok'],[1160,'WebGPU-Adapter',d=>d.gpu?.device||(d.gpu?.present?'vorhanden':'nein'),'ok'],[1280,'Canvas & Subpixel',d=>d.canvas||'blockiert','ok'],[1400,'Audio-Fingerprint',d=>d.audio||'—','ok'],[1500,'Schriften, Codecs, Stimmen',d=>(d.fonts?.length||0)+' Fonts · '+(d.voices?.length||0)+' Stimmen','ok'],[1600,'JS-Engine-Signatur',d=>d.math||'—','ok']];
+const S2=[[1760,'Lokale IP via WebRTC',d=>(d.rtc?.host[0])||(d.rtc?.mdns.length?'IP verborgen – mDNS erbeutet':'blockiert'),'ok'],[1880,'Netz-Interfaces',d=>((d.rtc?.host.length||0)+(d.rtc?.mdns.length||0))+' Adresse(n)','ok'],[2000,'Öffentliche IP via STUN',d=>(d.rtc?.srflx[0])||'—','ok'],[2120,'Hardware-Schnittstellen',d=>{const h=d.hw||{};return['usb','hid','serial'].map(k=>k+':'+(h[k]??'?')).join(' ')},'ok'],[2180,'Mobil-Sensoren & Biometrie',d=>{const s=d.sensors||{};const t=[s.orient?'Lage':'—',s.vibrate?'Vibration':'—',d.bioHW?'Bio-HW':'—'].filter(x=>x!=='—');return t.length?t.join(' · '):'keine'},'ok'],[2240,'VPN/Proxy bewertet',d=>d.vpn.verdict,'hi'],[2360,'Login-Status sondiert',d=>'läuft','ok'],[2480,'Schutzmaßnahmen umgangen',d=>d.bypass.length?d.bypass.length+' Technik(en)':'keine nötig','hi']];
 function fmtTs(ms){return '['+(ms/1000).toFixed(1).replace('.',',')+' s]'}
 function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+function countPts(o,depth){let n=0;for(const v of Object.values(o)){if(v==null||v===''||v==='—')continue;if(Array.isArray(v)){if(v.length)n+=v.length;continue}if(typeof v==='object'){if(depth>0)n+=countPts(v,depth-1);continue}n++}return n}
 async function runScan(d){
-  const log=$('#log');log.innerHTML='';const steps=[...S1,...(FULL?S2:[])];const bits=entropy(d),max=64,one=Math.round(Math.pow(2,bits));
+  const log=$('#log');log.innerHTML='';const steps=[...S1,...(FULL?S2:[])];const ent=entropy(d),bits=ent.bits,max=64,one=Math.round(Math.pow(2,bits));
   steps.push([steps[steps.length-1][0]+200,`${Object.values(d).filter(v=>v!=null&&v!=='').length} Merkmale zusammengeführt`,null,'ok']);
-  steps.push([steps[steps.length-1][0]+120,'Einzigartigkeit: '+(bits>=44?'SEHR HOCH':bits>=30?'HOCH':'MITTEL'),null,'hi']);
+  steps.push([steps[steps.length-1][0]+120,'Einzigartigkeit: '+(bits>=33?'SEHR HOCH':bits>=20?'HOCH':'MITTEL'),null,'hi']);
   let t=0;const scale=reduce?0.1:1;
   for(const [ms,label,val,cls] of steps){const wait=(ms-t)*scale;t=ms;await new Promise(r=>setTimeout(r,Math.max(32,wait)));const v=typeof val==='function'?val(d):val;const ln=el('div','ln '+(cls||''));ln.appendChild(el('span','ts',fmtTs(ms)));ln.appendChild(el('span','tx',esc(label)+(v?' → <span class="v">'+esc(v)+'</span>':'')));log.appendChild(ln);log.scrollTop=log.scrollHeight}
-  $('#verdict').textContent=bits>=44?'SEHR HOCH':bits>=30?'HOCH':'MITTEL';$('#bits').textContent=bits;$('#hash').textContent=(d.canvas||'')+(d.gl?.pixel||'').slice(0,6);
-  $('#barfill').style.width=Math.round(bits/max*100)+'%';$('#oneinn').innerHTML=`geschätzt <b style="color:var(--fg)">1 von ${one.toLocaleString('de-DE')}</b> Browsern teilt genau diese Kombination`;
+  $('#verdict').textContent=bits>=33?'SEHR HOCH':bits>=20?'HOCH':'MITTEL';$('#bits').textContent=bits;$('#hash').textContent=(d.canvas||'')+(d.gl?.pixel||'').slice(0,6);
+  $('#barfill').style.width=Math.round(bits/max*100)+'%';$('#oneinn').innerHTML=bits>=40?`geschätzt <b style="color:var(--fg)">2^${bits} Kombinationen</b> – deine Merkmalsmenge macht dich mathematisch eindeutig`:`geschätzt <b style="color:var(--fg)">1 von ${one.toLocaleString('de-DE')}</b> Browsern teilt genau diese Kombination – ab ~33 Bit gilt ein Profil in der Forschung als global eindeutig`;
+  const secs=(performance.now()-scanT0)/1000,pts=countPts(d,2);
+  $('#dpcount').innerHTML=`<b style="color:var(--fg)">${Viz.fmtDE(pts)} Datenpunkte</b> in ${secs.toFixed(1).replace('.',',')} s aus deinem Browser gelesen – lokal, nichts gespeichert`;
   renderServer(d);renderGeo(d);buildGrid(d);
   $('#dossier').classList.remove('hide');
-  if(FULL){startLive(d);renderLogins();renderCookies()}else{['#live-sec','#login-sec','#super-sec','#autofill-sec','#pw-sec','#device-sec'].forEach(s=>$(s).classList.add('hide'))}
+  Viz.entropyChart($('#entchart'),ent.rows);
+  if(FULL){startLive(d);renderLogins();renderCookies()}else{['#live-sec','#beh-sec','#login-sec','#super-sec','#autofill-sec','#pw-sec','#device-sec'].forEach(s=>$(s).classList.add('hide'))}
 }
 function renderServer(d){const s=d.server;const kv=$('#srvkv');kv.innerHTML='';
   if(!s){$('#srvip').textContent='im Vorschaurahmen nicht erreichbar';kv.appendChild(rowEl('Hinweis','Live auf bunsenbrenner liefert /api/spur hier IP, TLS-Chiffre und alle Kopfzeilen – ohne ein einziges Skript.','na'));return}
@@ -458,6 +547,8 @@ function startLive(d){
   // Lesetempo
   const t0=performance.now();let maxs=0;const onscroll=()=>{const h=document.documentElement;const p=Math.min(1,(h.scrollTop+innerHeight)/(h.scrollHeight||1));if(p>maxs)maxs=p;const secs=(performance.now()-t0)/1000;$('#rdbox').textContent=secs>1?Math.round(maxs*100/secs)+' %/s':'…'};
   addEventListener('scroll',onscroll,{passive:true});liveTimers.push({disconnect:()=>removeEventListener('scroll',onscroll)});
+  Viz.Behavior.start();
+  const lfb=$('#lfbtn');if(lfb)lfb.addEventListener('click',async()=>{const box=$('#lfbox'),sub=$('#lfsub');try{const f=await queryLocalFonts();box.textContent=f.length+' Schriften';box.style.color='var(--warn)';const fam=[...new Set(f.slice(0,60).map(x=>x.family))].slice(0,5);sub.textContent='z. B. '+fam.join(', ')+'… – dein Software-Umfeld, eindeutiger als jeder Cookie'}catch(e){box.textContent='abgelehnt / n/v';sub.textContent='nur Chrome/Edge (Desktop), erlauben erforderlich'}});
 }
 async function renderLogins(){const ul=$('#loginlist');ul.innerHTML='<li class="q"><span class="mk">•</span>sondiere…</li>';const res=await logins();ul.innerHTML='';res.forEach(([n,st])=>{const li=el('li',st);li.appendChild(el('span','mk',st==='y'?'●':st==='n'?'○':'?'));li.appendChild(el('span',null,`${esc(n)}: ${st==='y'?'wahrscheinlich eingeloggt':st==='n'?'nicht eingeloggt / blockiert':'unklar'}`));ul.appendChild(li)})}
 
@@ -486,6 +577,9 @@ function card(title,tag,rows){const c=el('div','card');c.appendChild(el('h3',nul
 function buildGrid(d){const grid=$('#grid');grid.innerHTML='';const s=d.server;
   grid.appendChild(card('Netzwerk & Standort',s?{c:'live',t:'serverseitig'}:{c:'blk',t:'Preview: n/v'},[['Öffentliche IP',s?.ip],['Reverse-DNS',s?.ptr],['ASN',s?.asn?('AS'+s.asn):null],['Anbieter',s?.org],['Rechenzentrum?',s?typeof s.hosting!=='undefined'?(s.hosting?'ja':'nein'):null:null,s?.hosting?'warn':'ok'],['Land',s?.country],['Region/Stadt',s?[s.city,s.region].filter(Boolean).join(', '):null],['IP-Zeitzone',s?.tz]]));
   grid.appendChild(card('Gerät',null,[['Betriebssystem',d.uaData?.platform?`${d.uaData.platform} ${d.uaData.platformVersion||''}`:d.platform],['Architektur',d.uaData?.architecture?`${d.uaData.architecture} ${d.uaData.bitness||''}`:null],['Modell',d.uaData?.model||null],['CPU-Kerne',d.cores],['RAM (ca.)',d.mem?d.mem+' GB':null],['JS-Heap-Limit',d.heap],['Touch-Punkte',d.touch],['Tastatur-Layout',d.keyboard],['Automatisierung',d.webdriver?'webdriver!':'nein',d.webdriver?'warn':'ok']]));
+  const proto=d.transport?.proto;const protoTxt=proto?(/^h3/.test(proto)?'HTTP/3 über QUIC ('+proto+')':proto==='h2'?'HTTP/2 (TLS)':'HTTP/1.1'):null;
+  grid.appendChild(card('Transport & Protokoll',proto?{c:'live',t:'Verbindungs-Layer'}:null,[['Protokoll (nextHop)',protoTxt||'—',protoTxt&&/^h3/.test(proto)?'warn':'ok'],['DNS-Lookup',d.transport?.dns!=null?d.transport.dns+' ms':null],['TCP-Handschlag',d.transport?.tcp!=null?d.transport.tcp+' ms':null],['TLS-Handschlag',d.transport?.tls!=null?d.transport.tls+' ms':null],['Erstes Byte (TTFB)',d.transport?.ttfb!=null?d.transport.ttfb+' ms':null],['Kompressionsrate',d.transport?.ratio?d.transport.ratio+'× (gzip/brotli)':'—'],['Stunden-Format (Intl)',d.hourCycle],['JS-Engine (Error-Stack)',d.stackFmt],['Cross-Origin-Isoliert',d.coi?'ja (Hochpräzisions-Timer!)':'nein'],['Audio-Samplerate',d.audioRate?.rate],['Audio-Basislatenz',d.audioRate?.lat]]));
+  grid.appendChild(card('Sensoren & Mobile',null,[['Lage-/Bewegungssensor','API '+(d.sensors.orient?'vorhanden':'fehlend')],['Beschleunigungs-API',d.sensors.accel?'vorhanden':'fehlend'],['Gyroskop-API',d.sensors.gyro?'vorhanden':'fehlend'],['Magnetometer-API',d.sensors.magnet?'vorhanden':'fehlend'],['Vibration',d.sensors.vibrate?'möglich':'nicht unterstützt'],['Gamepads angeschlossen',d.gamepad!=null?d.gamepad:'—'],['Bluetooth-Radio (Chrome)',FULL?(d.btAvail==null?'n/v':(d.btAvail?'vorhanden':'keins')):null],['Biometrie-Hardware',d.bioHW==null?null:(d.bioHW?'vorhanden (Fingerabdruck/Gesicht!)':'nicht (nur Passwort)'),d.bioHW?'warn':''],['Pinch-Zoom',d.vvZoom?(d.vvZoom!==1?d.vvZoom+'× – du bist gezoomt!':'1,00×'):null],['Sichtbarer Viewport',d.vvSize],['Leerlauf-Erkennung',d.sensors.idle?'API vorhanden (braucht Erlaubnis)':'fehlend'],['Bildschirm wach halten',d.sensors.wakelock?'API vorhanden':'fehlend']]));
   grid.appendChild(card('Bildschirm',null,[['Auflösung',d.scr],['verfügbar',d.avail],['Fenster',d.win],['Fenster-Rahmen',d.chrome],['Pixel-Dichte',d.dpr+'×'],['Farbtiefe',d.depth+' bit'],['Farbraum',d.gamut],['HDR',d.hdr],['Mehrere Monitore',d.multimon],['Scrollbar-Breite',d.scrollbar!=null?d.scrollbar+' px':null],['Zeiger',d.pointer],['Hover',d.hover]]));
   grid.appendChild(card('Grafik',d.gl?.v2?{c:'live',t:'WebGL2'}:null,[['GPU (WebGL)',d.gl?.renderer],['Gerenderter Pixel-Abdruck',d.gl?.pixel,'warn'],['WebGL-Parameter',d.gl?.param,'warn'],['WebGL-Extensions',d.gl?.exts],['WebGPU-Gerät',d.gpu?.device||d.gpu?.desc],['WebGPU-Hersteller',d.gpu?.vendor],['Max. Textur',d.gl?.maxTex]]));
   grid.appendChild(card('Fingerprints',{c:'live',t:'eindeutig'},[['Canvas',d.canvas,'warn'],['Audio',d.audio,'warn'],['Subpixel (DOMRect)',d.rects,'warn'],['Emoji-Render',d.emoji,'warn'],['JS-Engine (Math)',d.math,'warn'],['Timer-Auflösung',d.timer!=null?d.timer.toFixed(4)+' ms':null],['Schriften',d.fonts?.length?d.fonts.length+' erkannt':null]]));
@@ -514,8 +608,8 @@ function buildGrid(d){const grid=$('#grid');grid.innerHTML='';const s=d.server;
   const n=el('div','note red');n.innerHTML='<b>Erinnerung:</b> Diese Tabelle existiert nur in deinem Browserfenster. Wir speichern sie nicht – ein Tracker würde jede Zeile sichern und beim nächsten Besuch abgleichen.';grid.appendChild(n);
 }
 
-$('#go').addEventListener('click',async()=>{FULL=document.querySelector('input[name=level]:checked').value==='full';$('#consent').style.opacity='.5';$('#go').disabled=true;$('#stage').classList.remove('hide');$('#stage').scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});$('#log').innerHTML='<div class="ln ok" style="opacity:1;transform:none"><span class="ts">[0,0 s]</span><span class="tx">Scan gestartet<span class="cursor"></span></span></div>';const d=await collect();await runScan(d)});
-$('#reset').addEventListener('click',()=>{liveTimers.forEach(t=>t.disconnect?t.disconnect():clearInterval(t));location.reload()});
+$('#go').addEventListener('click',async()=>{FULL=document.querySelector('input[name=level]:checked').value==='full';$('#consent').style.opacity='.5';$('#go').disabled=true;$('#stage').classList.remove('hide');$('#stage').scrollIntoView({behavior:reduce?'auto':'smooth',block:'start'});$('#log').innerHTML='<div class="ln ok" style="opacity:1;transform:none"><span class="ts">[0,0 s]</span><span class="tx">Scan gestartet<span class="cursor"></span></span></div>';scanT0=performance.now();const d=await collect();await runScan(d)});
+$('#reset').addEventListener('click',()=>{try{Viz.Behavior.stop()}catch(e){}liveTimers.forEach(t=>t.disconnect?t.disconnect():clearInterval(t));location.reload()});
 let camStream=null,micStream=null,micRAF=null,micAC=null;
 async function startCam(){try{const s=await navigator.mediaDevices.getUserMedia({video:true});camStream=s;const v=$('#cam');v.srcObject=s;v.style.display='block';v.play().catch(()=>{});$('#cambox').textContent=s.getVideoTracks()[0]?.label||'Kamera aktiv';$('#cambox').style.color='var(--warn)';$('#camsub').textContent='läuft live – stoppen mit dem Button';$('#cambtn').textContent='Kamera stoppen'}catch(e){$('#cambox').textContent='abgelehnt/fehlgeschlagen'}}
 function stopCam(){if(camStream){camStream.getTracks().forEach(t=>t.stop());camStream=null}const v=$('#cam');v.style.display='none';v.srcObject=null;$('#cambtn').textContent='Kamera freigeben';$('#camsub').textContent='gestoppt'}
