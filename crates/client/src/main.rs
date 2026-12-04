@@ -195,6 +195,10 @@ mod tests {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Post-quantum hybrid TLS key exchange for every rustls/quinn config of this process
+    // (CT_TLS_PQ_ONLY=1 drops the classical fallback); see ct_common::tls_provider.
+    ct_common::tls_provider::install_default();
+    eprintln!("ct-client: {}", ct_common::tls_provider::describe());
     // #489: validated once, up front -- an unrecognized value is a real startup error,
     // not a silent fall-through to the default mode.
     let client_mode = parse_client_mode()?;

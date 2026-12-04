@@ -657,7 +657,7 @@ mod tests {
             Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+            ct_common::tls_provider::provider().signature_verification_algorithms.supported_schemes()
         }
     }
 

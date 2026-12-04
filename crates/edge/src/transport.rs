@@ -19,7 +19,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub(crate) fn install_crypto_provider() {
     // Idempotent: a second call returns Err, which we ignore.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ct_common::tls_provider::install_default();
 }
 
 /// Enable TCP keepalive on `stream` (#229, tightened for the ct-agent#15 flap
@@ -292,7 +292,7 @@ pub fn build_server_endpoint_at(
 ) -> Result<(Endpoint, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = self_signed()?;
-    let server_config = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key)?;
+    let server_config = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key)?;
     let endpoint = Endpoint::server(server_config, addr)?;
     Ok((endpoint, cert))
 }
@@ -417,7 +417,7 @@ pub async fn build_dual_edge(
 ) -> Result<(Endpoint, TcpListener, TlsAcceptor, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = self_signed()?;
-    let quic_cfg = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key.clone_key())?;
+    let quic_cfg = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key.clone_key())?;
     let endpoint = Endpoint::server(quic_cfg, quic_addr)?;
     let tls_cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()

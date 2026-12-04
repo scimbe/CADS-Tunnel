@@ -77,6 +77,10 @@ fn apply_access_aud(v: OidcVerifier, access_aud: Option<&str>, client_aud: &[(St
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Post-quantum hybrid TLS key exchange for every rustls/quinn config of this process
+    // (CT_TLS_PQ_ONLY=1 drops the classical fallback); see ct_common::tls_provider.
+    ct_common::tls_provider::install_default();
+    eprintln!("ct-control-plane: {}", ct_common::tls_provider::describe());
     let listen: SocketAddr = std::env::var("CT_CONTROL_PLANE_LISTEN")
         .unwrap_or_else(|_| "0.0.0.0:8090".to_string())
         .parse()?;

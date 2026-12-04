@@ -29,11 +29,9 @@ use crate::channel_wire::ChannelJoinOutcome;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-// Deliberately duplicated 3-liner (ct-agent native/src/transport.rs:203, and this crate's
-// channel_dial.rs): a `pub` re-export would couple ct-agent's cert-pinned tunnel dialer to
-// ct_common for nothing (consolidation design §2).
+// Post-quantum hybrid key exchange (X25519MLKEM768) policy: see crate::tls_provider.
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls_provider::install_default();
 }
 
 // ported verbatim from ct-agent native/src/transport.rs:52-93 @ v0.7.23
@@ -97,8 +95,9 @@ pub fn build_channel_dialer() -> Result<Endpoint, BoxError> {
         Some(c) => c.clone(),
         None => {
             install_crypto_provider();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let crypto = rustls::ClientConfig::builder()
+            let provider = crate::tls_provider::provider();
+            let crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
                 .with_no_client_auth();

@@ -384,7 +384,7 @@ pub fn build_server_endpoint_from_ca(
 ) -> Result<(Endpoint, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = ca.issue(sans)?;
-    let mut server_config = quinn::ServerConfig::with_single_cert(vec![cert], key)?;
+    let mut server_config = ct_common::tls_provider::quic_server_config(vec![cert], key)?;
     server_config.transport_config(edge_server_transport()?);
     let endpoint = Endpoint::server(server_config, addr)?;
     Ok((endpoint, ca.root_der()))
@@ -402,7 +402,7 @@ pub async fn build_dual_edge_from_ca(
 ) -> Result<(Endpoint, TcpListener, TlsAcceptor, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = ca.issue(sans)?;
-    let mut quic_cfg = quinn::ServerConfig::with_single_cert(vec![cert.clone()], key.clone_key())?;
+    let mut quic_cfg = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key.clone_key())?;
     quic_cfg.transport_config(edge_server_transport()?);
     let endpoint = Endpoint::server(quic_cfg, quic_addr)?;
     let tls_cfg = rustls::ServerConfig::builder()
