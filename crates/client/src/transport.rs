@@ -22,7 +22,7 @@ use tokio::net::{TcpStream, UdpSocket};
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ct_common::tls_provider::install_default();
 }
 
 /// Build a PoW-gated rendezvous request, offloading the CPU-bound solve to a blocking

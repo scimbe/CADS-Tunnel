@@ -44,8 +44,8 @@ getrandom = { version = "0.2", features = ["js"] }
 # against the same broker wire protocol, so a version drift here would be a real risk,
 # not just a style nit.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 tokio = { version = "1", features = ["net"] }
 
 [dev-dependencies]
