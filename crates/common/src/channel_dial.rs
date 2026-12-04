@@ -840,13 +840,13 @@ mod tests {
     }
 
     fn mock_server_endpoint() -> Endpoint {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls_provider::install_default();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("self-signed cert");
         let cert = certified.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
             certified.key_pair.serialize_der(),
         ));
-        let cfg = quinn::ServerConfig::with_single_cert(vec![cert], key).expect("server config");
+        let cfg = crate::tls_provider::quic_server_config(vec![cert], key).expect("server config");
         Endpoint::server(cfg, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind 127.0.0.1:0")
     }
 

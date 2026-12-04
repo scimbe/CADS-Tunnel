@@ -7084,7 +7084,7 @@ mod tests {
             certified.key_pair.serialize_der(),
         ));
         let mut server_config =
-            quinn::ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
+            ct_common::tls_provider::quic_server_config(vec![cert.clone()], key).unwrap();
         let mut t = TransportConfig::default();
         t.max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_secs(1)).unwrap()));
         server_config.transport_config(Arc::new(t));

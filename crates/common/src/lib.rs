@@ -64,6 +64,8 @@ pub mod replay;
 pub mod settlement;
 pub mod sync;
 pub mod time;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tls_provider;
 pub mod upgrade;
 
 /// Stable crate identifier, used by downstream smoke tests.
