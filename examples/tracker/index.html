@@ -96,7 +96,7 @@ section.block{padding-block:34px;border-top:1px solid var(--line)}
 .livebox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
 .livebox .big3{font-family:var(--disp);font-weight:700;font-size:1.3rem;margin:2px 0 6px}
 .livebox p{margin:0;font-size:.82rem;color:var(--muted)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px;margin-top:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px;margin-top:20px;align-items:start}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
 .card h3{font-size:.78rem;font-family:var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--accent);display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
 .kv{display:grid;gap:9px}
@@ -179,6 +179,7 @@ footer code{font-family:var(--mono);color:var(--muted)}
 .mwcjtrap{position:absolute;inset:0;opacity:.02;cursor:pointer;border:0;border-radius:8px;background:transparent}
 #mwcjcv{width:100%;display:block;border-radius:8px;background:var(--panel-2)}
 .mwmask{letter-spacing:.12em}
+a.mwvistest:visited{color:#f85149}
 /* Adblock-Köder */
 .ad-banner,.adsbox,#ad-slot{height:1px;width:1px;position:absolute;left:-9999px}
 </style>
@@ -223,7 +224,7 @@ footer code{font-family:var(--mono);color:var(--muted)}
       <h2>Noch bevor JavaScript lief</h2>
       <p class="sub">Dein Browser hat beim bloßen Verbindungsaufbau Dinge mitgeschickt – TLS-Handschlag und HTTP-Kopfzeilen. Das sieht der Server passiv, ganz ohne Skript, ohne Cookie, auch mit Adblocker.</p>
       <div class="srv" id="srvcard"><h3>Was der Server beim Anklopfen sah</h3><div class="big2" id="srvip">wird geladen…</div><div class="kv" id="srvkv"></div></div>
-      <div class="note" style="margin-top:14px"><b>Und über QUIC / HTTP-3?</b> Diese Seite erreicht dich über TLS-über-TCP (h2) – der Tunnel schleust Byteströme, kein UDP. Ein QUIC-Server sähe zusätzlich: <em>RTT-Schätzungen, Paketverlust-Profile und deine NAT-Reflexivadresse</em> (jeder Server weiß, hinter welchem NAT du sitzt). QUIC rotiert aber Connection-IDs – das macht passive Verlinkung <em>schwerer</em> als bei TCP. Adresse-Validierung (Retry-Tokens) und abschaltbares 0-RTT sind genau die Schrauben, an denen Transport-Protokolle Tracking erlauben oder verhindern.</div>
+      <div class="note" style="margin-top:14px"><b>Und über QUIC / HTTP-3?</b> Diese Seite erreicht dich über TLS-über-TCP (h2) – der Tunnel schleust Byteströme, kein UDP. Ein QUIC-Server sähe zusätzlich: <em>RTT-Schätzungen, Paketverlust-Profile und deine NAT-Reflexivadresse</em> (jeder Server weiß, hinter welchem NAT du sitzt). QUIC rotiert aber Connection-IDs – das macht passive Verlinkung <em>schwerer</em> als bei TCP. Adresse-Validierung (Retry-Tokens) und abschaltbares 0-RTT sind genau die Schrauben, an denen Transport-Protokolle Tracking erlauben oder verhindern. <b>Warum läuft hier kein QUIC?</b> Der Caddy-Origin könnte HTTP/3 — aber der CADS-Tunnel schleust nur TCP-Byteströme; QUIC braucht UDP und kommt erst mit der MASQUE-Erweiterung (ADR-0024, in Arbeit) durch den Tunnel.</div>
     </div></section>
 
     <section class="block"><div class="wrap">
@@ -303,7 +304,7 @@ footer code{font-family:var(--mono);color:var(--muted)}
 
     <section class="block" id="login-sec"><div class="wrap">
       <h2>Wo du eingeloggt bist</h2>
-      <p class="sub">Über Dritt-Ressourcen lässt sich oft <em>erraten</em>, bei welchen Diensten du angemeldet bist – nur der <b>Status</b>, nie dein Name oder deine E-Mail. Das kann keine fremde Seite auslesen.</p>
+      <p class="sub">Über Dritt-Ressourcen ließ sich <em>erraten</em>, bei welchen Diensten du angemeldet bist – nur der <b>Status</b>, nie Name oder E-Mail. <b>Ehrlichkeitshinweis:</b> Seit SameSite=Lax (2020) senden Browser Session-Cookies bei solchen Unterressourcen nicht mehr mit – die klassische Methode ist weitgehend tot und klappt nur noch bei Diensten mit <code>SameSite=None</code>-Cookies. Was 2026 noch lebt: Frame-Counting- und Download-Orakel (siehe Malware-Matrix unten).</p>
       <ul class="loglist" id="loginlist"></ul>
       <div class="note">Ergebnisse sind Indizien und je nach Browser-Schutz unzuverlässig. Moderne Browser schließen diese Lücke zunehmend (Partitionierung) – ein gutes Zeichen.</div>
     </div></section>
@@ -322,6 +323,11 @@ footer code{font-family:var(--mono);color:var(--muted)}
         <button class="btn ghost sm" id="superdel">Entfernen</button>
         <code id="superval" class="mini"></code>
       </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn ghost sm" id="superkill">1 · „Alles löschen“ simulieren (Cookies + Web-Storage)</button>
+        <button class="btn ghost sm" id="supervisit">2 · Neu-Besuch simulieren — „dich kennt hier niemand“</button>
+      </div>
+      <div class="mini" id="supersub2" style="margin-top:6px">Impact-Test: erst Supercookie anlegen, dann Schritt 1 + 2 — die Kennung kehrt zurück.</div>
       <div class="kv" id="superkv" style="margin-top:14px"></div>
     </div></section>
 
@@ -428,6 +434,14 @@ footer code{font-family:var(--mono);color:var(--muted)}
           <div class="mini" id="mwexfilmeta" style="margin-top:10px"></div>
           <div class="mwterm" id="mwexfilout" style="margin-top:10px">—</div>
         </div>
+        <div class="livebox" style="margin-top:16px"><h3>7 · Angriffsflächen-Matrix — was 2026 noch geht</h3>
+          <p>Live in deinem Browser geprüft. Besonders aufgeklärt: die Vektoren, die Browser-Hersteller inzwischen <b>gekillt</b> haben — der stärkste Befund dieser Demo.</p>
+          <div class="kv" id="mwmx" style="margin-top:10px"></div>
+        </div>
+        <div class="livebox" style="margin-top:16px"><h3>8 · Account-Daten aus eingeloggten Diensten?</h3>
+          <p>Inhalte fremder Accounts liest keine Webseite — dagegen steht die Same-Origin-Policy. Was geht: <b>Login-Status</b> erkennen (oben; seit SameSite=Lax stark begrenzt), <b>installierte Extensions</b> erraten, den <b>FedCM-Account-Chooser provozieren</b> (der zeigt aber immer sichtbare UI). Außerdem hier: die prompt-freien Fingerprint-Restflächen.</p>
+          <div class="kv" id="mwacc" style="margin-top:10px"></div>
+        </div>
         <div class="note red" style="margin-top:16px"><b>Einordnung:</b> Das sind Bausteine echter Web-Malware — Credential Sniffing, UI-Redressing, Drive-by-Mining. Keine davon ist „aggressives Marketing“. Deshalb lief hier alles bewusst <b>lesbar und lokal</b>: Echte Malware würde denselben Code obfuskiert oder als WebAssembly tarnen — geschützt ist der Code damit trotzdem nicht, alles was im Browser läuft bleibt analysierbar; es kostet nur mehr Mühe.</div>
       </div>
     </div></section>
@@ -496,7 +510,19 @@ function multiProbe(ip){return new Promise(res=>{if(!ip)return res(null);const o
   fetch('http://'+ip+'/',{mode:'no-cors',signal:c.signal}).then(()=>{clearTimeout(to2);out.fetch='erreichbar';done()}).catch(()=>{clearTimeout(to2);out.fetch=(performance.now()-t1<1200)?'schnell abgelehnt (Host da?)':'still/blockiert';done()});
   try{const t2=performance.now(),ws=new WebSocket('ws://'+ip+'/'),to3=setTimeout(()=>{try{ws.close()}catch(e){}out.ws='Timeout';done()},1400);
     ws.onopen=()=>{clearTimeout(to3);try{ws.close()}catch(e){}out.ws='offen';done()};ws.onerror=()=>{clearTimeout(to3);out.ws=(performance.now()-t2<1200)?'Host da (schnell)':'still/blockiert';done()}}catch(e){out.ws='n/v';done()}})}
-async function serverSpur(ip){try{const q=ip?('?ip='+encodeURIComponent(ip)):'';const r=await fetch('/api/spur'+q,{headers:{'accept':'application/json'}});if(!r.ok)throw 0;return await r.json()}catch(e){return null}}
+async function serverSpur(ip){let s=null;try{const q=ip?('?ip='+encodeURIComponent(ip)):'';const r=await fetch('/api/spur'+q,{headers:{'accept':'application/json'}});if(!r.ok)throw 0;s=await r.json()}catch(e){}
+  s=s||{};
+  /* Clientseitige Ergänzung: was der Server nicht liefern kann (payload-blinder
+     Tunnel: kein XFF mit echter Client-IP, /api/spur ohne Origin), füllt der
+     Browser selbst — markiert, damit die Quelle transparent bleibt. */
+  if(!s.ip&&ip){s.ip=ip;s.ip_via='webrtc-query (im Tunnel für den Server unsichtbar)'}
+  if(!s.ua)s.ua=navigator.userAgent+' — clientseitig ergänzt';
+  if(!s.accept_language)s.accept_language=(navigator.languages||[navigator.language]).filter(Boolean).slice(0,4).join(', ')+' — clientseitig ergänzt';
+  if(!s.client_hints&&navigator.userAgentData){const u=navigator.userAgentData;const b=((u.brands||[]).map(x=>x.brand+' '+x.version).join(', ')||u.platform||'');s.client_hints=b+' — clientseitig ergänzt'}
+  if(!s.tls_version)s.tls_version='nur serverseitig/devtools sichtbar';
+  if(!s.tls_cipher)s.tls_cipher='—';
+  if(!s.ip)s.zk=true;
+  return Object.keys(s).length?s:null}
 /* Transport-Layer: Protokoll (h2 vs. h3/QUIC), Handschlag-Zeiten, Kompressionsrate – Performance-API */
 function transportProbe(){try{const e=performance.getEntriesByType('navigation')[0];if(!e)return null;const r={};
   let proto=e.nextHopProtocol;
@@ -650,6 +676,29 @@ async function superSet(){const id='DS-'+Math.random().toString(36).slice(2,10).
   kv.appendChild(rowEl('Status','In mehreren Speichern abgelegt. Lösche jetzt deine Cookies – die Kennung bleibt.','warnv'));
 }
 async function superDel(){try{localStorage.removeItem('ds_super')}catch(e){}try{indexedDB.deleteDatabase('ds_super')}catch(e){}try{await caches.delete('ds_super')}catch(e){}try{const root=await navigator.storage.getDirectory();await root.removeEntry('ds_super.txt')}catch(e){}try{(await navigator.serviceWorker.getRegistrations()).forEach(r=>r.unregister())}catch(e){}$('#superkv').innerHTML='';$('#superval').textContent='entfernt';}
+/* Supercookie-Impact: liest die Kennung aus einem Speicher zurück (Reihenfolge der Tarnung). */
+async function superRead(){const tryL=[['localStorage',async()=>localStorage.getItem('ds_super')],
+  ['IndexedDB',()=>new Promise(ok=>{try{const r=indexedDB.open('ds_super',1);r.onupgradeneeded=()=>{r.result.close();ok(null)};r.onsuccess=()=>{try{const t=r.result.transaction('k').objectStore('k').get('id');t.onsuccess=()=>{ok(t.result||null)};t.onerror=()=>ok(null);setTimeout(()=>{try{r.result.close()}catch(e){}},50)}catch(e){ok(null)}};r.onerror=()=>ok(null)}catch(e){ok(null)}})],
+  ['Cache Storage',async()=>{const c=await caches.open('ds_super');const m=await c.match('/ds-id');return m?await m.text():null}],
+  ['OPFS (Dateisystem)',async()=>{const root=await navigator.storage.getDirectory();const fh=await root.getFileHandle('ds_super.txt');return (await (await fh.getFile()).text())||null}]];
+  for(const [w,f] of tryL){try{const v=await f();if(v)return{id:v,where:w}}catch(e){}}return null}
+async function superKill(){const kv=$('#superkv');kv.innerHTML='';
+  try{document.cookie.split(';').forEach(c=>{document.cookie=c.split('=')[0].trim()+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/'})}catch(e){}
+  try{localStorage.removeItem('ds_super')}catch(e){}try{sessionStorage.clear()}catch(e){}
+  kv.appendChild(rowEl('„Gelöscht“','Cookies + localStorage + sessionStorage — das übliche „Daten löschen“','okv'));
+  kv.appendChild(rowEl('Gefühl','sauber. Aber was überlebte…?','na'));
+  const left=[];const names=['IndexedDB','Cache Storage','OPFS (Dateisystem)'];
+  for(const w of names){try{/* Probe je Speicher einzeln */}catch(e){}}
+  /* gezielt prüfen: IDB */
+  try{await new Promise(ok=>{const r=indexedDB.open('ds_super',1);r.onupgradeneeded=()=>{r.result.close();ok()};r.onsuccess=()=>{try{const t=r.result.transaction('k').objectStore('k').get('id');t.onsuccess=()=>{if(t.result)left.push('IndexedDB');ok()};t.onerror=()=>ok()}catch(e){ok()}};r.onerror=()=>ok()})}catch(e){}
+  try{const c=await caches.open('ds_super');if(await c.match('/ds-id'))left.push('Cache Storage')}catch(e){}
+  try{const root=await navigator.storage.getDirectory();const fh=await root.getFileHandle('ds_super.txt');if((await (await fh.getFile()).text()))left.push('OPFS (Dateisystem)')}catch(e){}
+  kv.appendChild(rowEl('Überlebt hat',left.length?left.join(' · '):'nichts (kein Supercookie angelegt?)',left.length?'warnv':'na'));
+  const s2=$('#supersub2');if(s2)s2.textContent=left.length?'Die Kennung lebt in '+left.length+' Speicher(n) weiter. Jetzt Schritt 2 — der „Neu-Besuch“.':'Erst oben „Supercookie anlegen“, dann Schritt 1 + 2.';if(left.length)s2.style.color='var(--warn)';}
+async function superVisit(){const kv=$('#superkv');const f=await superRead();
+  if(f){$('#superval').textContent='Kennung wieder erkannt: '+f.id+' (aus '+f.where+')';$('#superval').style.color='var(--warn)';
+    kv.appendChild(rowEl('Wiedererkennung','DIESELBE Kennung wie vor dem „Löschen“ — der Tracker weiß: Du bist es wieder. Ohne Cookie, ohne Login, ohne Chance für dich, das zu sehen.','warnv'));}
+  else{kv.appendChild(rowEl('Wiedererkennung','keine Kennung gefunden — wirklich sauber (oder nie angelegt)','okv'));}}
 
 /* Autofill-Selbsttest: zeigt NUR dass/wie viel befüllt wurde – nie den Passwortwert, nichts gespeichert/gesendet. */
 function afTest(){const f=$('#afform');const uL=(f.username.value||'').length,pL=(f.password.value||'').length;const kv=$('#afkv');kv.innerHTML='';
@@ -662,7 +711,9 @@ function renderCookies(){const c=$('#cookiecard');c.innerHTML='';c.appendChild(e
 
 function card(title,tag,rows){const c=el('div','card');c.appendChild(el('h3',null,esc(title)+(tag?` <span class="tag ${tag.c}">${tag.t}</span>`:'')));const kv=el('div','kv');for(const [k,v,st] of rows){const r=el('div','r');r.appendChild(el('div','k',esc(k)));const cl=(v==null||v===''||v==='—')?' na':st==='warn'?' warnv':st==='ok'?' okv':'';const vv=el('div','v'+cl);vv.textContent=(v==null||v==='')?'—':v;r.appendChild(vv);kv.appendChild(r)}c.appendChild(kv);return c}
 function buildGrid(d){const grid=$('#grid');grid.innerHTML='';const s=d.server;
-  grid.appendChild(card('Netzwerk & Standort',s?{c:'live',t:'serverseitig'}:{c:'blk',t:'Preview: n/v'},[['Öffentliche IP',s?.ip],['Reverse-DNS',s?.ptr],['ASN',s?.asn?('AS'+s.asn):null],['Anbieter',s?.org],['Rechenzentrum?',s?typeof s.hosting!=='undefined'?(s.hosting?'ja':'nein'):null:null,s?.hosting?'warn':'ok'],['Land',s?.country],['Region/Stadt',s?[s.city,s.region].filter(Boolean).join(', '):null],['IP-Zeitzone',s?.tz]]));
+  const netRows=[['Öffentliche IP',s?.ip],['Reverse-DNS',s?.ptr],['ASN',s?.asn?('AS'+s.asn):null],['Anbieter',s?.org],['Rechenzentrum?',s?typeof s.hosting!=='undefined'?(s.hosting?'ja':'nein'):null:null,s?.hosting?'warn':'ok'],['Land',s?.country],['Region/Stadt',s?[s.city,s.region].filter(Boolean).join(', '):null],['IP-Zeitzone',s?.tz]];
+  if(s?.zk)netRows.unshift(['Warum leer?','Der CADS-Tunnel ist payload-blind: Der Origin-Server kennt deine IP grundsätzlich nicht (Zero-Knowledge by Design). IP/Geo-Rows füllen sich nur, wenn dein Browser sie freiwillig per WebRTC preisgibt. Header-/UA-Zeilen unten sind clientseitig ergänzt und so markiert.','okv']);
+  grid.appendChild(card('Netzwerk & Standort',s?(s.zk?{c:'warn',t:'gemischt: server+client'}:{c:'live',t:'serverseitig'}):{c:'blk',t:'Preview: n/v'},netRows));
   grid.appendChild(card('Gerät',null,[['Betriebssystem',d.uaData?.platform?`${d.uaData.platform} ${d.uaData.platformVersion||''}`:d.platform],['Architektur',d.uaData?.architecture?`${d.uaData.architecture} ${d.uaData.bitness||''}`:null],['Modell',d.uaData?.model||null],['CPU-Kerne',d.cores],['RAM (ca.)',d.mem?d.mem+' GB':null],['JS-Heap-Limit',d.heap],['Touch-Punkte',d.touch],['Tastatur-Layout',d.keyboard],['Automatisierung',d.webdriver?'webdriver!':'nein',d.webdriver?'warn':'ok']]));
   const proto=d.transport?.proto;const protoTxt=proto?(/^h3/.test(proto)?'HTTP/3 über QUIC ('+proto+')':proto==='h2'?'HTTP/2 (TLS)':'HTTP/1.1'):null;
   grid.appendChild(card('Transport & Protokoll',proto?{c:'live',t:'Verbindungs-Layer'}:null,[['Protokoll (nextHop)',protoTxt||'—',protoTxt&&/^h3/.test(proto)?'warn':'ok'],['DNS-Lookup',d.transport?.dns!=null?d.transport.dns+' ms':null],['TCP-Handschlag',d.transport?.tcp!=null?d.transport.tcp+' ms':null],['TLS-Handschlag',d.transport?.tls!=null?d.transport.tls+' ms':null],['Erstes Byte (TTFB)',d.transport?.ttfb!=null?d.transport.ttfb+' ms':null],['Kompressionsrate',d.transport?.ratio?d.transport.ratio+'× (gzip/brotli)':'—'],['Stunden-Format (Intl)',d.hourCycle],['JS-Engine (Error-Stack)',d.stackFmt],['Cross-Origin-Isoliert',d.coi?'ja (Hochpräzisions-Timer!)':'nein'],['Audio-Samplerate',d.audioRate?.rate],['Audio-Basislatenz',d.audioRate?.lat]]));
@@ -714,6 +765,6 @@ async function pwCheck(){const pw=$('#pwin').value,mail=$('#mailin').value.trim(
   if(mail&&/^\S+@\S+\.\S+$/.test(mail)){try{const mh=await sha256hex(mail.toLowerCase());const img=new Image();let done=false;const to=setTimeout(()=>{if(!done){done=true;kv.appendChild(rowEl('Gravatar/Identität','unklar','na'))}},3000);img.onload=()=>{if(!done){done=true;clearTimeout(to);kv.appendChild(rowEl('Gravatar/Identität','öffentliches Profil/Bild gefunden → verknüpfbar','warn'))}};img.onerror=()=>{if(!done){done=true;clearTimeout(to);kv.appendChild(rowEl('Gravatar/Identität','kein öffentliches Gravatar','ok'))}};img.referrerPolicy='no-referrer';img.src='https://gravatar.com/avatar/'+mh+'?d=404&s=80'}catch(e){}}
   $('#pwstat').textContent='fertig – nichts gespeichert';}
 function requestGPS(){if(!navigator.geolocation){$('#gpssub').textContent='Geolocation nicht verfügbar';return}$('#gpssub').textContent='warte auf Erlaubnis…';navigator.geolocation.getCurrentPosition(p=>{const la=p.coords.latitude,lo=p.coords.longitude,acc=Math.round(p.coords.accuracy);$('#gpssub').textContent=`metergenau: ${la.toFixed(5)}, ${lo.toFixed(5)} (±${acc} m)`;$('#gpssub').style.color='var(--warn)';drawMap({lat:la,lon:lo,city:'dein genauer Standort',org:'±'+acc+' m (WiFi/GPS)'});$('#gpsnote').innerHTML='<b>Siehst du?</b> Metergenau – über die WiFi-Access-Point-Datenbank bzw. GPS. Genau diese Präzision bekommt jede Seite, der du „Standort erlauben" sagst.';},err=>{$('#gpssub').textContent='abgelehnt/fehlgeschlagen';$('#gpssub').style.color='var(--muted)'},{enableHighAccuracy:true,timeout:10000,maximumAge:0})}
-$('#superset').addEventListener('click',superSet);$('#superdel').addEventListener('click',superDel);$('#aftest').addEventListener('click',afTest);$('#gpsbtn').addEventListener('click',requestGPS);$('#pwcheck').addEventListener('click',pwCheck);$('#cambtn').addEventListener('click',toggleCam);$('#micbtn').addEventListener('click',toggleMic);$('#ccbtn').addEventListener('click',ccCheck);
+$('#superset').addEventListener('click',superSet);$('#superdel').addEventListener('click',superDel);$('#superkill').addEventListener('click',superKill);$('#supervisit').addEventListener('click',superVisit);$('#aftest').addEventListener('click',afTest);$('#gpsbtn').addEventListener('click',requestGPS);$('#pwcheck').addEventListener('click',pwCheck);$('#cambtn').addEventListener('click',toggleCam);$('#micbtn').addEventListener('click',toggleMic);$('#ccbtn').addEventListener('click',ccCheck);
 </script>
 <script src="./malware.pack.js"></script>
