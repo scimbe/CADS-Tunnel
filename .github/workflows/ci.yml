@@ -100,6 +100,99 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Build ct-common for wasm32-unknown-unknown (-D warnings)
         run: cargo build -p ct-common --target wasm32-unknown-unknown --locked
+      # The ct-wrap feature (hybrid suite ct-e2e/1, ML-KEM-768, ML-DSA-65) is off by default;
+      # the browser client switches it on, so it has to build for wasm32 as well.
+      - name: Build ct-common with ct-wrap for wasm32-unknown-unknown (-D warnings)
+        run: cargo build -p ct-common --features ct-wrap --target wasm32-unknown-unknown --locked
+
+  # ct-wrap protection rule "existing services unchanged", dependency side. The production
+  # dependency graph (normal + build edges, all targets, no dev-dependencies) of a ct-wrap
+  # branch must give every third-party package the base already builds the same features and
+  # the same dependencies. ct-wrap/kern @ 8dfc4bd had moved quinn, quinn-udp and hyper-util
+  # from socket2 0.5.10 to 0.6.5 through a re-resolved Cargo.lock: same packages, same
+  # features, different QUIC/UDP base under ct-edge, ct-client, ct-control-plane and ct-dns.
+  # Build and tests were green, a diff of the package list was empty. Only for branches
+  # `ct-wrap/*`: a pull request whose purpose is a dependency update changes edges on purpose.
+  ct-wrap-dep-edges:
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'ct-wrap/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Production dependency edges unchanged against the base
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          python3 scripts/ct-wrap-e2e/dep-edges.py "$RUNNER_TEMP/base" .
+
+  # Symbolic proofs of the ct-wrap handshake and the redemption protocol (Tamarin). Fails if
+  # a lemma is falsified, left open or removed. Runs only when the models, the modelled
+  # code or the runner changed.
+  ct-wrap-formal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Changed?
+        id: changed
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || ! git cat-file -e "$base" 2>/dev/null; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git diff --name-only "$base" HEAD | grep -qE '^(formal/ct-wrap/|scripts/ct-wrap-e2e/formal\.sh$|crates/common/src/ctwrap/|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prove (Tamarin)
+        if: steps.changed.outputs.run == 'true'
+        run: bash scripts/ct-wrap-e2e/formal.sh
+
+  # ct-e2e/1 native <-> wasm32. The browser client runs the same handshake as the native
+  # agent; this job builds the production ctwrap code for wasm32-unknown-unknown, runs it in
+  # wasmtime against the native build and against the pinned vectors (byte-identical
+  # transcripts), including the negative cases (replayed message 1, peer without the member's
+  # ML-KEM secret). The harness has its own Cargo.lock; nothing of it enters the product.
+  ct-wrap-wasm-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Changed?
+        id: changed
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || ! git cat-file -e "$base" 2>/dev/null; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git diff --name-only "$base" HEAD | grep -qE '^(scripts/ct-wrap-e2e/wasm-interop|crates/common/src/ctwrap/|crates/common/tests/fixtures/ct_e2e1_vectors\.txt$|crates/common/Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Add wasm32 target
+        if: steps.changed.outputs.run == 'true'
+        run: rustup target add wasm32-unknown-unknown
+      - name: Interoperability native <-> wasm32
+        if: steps.changed.outputs.run == 'true'
+        run: bash scripts/ct-wrap-e2e/wasm-interop.sh
+
+  # ct-wrap protection rule "existing services unchanged", test side: the golden test of the
+  # classical wire has to notice a change of the tunnel/mesh plane. Each mutation changes one
+  # such property in a scratch worktree; one that survives fails the job.
+  ct-wrap-golden-mutations:
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'ct-wrap/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mutations of the classical wire are caught by the golden test
+        run: bash scripts/ct-wrap-e2e/golden-mutations.sh
 
   # Der Realm-Import laeuft bei JEDEM Keycloak-Start; eine schema-ungueltige Datei
   # verhindert ihn (2026-08-16: hinzugefuegte `_comment`-Felder nahmen die
