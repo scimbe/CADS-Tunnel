@@ -18,10 +18,30 @@ ensure_acme_sh() {
     # instead of piping an unpinned, mutable URL into sh.
     local tmp_dir
     tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "$tmp_dir"' RETURN
-    git clone --depth 1 --branch "$ACME_SH_VERSION" https://github.com/acmesh-official/acme.sh "$tmp_dir/acme.sh" >/dev/null 2>&1 \
-      || die "could not clone acme.sh $ACME_SH_VERSION"
-    (cd "$tmp_dir/acme.sh" && ./acme.sh --install -m "$acme_email" >/dev/null) || die "acme.sh --install failed"
+    # The RETURN trap stays armed after this function returns and fires again when the
+    # CALLER (issue_cert) returns, where the local tmp_dir no longer exists: under
+    # `set -u` that aborted every first issuance with "tmp_dir: unbound variable"
+    # AFTER the cert was already issued. Disarm it on first use.
+    trap 'rm -rf "${tmp_dir:-}"; trap - RETURN' RETURN
+    if command -v git >/dev/null 2>&1; then
+      git clone --depth 1 --branch "$ACME_SH_VERSION" https://github.com/acmesh-official/acme.sh "$tmp_dir/acme.sh" >/dev/null 2>&1 \
+        || die "could not clone acme.sh $ACME_SH_VERSION"
+    else
+      # The control-plane image has no git (only curl/tar), and cert_issuer.rs runs this
+      # script inside it: the clone above failed there on every first issuance
+      # ("could not clone acme.sh"), found on the core rollout of ebded93. Same pinned
+      # tag, fetched as the release tarball instead.
+      mkdir -p "$tmp_dir/acme.sh"
+      curl -fsSL "https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_SH_VERSION.tar.gz" \
+        | tar xz -C "$tmp_dir/acme.sh" --strip-components=1 \
+        || die "could not download acme.sh $ACME_SH_VERSION"
+    fi
+    # Without a crontab binary (the control-plane image) acme.sh refuses to install
+    # ("Pre-check failed"). Renewal there is the control plane's job, not cron's, so
+    # install without the cron entry; on a host with crontab nothing changes.
+    local cron_flag=()
+    command -v crontab >/dev/null 2>&1 || cron_flag=(--nocron)
+    (cd "$tmp_dir/acme.sh" && ./acme.sh --install -m "$acme_email" "${cron_flag[@]}" >/dev/null) || die "acme.sh --install failed"
   fi
   [ -n "${DESEC_TOKEN:-}" ] || die "DESEC_TOKEN not set for acme.sh"
   # acme.sh's dns_desec hook uses the legacy dedyn.io variable name, not DESEC_TOKEN.
