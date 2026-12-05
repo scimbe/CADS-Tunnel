@@ -3,16 +3,16 @@
 // Malware-Simulation und Miner aus und prueft je Breite, dass kein sichtbares Element
 // rechts aus seinem Elternelement ragt und die Seite nicht horizontal scrollt.
 // Aufruf: node layout-check.mjs [URL]   (Exit 1 = Layout kaputt). Vor jedem Tracker-Deploy.
-import { chromium, webkit } from 'playwright';
+import { chromium, webkit, firefox } from 'playwright';
 
 const URL = process.argv[2] || 'https://tracker.bunsenbrenner.org/';
 const BREITEN = [375, 768, 1024, 1440];
 // Absichtlich ausserhalb: Autofill-Falle (#mwtrapf, position:fixed neben dem Bildschirm), Adblock-Koeder.
 const AUSNAHMEN = ['#mwtrapf', '.ad-banner', '.adsbox', '#ad-slot'];
 
-// WebKit = Safari-Engine des CTO; Chromium zusaetzlich. Screenshots je Lauf nach ./layout-shots/.
+// WebKit = Safari-Engine des CTO; Chromium und Firefox (Gecko) zusaetzlich. Screenshots je Lauf nach ./layout-shots/.
 let rot = 0;
-for (const [bname, bt] of [['chromium', chromium], ['webkit', webkit]]) {
+for (const [bname, bt] of [['chromium', chromium], ['webkit', webkit], ['firefox', firefox]]) {
 for (const w of BREITEN) {
   // Frischer Browser je Breite: headless WebKit (Linux) stuerzte nach mehreren Laeufen samt Miner-Workern ab.
   const browser = await bt.launch();
