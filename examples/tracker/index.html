@@ -93,6 +93,13 @@ section.block{padding-block:34px;border-top:1px solid var(--line)}
 .vpn li .mk,.loglist li .mk{flex:0 0 auto;font-family:var(--mono)}
 .vpn li.y .mk,.loglist li.y .mk{color:var(--warn)}.vpn li.n .mk,.loglist li.n .mk{color:var(--accent)}.vpn li.q .mk,.loglist li.q .mk{color:var(--faint)}
 .livegrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;margin-top:20px}
+/* Malware-Kacheln: nicht auf Zeilenhoehe strecken; Zahlenkacheln passen sich der Kachelbreite an statt der Fensterbreite */
+.livegrid{align-items:start}
+.livebox{min-width:0}
+.livebox .statrow{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+.livebox .stat{min-width:0}
+.livebox .stat .vl{font-size:clamp(1.1rem,1.9vw,1.5rem);white-space:nowrap}
+.livebox code{overflow-wrap:anywhere;word-break:break-word}
 .livebox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
 .livebox .big3{font-family:var(--disp);font-weight:700;font-size:1.3rem;margin:2px 0 6px}
 .livebox p{margin:0;font-size:.82rem;color:var(--muted)}
