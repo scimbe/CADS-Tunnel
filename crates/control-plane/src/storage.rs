@@ -2125,8 +2125,69 @@ impl SqliteLedger {
     ) -> Result<u64, LedgerOpError> {
         let mut guard = self.conn.lock_safe();
         let tx = guard.transaction()?;
+        let new = Self::debit_and_record_issuance_in_tx(&tx, id, amount, idempotency_key, token, now)?;
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// #399: idempotent issuance -- the key lookup, the debit and the issuance record
+    /// all happen under ONE connection lock in ONE transaction.
+    ///
+    /// Callers used to run [`Self::issuance_for_key`] and then
+    /// [`Self::debit_and_record_issuance`] as two separately-locked calls. With N
+    /// concurrent requests carrying the same key, all N could pass the lookup (nothing
+    /// recorded yet) before the first one committed; the first then won the INSERT and
+    /// every other one hit the PRIMARY KEY violation, surfacing as
+    /// `IdempotencyKeyReused` -> HTTP 409 even though the key belongs to the SAME
+    /// account. (No double debit -- the losing transactions rolled back -- but the
+    /// contract "a retry gets the same token" was broken.)
+    ///
+    /// Returns the token to hand back: the already-recorded one (no debit) if THIS
+    /// account has an issuance for `idempotency_key`, else `token` after debiting
+    /// `amount` and recording it. A key recorded under a DIFFERENT account still
+    /// yields `IdempotencyKeyReused` (#440).
+    pub fn issue_idempotent(
+        &self,
+        id: &AccountId,
+        amount: u64,
+        idempotency_key: &[u8],
+        token: &[u8; 32],
+        now: u64,
+    ) -> Result<[u8; 32], LedgerOpError> {
+        let mut guard = self.conn.lock_safe();
+        let tx = guard.transaction()?;
+        let existing: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT token FROM token_issuances WHERE idempotency_key = ?1 AND account = ?2",
+                params![idempotency_key, &id.0[..]],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if let Some(bytes) = existing {
+            // Same 32-byte guard as `issuance_for_key` (#466).
+            return <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+                LedgerOpError::Db(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Blob,
+                    "token_issuances.token is not 32 bytes".into(),
+                ))
+            });
+        }
+        Self::debit_and_record_issuance_in_tx(&tx, id, amount, idempotency_key, token, now)?;
+        tx.commit()?;
+        Ok(*token)
+    }
+
+    fn debit_and_record_issuance_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        id: &AccountId,
+        amount: u64,
+        idempotency_key: &[u8],
+        token: &[u8; 32],
+        now: u64,
+    ) -> Result<u64, LedgerOpError> {
         let (bal, blocked) =
-            Self::balance_and_blocked_of(&tx, id)?.ok_or(LedgerOpError::Ledger(LedgerError::UnknownAccount))?;
+            Self::balance_and_blocked_of(tx, id)?.ok_or(LedgerOpError::Ledger(LedgerError::UnknownAccount))?;
         // ADR-0025: same "blocked wins over InsufficientCredit" ordering as `debit`.
         if blocked {
             return Err(LedgerOpError::Ledger(LedgerError::AccountBlocked));
@@ -2161,7 +2222,6 @@ impl SqliteLedger {
             }
             _ => LedgerOpError::Db(e),
         })?;
-        tx.commit()?;
         Ok(new as u64)
     }
 
@@ -11512,6 +11572,28 @@ mod tests {
         // A's own original issuance is untouched throughout.
         assert_eq!(ledger.issuance_for_key(&acct_a, &key).unwrap(), Some(token_a));
         assert_eq!(ledger.balance(&acct_a).unwrap(), 7);
+    }
+
+    #[test]
+    fn issue_idempotent_replays_the_stored_token_without_a_second_debit_399() {
+        // #399: lookup + debit + record are one transaction, so a same-key second call
+        // (what a racing duplicate request becomes) returns the FIRST token, debits
+        // nothing more, and is not an IdempotencyKeyReused.
+        let ledger = SqliteLedger::open_in_memory().unwrap();
+        let acct = ledger.account_for_subject("alice").unwrap();
+        ledger.credit(&acct, 10).unwrap();
+        let key = [0x55u8; 32];
+        let first = ledger.issue_idempotent(&acct, 3, &key, &[0x01u8; 32], 1_000).unwrap();
+        assert_eq!(first, [0x01u8; 32]);
+        let second = ledger.issue_idempotent(&acct, 3, &key, &[0x02u8; 32], 1_001).unwrap();
+        assert_eq!(second, [0x01u8; 32], "the stored token is replayed, not the fresh candidate");
+        assert_eq!(ledger.balance(&acct).unwrap(), 7, "debited exactly once");
+        // A different account using the same key is still the #440 conflict.
+        let other = ledger.account_for_subject("bob").unwrap();
+        ledger.credit(&other, 10).unwrap();
+        let err = ledger.issue_idempotent(&other, 3, &key, &[0x03u8; 32], 1_002);
+        assert!(matches!(err, Err(LedgerOpError::Ledger(LedgerError::IdempotencyKeyReused))));
+        assert_eq!(ledger.balance(&other).unwrap(), 10, "the refused cross-account reuse debits nothing");
     }
 
     #[test]

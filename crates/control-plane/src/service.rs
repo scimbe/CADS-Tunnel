@@ -659,15 +659,8 @@ async fn buy_token(
     // would otherwise be debited a second time for a token it already paid for. With
     // a key, check for a prior issuance FIRST -- if found, hand back the same token,
     // no new debit.
-    if let Some(key) = &idempotency_key {
-        if let Some(existing) = store
-            .issuance_for_key(&AccountId(account), key)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        {
-            return Ok(Json(TokenResp { token: hex_encode(&existing) }));
-        }
-    }
-
+    // #399: the lookup is done inside `issue_idempotent`'s transaction below -- a separate
+    // lookup here would race with concurrent same-key requests.
     let mut token = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
 
@@ -675,8 +668,8 @@ async fn buy_token(
         // Debit and durably record the issuance atomically -- a crash between the two
         // can't happen, so a retry with this same key always finds a consistent state.
         Some(key) => {
-            store
-                .debit_and_record_issuance(&AccountId(account), req.price, key, &token, now_secs())
+            token = store
+                .issue_idempotent(&AccountId(account), req.price, key, &token, now_secs())
                 .map_err(|e| {
                     let code = match &e {
                         LedgerOpError::Ledger(LedgerError::InsufficientCredit { .. }) => {
@@ -4768,15 +4761,8 @@ async fn me_issue(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         // #441: a retry with the same key gets back the same token, no new debit --
         // same pattern as buy_token (#272/#440).
-        if let Some(key) = &idempotency_key {
-            if let Some(existing) = state
-                .ledger
-                .issuance_for_key(&account, key)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            {
-                return Ok(Json(TokenResp { token: hex_encode(&existing) }));
-            }
-        }
+        // #399: the lookup now lives INSIDE `issue_idempotent`'s transaction (see below);
+        // a separate lookup here would race with concurrent same-key requests.
         let mut token = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
         let ledger_err_code = |e: &LedgerOpError| match e {
@@ -4799,9 +4785,11 @@ async fn me_issue(
         };
         match &idempotency_key {
             Some(key) => {
-                state
+                // Lookup + debit + record in one transaction: a same-key retry (or racing
+                // duplicate) gets the stored token back, never a 409 or a second debit.
+                token = state
                     .ledger
-                    .debit_and_record_issuance(&account, req.price, key, &token, now_secs())
+                    .issue_idempotent(&account, req.price, key, &token, now_secs())
                     .map_err(|e| {
                         let code = ledger_err_code(&e);
                         (code, e.to_string())
