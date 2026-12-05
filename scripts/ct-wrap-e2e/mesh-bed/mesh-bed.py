@@ -87,6 +87,7 @@ class Agent:
             start_new_session=True,
         )
         self.ready = threading.Event()
+        self.closed = threading.Event()
         threading.Thread(target=self._stderr, daemon=True).start()
 
     def _stderr(self):
@@ -99,6 +100,8 @@ class Agent:
                 if self.suite is None:
                     self.suite = "noise-ik(unconfigured)"
                 self.ready.set()
+            if "event: channel_session" in line and "state=close" in line:
+                self.closed.set()
         self.ready.set()
 
     def stop(self):
@@ -120,6 +123,8 @@ def cmd_echo(args):
         session += 1
         agent = Agent(args, "accept", args.listen, session)
         echoed = 0
+        last = [None]
+        why = "until"
 
         def pump():
             nonlocal echoed
@@ -130,15 +135,31 @@ def cmd_echo(args):
                         return
                     agent.proc.stdin.write(chunk)
                     echoed += len(chunk)
+                    last[0] = now()
             except (BrokenPipeError, OSError):
                 return
 
         thread = threading.Thread(target=pump, daemon=True)
         thread.start()
-        while agent.proc.poll() is None and now() < args.until:
+        # The supervisor's part. A one-shot `ct-agent channel` in the accept role does not end
+        # by itself when its session does: it reads stdin through the runtime's blocking pool
+        # and stays until stdin yields, and it does not notice a peer that vanished without a
+        # close at all (both observed with v0.8.1 as well). So the bed restarts it when it
+        # reports the session closed, or when a session that carried bytes goes silent.
+        while now() < args.until:
+            if agent.proc.poll() is not None:
+                why = "exited"
+                break
+            if agent.closed.is_set():
+                why = "closed"
+                break
+            if last[0] is not None and now() - last[0] > args.idle:
+                why = "idle"
+                break
             time.sleep(0.5)
         rc = agent.stop()
-        log.write("session", session=session, rc=rc, suite=agent.suite, echoed=echoed, up_s=round(now() - agent.started, 1))
+        log.write("session", session=session, rc=rc, suite=agent.suite, echoed=echoed, ended=why,
+                  up_s=round(now() - agent.started, 1))
         time.sleep(0.3)
     log.write("summary", sessions=session)
 
@@ -477,6 +498,7 @@ def main():
     common(p)
     agent(p)
     p.add_argument("--listen", required=True)
+    p.add_argument("--idle", type=float, default=15.0, help="restart the agent after this many silent seconds")
     p.set_defaults(func=cmd_echo)
 
     p = sub.add_parser("drive")
