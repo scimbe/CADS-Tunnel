@@ -187,7 +187,8 @@ footer code{font-family:var(--mono);color:var(--muted)}
 .mwterm .kt{color:var(--green)}.mwterm .kn{color:var(--faint)}
 .mwcjbox{position:relative;display:inline-block}
 .mwcjtrap{position:absolute;inset:0;opacity:.02;cursor:pointer;border:0;border-radius:8px;background:transparent}
-#mwcjcv{width:100%;display:block;border-radius:8px;background:var(--panel-2)}
+.mwcjplot{position:relative;width:100%;height:120px;margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2);overflow:hidden}.mwcjplot[hidden]{display:none}.mwcjplot .hit{position:absolute;width:18px;height:18px;margin:-9px 0 0 -9px;border:1.5px solid var(--warn);border-radius:50%}.mwcjplot .hit i{position:absolute;left:16px;top:-12px;font:10px ui-monospace,monospace;font-style:normal;color:var(--warn)}
+.livebox input{min-width:0;width:100%;box-sizing:border-box}
 .mwmask{letter-spacing:.12em}
 a.mwvistest:visited{color:#f85149}
 /* Adblock-Köder */
@@ -415,14 +416,14 @@ a.mwvistest:visited{color:#f85149}
             <p>Klick auf den sichtbaren Button — getroffen wird die <b>unsichtbare Aktion</b>, die exakt darüber liegt (<code>opacity ≈ 0</code>):</p>
             <div class="mwcjbox" id="mwcjbox"><button class="btn sm" type="button">🎁 Sticker-Pack sichern</button><button class="mwcjtrap" id="mwcjtrap" type="button" aria-label="unsichtbare Aktion"></button></div>
             <div class="row" style="margin-top:10px"><span class="mini" id="mwcjcount">0 Klicks abgefangen</span></div>
-            <canvas id="mwcjcv" height="120" style="margin-top:8px"></canvas>
+            <div id="mwcjcv" class="mwcjplot" hidden aria-label="Trefferpunkte der abgefangenen Klicks"></div>
             <ul class="loglist" id="mwcjlist" style="margin-top:8px"></ul>
             <p>Abwehr gegen Einbettungs-Tricks: <code>X-Frame-Options</code> / CSP <code>frame-ancestors</code> — diese Seite setzt beides selbst.</p>
           </div>
           <div class="livebox"><h3>4 · Drive-by-Mining (Worker-Threads)</h3>
             <div class="big3" id="mwminestat" style="font-size:.95rem">—</div>
             <div class="bar" style="margin:10px 0"><i id="mwminebar"></i></div>
-            <div class="statrow" style="grid-template-columns:repeat(3,1fr);margin-top:10px">
+            <div class="statrow" style="margin-top:10px">
               <div class="stat"><span class="lb">Hashes/s</span><span class="vl" id="mwminehps">0</span><p>SHA-256 via WebCrypto</p></div>
               <div class="stat"><span class="lb">Gesamt</span><span class="vl" id="mwminetotal">0</span><p>Hashes seit Start</p></div>
               <div class="stat"><span class="lb">Laufzeit</span><span class="vl" id="mwminetime">0 s</span><p>harte Drossel: 15 s</p></div>
