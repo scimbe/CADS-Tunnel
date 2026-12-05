@@ -13,8 +13,9 @@ const AUSNAHMEN = ['#mwtrapf', '.ad-banner', '.adsbox', '#ad-slot'];
 // WebKit = Safari-Engine des CTO; Chromium zusaetzlich. Screenshots je Lauf nach ./layout-shots/.
 let rot = 0;
 for (const [bname, bt] of [['chromium', chromium], ['webkit', webkit]]) {
-const browser = await bt.launch();
 for (const w of BREITEN) {
+  // Frischer Browser je Breite: headless WebKit (Linux) stuerzte nach mehreren Laeufen samt Miner-Workern ab.
+  const browser = await bt.launch();
   const page = await browser.newPage({ viewport: { width: w, height: 900 } });
   await page.goto(URL, { waitUntil: 'networkidle' });
   await page.getByText('Alles erlauben', { exact: true }).click();
@@ -55,7 +56,7 @@ for (const w of BREITEN) {
   for (const z of befund.out) console.log('   ' + z);
   if (!ok) rot = 1;
   await page.close();
+  await browser.close();
 }
-await browser.close();
 }
 process.exit(rot);
