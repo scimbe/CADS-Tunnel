@@ -6,7 +6,14 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
-ct-common = { path = "../common" }
+# `ct-wrap`: the edge verifies grant v2 (hybrid Ed25519 + ML-DSA-65) for channels of the
+# `legacy-forward` profile, next to grant v1, which it verifies exactly as before
+# (wrap_admission.rs).
+ct-common = { path = "../common", features = ["ct-wrap"] }
+# HMAC-SHA-256 for the admission ticket of a member admitted with a grant v2
+# (wrap_admission.rs). Already in the tree at this version through ct-common and
+# ct-control-plane; no features.
+hmac = { version = "0.12", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 time = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "time", "signal"] }

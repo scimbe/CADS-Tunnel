@@ -13,7 +13,10 @@ license-file.workspace = true
 test-support = []
 
 [dependencies]
-ct-common = { path = "../common" }
+# `ct-wrap`: the control plane stores and checks the public records of `legacy-forward`
+# channels (manifest, invitations, grants v2, status reports; src/wrap.rs). It verifies
+# hybrid signatures; it holds no ct-wrap secret key.
+ct-common = { path = "../common", features = ["ct-wrap"] }
 ct-dns = { path = "../dns" }
 rand = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
