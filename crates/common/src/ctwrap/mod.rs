@@ -11,6 +11,7 @@
 //! | [`channel_id`] | the self-certifying channel id `ct-wrap-channel-v1` and the manifest |
 //! | [`grant`] | grant format v2 (hybrid signed, names the member's X25519 and ML-KEM keys) |
 //! | [`invite`] | invitation v2, the invite code and the one-time-seed redemption protocol (MAC) |
+//! | [`mesh`] | profile `mesh-pq`: `ct-e2e/1` for mesh channel sessions and `ct-client` tunnels, chosen per mesh or channel |
 //!
 //! Scope of the post-quantum claim (see `formal/ct-wrap/`): the bytes between `wrap` and
 //! `expose` stay confidential against a recorded transcript and a later quantum computer, as
@@ -35,6 +36,7 @@ pub mod e2e;
 pub mod grant;
 pub mod hybrid_sig;
 pub mod invite;
+pub mod mesh;
 pub mod mlkem;
 mod wire;
 
