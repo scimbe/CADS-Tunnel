@@ -698,6 +698,7 @@ dependencies = [
  "ct-common",
  "ed25519-dalek",
  "getrandom 0.2.17",
+ "hmac",
  "libcrux-ml-dsa",
  "libcrux-ml-kem",
  "ml-dsa",

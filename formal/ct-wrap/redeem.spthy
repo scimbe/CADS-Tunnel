@@ -11,18 +11,24 @@
  *     takes the keys from the network and checks them against the id in the code.
  *   - The invitation and the grant v2 carry a hybrid signature: Ed25519 AND ML-DSA-65 must
  *     both verify.
- *   - The one-time seed is an Ed25519 key; the redeem proof is a signature with it over
- *     channel, invitee identity, holder key and Noise key.
- *   - The journal entry of an invitation is consumed by the first redemption.
- *   - The signed body of a grant v2 names the channel, the holder key and the member's Noise
- *     key, exactly as ChannelGrantV2::signing_bytes does ("ct-grant:v2|channel|holder|
- *     noise=...|..."). wrap accepts a grant only for its own holder and Noise key
- *     (verify_grant_for_wrap_channel); expose authorizes the X25519 key of a handshake only
- *     if a grant v2 of its channel names exactly that key (authorize_handshake_peer).
+ *   - The one-time seed is a symmetric secret, not a key pair (review round 2). The signed
+ *     invitation carries only commit = H("ct-wrap-invite-commit-v1", seed). The redeem proof
+ *     is a MAC under redeem_key = H("ct-wrap-redeem-v1 key", seed) over channel, commit,
+ *     holder key, Noise key and the holder's ML-KEM key. Nothing public is a public key of
+ *     the seed, so there is no rule that breaks it: an adversary that breaks Ed25519 learns
+ *     nothing about it. Hashes are random oracles, HMAC is a keyed random oracle.
+ *   - The journal of expose holds commit and redeem_key; its entry is consumed by the first
+ *     redemption.
+ *   - The signed body of a grant v2 names the channel, the holder key, the member's Noise
+ *     key and the member's static ML-KEM key, exactly as ChannelGrantV2::signing_bytes does
+ *     ("ct-grant:v2|channel|holder|noise=...|mlkem=...|..."). wrap accepts a grant only for
+ *     its own three keys (verify_grant_for_wrap_channel); expose authorizes the X25519 key of
+ *     a handshake only if a grant v2 of its channel names exactly that key, and encapsulates
+ *     message 2 against the ML-KEM key of the same grant (authorize_handshake_peer).
  *   - The operator's Ed25519 key also signs grant v1 claims of the adversary's choice (the
  *     same key serves classical channels).
- *   - "Ed25519 is broken": Break_Ed hands out any Ed25519 secret, including one-time seeds.
- *     "ML-DSA is broken": Break_PQ hands out any ML-DSA secret.
+ *   - "Ed25519 is broken": Break_Ed hands out any Ed25519 secret: the operator's and every
+ *     holder's. "ML-DSA is broken": Break_PQ hands out any ML-DSA secret.
  *
  * Not modelled: expiry, revocation, the retry that returns the stored grant, encodings.
  */
@@ -31,7 +37,7 @@ begin
 
 builtins: signing, hashing
 
-functions: pqpk/1, pqsign/2, pqverify/3
+functions: pqpk/1, pqsign/2, pqverify/3, kempk/1
 equations: pqverify(pqsign(m, sk), m, pqpk(sk)) = true
 
 restriction Eq:
@@ -55,72 +61,79 @@ rule Break_Ed:
 rule Break_PQ:
     [ !PqSecret(P, x) ] --[ BrokenPQ(P) ]-> [ Out(x) ]
 
-/* expose invite: one-time seed, signed invitation, journal entry, code out of band. */
+/* expose invite: one-time seed, signed invitation that commits to it, journal entry with the
+   redeem key, code out of band. */
 rule Invite:
-    let inv  = pk(~seed)
+    let inv  = h(<'ct-wrap-invite-commit-v1', ~seed>)
+        rkey = h(<'ct-wrap-redeem-v1 key', ~seed>)
         body = <'ct-chan-invite-v2', c, inv>
     in
     [ !Op(c, ~e, ~q), Fr(~seed) ]
   --[ Invited(c, inv) ]->
-    [ Journal_Issued(c, inv)
+    [ Journal_Issued(c, inv, rkey)
     , !Code(c, ~seed)
-    , !EdSecret(inv, ~seed)
     , Out(<body, sign(body, ~e), pqsign(body, ~q)>) ]
 
 /* The code is a bearer secret; its delivery path can leak. */
 rule Code_Leak:
-    [ !Code(c, seed) ] --[ CodeLeaked(c, pk(seed)) ]-> [ Out(seed) ]
+    [ !Code(c, seed) ] --[ CodeLeaked(c, h(<'ct-wrap-invite-commit-v1', seed>)) ]-> [ Out(seed) ]
 
-/* wrap: checks descriptor and invitation, makes its keys, sends the request. */
+/* wrap: checks descriptor and invitation, makes its keys, sends the request. The holder key
+   is registered so that Break_Ed covers it too (the Noise attestation is classical). */
 rule Redeem_Request:
-    let inv    = pk(seed)
+    let inv    = h(<'ct-wrap-invite-commit-v1', seed>)
+        rkey   = h(<'ct-wrap-redeem-v1 key', seed>)
         body   = <'ct-chan-invite-v2', c, inv>
         holder = pk(~hk)
         npk    = pk(~nk)
+        kemI   = kempk(~zk)
         att    = sign(<'ct-noise-attest', c, npk>, ~hk)
-        proof  = sign(<'ct-wrap-redeem-v2', c, inv, holder, npk>, seed)
+        mac    = h(<'ct-wrap-redeem-v1', rkey, c, inv, holder, npk, kemI>)
     in
-    [ !Code(c, seed), In(<opkE, opkP, salt>), In(<body, s1, s2>), Fr(~hk), Fr(~nk) ]
+    [ !Code(c, seed), In(<opkE, opkP, salt>), In(<body, s1, s2>), Fr(~hk), Fr(~nk), Fr(~zk) ]
   --[ Eq(c, h(<'ct-wrap-channel-v1', opkE, opkP, salt>))
     , Eq(verify(s1, body, opkE), true)
     , Eq(pqverify(s2, body, opkP), true)
-    , Requested(c, inv, holder, npk) ]->
-    [ St_W(c, opkE, opkP, holder, npk)
-    , Out(<body, s1, s2, holder, npk, att, proof>) ]
+    , Requested(c, inv, holder, npk, kemI) ]->
+    [ St_W(c, opkE, opkP, holder, npk, kemI)
+    , !EdSecret(holder, ~hk)
+    , Out(<body, s1, s2, holder, npk, kemI, att, mac>) ]
 
-/* expose: issues exactly one grant v2 per invitation. */
+/* expose: issues exactly one grant v2 per invitation, to whoever proves knowledge of the
+   seed with a MAC under the journal's redeem key. */
 rule Issue:
     let body  = <'ct-chan-invite-v2', c, inv>
-        gbody = <'ct-grant:v2', c, holder, npk, 'legacy-forward', 'pq=required'>
+        mac   = h(<'ct-wrap-redeem-v1', rkey, c, inv, holder, npk, kemI>)
+        gbody = <'ct-grant:v2', c, holder, npk, kemI, 'legacy-forward', 'pq=required'>
     in
-    [ !Op(c, ~e, ~q), Journal_Issued(c, inv), In(<body, s1, s2, holder, npk, att, proof>) ]
+    [ !Op(c, ~e, ~q), Journal_Issued(c, inv, rkey), In(<body, s1, s2, holder, npk, kemI, att, mac>) ]
   --[ Eq(verify(s1, body, pk(~e)), true)
     , Eq(pqverify(s2, body, pqpk(~q)), true)
-    , Eq(verify(proof, <'ct-wrap-redeem-v2', c, inv, holder, npk>, inv), true)
     , Eq(verify(att, <'ct-noise-attest', c, npk>, holder), true)
-    , Issued(c, inv, holder, npk) ]->
+    , Issued(c, inv, holder, npk, kemI) ]->
     [ Out(<gbody, sign(gbody, ~e), pqsign(gbody, ~q)>) ]
 
 /* wrap: accepts a grant only as v2 with both signatures under the keys bound in the id. */
 rule Accept:
-    let gbody = <'ct-grant:v2', c, holder, npk, 'legacy-forward', 'pq=required'>
+    let gbody = <'ct-grant:v2', c, holder, npk, kemI, 'legacy-forward', 'pq=required'>
     in
-    [ St_W(c, opkE, opkP, holder, npk), In(<gbody, g1, g2>) ]
+    [ St_W(c, opkE, opkP, holder, npk, kemI), In(<gbody, g1, g2>) ]
   --[ Eq(verify(g1, gbody, opkE), true)
     , Eq(pqverify(g2, gbody, opkP), true)
-    , Accepted(c, opkE, opkP, holder, npk) ]->
+    , Accepted(c, opkE, opkP, holder, npk, kemI) ]->
     [ ]
 
-/* expose: authorizes the static X25519 key of a ct-e2e/1 initiator. The grant comes from the
-   network (the initiator presents it); the key is accepted only if a grant v2 of this
-   channel with both operator signatures names exactly that key. */
+/* expose: authorizes the static X25519 key of a ct-e2e/1 initiator and learns the ML-KEM key
+   it encapsulates message 2 against. The grant comes from the network (the initiator
+   presents it); the keys are accepted only if a grant v2 of this channel with both operator
+   signatures names exactly them. */
 rule Expose_Authorize:
-    let gbody = <'ct-grant:v2', c, holder, npk, 'legacy-forward', 'pq=required'>
+    let gbody = <'ct-grant:v2', c, holder, npk, kemI, 'legacy-forward', 'pq=required'>
     in
     [ !Op(c, ~e, ~q), In(<gbody, g1, g2>) ]
   --[ Eq(verify(g1, gbody, pk(~e)), true)
     , Eq(pqverify(g2, gbody, pqpk(~q)), true)
-    , Authorized(c, pk(~e), pqpk(~q), holder, npk) ]->
+    , Authorized(c, pk(~e), pqpk(~q), holder, npk, kemI) ]->
     [ ]
 
 /* The classical grant path of the same operator key, as an oracle for the adversary. */
@@ -131,54 +144,56 @@ rule Grant_V1_Oracle:
 
 lemma executable:
   exists-trace
-  "Ex c opkE opkP holder npk inv #i #j #k #l.
-        Requested(c, inv, holder, npk) @ i
-      & Issued(c, inv, holder, npk) @ j
-      & Accepted(c, opkE, opkP, holder, npk) @ k
-      & Authorized(c, opkE, opkP, holder, npk) @ l
+  "Ex c opkE opkP holder npk kemI inv #i #j #k #l.
+        Requested(c, inv, holder, npk, kemI) @ i
+      & Issued(c, inv, holder, npk, kemI) @ j
+      & Accepted(c, opkE, opkP, holder, npk, kemI) @ k
+      & Authorized(c, opkE, opkP, holder, npk, kemI) @ l
       & not (Ex P #r. BrokenEd(P) @ r)
       & not (Ex P #r. BrokenPQ(P) @ r)
       & not (Ex x y #r. CodeLeaked(x, y) @ r)"
 
 /* Authenticity of the grant, hybrid, and no downgrade to v1. wrap accepts a grant only if
-   expose issued exactly this grant (channel, holder, Noise key) as v2, unless Ed25519 AND
-   ML-DSA of the operator are both broken. A v1 signature of the same operator key, or a
-   broken Ed25519 key alone, is not enough. */
+   expose issued exactly this grant (channel, holder, Noise key, ML-KEM key) as v2, unless
+   Ed25519 AND ML-DSA of the operator are both broken. A v1 signature of the same operator
+   key, or a broken Ed25519 key alone, is not enough. */
 lemma grant_authentic_hybrid_no_downgrade:
-  "All c opkE opkP holder npk #i.
-        Accepted(c, opkE, opkP, holder, npk) @ i
-    ==> (Ex inv #j. Issued(c, inv, holder, npk) @ j & j < i)
+  "All c opkE opkP holder npk kemI #i.
+        Accepted(c, opkE, opkP, holder, npk, kemI) @ i
+    ==> (Ex inv #j. Issued(c, inv, holder, npk, kemI) @ j & j < i)
       | ( (Ex #r. BrokenEd(opkE) @ r & r < i) & (Ex #r. BrokenPQ(opkP) @ r & r < i) )"
 
-/* The binding member -> handshake key is hybrid. expose authorizes a Noise key for a holder
-   only if it issued a grant v2 for exactly this channel, holder and Noise key, unless
-   Ed25519 AND ML-DSA of the operator are both broken. In particular a forged v1 Noise
-   attestation (Ed25519 of the holder), a v1 grant, or a broken Ed25519 key alone does not
-   make expose accept another X25519 key. */
+/* The binding member -> handshake keys is hybrid. expose authorizes a Noise key and an
+   ML-KEM key for a holder only if it issued a grant v2 for exactly this channel, holder and
+   these two keys, unless Ed25519 AND ML-DSA of the operator are both broken. In particular
+   a forged Noise attestation (Ed25519 of the holder), a v1 grant, or a broken Ed25519 key
+   alone does not make expose accept another X25519 key or encapsulate against another
+   ML-KEM key. */
 lemma handshake_key_authorized_only_by_an_issued_grant:
-  "All c opkE opkP holder npk #i.
-        Authorized(c, opkE, opkP, holder, npk) @ i
-    ==> (Ex inv #j. Issued(c, inv, holder, npk) @ j & j < i)
+  "All c opkE opkP holder npk kemI #i.
+        Authorized(c, opkE, opkP, holder, npk, kemI) @ i
+    ==> (Ex inv #j. Issued(c, inv, holder, npk, kemI) @ j & j < i)
       | ( (Ex #r. BrokenEd(opkE) @ r & r < i) & (Ex #r. BrokenPQ(opkP) @ r & r < i) )"
 
-/* The control plane cannot obtain or redirect a grant. expose issues only for the holder
-   and Noise key that the owner of the code chose, unless the code leaked or the one-time
-   Ed25519 seed was broken. (The seed proof is classical: this is the stated limit.) */
+/* The control plane cannot obtain or redirect a grant. expose issues only for the holder,
+   Noise key and ML-KEM key that the owner of the code chose, unless the code leaked. There
+   is no disjunct for a broken signature scheme (review round 2): the proof of knowledge of
+   the seed is a MAC, and Break_Ed -- which hands out the operator's and every holder's
+   Ed25519 secret -- does not help. */
 lemma issue_only_for_the_code_holder:
-  "All c inv holder npk #i.
-        Issued(c, inv, holder, npk) @ i
-    ==> (Ex #j. Requested(c, inv, holder, npk) @ j & j < i)
-      | (Ex #r. CodeLeaked(c, inv) @ r & r < i)
-      | (Ex #r. BrokenEd(inv) @ r & r < i)"
+  "All c inv holder npk kemI #i.
+        Issued(c, inv, holder, npk, kemI) @ i
+    ==> (Ex #j. Requested(c, inv, holder, npk, kemI) @ j & j < i)
+      | (Ex #r. CodeLeaked(c, inv) @ r & r < i)"
 
 /* One seed, one grant. */
 lemma one_grant_per_invitation:
-  "All c inv h1 n1 h2 n2 #i #j.
-        Issued(c, inv, h1, n1) @ i & Issued(c, inv, h2, n2) @ j ==> #i = #j"
+  "All c inv h1 n1 k1 h2 n2 k2 #i #j.
+        Issued(c, inv, h1, n1, k1) @ i & Issued(c, inv, h2, n2, k2) @ j ==> #i = #j"
 
 /* Nothing is issued for an invitation expose did not create. */
 lemma issue_only_for_own_invitations:
-  "All c inv holder npk #i.
-        Issued(c, inv, holder, npk) @ i ==> (Ex #j. Invited(c, inv) @ j & j < i)"
+  "All c inv holder npk kemI #i.
+        Issued(c, inv, holder, npk, kemI) @ i ==> (Ex #j. Invited(c, inv) @ j & j < i)"
 
 end

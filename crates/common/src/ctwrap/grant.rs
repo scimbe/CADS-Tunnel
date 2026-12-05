@@ -7,9 +7,10 @@
 //! | | v1 | v2 |
 //! |---|---|---|
 //! | signature | Ed25519 | Ed25519 + ML-DSA-65, both required |
-//! | signing bytes | `ct-grant:v1\|...` | `ct-grant:v2\|...\|noise=...\|profile=legacy-forward\|pq=required\|suite=ct-e2e/1` |
+//! | signing bytes | `ct-grant:v1\|...` | `ct-grant:v2\|...\|noise=...\|mlkem=...\|profile=legacy-forward\|pq=required\|suite=ct-e2e/1` |
 //! | member's Noise key | not in the grant (attestation v1, Ed25519) | in the grant, under the hybrid signature |
-//! | wire | 139 bytes, starts with the signature | starts with `"CTG2"`, 3488 bytes |
+//! | member's ML-KEM-768 key | none | in the grant, under the hybrid signature |
+//! | wire | 139 bytes, starts with the signature | starts with `"CTG2"`, 4672 bytes |
 //!
 //! [`GrantAny::decode`] tells the two apart by length and magic, so a verifier that knows
 //! both (the edge) keeps decoding v1 byte for byte as before and learns v2 in addition.
@@ -18,21 +19,27 @@
 //! ([`verify_grant_for_wrap_channel`]): a v1 grant naming the same 32-byte channel id is
 //! refused, so a classical-only signature never authorizes a member there.
 //!
-//! ## The Noise key is part of the grant
+//! ## Both handshake keys of the member are part of the grant
 //!
-//! A grant v2 names the member's X25519 static key ([`ChannelGrantV2::noise_pubkey`]) and the
-//! operator's hybrid signature covers it. The `ct-e2e/1` handshake proves possession of an
-//! X25519 static key; which member that key belongs to is decided by the grant alone:
+//! A grant v2 names the member's X25519 static key ([`ChannelGrantV2::noise_pubkey`]) **and**
+//! its static ML-KEM-768 key ([`ChannelGrantV2::holder_mlkem`]); the operator's hybrid
+//! signature covers both. The `ct-e2e/1` handshake authenticates the initiator with both: it
+//! proves possession of the X25519 key (`ss`, `se`) and of the ML-KEM key (the responder
+//! encapsulates against it in message 2, and the transport keys depend on that secret). Which
+//! member the two keys belong to is decided by the grant alone:
 //!
-//! - the responder (`expose`) authorizes the initiator's handshake key with
+//! - the responder (`expose`) authorizes the initiator's X25519 key with
 //!   [`authorize_handshake_peer`], which accepts it only if a valid grant v2 of this channel
-//!   names exactly that key;
-//! - the member (`wrap`) accepts a grant only if it names the member's own holder key **and**
-//!   its own Noise key ([`verify_grant_for_wrap_channel`]).
+//!   names exactly that key, and takes the ML-KEM key to encapsulate against from the same
+//!   grant;
+//! - the member (`wrap`) accepts a grant only if it names the member's own holder key, its own
+//!   Noise key **and** its own ML-KEM key ([`verify_grant_for_wrap_channel`]).
 //!
-//! So the binding *member -> handshake key* does not rest on the holder's Ed25519 attestation
+//! So the binding *member -> handshake keys* does not rest on the holder's Ed25519 attestation
 //! (v1, classical) or on a local journal: a forged attestation, or an attacker who breaks
-//! Ed25519 alone, cannot make a ct-wrap endpoint accept another X25519 key for a member.
+//! Ed25519 alone, cannot make a ct-wrap endpoint accept another key for a member; and an
+//! attacker who computes the member's X25519 secret from its public key (which the control
+//! plane sees) still lacks the ML-KEM secret the handshake asks for.
 //! `formal/ct-wrap/redeem.spthy` models exactly these signing bytes and both checks.
 
 use sha2::{Digest, Sha256};
@@ -40,6 +47,7 @@ use sha2::{Digest, Sha256};
 use super::channel_id::WrapChannelDescriptor;
 use super::e2e::{SUITE_ID_E2E1, SUITE_NAME};
 use super::hybrid_sig::{HybridPublicKey, HybridSigError, HybridSignature, HybridSigningKey};
+use super::mlkem::{MlKemPublicKey, MLKEM768_EK_LEN};
 use super::wire::Reader;
 use super::PROFILE_LEGACY_FORWARD;
 use crate::channel::{ChannelGrant, ChannelId, Direction, GrantError, Rights, SignedChannelGrant, UnixSeconds};
@@ -115,6 +123,8 @@ pub enum GrantV2Error {
     WrongHolder,
     /// The grant is bound to a different Noise static key than the one presented or proved.
     WrongNoiseKey,
+    /// The grant is bound to a different static ML-KEM key than the member's own.
+    WrongMlKemKey,
     /// The grant does not permit the direction it is used for.
     WrongDirection,
     /// A v1 grant was presented where only v2 is acceptable.
@@ -160,6 +170,7 @@ impl std::fmt::Display for GrantV2Error {
             GrantV2Error::WrongChannel => write!(f, "grant v2 is for a different channel"),
             GrantV2Error::WrongHolder => write!(f, "grant v2 is bound to a different holder"),
             GrantV2Error::WrongNoiseKey => write!(f, "grant v2 is bound to a different noise key"),
+            GrantV2Error::WrongMlKemKey => write!(f, "grant v2 is bound to a different ML-KEM key"),
             GrantV2Error::WrongDirection => write!(f, "grant v2 does not permit this direction"),
             GrantV2Error::ClassicalGrantRefused => {
                 write!(f, "a v1 grant cannot authorize a member of a {PROFILE_LEGACY_FORWARD} channel")
@@ -171,7 +182,7 @@ impl std::fmt::Display for GrantV2Error {
 
 impl std::error::Error for GrantV2Error {}
 
-/// The claims of a grant v2: the v1 claims, the member's Noise key and the profile. In this
+/// The claims of a grant v2: the v1 claims, the member's two handshake keys and the profile. In this
 /// version the profile is always `legacy-forward` with `pq=required` and suite `ct-e2e/1`; the
 /// fields are on the wire and in the signing bytes so a later profile is a new value, not a
 /// new format.
@@ -182,6 +193,10 @@ pub struct ChannelGrantV2 {
     /// The member's X25519 static key: the only key this grant authorizes in a `ct-e2e/1`
     /// handshake on the channel.
     pub noise_pubkey: [u8; 32],
+    /// The member's static ML-KEM-768 key. The `ct-e2e/1` responder encapsulates against it in
+    /// message 2, so a session exists only with whoever holds its secret. This is what makes
+    /// the authentication of the initiator hybrid: X25519 **and** ML-KEM, not X25519 alone.
+    pub holder_mlkem: MlKemPublicKey,
 }
 
 impl ChannelGrantV2 {
@@ -189,10 +204,11 @@ impl ChannelGrantV2 {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let g = &self.base;
         format!(
-            "ct-grant:v2|{}|{}|noise={}|{}|{}|{}|{}|profile={}|pq=required|suite={}",
+            "ct-grant:v2|{}|{}|noise={}|mlkem={}|{}|{}|{}|{}|profile={}|pq=required|suite={}",
             crate::hex::encode(&g.channel.0),
             crate::hex::encode(&g.holder),
             crate::hex::encode(&self.noise_pubkey),
+            crate::hex::encode(self.holder_mlkem.as_bytes()),
             direction_label(g.direction),
             rights_label(g.rights),
             g.delegable as u8,
@@ -218,7 +234,8 @@ const PQ_BYTE_REQUIRED: u8 = 1;
 
 impl SignedChannelGrantV2 {
     /// Wire length of [`SignedChannelGrantV2::encode`].
-    pub const WIRE_LEN: usize = 4 + 32 + 32 + 32 + 1 + 1 + 1 + 8 + 1 + 1 + 1 + HybridSignature::WIRE_LEN; // 3488
+    pub const WIRE_LEN: usize =
+        4 + 32 + 32 + 32 + MLKEM768_EK_LEN + 1 + 1 + 1 + 8 + 1 + 1 + 1 + HybridSignature::WIRE_LEN; // 4672
 
     /// Sign `grant` with the operator key.
     pub fn sign<R: rand::RngCore + rand::CryptoRng>(
@@ -231,8 +248,8 @@ impl SignedChannelGrantV2 {
         Ok(Self { grant, signature })
     }
 
-    /// `"CTG2" ‖ channel(32) ‖ holder(32) ‖ noise(32) ‖ direction(1) ‖ rights(1) ‖ delegable(1) ‖
-    /// expires_at(u64 LE) ‖ profile(1) ‖ pq(1) ‖ suite(1) ‖ signature(3374)`.
+    /// `"CTG2" ‖ channel(32) ‖ holder(32) ‖ noise(32) ‖ mlkem(1184) ‖ direction(1) ‖ rights(1) ‖
+    /// delegable(1) ‖ expires_at(u64 LE) ‖ profile(1) ‖ pq(1) ‖ suite(1) ‖ signature(3374)`.
     pub fn encode(&self) -> Vec<u8> {
         let g = &self.grant.base;
         let mut out = Vec::with_capacity(Self::WIRE_LEN);
@@ -240,6 +257,7 @@ impl SignedChannelGrantV2 {
         out.extend_from_slice(&g.channel.0);
         out.extend_from_slice(&g.holder);
         out.extend_from_slice(&self.grant.noise_pubkey);
+        out.extend_from_slice(self.grant.holder_mlkem.as_bytes());
         out.push(direction_byte(g.direction));
         out.push(rights_byte(g.rights));
         out.push(g.delegable as u8);
@@ -260,6 +278,10 @@ impl SignedChannelGrantV2 {
         let channel = ChannelId(r.array::<32>().ok_or(GrantV2Error::Malformed)?);
         let holder = r.array::<32>().ok_or(GrantV2Error::Malformed)?;
         let noise_pubkey = r.array::<32>().ok_or(GrantV2Error::Malformed)?;
+        // Parsing validates the key (FIPS 203 §7.2): a grant never carries a key that is
+        // unsafe to encapsulate against.
+        let holder_mlkem = MlKemPublicKey::from_bytes(r.take(MLKEM768_EK_LEN).ok_or(GrantV2Error::Malformed)?)
+            .map_err(|_| GrantV2Error::Malformed)?;
         let direction = direction_from_byte(r.u8().ok_or(GrantV2Error::Malformed)?).ok_or(GrantV2Error::Malformed)?;
         let rights = rights_from_byte(r.u8().ok_or(GrantV2Error::Malformed)?).ok_or(GrantV2Error::Malformed)?;
         let delegable = match r.u8().ok_or(GrantV2Error::Malformed)? {
@@ -283,6 +305,7 @@ impl SignedChannelGrantV2 {
             grant: ChannelGrantV2 {
                 base: ChannelGrant { channel, holder, direction, rights, delegable, expires_at },
                 noise_pubkey,
+                holder_mlkem,
             },
             signature,
         })
@@ -388,19 +411,20 @@ fn verified_v2_for_channel(
     Ok(signed)
 }
 
-/// Verify grant bytes for the member with holder key `holder` and Noise static key
-/// `noise_pubkey` on the ct-wrap channel described by `descriptor`. Only v2 is accepted,
-/// signed by the operator key the channel id commits to, and only if it names exactly this
-/// holder and exactly this Noise key.
+/// Verify grant bytes for the member with holder key `holder`, Noise static key
+/// `noise_pubkey` and static ML-KEM key `holder_mlkem` on the ct-wrap channel described by
+/// `descriptor`. Only v2 is accepted, signed by the operator key the channel id commits to,
+/// and only if it names exactly this holder and exactly these two handshake keys.
 ///
 /// This is the check `wrap` runs on the grant it gets back from a redemption, and the check
-/// any party runs that knows both keys of a member (the initiator checking the accept side's
-/// grant against the descriptor's `holder` and `noise`).
+/// any party runs that knows all keys of a member (the initiator checking the accept side's
+/// grant against the descriptor's `holder`, `noise` and `mlkem`).
 pub fn verify_grant_for_wrap_channel(
     descriptor: &WrapChannelDescriptor,
     grant_bytes: &[u8],
     holder: &[u8; 32],
     noise_pubkey: &[u8; 32],
+    holder_mlkem: &MlKemPublicKey,
     now: UnixSeconds,
 ) -> Result<SignedChannelGrantV2, GrantV2Error> {
     let signed = verified_v2_for_channel(descriptor, grant_bytes, now)?;
@@ -409,6 +433,9 @@ pub fn verify_grant_for_wrap_channel(
     }
     if &signed.grant.noise_pubkey != noise_pubkey {
         return Err(GrantV2Error::WrongNoiseKey);
+    }
+    if &signed.grant.holder_mlkem != holder_mlkem {
+        return Err(GrantV2Error::WrongMlKemKey);
     }
     Ok(signed)
 }
@@ -421,11 +448,18 @@ pub fn verify_grant_for_wrap_channel(
 /// or the one the responder stored when it issued it. The key is authorized only if the grant
 /// is a v2 grant of this channel, carries a valid hybrid signature of the channel's operator,
 /// has not expired, permits initiating, and names **exactly** `peer_static` as the member's
-/// Noise key. The returned grant tells the caller who the member is (`grant.base.holder`) and
-/// gives the digest for the revocation check.
+/// Noise key. The returned grant tells the caller who the member is (`grant.base.holder`),
+/// gives the digest for the revocation check, and carries the member's static ML-KEM key
+/// (`grant.holder_mlkem`): the `authorize` callback hands exactly that key back to the
+/// handshake ([`super::e2e::Authorized::peer_mlkem`]), which encapsulates against it. An
+/// initiator that holds only the X25519 secret of the key in the grant gets a message 2 it
+/// cannot use.
 ///
-/// This check alone does not cover revocation: the caller asks the control plane with the
-/// returned grant's digest (profile rule `CT_CHANNEL_REVOCATION=require`).
+/// This check alone does not cover revocation, and it says nothing yet about who is on the
+/// other end: message 1 can be a replay. The caller asks the control plane with the returned
+/// grant's digest (profile rule `CT_CHANNEL_REVOCATION=require`) and connects to the service
+/// only after [`super::e2e::e2e_respond`] has returned, that is after the initiator confirmed
+/// the session keys.
 pub fn authorize_handshake_peer(
     descriptor: &WrapChannelDescriptor,
     grant_bytes: &[u8],
@@ -484,8 +518,16 @@ mod tests {
 
     const MEMBER_NOISE: [u8; 32] = [0x32; 32];
 
+    fn member_kem() -> MlKemPublicKey {
+        MlKemKeypair::from_seed(&[0x33; 64]).public().clone()
+    }
+
+    fn other_kem() -> MlKemPublicKey {
+        MlKemKeypair::from_seed(&[0x34; 64]).public().clone()
+    }
+
     fn v2(base: ChannelGrant) -> ChannelGrantV2 {
-        ChannelGrantV2 { base, noise_pubkey: MEMBER_NOISE }
+        ChannelGrantV2 { base, noise_pubkey: MEMBER_NOISE, holder_mlkem: member_kem() }
     }
 
     fn signed() -> SignedChannelGrantV2 {
@@ -497,7 +539,7 @@ mod tests {
         let g = signed();
         let bytes = g.encode();
         assert_eq!(bytes.len(), SignedChannelGrantV2::WIRE_LEN);
-        assert_eq!(bytes.len(), 3488);
+        assert_eq!(bytes.len(), 4672);
         assert_eq!(SignedChannelGrantV2::decode(&bytes).unwrap(), g);
         assert_eq!(verify_grant_v2(operator().public(), &g, 1_999), Ok(()));
         assert_eq!(verify_grant_v2(operator().public(), &g, 2_000), Err(GrantV2Error::Expired));
@@ -511,10 +553,11 @@ mod tests {
     }
 
     /// Review finding (Kern, round 1): the formal model signs the member's Noise key with the
-    /// grant, the code did not. The signing bytes are spelled out here in full so that the
-    /// model (`redeem.spthy`, `gbody`) and the code cannot drift apart again unnoticed.
+    /// grant, the code did not. Round 2 adds the member's ML-KEM key. The signing bytes are
+    /// spelled out here in full so that the model (`redeem.spthy`, `gbody`) and the code
+    /// cannot drift apart again unnoticed.
     #[test]
-    fn the_signing_bytes_are_exactly_channel_holder_noise_claims_and_profile() {
+    fn the_signing_bytes_are_exactly_channel_holder_both_keys_claims_and_profile() {
         let g = ChannelGrantV2 {
             base: ChannelGrant {
                 channel: ChannelId([0x77; 32]),
@@ -525,23 +568,71 @@ mod tests {
                 expires_at: 99,
             },
             noise_pubkey: [0xAB; 32],
+            holder_mlkem: member_kem(),
         };
         let expected = format!(
-            "ct-grant:v2|{}|{}|noise={}|both|rw|0|99|profile=legacy-forward|pq=required|suite=ct-e2e/1",
+            "ct-grant:v2|{}|{}|noise={}|mlkem={}|both|rw|0|99|profile=legacy-forward|pq=required|suite=ct-e2e/1",
             "77".repeat(32),
             "09".repeat(32),
             "ab".repeat(32),
+            crate::hex::encode(member_kem().as_bytes()),
         );
         assert_eq!(String::from_utf8(g.signing_bytes()).unwrap(), expected);
     }
 
     #[test]
-    fn the_noise_key_is_on_the_wire_right_after_the_holder() {
+    fn the_noise_key_and_the_mlkem_key_are_on_the_wire_right_after_the_holder() {
         let g = signed();
         let bytes = g.encode();
         assert_eq!(&bytes[4 + 32..4 + 64], &g.grant.base.holder);
         assert_eq!(&bytes[4 + 64..4 + 96], &MEMBER_NOISE);
-        assert_eq!(SignedChannelGrantV2::decode(&bytes).unwrap().grant.noise_pubkey, MEMBER_NOISE);
+        assert_eq!(&bytes[4 + 96..4 + 96 + MLKEM768_EK_LEN], &member_kem().as_bytes()[..]);
+        let decoded = SignedChannelGrantV2::decode(&bytes).unwrap();
+        assert_eq!(decoded.grant.noise_pubkey, MEMBER_NOISE);
+        assert_eq!(decoded.grant.holder_mlkem, member_kem());
+    }
+
+    /// Review finding (Kern, round 2, point 20): the grant named no ML-KEM key of the member,
+    /// so nothing a quantum attacker could not compute stood behind the initiator. The key is
+    /// under the hybrid signature: swapping it on the wire breaks the grant, and a grant for
+    /// ML-KEM key A is not the member's grant if its key is B.
+    #[test]
+    fn the_hybrid_signature_covers_the_members_mlkem_key() {
+        let d = descriptor();
+        let g = signed();
+        let holder = g.grant.base.holder;
+        assert!(verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &MEMBER_NOISE, &member_kem(), 1).is_ok());
+        assert_eq!(
+            verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &MEMBER_NOISE, &other_kem(), 1),
+            Err(GrantV2Error::WrongMlKemKey)
+        );
+
+        // Rewriting the key on the wire: the signature no longer verifies.
+        let mut rewritten = g.encode();
+        rewritten[4 + 96..4 + 96 + MLKEM768_EK_LEN].copy_from_slice(other_kem().as_bytes());
+        assert!(matches!(
+            authorize_handshake_peer(&d, &rewritten, &MEMBER_NOISE, 1),
+            Err(GrantV2Error::BadSignature(_))
+        ));
+        let mut t = g.clone();
+        t.grant.holder_mlkem = other_kem();
+        assert!(matches!(verify_grant_v2(operator().public(), &t, 1), Err(GrantV2Error::BadSignature(_))));
+
+        // What the responder encapsulates against is the key in the grant.
+        let authorized = authorize_handshake_peer(&d, &g.encode(), &MEMBER_NOISE, 1).unwrap();
+        assert_eq!(authorized.grant.holder_mlkem, member_kem());
+    }
+
+    /// A grant whose ML-KEM key fails the FIPS 203 §7.2 check does not decode: the responder
+    /// never encapsulates against a malformed key taken from a grant.
+    #[test]
+    fn a_grant_with_an_invalid_mlkem_key_does_not_decode() {
+        let mut bytes = signed().encode();
+        // A coefficient of 0xFFF (>= q = 3329) in the first two 12-bit fields.
+        bytes[4 + 96] = 0xFF;
+        bytes[4 + 97] = 0xFF;
+        bytes[4 + 98] = 0xFF;
+        assert_eq!(SignedChannelGrantV2::decode(&bytes), Err(GrantV2Error::Malformed));
     }
 
     /// The byte and label tables here duplicate private ones in `channel.rs` (kept private
@@ -588,6 +679,9 @@ mod tests {
         t.grant.noise_pubkey[31] ^= 0x80;
         variants.push(t);
         let mut t = g.clone();
+        t.grant.holder_mlkem = other_kem();
+        variants.push(t);
+        let mut t = g.clone();
         t.grant.base.channel.0[0] ^= 1;
         variants.push(t);
         let mut t = g.clone();
@@ -620,7 +714,7 @@ mod tests {
         magic[3] = b'3';
         assert_eq!(SignedChannelGrantV2::decode(&magic), Err(GrantV2Error::Malformed));
         // profile, pq, suite bytes sit right before the signature.
-        let tail = 4 + 32 + 32 + 32 + 3 + 8;
+        let tail = 4 + 32 + 32 + 32 + MLKEM768_EK_LEN + 3 + 8;
         for (offset, what) in [(0, "profile"), (1, "pq"), (2, "suite")] {
             let mut t = bytes.clone();
             t[tail + offset] = 0;
@@ -630,10 +724,10 @@ mod tests {
             assert_eq!(SignedChannelGrantV2::decode(&t), Err(GrantV2Error::UnsupportedProfile), "{what}");
         }
         let mut t = bytes.clone();
-        t[4 + 96] = 9;
+        t[4 + 96 + MLKEM768_EK_LEN] = 9;
         assert_eq!(SignedChannelGrantV2::decode(&t), Err(GrantV2Error::Malformed), "direction");
         let mut t = bytes.clone();
-        t[4 + 98] = 2;
+        t[4 + 98 + MLKEM768_EK_LEN] = 2;
         assert_eq!(SignedChannelGrantV2::decode(&t), Err(GrantV2Error::Malformed), "delegable");
     }
 
@@ -677,21 +771,25 @@ mod tests {
         let g = signed();
         let holder = g.grant.base.holder;
         let noise = MEMBER_NOISE;
-        assert_eq!(verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &noise, 1).unwrap(), g);
+        let kem = member_kem();
+        assert_eq!(verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &noise, &kem, 1).unwrap(), g);
         assert_eq!(
-            verify_grant_for_wrap_channel(&d, &g.encode(), &[0x99; 32], &noise, 1),
+            verify_grant_for_wrap_channel(&d, &g.encode(), &[0x99; 32], &noise, &kem, 1),
             Err(GrantV2Error::WrongHolder)
         );
         assert_eq!(
-            verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &[0x99; 32], 1),
+            verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &[0x99; 32], &kem, 1),
             Err(GrantV2Error::WrongNoiseKey)
         );
-        assert_eq!(verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &noise, 2_000), Err(GrantV2Error::Expired));
+        assert_eq!(
+            verify_grant_for_wrap_channel(&d, &g.encode(), &holder, &noise, &kem, 2_000),
+            Err(GrantV2Error::Expired)
+        );
 
         // A grant for another channel, validly signed by the same operator.
         let other = SignedChannelGrantV2::sign(v2(claims(ChannelId([5; 32]))), &operator(), &mut rng(2)).unwrap();
         assert_eq!(
-            verify_grant_for_wrap_channel(&d, &other.encode(), &holder, &noise, 1),
+            verify_grant_for_wrap_channel(&d, &other.encode(), &holder, &noise, &kem, 1),
             Err(GrantV2Error::WrongChannel)
         );
 
@@ -699,7 +797,7 @@ mod tests {
         let evil = HybridSigningKey::from_secret_bytes(&[0x66; 64]);
         let forged = SignedChannelGrantV2::sign(g.grant.clone(), &evil, &mut rng(3)).unwrap();
         assert!(matches!(
-            verify_grant_for_wrap_channel(&d, &forged.encode(), &holder, &noise, 1),
+            verify_grant_for_wrap_channel(&d, &forged.encode(), &holder, &noise, &kem, 1),
             Err(GrantV2Error::BadSignature(_))
         ));
 
@@ -710,7 +808,7 @@ mod tests {
         let v1 = SignedChannelGrant { signature: ed.sign(&grant.signing_bytes()).to_bytes(), grant };
         assert_eq!(crate::channel::verify_stateless(d.operator.ed25519(), &v1, 1), Ok(()), "a valid v1 grant");
         assert_eq!(
-            verify_grant_for_wrap_channel(&d, &v1.encode(), &holder, &noise, 1),
+            verify_grant_for_wrap_channel(&d, &v1.encode(), &holder, &noise, &kem, 1),
             Err(GrantV2Error::ClassicalGrantRefused)
         );
         assert_eq!(authorize_handshake_peer(&d, &v1.encode(), &noise, 1), Err(GrantV2Error::ClassicalGrantRefused));

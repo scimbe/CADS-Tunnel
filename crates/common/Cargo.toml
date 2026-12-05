@@ -21,7 +21,7 @@ test-support = []
 # to another socket2 once); scripts/ct-wrap-e2e/dep-edges.py compares the production graph
 # with main and runs in CI for ct-wrap branches. ct-common's own tests switch the feature on
 # through the self dev-dependency below, so `cargo test --workspace` always covers it.
-ct-wrap = ["dep:libcrux-ml-kem", "dep:libcrux-ml-dsa", "dep:rand_chacha"]
+ct-wrap = ["dep:libcrux-ml-kem", "dep:libcrux-ml-dsa", "dep:rand_chacha", "dep:hmac"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +46,9 @@ libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["m
 # The deterministic stream that feeds snow's ephemeral key in ct-e2e/1 (seeded from the
 # caller's generator). Already in the tree through rand 0.8.
 rand_chacha = { version = "0.3", default-features = false, optional = true }
+# HMAC-SHA-256 for the redemption proof of an invitation v2 (ctwrap::invite). Already in the
+# tree at this version (hkdf); no features, so nothing changes for the packages that use it.
+hmac = { version = "0.12", default-features = false, optional = true }
 
 # WASM-in-browser spike (video conferencing): ct-common has no direct getrandom
 # dependency, but ed25519-dalek/rand/snow pull it in transitively for key

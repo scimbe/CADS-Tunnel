@@ -6,7 +6,12 @@
  *     prologue (preamble, channel id, static KEM ciphertext), psk0, e, es, s, ss, payload;
  *     then e, ee, se, psk2, payload.
  *   - psk0 = H(label, ss_static, ct_static, ek_static, channel);
- *     psk2 = H(label, ss_eph, ct_eph, ek_eph, channel).
+ *     psk2 = H(label, ss_eph, ss_init, ct_eph, ct_init, ek_eph, ek_init, channel), where
+ *     ss_init is encapsulated by the responder against the initiator's STATIC ML-KEM key,
+ *     the one its grant names.
+ *   - Key confirmation: the initiator's first transport record. The responder has a session
+ *     (RConfirmed) only after it has verified that record; after message 2 it merely holds
+ *     keys (RKeys).
  *   - The classical suite (Noise_IK) run by the same parties with the SAME static X25519 keys,
  *     as on every existing channel. It gives the adversary the classical roles as oracles.
  *   - "X25519 is broken": rule Break_DH hands out any X25519 secret, static or ephemeral.
@@ -23,7 +28,10 @@
  * gate, lengths and encodings, side channels. AEAD is an ideal symmetric cipher, hashes are
  * random oracles, ML-KEM is an ideal KEM without decapsulation failures.
  *
- * The responder accepts only registered initiator keys; that stands for the grant check.
+ * The responder accepts only registered initiator keys and encapsulates against the ML-KEM
+ * key registered together with the X25519 key; that stands for the grant check (grant v2
+ * binds holder, Noise key and ML-KEM key under the operator's hybrid signature, see
+ * redeem.spthy).
  */
 theory ct_e2e1_handshake
 begin
@@ -72,7 +80,7 @@ rule I_1:
     [ !Ltk($I, ~sI, ~zI), !Pk($R, pkR, kemR), !Shape(pkR, ~sR), Fr(~ss_s), Fr(~ei), Fr(~ze) ]
   --[ IStart(pkI, pkR, kemR, $c, eI, ekE) ]->
     [ Out(m1)
-    , St_I(~sI, pkR, kemR, $c, ~ei, ~ze, k2, m1)
+    , St_I(~sI, ~zI, pkR, kemR, $c, ~ei, ~ze, k2, m1)
     , !DHSecret(eI, ~ei)
     , !KemSecret(ekE, ~ze) ]
 
@@ -94,27 +102,42 @@ rule R_1:
     in
     [ !Ltk($R, ~sR, ~zR), !Pk($I, pkI, kemI), !Shape(pkI, ~sI), In(m1) ]
   --[ RAccept(pkI, pkR, kemR, $c, eI, ekE) ]->
-    [ St_R(pkI, pkR, kemR, $c, eI, ekE, k2, m1) ]
+    [ St_R(pkI, pkR, kemR, kemI, $c, eI, ekE, k2, m1) ]
 
+/* Message 2. The responder now holds keys, nothing more: a replayed message 1 gets this
+   far. RKeys is not a session. */
 rule R_2:
     let ct_e = kemenc(~ss_e, ekE)
+        ct_i = kemenc(~ss_i, kemI)
         eR   = 'g'^~er
-        psk2 = h(<'psk2', ~ss_e, ct_e, ekE, c>)
-        k3   = h(<psk2, k2, m1, ct_e, eR, eI^~er, pkI^~er>)
-        m2   = <ct_e, eR, senc($p2, k3)>
+        psk2 = h(<'psk2', ~ss_e, ~ss_i, ct_e, ct_i, ekE, kemI, c>)
+        k3   = h(<psk2, k2, m1, ct_e, ct_i, eR, eI^~er, pkI^~er>)
+        kt   = h(<'transport', k3>)
+        m2   = <ct_e, ct_i, eR, senc($p2, k3)>
     in
-    [ St_R(pkI, pkR, kemR, c, eI, ekE, k2, m1), Fr(~ss_e), Fr(~er) ]
-  --[ RDone(pkI, pkR, kemR, c, eI, ekE, h(<'transport', k3>)) ]->
-    [ Out(m2), !DHSecret(eR, ~er) ]
+    [ St_R(pkI, pkR, kemR, kemI, c, eI, ekE, k2, m1), Fr(~ss_e), Fr(~ss_i), Fr(~er) ]
+  --[ RKeys(pkI, pkR, kemR, c, eI, ekE, kt) ]->
+    [ Out(m2), !DHSecret(eR, ~er), St_R2(pkI, pkR, kemR, kemI, c, eI, ekE, eR, kt) ]
 
+/* The initiator finishes and sends the confirmation, its first transport record. */
 rule I_2:
     let ekE  = kempk(~ze)
+        kemI = kempk(~zI)
         ct_e = kemenc(ss_e, ekE)
-        psk2 = h(<'psk2', ss_e, ct_e, ekE, c>)
-        k3   = h(<psk2, k2, m1, ct_e, eR, eR^~ei, eR^~sI>)
+        ct_i = kemenc(ss_i, kemI)
+        psk2 = h(<'psk2', ss_e, ss_i, ct_e, ct_i, ekE, kemI, c>)
+        k3   = h(<psk2, k2, m1, ct_e, ct_i, eR, eR^~ei, eR^~sI>)
+        kt   = h(<'transport', k3>)
     in
-    [ St_I(~sI, pkR, kemR, c, ~ei, ~ze, k2, m1), In(<ct_e, eR, senc(p2, k3)>) ]
-  --[ IDone('g'^~sI, pkR, kemR, c, 'g'^~ei, ekE, h(<'transport', k3>)) ]->
+    [ St_I(~sI, ~zI, pkR, kemR, c, ~ei, ~ze, k2, m1), In(<ct_e, ct_i, eR, senc(p2, k3)>) ]
+  --[ IDone('g'^~sI, pkR, kemR, c, 'g'^~ei, ekE, kt)
+    , IConfirm('g'^~sI, pkR, kemR, kemI, c, 'g'^~ei, ekE, eR, kt) ]->
+    [ Out(senc('confirm', kt)) ]
+
+/* Only now does the responder have a session (PendingResponder::confirm in the code). */
+rule R_3:
+    [ St_R2(pkI, pkR, kemR, kemI, c, eI, ekE, eR, kt), In(senc('confirm', kt)) ]
+  --[ RConfirmed(pkI, pkR, kemR, kemI, c, eI, ekE, eR, kt) ]->
     [ ]
 
 /* ---------------- classical suite, same static X25519 keys ---------------- */
@@ -159,9 +182,9 @@ rule CI_2:
 /* The model is not vacuous: an undisturbed run without any key reveal completes. */
 lemma executable:
   exists-trace
-  "Ex pkI pkR kemR c eI ekE k #i #j.
-        IDone(pkI, pkR, kemR, c, eI, ekE, k) @ i
-      & RDone(pkI, pkR, kemR, c, eI, ekE, k) @ j
+  "Ex pkI pkR kemR kemI c eI ekE eR k #i #j.
+        IConfirm(pkI, pkR, kemR, kemI, c, eI, ekE, eR, k) @ i
+      & RConfirmed(pkI, pkR, kemR, kemI, c, eI, ekE, eR, k) @ j
       & not (Ex P #r. BrokenDH(P) @ r)
       & not (Ex P #r. BrokenKEM(P) @ r)"
 
@@ -181,16 +204,16 @@ lemma confidentiality_hybrid:
 lemma authenticity_responder_hybrid:
   "All pkI pkR kemR c eI ekE k #i.
         IDone(pkI, pkR, kemR, c, eI, ekE, k) @ i
-    ==> (Ex #j. RDone(pkI, pkR, kemR, c, eI, ekE, k) @ j & j < i)
+    ==> (Ex #j. RKeys(pkI, pkR, kemR, c, eI, ekE, k) @ j & j < i)
       | ( ( (Ex #r. BrokenDH(pkR) @ r & r < i) | (Ex #r. BrokenDH(eI) @ r & r < i) )
         & (Ex #r. BrokenKEM(kemR) @ r & r < i) )"
 
-/* Authenticity of the initiator. It rests on X25519 alone (the `ss` term): the responder
-   accepts only a message 1 that the named initiator sent for this channel, this responder
-   and these keys, unless a static X25519 key of one of the two was broken before. This is
-   the known limit of the design: against an adversary that breaks X25519 while the session
-   is being set up, the initiator is not authenticated. */
-lemma authenticity_initiator_classical:
+/* Message 1 alone. The responder reads only a message 1 that the named initiator sent for
+   this channel, this responder and these keys, unless a static X25519 key of one of the two
+   was broken before. This is a statement about RAccept, the point at which the code asks
+   the grant check -- NOT about a session: message 1 rests on X25519 alone and can be
+   replayed. The session statement is authenticity_initiator below. */
+lemma message1_origin_classical:
   "All pkI pkR kemR c eI ekE #j.
         RAccept(pkI, pkR, kemR, c, eI, ekE) @ j
     ==> (Ex #i. IStart(pkI, pkR, kemR, c, eI, ekE) @ i & i < j)
@@ -206,6 +229,36 @@ lemma no_downgrade_initiator:
 
 lemma no_downgrade_responder:
   "All pkI pkR kemR c eI ekE k #i #j.
-        RDone(pkI, pkR, kemR, c, eI, ekE, k) @ i & ClassicDone(k) @ j ==> F"
+        RKeys(pkI, pkR, kemR, c, eI, ekE, k) @ i & ClassicDone(k) @ j ==> F"
+
+/* Authenticity of the initiator, hybrid (review round 2). A responder has a session only
+   with the initiator that holds BOTH static secrets its grant names and that completed this
+   very handshake (same channel, same ephemeral keys on both sides, same session key),
+   unless X25519 AND the initiator's static ML-KEM key were broken before. There is no
+   disjunct with X25519 alone: the X25519 secret of a member does not make a peer the member. */
+lemma authenticity_initiator:
+  "All pkI pkR kemR kemI c eI ekE eR k #j.
+        RConfirmed(pkI, pkR, kemR, kemI, c, eI, ekE, eR, k) @ j
+    ==> (Ex #i. IConfirm(pkI, pkR, kemR, kemI, c, eI, ekE, eR, k) @ i & i < j)
+      | ( ( (Ex #r. BrokenDH(pkI) @ r & r < j) | (Ex #r. BrokenDH(eR) @ r & r < j) )
+        & (Ex #r. BrokenKEM(kemI) @ r & r < j) )"
+
+/* Injective agreement, which is what rules out replay: two responder sessions never share a
+   session key, whatever is broken. With authenticity_initiator, each confirmed responder
+   session corresponds to one handshake completion of the initiator of its own; a recorded
+   message 1 (or a recorded confirmation) sent again yields no second session. */
+lemma injective_agreement_initiator:
+  "All pkI pkR kemR kemI c eI ekE eR pkI2 pkR2 kemR2 kemI2 c2 eI2 ekE2 eR2 k #i #j.
+        RConfirmed(pkI, pkR, kemR, kemI, c, eI, ekE, eR, k) @ i
+      & RConfirmed(pkI2, pkR2, kemR2, kemI2, c2, eI2, ekE2, eR2, k) @ j
+    ==> #i = #j"
+
+/* The initiator side of the same: one handshake completion of an initiator confirms at most
+   one key, and an initiator never completes twice with the same key. */
+lemma initiator_completion_unique:
+  "All pkI pkR kemR kemI c eI ekE eR pkI2 pkR2 kemR2 kemI2 c2 eI2 ekE2 eR2 k #i #j.
+        IConfirm(pkI, pkR, kemR, kemI, c, eI, ekE, eR, k) @ i
+      & IConfirm(pkI2, pkR2, kemR2, kemI2, c2, eI2, ekE2, eR2, k) @ j
+    ==> #i = #j"
 
 end

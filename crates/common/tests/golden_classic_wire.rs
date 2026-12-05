@@ -6,7 +6,7 @@
 //!
 //! The fixture `tests/fixtures/classic_wire_v1.txt` was written by THIS test file, run with
 //! `CT_GOLDEN_BLESS=1` on an untouched checkout of `main` (10795f8), before any ct-wrap code
-//! existed. On every later commit the test recomputes all values and compares them byte for
+//! existed (it uses nothing of `ct_common::ctwrap`, so it compiles there as it is). On every later commit the test recomputes all values and compares them byte for
 //! byte.
 //!
 //! What is pinned, and how:
@@ -52,6 +52,21 @@
 //! 5. **Delivery v2 records.** The real [`ct_common::delivery::noise_pump_v2`] runs on the
 //!    reference transcript's transport keys; the DATA, FIN and FIN_ACK frames it writes are
 //!    compared byte for byte (fixed keys and nonces 0, 1, 2 make them constants).
+//!
+//! 6. **The tunnel and mesh plane.** What `ct-client`, the edge and the relay-to-direct
+//!    upgrade put on the wire, pinned before the strand `ct-wrap/mesh` touches that plane:
+//!    - the credential `ct-cred:v1` that admits a `ct-client` tunnel at the edge (signing
+//!      bytes and wire, fixed issuer key);
+//!    - the capability wire (`token ‖ origin ‖ len ‖ edge address`) and the direct-connect
+//!      token payload;
+//!    - the record of the v1 pump [`ct_common::noise::noise_pump`] (the bytes themselves, no
+//!      tag);
+//!    - the DATA, CONTROL and CUTOVER records of the real
+//!      [`ct_common::noise::noise_pump_multiplexed`] on the relay session and its DATA and
+//!      CONTROL records on the direct session after the cutover. The same run feeds the pump
+//!      a CONTROL, a DATA and a CUTOVER record written by hand, so the tags are pinned in both
+//!      directions;
+//!    - `client_handshake_for` (in `mesh_builders_stay_on_the_classic_transcript`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -69,12 +84,14 @@ use ct_common::channel::{
     CHANNEL_REFUSAL_CATEGORIES,
 };
 use ct_common::channel_wire::{PHASE_MARKER_RELAY, PHASE_MARKER_RENDEZVOUS, PHASE_PREAMBLE_MAGIC};
+use ct_common::credential::{Credential, SignedCredential};
 use ct_common::delivery::{noise_pump_v2, FinReason, SessionCaps};
 use ct_common::noise::{
-    client_handshake, direct_handshake_payload, frame, origin_handshake, origin_handshake_any, read_frame,
-    NOISE_PARAMS,
+    client_handshake, client_handshake_for, direct_handshake_payload, frame, noise_pump, noise_pump_multiplexed,
+    origin_handshake, origin_handshake_any, read_frame, PumpControl, CONTROL_IN_CHANNEL_BOUND,
+    DIRECT_HS_PAYLOAD_TOKEN_V1, DIRECT_HS_PAYLOAD_TOKEN_V1_LEN, NOISE_PARAMS,
 };
-use ct_common::RoutingToken;
+use ct_common::{AgentId, Capability, OriginIdentity, RoutingToken, TenantId};
 use ed25519_dalek::{Signer, SigningKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -275,7 +292,208 @@ fn compute_golden() -> BTreeMap<String, String> {
     for (k, v) in delivery_v2_records() {
         g.insert(k, v);
     }
+
+    // The tunnel and mesh plane.
+    let issuer = SigningKey::from_bytes(&[0x04; 32]);
+    let credential = Credential {
+        tenant: TenantId("tenant-1".into()),
+        agent: AgentId("agent-1".into()),
+        expires_at: 4_102_444_800,
+    };
+    let signed_cred =
+        SignedCredential { signature: issuer.sign(&credential.signing_bytes()).to_bytes(), credential };
+    assert_eq!(
+        ct_common::credential::verify_stateless(&issuer.verifying_key().to_bytes(), &signed_cred, 1),
+        Ok(())
+    );
+    assert_eq!(SignedCredential::decode(&signed_cred.encode()), Ok(signed_cred.clone()));
+    g.insert("cred.v1.signing_bytes".into(), hex(&signed_cred.credential.signing_bytes()));
+    g.insert("cred.v1.encode".into(), hex(&signed_cred.encode()));
+
+    let capability = reference_capability();
+    assert_eq!(Capability::decode(&capability.encode()), Ok(capability.clone()));
+    g.insert("capability.v1.encode".into(), hex(&capability.encode()));
+    g.insert("direct_token.v1.payload".into(), hex(&direct_handshake_payload(&capability.token)));
+
+    for (k, v) in pump_v1_records() {
+        g.insert(k, v);
+    }
+    for (k, v) in mux_v1_records() {
+        g.insert(k, v);
+    }
     g
+}
+
+/// The capability a `ct-client` imports out of band: routing token, the origin's static key
+/// (the fixture responder's) and the edge address.
+fn reference_capability() -> Capability {
+    Capability {
+        token: RoutingToken([0x5a; 32]),
+        origin: OriginIdentity(x25519_public(&R_STATIC)),
+        edge_addr: "198.51.100.7:4433".to_string(),
+    }
+}
+
+/// Transport states of a reference `Noise_IK` handshake with the given fixed keys and empty
+/// payloads: (initiator, responder).
+fn reference_transports(
+    i_static: &[u8; 32],
+    r_static: &[u8; 32],
+    i_ephemeral: &[u8; 32],
+    r_ephemeral: &[u8; 32],
+) -> (snow::TransportState, snow::TransportState) {
+    let mut i = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
+        .local_private_key(i_static)
+        .remote_public_key(&x25519_public(r_static))
+        .fixed_ephemeral_key_for_testing_only(i_ephemeral)
+        .build_initiator()
+        .unwrap();
+    let mut r = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
+        .local_private_key(r_static)
+        .fixed_ephemeral_key_for_testing_only(r_ephemeral)
+        .build_responder()
+        .unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut tmp = vec![0u8; 4096];
+    let n = i.write_message(&[], &mut buf).unwrap();
+    r.read_message(&buf[..n], &mut tmp).unwrap();
+    let n = r.write_message(&[], &mut buf).unwrap();
+    i.read_message(&buf[..n], &mut tmp).unwrap();
+    (i.into_transport_mode().unwrap(), r.into_transport_mode().unwrap())
+}
+
+/// The record the real v1 pump `noise_pump` writes for the bytes `abc` on the transport keys of
+/// the reference transcript (nonce 0): the bytes themselves, no tag. This is the pump of the
+/// `ct-client` tunnel and of the server-side channel dialer.
+fn pump_v1_records() -> Vec<(String, String)> {
+    let (it, mut rt) = reference_transports(&I_STATIC, &R_STATIC, &I_EPHEMERAL, &R_EPHEMERAL);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async move {
+        let (cipher, mut peer) = tokio::io::duplex(1 << 16);
+        let (plain, mut app) = tokio::io::duplex(1 << 16);
+        let pump = noise_pump(it, cipher, plain);
+        let reference = async {
+            let mut out = Vec::new();
+            let mut tmp = vec![0u8; 4096];
+            let mut buf = vec![0u8; 4096];
+            app.write_all(b"abc").await.unwrap();
+            let data = read_frame(&mut peer).await.unwrap();
+            let m = rt.read_message(&data, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], b"abc", "v1 pump record: the bytes, no tag");
+            out.push(("pump.v1.data".to_string(), hex(&frame(&data))));
+
+            // Inbound: a record written by hand reaches the application unchanged.
+            let n = rt.write_message(b"hello", &mut buf).unwrap();
+            peer.write_all(&frame(&buf[..n])).await.unwrap();
+            let mut got = [0u8; 5];
+            app.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hello");
+
+            app.shutdown().await.unwrap();
+            peer.shutdown().await.unwrap();
+            out
+        };
+        let (result, out) = tokio::join!(pump, reference);
+        result.expect("the v1 pump ends cleanly when both sides close");
+        out
+    })
+}
+
+const DIRECT_I_STATIC: [u8; 32] = [0x55; 32];
+const DIRECT_R_STATIC: [u8; 32] = [0x66; 32];
+const DIRECT_I_EPHEMERAL: [u8; 32] = [0x77; 32];
+const DIRECT_R_EPHEMERAL: [u8; 32] = [0x88; 32];
+
+/// The records the real `noise_pump_multiplexed` writes: DATA and CONTROL on the relay session
+/// (nonces 0 and 1), the CUTOVER marker on the relay session (nonce 2), then DATA and CONTROL
+/// on the direct session (nonces 0 and 1 of a second reference handshake with other fixed
+/// keys). Each step is read back before the next one is triggered, so the order and with it the
+/// nonces are fixed. In between, the pump is fed a CONTROL, a DATA and a CUTOVER record written
+/// by hand and must route them as the tags say.
+fn mux_v1_records() -> Vec<(String, String)> {
+    let (it, mut rt) = reference_transports(&I_STATIC, &R_STATIC, &I_EPHEMERAL, &R_EPHEMERAL);
+    let (dit, mut drt) =
+        reference_transports(&DIRECT_I_STATIC, &DIRECT_R_STATIC, &DIRECT_I_EPHEMERAL, &DIRECT_R_EPHEMERAL);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async move {
+        let (relay, mut relay_peer) = tokio::io::duplex(1 << 16);
+        let (relay_read, relay_write) = tokio::io::split(relay);
+        let (direct, mut direct_peer) = tokio::io::duplex(1 << 16);
+        let (direct_read, direct_write) = tokio::io::split(direct);
+        let (plain, mut app) = tokio::io::duplex(1 << 16);
+        let (plain_read, plain_write) = tokio::io::split(plain);
+        let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel::<PumpControl>();
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(CONTROL_IN_CHANNEL_BOUND);
+        let (dir_tx, dir_rx) = tokio::sync::oneshot::channel();
+        let pump =
+            noise_pump_multiplexed(it, relay_read, relay_write, plain_read, plain_write, ctl_rx, in_tx, dir_rx);
+
+        let reference = async {
+            let mut out = Vec::new();
+            let mut tmp = vec![0u8; 4096];
+            let mut buf = vec![0u8; 4096];
+
+            // Outbound on the relay session.
+            app.write_all(b"abc").await.unwrap();
+            let data = read_frame(&mut relay_peer).await.unwrap();
+            let m = rt.read_message(&data, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], b"\x00abc", "multiplexed DATA record: tag 0x00, then the bytes");
+            out.push(("mux.v1.data".to_string(), hex(&frame(&data))));
+
+            assert!(ctl_tx.send(PumpControl::Send(b"ctl".to_vec())).is_ok());
+            let control = read_frame(&mut relay_peer).await.unwrap();
+            let m = rt.read_message(&control, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], b"\x02ctl", "multiplexed CONTROL record: tag 0x02, then the message");
+            out.push(("mux.v1.control".to_string(), hex(&frame(&control))));
+
+            // Inbound on the relay session: CONTROL goes to the driver, DATA to the application.
+            let n = rt.write_message(b"\x02ok", &mut buf).unwrap();
+            relay_peer.write_all(&frame(&buf[..n])).await.unwrap();
+            assert_eq!(in_rx.recv().await.unwrap(), b"ok");
+            let n = rt.write_message(b"\x00hi", &mut buf).unwrap();
+            relay_peer.write_all(&frame(&buf[..n])).await.unwrap();
+            let mut got = [0u8; 2];
+            app.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hi");
+
+            // The direct session arrives, the driver asks for the cutover.
+            assert!(dir_tx.send((dit, direct_read, direct_write)).is_ok());
+            assert!(ctl_tx.send(PumpControl::Cutover).is_ok());
+            let cutover = read_frame(&mut relay_peer).await.unwrap();
+            let m = rt.read_message(&cutover, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], b"\x01", "CUTOVER record: tag 0x01 alone, on the relay session");
+            out.push(("mux.v1.cutover".to_string(), hex(&frame(&cutover))));
+
+            // Outbound after the cutover: on the direct session.
+            app.write_all(b"xyz").await.unwrap();
+            let data = read_frame(&mut direct_peer).await.unwrap();
+            let m = drt.read_message(&data, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], b"\x00xyz");
+            out.push(("mux.v1.direct_data".to_string(), hex(&frame(&data))));
+
+            assert!(ctl_tx.send(PumpControl::Send(b"ctl".to_vec())).is_ok());
+            let control = read_frame(&mut direct_peer).await.unwrap();
+            let m = drt.read_message(&control, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], b"\x02ctl");
+            out.push(("mux.v1.direct_control".to_string(), hex(&frame(&control))));
+
+            // Inbound cutover: the marker on the relay session, the next record on the direct one.
+            let n = rt.write_message(b"\x01", &mut buf).unwrap();
+            relay_peer.write_all(&frame(&buf[..n])).await.unwrap();
+            let n = drt.write_message(b"\x00yo", &mut buf).unwrap();
+            direct_peer.write_all(&frame(&buf[..n])).await.unwrap();
+            app.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"yo");
+
+            app.shutdown().await.unwrap();
+            direct_peer.shutdown().await.unwrap();
+            relay_peer.shutdown().await.unwrap();
+            out
+        };
+        let (result, out) = tokio::join!(pump, reference);
+        result.expect("the multiplexed pump ends cleanly when all sides close");
+        out
+    })
 }
 
 /// The frames the real `noise_pump_v2` writes on the transport keys of the reference `caps`
@@ -344,9 +562,11 @@ fn delivery_v2_records() -> Vec<(String, String)> {
 
 /// How many values the fixture holds at least: 38 handshake and v1 values, 2 join requests,
 /// grant-status and leave preimages, 2 staple values, the refusal vocabulary and its 9
-/// frames, the phase preamble, the pipeline-role id, the topology binding and 3 delivery v2
-/// frames. A fixture that lost entries fails even if what is left still matches.
-const PINNED_VALUES: usize = 60;
+/// frames, the phase preamble, the pipeline-role id, the topology binding, 3 delivery v2
+/// frames, 2 credential values, the capability, the direct-token payload, the v1 pump record
+/// and 5 multiplexed-pump records. A fixture that lost entries fails even if what is left
+/// still matches.
+const PINNED_VALUES: usize = 70;
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classic_wire_v1.txt")
@@ -429,6 +649,26 @@ fn classic_message_sizes_are_the_noise_ik_sizes() {
     assert_eq!(fixture_bytes(&fx, "delivery.v2.fin").len(), 28);
     assert_eq!(fixture_bytes(&fx, "delivery.v2.fin_ack").len(), 27);
     assert_eq!(fixture_bytes(&fx, "phase.preamble"), [0xFF, 0x01, 0xFF, 0x02]);
+    // Credential: signature(64) ‖ len(4) ‖ "tenant-1" ‖ len(4) ‖ "agent-1" ‖ expires_at(8).
+    assert_eq!(fixture_bytes(&fx, "cred.v1.encode").len(), 64 + 4 + 8 + 4 + 7 + 8);
+    // Its preimage starts with the length-prefixed domain `ct-cred:v1`.
+    assert_eq!(&fixture_bytes(&fx, "cred.v1.signing_bytes")[..14], b"\x0a\x00\x00\x00ct-cred:v1");
+    // Capability: token(32) ‖ origin(32) ‖ len(4) ‖ address.
+    assert_eq!(fixture_bytes(&fx, "capability.v1.encode").len(), 32 + 32 + 4 + "198.51.100.7:4433".len());
+    let token_payload = fixture_bytes(&fx, "direct_token.v1.payload");
+    assert_eq!(token_payload.len(), DIRECT_HS_PAYLOAD_TOKEN_V1_LEN);
+    assert_eq!(token_payload[0], DIRECT_HS_PAYLOAD_TOKEN_V1);
+    assert_eq!(token_payload, fixture_bytes(&fx, "hs.direct_token.payload1"));
+    // v1 pump: 2 length + body + 16 AEAD tag, no record tag. Multiplexed: one tag byte more.
+    assert_eq!(fixture_bytes(&fx, "pump.v1.data").len(), 2 + 3 + 16);
+    assert_eq!(fixture_bytes(&fx, "mux.v1.data").len(), 2 + 1 + 3 + 16);
+    assert_eq!(fixture_bytes(&fx, "mux.v1.control").len(), 2 + 1 + 3 + 16);
+    assert_eq!(fixture_bytes(&fx, "mux.v1.cutover").len(), 2 + 1 + 16);
+    assert_eq!(fixture_bytes(&fx, "mux.v1.direct_data").len(), 2 + 1 + 3 + 16);
+    assert_eq!(fixture_bytes(&fx, "mux.v1.direct_control").len(), 2 + 1 + 3 + 16);
+    // Same key and nonce, another plaintext (the tag byte): the two pumps never write the
+    // same record for the same bytes.
+    assert_ne!(fixture_bytes(&fx, "pump.v1.data"), fixture_bytes(&fx, "mux.v1.data"));
 }
 
 /// Which real responder entry point a case drives.
@@ -602,5 +842,21 @@ fn mesh_builders_stay_on_the_classic_transcript() {
         let mut r = reference_responder();
         let m = r.read_message(&buf[..n], &mut tmp).unwrap();
         assert_eq!(&tmp[..m], &payload1[..]);
+
+        // client_handshake_for pins the origin key carried by the capability and nothing else:
+        // the same message 1, readable by the reference responder, with the client's static key.
+        let mut client = client_handshake_for(&I_STATIC, &reference_capability()).unwrap();
+        let n = client.write_message(&payload1, &mut buf).unwrap();
+        assert_eq!(n, msg1.len());
+        let mut r = reference_responder();
+        let m = r.read_message(&buf[..n], &mut tmp).unwrap();
+        assert_eq!(&tmp[..m], &payload1[..]);
+        assert_eq!(r.get_remote_static().unwrap(), &x25519_public(&I_STATIC)[..]);
+        // A capability for another origin does not reach this responder.
+        let mut other = reference_capability();
+        other.origin = OriginIdentity(x25519_public(&[0x77; 32]));
+        let mut client = client_handshake_for(&I_STATIC, &other).unwrap();
+        let n = client.write_message(&payload1, &mut buf).unwrap();
+        assert!(reference_responder().read_message(&buf[..n], &mut tmp).is_err());
     }
 }

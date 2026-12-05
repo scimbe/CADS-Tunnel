@@ -16,7 +16,7 @@ limit="${CT_FORMAL_TIMEOUT:-1800}"
 image="ct-wrap-tamarin:1.10.0"
 
 # model:expected number of lemmas. A lemma that is deleted or renamed away fails the run.
-models=("handshake.spthy:6" "handshake_pq.spthy:6" "redeem.spthy:6")
+models=("handshake.spthy:9" "handshake_pq.spthy:9" "redeem.spthy:6")
 
 if command -v tamarin-prover >/dev/null 2>&1 && command -v maude >/dev/null 2>&1; then
   prove() { (cd "$models_dir" && timeout "$limit" tamarin-prover --prove --derivcheck-timeout=0 "$1" +RTS -N4 -RTS); }

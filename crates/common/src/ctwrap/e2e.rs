@@ -6,9 +6,12 @@
 //! - **psk0** from an encapsulation against the responder's **static** ML-KEM key. It is mixed
 //!   in before any other token, so message 1 -- the initiator's static key and its payload --
 //!   is protected by X25519 (`es`) **and** ML-KEM.
-//! - **psk2** from an encapsulation against an **ephemeral** ML-KEM key the initiator sends
-//!   inside message 1. It is mixed in at the end of message 2, so the transport keys depend
-//!   on X25519 (`ee`, `se`) **and** a fresh ML-KEM secret.
+//! - **psk2** from **two** encapsulations the responder makes for message 2: one against an
+//!   **ephemeral** ML-KEM key the initiator sends inside message 1, one against the
+//!   initiator's **static** ML-KEM key, which the responder takes from the initiator's grant
+//!   ([`super::grant::ChannelGrantV2::holder_mlkem`]). It is mixed in at the end of message 2,
+//!   so the transport keys depend on X25519 (`ee`, `se`), on a fresh ML-KEM secret and on a
+//!   secret only the holder of the initiator's static ML-KEM key can recover.
 //!
 //! The result is an ordinary `snow::TransportState`, so the pumps in [`crate::noise`] and
 //! [`crate::delivery`] carry a ct-wrap session unchanged.
@@ -21,7 +24,8 @@
 //! |---|---|---|
 //! | preamble | `"CTH" ‖ version ‖ suite` | 5 |
 //! | message 1 | `ct_static(1088) ‖ noise_1(ek_eph(1184) ‖ payload)` | 2368 |
-//! | message 2 | `ct_eph(1088) ‖ noise_2(payload)` | 1136 |
+//! | message 2 | `ct_eph(1088) ‖ ct_init(1088) ‖ noise_2(payload)` | 2224 |
+//! | confirmation | first transport record of the initiator, plaintext `"ct-e2e/1 confirm"` | 32 |
 //! | refusal (instead of message 2) | `"CTN" ‖ version ‖ reason` | 5 |
 //!
 //! Prologue on both sides: `preamble ‖ channel_id ‖ ct_static`. The channel id of a ct-wrap
@@ -31,11 +35,34 @@
 //!
 //! ```text
 //! psk0 = SHA-256(len‖"ct-e2e/1 psk0" ‖ ss_static ‖ ct_static ‖ ek_static ‖ channel_id)
-//! psk2 = SHA-256(len‖"ct-e2e/1 psk2" ‖ ss_eph    ‖ ct_eph    ‖ ek_eph    ‖ channel_id)
+//! psk2 = SHA-256(len‖"ct-e2e/1 psk2" ‖ ss_eph ‖ ss_init ‖ ct_eph ‖ ct_init ‖ ek_eph ‖ ek_init ‖ channel_id)
 //! ```
 //!
-//! `ct_eph` travels outside the Noise message; it is bound to the transcript because it is an
-//! input of psk2, which Noise mixes into both the chaining key and the handshake hash.
+//! `ct_eph` and `ct_init` travel outside the Noise message; they are bound to the transcript
+//! because they are inputs of psk2, which Noise mixes into both the chaining key and the
+//! handshake hash.
+//!
+//! ## Who is authenticated, and when
+//!
+//! - **The responder**, to the initiator, when message 2 verifies: it needed the X25519 static
+//!   key (`es`) and the static ML-KEM key (psk0) the channel id commits to.
+//! - **The initiator**, to the responder, only when the **confirmation** verifies. Message 1
+//!   alone proves nothing about who is on the line: it can be a recording, and its only
+//!   credential is the X25519 static key (`ss`), which an attacker with a quantum computer
+//!   derives from the public key. The confirmation is the initiator's first transport record;
+//!   to produce it the peer needs `se` (the X25519 static secret) **and** `ss_init` (the
+//!   static ML-KEM secret of the key in the grant), both for the responder's fresh
+//!   contribution to this very session. So the initiator is authenticated as long as X25519
+//!   **or** ML-KEM-768 holds, and a replayed message 1 never gets past this point.
+//!
+//! The types enforce the order on the responder: [`Responder::write_message2`] returns a
+//! [`PendingResponder`], which has no transport state to read or write with; only
+//! [`PendingResponder::confirm`] turns it into an [`Established`]. [`e2e_respond`] returns
+//! only after that. A caller connects to the service behind the channel, and re-checks
+//! revocation, after it holds the `Established` -- never from the `authorize` callback.
+//!
+//! The confirmation costs no round trip: the initiator sends it right behind message 2's
+//! arrival and may send application records directly after it.
 //!
 //! ## No downgrade
 //!
@@ -69,8 +96,11 @@
 //! ## Limits of the claim
 //!
 //! Message 1 has no forward secrecy: it is protected by the responder's two static keys.
-//! Authentication of both ends rests on X25519 static keys (classical). The formal model in
-//! `formal/ct-wrap/` states exactly which secrecy and agreement properties are proved.
+//! A replayed message 1 still costs the responder one decapsulation, the `authorize` call and
+//! two encapsulations before it is dropped at the confirmation; the [`KemGate`] bounds that.
+//! The formal model in `formal/ct-wrap/` states exactly which secrecy and agreement
+//! properties are proved, among them the injective agreement of a confirmed responder
+//! session with one initiator run.
 
 use std::io;
 use std::time::Duration;
@@ -106,10 +136,16 @@ pub const REFUSAL_MAGIC: &[u8; 3] = b"CTN";
 const NOISE1_OVERHEAD: usize = 32 + 48 + 16;
 /// Noise overhead of message 2: `e(32) ‖ tag(16)`.
 const NOISE2_OVERHEAD: usize = 32 + 16;
+/// The two ML-KEM ciphertexts in front of the Noise part of message 2: `ct_eph ‖ ct_init`.
+const MESSAGE2_KEM_LEN: usize = 2 * MLKEM768_CT_LEN;
 /// Message 1 without payload.
 pub const MESSAGE1_MIN_LEN: usize = MLKEM768_CT_LEN + NOISE1_OVERHEAD + MLKEM768_EK_LEN;
 /// Message 2 without payload.
-pub const MESSAGE2_MIN_LEN: usize = MLKEM768_CT_LEN + NOISE2_OVERHEAD;
+pub const MESSAGE2_MIN_LEN: usize = MESSAGE2_KEM_LEN + NOISE2_OVERHEAD;
+/// Plaintext of the confirmation, the initiator's first transport record.
+pub const CONFIRMATION_PLAINTEXT: &[u8; 16] = b"ct-e2e/1 confirm";
+/// Length of the confirmation record: the plaintext and the AEAD tag.
+pub const CONFIRMATION_LEN: usize = CONFIRMATION_PLAINTEXT.len() + 16;
 /// Largest payload message 1 can carry (one frame is at most 65535 bytes).
 pub const MESSAGE1_MAX_PAYLOAD: usize = u16::MAX as usize - MESSAGE1_MIN_LEN;
 /// Largest payload message 2 can carry.
@@ -174,6 +210,13 @@ pub enum E2eError {
     PeerNotAuthorized,
     /// The preamble and message 1 did not arrive completely within the read deadline.
     HandshakeTimeout,
+    /// The initiator did not confirm the session keys: instead of the confirmation record the
+    /// stream ended, or carried something that does not verify under this session's keys. A
+    /// replayed message 1 ends here. No session exists.
+    NotConfirmed,
+    /// The confirmation did not arrive within the read deadline after message 2. No session
+    /// exists.
+    ConfirmationTimeout,
     /// The underlying stream failed.
     Io(io::Error),
 }
@@ -184,6 +227,7 @@ impl E2eError {
         match self {
             E2eError::PqRefused(_) => Some("pq_refused"),
             E2eError::RefusedByPeer(_) | E2eError::PeerClosed => Some("pq_refused_by_peer"),
+            E2eError::NotConfirmed | E2eError::ConfirmationTimeout => Some("e2e_not_confirmed"),
             _ => None,
         }
     }
@@ -202,6 +246,12 @@ impl std::fmt::Display for E2eError {
             E2eError::PeerNotAuthorized => write!(f, "{SUITE_NAME}: peer's static key is not authorized"),
             E2eError::HandshakeTimeout => {
                 write!(f, "{SUITE_NAME}: preamble and message 1 did not arrive within the read deadline")
+            }
+            E2eError::NotConfirmed => {
+                write!(f, "{SUITE_NAME}: the initiator did not confirm the session keys; no session")
+            }
+            E2eError::ConfirmationTimeout => {
+                write!(f, "{SUITE_NAME}: the confirmation did not arrive within the read deadline; no session")
             }
             E2eError::Io(e) => write!(f, "{SUITE_NAME} handshake i/o: {e}"),
         }
@@ -226,7 +276,9 @@ impl From<E2eError> for io::Error {
     fn from(e: E2eError) -> Self {
         match e {
             E2eError::Io(e) => e,
-            E2eError::HandshakeTimeout => io::Error::new(io::ErrorKind::TimedOut, e.to_string()),
+            E2eError::HandshakeTimeout | E2eError::ConfirmationTimeout => {
+                io::Error::new(io::ErrorKind::TimedOut, e.to_string())
+            }
             other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
         }
     }
@@ -269,21 +321,31 @@ pub fn prologue(channel: &ChannelId, ct_static: &MlKemCiphertext) -> Vec<u8> {
     p
 }
 
-/// Derive a Noise PSK from an ML-KEM shared secret and everything that identifies the
-/// encapsulation. All inputs have fixed lengths, so the concatenation is unambiguous.
-fn derive_psk(
-    label: &[u8],
-    ss: &MlKemSharedSecret,
-    ct: &MlKemCiphertext,
-    ek: &[u8; MLKEM768_EK_LEN],
-    channel: &ChannelId,
-) -> Zeroizing<[u8; 32]> {
+/// One ML-KEM encapsulation as it enters a PSK: the shared secret, the ciphertext and the key
+/// it was made against.
+struct KemInput<'a> {
+    ss: &'a MlKemSharedSecret,
+    ct: &'a MlKemCiphertext,
+    ek: &'a [u8; MLKEM768_EK_LEN],
+}
+
+/// Derive a Noise PSK from one or more ML-KEM encapsulations and the channel:
+/// `SHA-256(len ‖ label ‖ ss... ‖ ct... ‖ ek... ‖ channel_id)`. The label fixes how many
+/// encapsulations there are and every input has a fixed length, so the concatenation is
+/// unambiguous. Whoever lacks one of the shared secrets cannot compute the PSK.
+fn derive_psk(label: &[u8], kems: &[KemInput<'_>], channel: &ChannelId) -> Zeroizing<[u8; 32]> {
     let mut h = Sha256::new();
     h.update((label.len() as u32).to_le_bytes());
     h.update(label);
-    h.update(ss.as_bytes());
-    h.update(ct);
-    h.update(ek);
+    for k in kems {
+        h.update(k.ss.as_bytes());
+    }
+    for k in kems {
+        h.update(k.ct);
+    }
+    for k in kems {
+        h.update(k.ek);
+    }
     h.update(channel.0);
     Zeroizing::new(h.finalize().into())
 }
@@ -343,8 +405,14 @@ fn builder<'a, R: RngCore + CryptoRng>(rng: &mut R) -> snow::Builder<'a> {
 }
 
 /// An established `ct-e2e/1` session.
+///
+/// On the initiator this exists once message 2 verified (the responder is authenticated). On
+/// the responder it exists only after the initiator's confirmation verified
+/// ([`PendingResponder::confirm`]); there is no other way to obtain one, so holding an
+/// `Established` means the peer named by `peer_static` took part in this very session.
 pub struct Established {
     /// The transport state; feed it to the pumps in [`crate::noise`] / [`crate::delivery`].
+    /// The initiator's sending direction has already carried the confirmation (nonce 0).
     pub transport: TransportState,
     /// The Noise handshake hash: a channel binding unique to this session.
     pub handshake_hash: [u8; 32],
@@ -361,23 +429,27 @@ impl std::fmt::Debug for Established {
 }
 
 /// Initiator state between message 1 and message 2.
-pub struct Initiator {
+pub struct Initiator<'a> {
     hs: snow::HandshakeState,
     channel: ChannelId,
     eph: MlKemKeypair,
+    own_mlkem: &'a MlKemKeypair,
 }
 
-impl Initiator {
+impl<'a> Initiator<'a> {
     /// Build message 1 for `channel`.
     ///
-    /// `peer_noise_public` and `peer_mlkem` are the responder's static keys, both taken from
-    /// the channel's verified descriptor ([`super::channel_id::WrapChannelDescriptor`]).
+    /// `own_noise_private` and `own_mlkem` are the member's two static handshake keys, the
+    /// ones its grant v2 names. `peer_noise_public` and `peer_mlkem` are the responder's
+    /// static keys, both taken from the channel's verified descriptor
+    /// ([`super::channel_id::WrapChannelDescriptor`]).
     ///
     /// Randomness is drawn from `rng` in this order, which the interoperability vectors pin:
     /// 32 bytes (static encapsulation), 64 bytes (ephemeral ML-KEM seed), 32 bytes (Noise).
     pub fn start<R: RngCore + CryptoRng>(
         channel: &ChannelId,
         own_noise_private: &[u8; 32],
+        own_mlkem: &'a MlKemKeypair,
         peer_noise_public: &[u8; 32],
         peer_mlkem: &MlKemPublicKey,
         payload: &[u8],
@@ -388,7 +460,11 @@ impl Initiator {
         }
         let (ct_static, ss_static) = peer_mlkem.encapsulate(rng);
         let eph = MlKemKeypair::generate(rng);
-        let psk0 = derive_psk(PSK0_LABEL, &ss_static, &ct_static, peer_mlkem.as_bytes(), channel);
+        let psk0 = derive_psk(
+            PSK0_LABEL,
+            &[KemInput { ss: &ss_static, ct: &ct_static, ek: peer_mlkem.as_bytes() }],
+            channel,
+        );
         let prologue = prologue(channel, &ct_static);
         let mut hs = builder(rng)
             .local_private_key(own_noise_private)
@@ -404,22 +480,42 @@ impl Initiator {
         msg[..MLKEM768_CT_LEN].copy_from_slice(&ct_static);
         let n = hs.write_message(&inner, &mut msg[MLKEM768_CT_LEN..])?;
         msg.truncate(MLKEM768_CT_LEN + n);
-        Ok((Self { hs, channel: *channel, eph }, msg))
+        Ok((Self { hs, channel: *channel, eph, own_mlkem }, msg))
     }
 
-    /// Process message 2 and finish the handshake.
-    pub fn finish(mut self, message2: &[u8]) -> Result<Established, E2eError> {
+    /// Process message 2 and finish the handshake. Returns the session and the confirmation
+    /// record.
+    ///
+    /// **Send the confirmation as the next frame, before anything else.** The responder
+    /// treats the session as non-existent until it has verified it; application records may
+    /// follow immediately, without waiting for an answer. [`e2e_initiate`] does this.
+    pub fn finish(mut self, message2: &[u8]) -> Result<(Established, Vec<u8>), E2eError> {
         if message2.len() < MESSAGE2_MIN_LEN {
             return Err(E2eError::Format("message 2 too short"));
         }
         let ct_eph: MlKemCiphertext = message2[..MLKEM768_CT_LEN].try_into().expect("length checked");
+        let ct_init: MlKemCiphertext =
+            message2[MLKEM768_CT_LEN..MESSAGE2_KEM_LEN].try_into().expect("length checked");
         let ss_eph = self.eph.decapsulate(&ct_eph);
-        let psk2 = derive_psk(PSK2_LABEL, &ss_eph, &ct_eph, self.eph.public().as_bytes(), &self.channel);
+        let ss_init = self.own_mlkem.decapsulate(&ct_init);
+        let psk2 = derive_psk(
+            PSK2_LABEL,
+            &[
+                KemInput { ss: &ss_eph, ct: &ct_eph, ek: self.eph.public().as_bytes() },
+                KemInput { ss: &ss_init, ct: &ct_init, ek: self.own_mlkem.public().as_bytes() },
+            ],
+            &self.channel,
+        );
         self.hs.set_psk(2, &psk2[..])?;
         let mut payload = vec![0u8; message2.len()];
-        let n = self.hs.read_message(&message2[MLKEM768_CT_LEN..], &mut payload)?;
+        let n = self.hs.read_message(&message2[MESSAGE2_KEM_LEN..], &mut payload)?;
         payload.truncate(n);
-        finish(self.hs, payload)
+        let mut established = finish(self.hs, payload)?;
+        let mut confirmation = vec![0u8; CONFIRMATION_LEN];
+        let n = established.transport.write_message(CONFIRMATION_PLAINTEXT, &mut confirmation)?;
+        debug_assert_eq!(n, CONFIRMATION_LEN);
+        confirmation.truncate(n);
+        Ok((established, confirmation))
     }
 }
 
@@ -448,7 +544,11 @@ impl Responder {
         }
         let ct_static: MlKemCiphertext = message1[..MLKEM768_CT_LEN].try_into().expect("length checked");
         let ss_static = own_mlkem.decapsulate(&ct_static);
-        let psk0 = derive_psk(PSK0_LABEL, &ss_static, &ct_static, own_mlkem.public().as_bytes(), channel);
+        let psk0 = derive_psk(
+            PSK0_LABEL,
+            &[KemInput { ss: &ss_static, ct: &ct_static, ek: own_mlkem.public().as_bytes() }],
+            channel,
+        );
         let prologue = prologue(channel, &ct_static);
         let mut hs = builder(rng)
             .local_private_key(own_noise_private)
@@ -470,30 +570,101 @@ impl Responder {
         Ok((Self { hs, channel: *channel, peer_ephemeral, peer_static }, payload))
     }
 
-    /// The initiator's X25519 static key, proved by message 1. Check it against the channel's
-    /// members before answering.
+    /// The X25519 static key message 1 was made with. Check it against the channel's members
+    /// before answering ([`super::grant::authorize_handshake_peer`]). This is a claim, not yet
+    /// an authenticated peer: message 1 may be a replay, and X25519 alone does not withstand
+    /// a quantum attacker. The peer is authenticated by [`PendingResponder::confirm`].
     pub fn peer_static(&self) -> &[u8; 32] {
         &self.peer_static
     }
 
-    /// Build message 2 and finish the handshake.
+    /// Build message 2. `peer_mlkem` is the initiator's static ML-KEM key **from its grant**
+    /// ([`super::grant::ChannelGrantV2::holder_mlkem`] of the grant that authorized
+    /// [`Responder::peer_static`]); the transport keys depend on a secret encapsulated
+    /// against it.
+    ///
+    /// The result is a [`PendingResponder`]: no session exists until the initiator's
+    /// confirmation has been verified with [`PendingResponder::confirm`].
+    ///
+    /// Randomness is drawn from `rng` in this order, which the interoperability vectors pin:
+    /// 32 bytes (encapsulation against the ephemeral key), 32 bytes (encapsulation against
+    /// the initiator's static key). The Noise ephemeral key was drawn in
+    /// [`Responder::read_message1`].
     pub fn write_message2<R: RngCore + CryptoRng>(
         mut self,
+        peer_mlkem: &MlKemPublicKey,
         payload: &[u8],
         rng: &mut R,
-    ) -> Result<(Vec<u8>, Established), E2eError> {
+    ) -> Result<(Vec<u8>, PendingResponder), E2eError> {
         if payload.len() > MESSAGE2_MAX_PAYLOAD {
             return Err(E2eError::Format("message 2 payload too large"));
         }
         let (ct_eph, ss_eph) = self.peer_ephemeral.encapsulate(rng);
-        let psk2 = derive_psk(PSK2_LABEL, &ss_eph, &ct_eph, self.peer_ephemeral.as_bytes(), &self.channel);
+        let (ct_init, ss_init) = peer_mlkem.encapsulate(rng);
+        let psk2 = derive_psk(
+            PSK2_LABEL,
+            &[
+                KemInput { ss: &ss_eph, ct: &ct_eph, ek: self.peer_ephemeral.as_bytes() },
+                KemInput { ss: &ss_init, ct: &ct_init, ek: peer_mlkem.as_bytes() },
+            ],
+            &self.channel,
+        );
         self.hs.set_psk(2, &psk2[..])?;
-        let mut msg = vec![0u8; MLKEM768_CT_LEN + NOISE2_OVERHEAD + payload.len()];
+        let mut msg = vec![0u8; MESSAGE2_KEM_LEN + NOISE2_OVERHEAD + payload.len()];
         msg[..MLKEM768_CT_LEN].copy_from_slice(&ct_eph);
-        let n = self.hs.write_message(payload, &mut msg[MLKEM768_CT_LEN..])?;
-        msg.truncate(MLKEM768_CT_LEN + n);
+        msg[MLKEM768_CT_LEN..MESSAGE2_KEM_LEN].copy_from_slice(&ct_init);
+        let n = self.hs.write_message(payload, &mut msg[MESSAGE2_KEM_LEN..])?;
+        msg.truncate(MESSAGE2_KEM_LEN + n);
         let established = finish(self.hs, Vec::new())?;
-        Ok((msg, established))
+        Ok((msg, PendingResponder { established }))
+    }
+}
+
+/// Responder state after message 2 and before the initiator's confirmation.
+///
+/// Deliberately opaque: it holds the session keys but offers no way to read or write a
+/// transport record, so nothing can be pumped to or from the service behind the channel in
+/// this state. The only way forward is [`PendingResponder::confirm`]; dropping it discards the
+/// keys.
+pub struct PendingResponder {
+    established: Established,
+}
+
+impl PendingResponder {
+    /// The X25519 static key message 1 was made with. Still a claim, see
+    /// [`Responder::peer_static`].
+    pub fn peer_static(&self) -> &[u8; 32] {
+        &self.established.peer_static
+    }
+
+    /// Verify the initiator's confirmation, the first transport record it sends, and only
+    /// then hand out the session.
+    ///
+    /// The record verifies only under this session's keys, which depend on the responder's
+    /// fresh ephemeral X25519 key and on its two fresh encapsulations. A peer that replays a
+    /// recorded message 1 -- or a recorded confirmation of an earlier session -- cannot
+    /// produce it; neither can a peer that holds only the X25519 secret or only the ML-KEM
+    /// secret of the member. Anything else is [`E2eError::NotConfirmed`] and the keys are
+    /// dropped.
+    pub fn confirm(mut self, confirmation: &[u8]) -> Result<Established, E2eError> {
+        if confirmation.len() != CONFIRMATION_LEN {
+            return Err(E2eError::NotConfirmed);
+        }
+        let mut plain = [0u8; CONFIRMATION_LEN];
+        match self.established.transport.read_message(confirmation, &mut plain) {
+            Ok(n) if &plain[..n] == CONFIRMATION_PLAINTEXT => Ok(self.established),
+            _ => Err(E2eError::NotConfirmed),
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PendingResponder {{ claimed peer_static: {}.., unconfirmed }}",
+            crate::hex::encode(&self.established.peer_static[..8])
+        )
     }
 }
 
@@ -545,6 +716,15 @@ impl GateKey {
     pub fn source(bytes: &[u8]) -> Self {
         Self::derive(3, bytes)
     }
+}
+
+/// What the responder's `authorize` callback returns for an initiator it admits.
+pub struct Authorized {
+    /// The initiator's static ML-KEM key, taken from the grant that names its X25519 static
+    /// key ([`super::grant::ChannelGrantV2::holder_mlkem`]). Message 2 encapsulates against it.
+    pub peer_mlkem: MlKemPublicKey,
+    /// The payload of message 2.
+    pub answer: Vec<u8>,
 }
 
 /// Admission control in front of the responder's KEM operations.
@@ -642,7 +822,8 @@ impl<C: Fn() -> u64> KemGate for WindowKemGate<C> {
     }
 }
 
-/// Default read deadline of [`e2e_respond`] for the preamble and message 1 together.
+/// Default read deadline of [`e2e_respond`]: for the preamble and message 1 together, and
+/// once more for the confirmation after message 2.
 pub const DEFAULT_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest read deadline [`e2e_respond`] applies, whatever the caller passes.
 pub const MAX_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -675,13 +856,17 @@ impl Default for RekeyPolicy {
 
 /// Run the initiator side of `ct-e2e/1` over `(send, recv)`.
 ///
-/// Writes the preamble and message 1, then waits for message 2. Like [`crate::a2a`], this has
-/// no timeout of its own; the caller wraps it.
+/// Writes the preamble and message 1, waits for message 2, then writes the confirmation.
+/// `payload` is what the responder's `authorize` sees; on a ct-wrap channel it carries the
+/// member's grant v2, which names `own_noise_private`'s public key and `own_mlkem`'s public
+/// key. Like [`crate::a2a`], this has no timeout of its own; the caller wraps it.
+#[allow(clippy::too_many_arguments)]
 pub async fn e2e_initiate<W, R, G>(
     send: &mut W,
     recv: &mut R,
     channel: &ChannelId,
     own_noise_private: &[u8; 32],
+    own_mlkem: &MlKemKeypair,
     peer_noise_public: &[u8; 32],
     peer_mlkem: &MlKemPublicKey,
     payload: &[u8],
@@ -693,7 +878,7 @@ where
     G: RngCore + CryptoRng,
 {
     let (initiator, message1) =
-        Initiator::start(channel, own_noise_private, peer_noise_public, peer_mlkem, payload, rng)?;
+        Initiator::start(channel, own_noise_private, own_mlkem, peer_noise_public, peer_mlkem, payload, rng)?;
     let mut out = frame(&PREAMBLE);
     out.extend_from_slice(&frame(&message1));
     send.write_all(&out).await?;
@@ -704,7 +889,9 @@ where
     if let Some(reason) = parse_refusal(&message2) {
         return Err(E2eError::RefusedByPeer(reason));
     }
-    initiator.finish(&message2)
+    let (established, confirmation) = initiator.finish(&message2)?;
+    send.write_all(&frame(&confirmation)).await?;
+    Ok(established)
 }
 
 /// What stands in front of the responder's KEM operations: who is asking, the gate that
@@ -714,8 +901,9 @@ pub struct Admission<'a, K: KemGate + ?Sized> {
     pub gate: &'a K,
     /// The source of this handshake, known before any KEM operation.
     pub source: GateKey,
-    /// Deadline for the preamble and message 1 together. Capped at
-    /// [`MAX_HANDSHAKE_READ_TIMEOUT`]; [`DEFAULT_HANDSHAKE_READ_TIMEOUT`] is the profile value.
+    /// Deadline for the preamble and message 1 together, and again for the confirmation
+    /// after message 2. Capped at [`MAX_HANDSHAKE_READ_TIMEOUT`];
+    /// [`DEFAULT_HANDSHAKE_READ_TIMEOUT`] is the profile value.
     pub read_timeout: Duration,
 }
 
@@ -774,12 +962,23 @@ async fn read_opening<R: AsyncRead + Unpin>(recv: &mut R) -> Result<Opening, E2e
 /// 2. ask `admission.gate` for `admission.source`; a refusal is answered with
 ///    [`PqRefusal::Busy`] and costs no KEM operation;
 /// 3. decapsulate and read message 1;
-/// 4. call `authorize` with the initiator's static key and payload. `authorize` returns the
-///    payload for message 2, or `None` to reject the initiator, in which case nothing is sent
-///    and the result is [`E2eError::PeerNotAuthorized`]. On a ct-wrap channel `authorize`
-///    checks the key with [`super::grant::authorize_handshake_peer`].
+/// 4. call `authorize` with the X25519 static key message 1 was made with and its payload.
+///    `authorize` returns the initiator's static ML-KEM key and the payload for message 2
+///    ([`Authorized`]), or `None` to reject the initiator, in which case nothing is sent and
+///    the result is [`E2eError::PeerNotAuthorized`]. On a ct-wrap channel `authorize` checks
+///    the key with [`super::grant::authorize_handshake_peer`] and returns the ML-KEM key of
+///    that same grant;
+/// 5. encapsulate twice, send message 2;
+/// 6. read the initiator's confirmation within `admission.read_timeout` and verify it, else
+///    [`E2eError::NotConfirmed`] or [`E2eError::ConfirmationTimeout`].
 ///
-/// The deadline uses the tokio timer, so the caller runs inside a tokio runtime with the
+/// **Only step 6 authenticates the initiator.** `authorize` runs for every message 1 that
+/// decrypts, including a replayed one, so it must do nothing that only a live member may
+/// cause: no connection to the service, no state that outlives the call. It verifies the
+/// grant and returns. The caller connects to the service and re-checks revocation after this
+/// function has returned `Ok`; an error means there is no session and nothing to pump.
+///
+/// The deadlines use the tokio timer, so the caller runs inside a tokio runtime with the
 /// time driver (every native listener does; the browser side only initiates).
 #[allow(clippy::too_many_arguments)]
 pub async fn e2e_respond<W, R, G, K, A>(
@@ -797,7 +996,7 @@ where
     R: AsyncRead + Unpin,
     G: RngCore + CryptoRng,
     K: KemGate + ?Sized,
-    A: FnOnce(&[u8; 32], &[u8]) -> Option<Vec<u8>>,
+    A: FnOnce(&[u8; 32], &[u8]) -> Option<Authorized>,
 {
     let limit = admission.read_timeout.min(MAX_HANDSHAKE_READ_TIMEOUT);
     let message1 = match tokio::time::timeout(limit, read_opening(recv)).await {
@@ -814,11 +1013,37 @@ where
 
     let (responder, offer) = Responder::read_message1(channel, own_noise_private, own_mlkem, &message1, rng)?;
     let peer_static = *responder.peer_static();
-    let answer = authorize(&peer_static, &offer).ok_or(E2eError::PeerNotAuthorized)?;
-    let (message2, mut established) = responder.write_message2(&answer, rng)?;
+    let authorized = authorize(&peer_static, &offer).ok_or(E2eError::PeerNotAuthorized)?;
+    let (message2, pending) = responder.write_message2(&authorized.peer_mlkem, &authorized.answer, rng)?;
     send.write_all(&frame(&message2)).await?;
+
+    // Up to here the peer has shown nothing a recording of an earlier message 1 does not
+    // show. The session exists only once the confirmation verifies.
+    let confirmation = match tokio::time::timeout(limit, read_confirmation(recv)).await {
+        Err(_elapsed) => return Err(E2eError::ConfirmationTimeout),
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(record)) => record,
+    };
+    let mut established = pending.confirm(&confirmation)?;
     established.payload = offer;
     Ok(established)
+}
+
+/// Read the confirmation frame. A stream that ends, or a frame of any other length, is
+/// [`E2eError::NotConfirmed`]; its body is not read.
+async fn read_confirmation<R: AsyncRead + Unpin>(recv: &mut R) -> Result<[u8; CONFIRMATION_LEN], E2eError> {
+    let eof_is_unconfirmed = |e: io::Error| match e.kind() {
+        io::ErrorKind::UnexpectedEof => E2eError::NotConfirmed,
+        _ => E2eError::Io(e),
+    };
+    let mut len = [0u8; 2];
+    recv.read_exact(&mut len).await.map_err(eof_is_unconfirmed)?;
+    if u16::from_be_bytes(len) as usize != CONFIRMATION_LEN {
+        return Err(E2eError::NotConfirmed);
+    }
+    let mut record = [0u8; CONFIRMATION_LEN];
+    recv.read_exact(&mut record).await.map_err(eof_is_unconfirmed)?;
+    Ok(record)
 }
 
 async fn refuse<W: AsyncWrite + Unpin>(send: &mut W, reason: PqRefusal) -> Result<Established, E2eError> {
@@ -873,7 +1098,9 @@ mod tests {
     #[test]
     fn sizes_match_the_measured_spike() {
         assert_eq!(MESSAGE1_MIN_LEN, 2368);
-        assert_eq!(MESSAGE2_MIN_LEN, 1136);
+        assert_eq!(MESSAGE2_MIN_LEN, 2224, "two ML-KEM ciphertexts and the Noise part");
+        assert_eq!(CONFIRMATION_LEN, 32);
+        assert_ne!(CONFIRMATION_LEN, PREAMBLE.len(), "a confirmation is never mistaken for a preamble");
     }
 
     fn key(n: u8) -> GateKey {
