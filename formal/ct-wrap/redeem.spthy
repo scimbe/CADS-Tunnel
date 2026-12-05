@@ -1,0 +1,184 @@
+/*
+ * Redemption of an invitation v2 with a one-time seed (crates/common/src/ctwrap/invite.rs,
+ * grant.rs, channel_id.rs).
+ *
+ * Parties: the operator's `expose` process (holds the hybrid operator key and the journal),
+ * the invitee's `wrap`, and the control plane, which IS the adversary: it sees, drops,
+ * replays and rewrites every message. Only the invite code travels out of band.
+ *
+ * What is modelled
+ *   - The channel id is a hash over the operator's two public keys (self-certifying): `wrap`
+ *     takes the keys from the network and checks them against the id in the code.
+ *   - The invitation and the grant v2 carry a hybrid signature: Ed25519 AND ML-DSA-65 must
+ *     both verify.
+ *   - The one-time seed is an Ed25519 key; the redeem proof is a signature with it over
+ *     channel, invitee identity, holder key and Noise key.
+ *   - The journal entry of an invitation is consumed by the first redemption.
+ *   - The signed body of a grant v2 names the channel, the holder key and the member's Noise
+ *     key, exactly as ChannelGrantV2::signing_bytes does ("ct-grant:v2|channel|holder|
+ *     noise=...|..."). wrap accepts a grant only for its own holder and Noise key
+ *     (verify_grant_for_wrap_channel); expose authorizes the X25519 key of a handshake only
+ *     if a grant v2 of its channel names exactly that key (authorize_handshake_peer).
+ *   - The operator's Ed25519 key also signs grant v1 claims of the adversary's choice (the
+ *     same key serves classical channels).
+ *   - "Ed25519 is broken": Break_Ed hands out any Ed25519 secret, including one-time seeds.
+ *     "ML-DSA is broken": Break_PQ hands out any ML-DSA secret.
+ *
+ * Not modelled: expiry, revocation, the retry that returns the stored grant, encodings.
+ */
+theory ct_wrap_redeem
+begin
+
+builtins: signing, hashing
+
+functions: pqpk/1, pqsign/2, pqverify/3
+equations: pqverify(pqsign(m, sk), m, pqpk(sk)) = true
+
+restriction Eq:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+rule Operator_Setup:
+    let opkE = pk(~e)
+        opkP = pqpk(~q)
+        c    = h(<'ct-wrap-channel-v1', opkE, opkP, ~salt>)
+    in
+    [ Fr(~e), Fr(~q), Fr(~salt) ]
+  -->
+    [ !Op(c, ~e, ~q)
+    , !EdSecret(opkE, ~e)
+    , !PqSecret(opkP, ~q)
+    , Out(<opkE, opkP, ~salt>) ]
+
+rule Break_Ed:
+    [ !EdSecret(P, x) ] --[ BrokenEd(P) ]-> [ Out(x) ]
+
+rule Break_PQ:
+    [ !PqSecret(P, x) ] --[ BrokenPQ(P) ]-> [ Out(x) ]
+
+/* expose invite: one-time seed, signed invitation, journal entry, code out of band. */
+rule Invite:
+    let inv  = pk(~seed)
+        body = <'ct-chan-invite-v2', c, inv>
+    in
+    [ !Op(c, ~e, ~q), Fr(~seed) ]
+  --[ Invited(c, inv) ]->
+    [ Journal_Issued(c, inv)
+    , !Code(c, ~seed)
+    , !EdSecret(inv, ~seed)
+    , Out(<body, sign(body, ~e), pqsign(body, ~q)>) ]
+
+/* The code is a bearer secret; its delivery path can leak. */
+rule Code_Leak:
+    [ !Code(c, seed) ] --[ CodeLeaked(c, pk(seed)) ]-> [ Out(seed) ]
+
+/* wrap: checks descriptor and invitation, makes its keys, sends the request. */
+rule Redeem_Request:
+    let inv    = pk(seed)
+        body   = <'ct-chan-invite-v2', c, inv>
+        holder = pk(~hk)
+        npk    = pk(~nk)
+        att    = sign(<'ct-noise-attest', c, npk>, ~hk)
+        proof  = sign(<'ct-wrap-redeem-v2', c, inv, holder, npk>, seed)
+    in
+    [ !Code(c, seed), In(<opkE, opkP, salt>), In(<body, s1, s2>), Fr(~hk), Fr(~nk) ]
+  --[ Eq(c, h(<'ct-wrap-channel-v1', opkE, opkP, salt>))
+    , Eq(verify(s1, body, opkE), true)
+    , Eq(pqverify(s2, body, opkP), true)
+    , Requested(c, inv, holder, npk) ]->
+    [ St_W(c, opkE, opkP, holder, npk)
+    , Out(<body, s1, s2, holder, npk, att, proof>) ]
+
+/* expose: issues exactly one grant v2 per invitation. */
+rule Issue:
+    let body  = <'ct-chan-invite-v2', c, inv>
+        gbody = <'ct-grant:v2', c, holder, npk, 'legacy-forward', 'pq=required'>
+    in
+    [ !Op(c, ~e, ~q), Journal_Issued(c, inv), In(<body, s1, s2, holder, npk, att, proof>) ]
+  --[ Eq(verify(s1, body, pk(~e)), true)
+    , Eq(pqverify(s2, body, pqpk(~q)), true)
+    , Eq(verify(proof, <'ct-wrap-redeem-v2', c, inv, holder, npk>, inv), true)
+    , Eq(verify(att, <'ct-noise-attest', c, npk>, holder), true)
+    , Issued(c, inv, holder, npk) ]->
+    [ Out(<gbody, sign(gbody, ~e), pqsign(gbody, ~q)>) ]
+
+/* wrap: accepts a grant only as v2 with both signatures under the keys bound in the id. */
+rule Accept:
+    let gbody = <'ct-grant:v2', c, holder, npk, 'legacy-forward', 'pq=required'>
+    in
+    [ St_W(c, opkE, opkP, holder, npk), In(<gbody, g1, g2>) ]
+  --[ Eq(verify(g1, gbody, opkE), true)
+    , Eq(pqverify(g2, gbody, opkP), true)
+    , Accepted(c, opkE, opkP, holder, npk) ]->
+    [ ]
+
+/* expose: authorizes the static X25519 key of a ct-e2e/1 initiator. The grant comes from the
+   network (the initiator presents it); the key is accepted only if a grant v2 of this
+   channel with both operator signatures names exactly that key. */
+rule Expose_Authorize:
+    let gbody = <'ct-grant:v2', c, holder, npk, 'legacy-forward', 'pq=required'>
+    in
+    [ !Op(c, ~e, ~q), In(<gbody, g1, g2>) ]
+  --[ Eq(verify(g1, gbody, pk(~e)), true)
+    , Eq(pqverify(g2, gbody, pqpk(~q)), true)
+    , Authorized(c, pk(~e), pqpk(~q), holder, npk) ]->
+    [ ]
+
+/* The classical grant path of the same operator key, as an oracle for the adversary. */
+rule Grant_V1_Oracle:
+    [ !Op(c, ~e, ~q), In(claims) ]
+  --[ V1Signed(claims) ]->
+    [ Out(sign(<'ct-grant:v1', claims>, ~e)) ]
+
+lemma executable:
+  exists-trace
+  "Ex c opkE opkP holder npk inv #i #j #k #l.
+        Requested(c, inv, holder, npk) @ i
+      & Issued(c, inv, holder, npk) @ j
+      & Accepted(c, opkE, opkP, holder, npk) @ k
+      & Authorized(c, opkE, opkP, holder, npk) @ l
+      & not (Ex P #r. BrokenEd(P) @ r)
+      & not (Ex P #r. BrokenPQ(P) @ r)
+      & not (Ex x y #r. CodeLeaked(x, y) @ r)"
+
+/* Authenticity of the grant, hybrid, and no downgrade to v1. wrap accepts a grant only if
+   expose issued exactly this grant (channel, holder, Noise key) as v2, unless Ed25519 AND
+   ML-DSA of the operator are both broken. A v1 signature of the same operator key, or a
+   broken Ed25519 key alone, is not enough. */
+lemma grant_authentic_hybrid_no_downgrade:
+  "All c opkE opkP holder npk #i.
+        Accepted(c, opkE, opkP, holder, npk) @ i
+    ==> (Ex inv #j. Issued(c, inv, holder, npk) @ j & j < i)
+      | ( (Ex #r. BrokenEd(opkE) @ r & r < i) & (Ex #r. BrokenPQ(opkP) @ r & r < i) )"
+
+/* The binding member -> handshake key is hybrid. expose authorizes a Noise key for a holder
+   only if it issued a grant v2 for exactly this channel, holder and Noise key, unless
+   Ed25519 AND ML-DSA of the operator are both broken. In particular a forged v1 Noise
+   attestation (Ed25519 of the holder), a v1 grant, or a broken Ed25519 key alone does not
+   make expose accept another X25519 key. */
+lemma handshake_key_authorized_only_by_an_issued_grant:
+  "All c opkE opkP holder npk #i.
+        Authorized(c, opkE, opkP, holder, npk) @ i
+    ==> (Ex inv #j. Issued(c, inv, holder, npk) @ j & j < i)
+      | ( (Ex #r. BrokenEd(opkE) @ r & r < i) & (Ex #r. BrokenPQ(opkP) @ r & r < i) )"
+
+/* The control plane cannot obtain or redirect a grant. expose issues only for the holder
+   and Noise key that the owner of the code chose, unless the code leaked or the one-time
+   Ed25519 seed was broken. (The seed proof is classical: this is the stated limit.) */
+lemma issue_only_for_the_code_holder:
+  "All c inv holder npk #i.
+        Issued(c, inv, holder, npk) @ i
+    ==> (Ex #j. Requested(c, inv, holder, npk) @ j & j < i)
+      | (Ex #r. CodeLeaked(c, inv) @ r & r < i)
+      | (Ex #r. BrokenEd(inv) @ r & r < i)"
+
+/* One seed, one grant. */
+lemma one_grant_per_invitation:
+  "All c inv h1 n1 h2 n2 #i #j.
+        Issued(c, inv, h1, n1) @ i & Issued(c, inv, h2, n2) @ j ==> #i = #j"
+
+/* Nothing is issued for an invitation expose did not create. */
+lemma issue_only_for_own_invitations:
+  "All c inv holder npk #i.
+        Issued(c, inv, holder, npk) @ i ==> (Ex #j. Invited(c, inv) @ j & j < i)"
+
+end
