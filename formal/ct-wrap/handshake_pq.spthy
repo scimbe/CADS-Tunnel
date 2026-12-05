@@ -1,0 +1,174 @@
+/*
+ * Suite ct-e2e/1 against an adversary for whom X25519 does not exist.
+ *
+ * Same messages and key schedule as handshake.spthy, with one change: every X25519 shared
+ * secret is the public function x25519(a, b) of the two public values. Whoever sees the
+ * public keys knows es, ss, ee and se, from the first message on. What is proved here
+ * therefore rests on ML-KEM-768 alone:
+ *
+ *   - confidentiality of the session key,
+ *   - forward secrecy: a static ML-KEM key that leaks after the session does not open it,
+ *   - authenticity of the responder,
+ *   - no downgrade to the classical suite.
+ *
+ * The initiator is NOT authenticated in this setting (its only credential in the handshake
+ * is the X25519 static key); handshake.spthy states that limit as a lemma.
+ *
+ * "ML-KEM is broken": rule Break_KEM hands out any ML-KEM decapsulation key.
+ */
+theory ct_e2e1_handshake_pq
+begin
+
+builtins: hashing, symmetric-encryption
+
+functions: kempk/1, kemenc/2, kemdec/2, xpk/1, x25519/2
+equations: kemdec(kemenc(m, kempk(sk)), sk) = m
+
+rule Register:
+    [ Fr(~s), Fr(~z) ]
+  -->
+    [ !Ltk($A, ~s, ~z)
+    , !Pk($A, xpk(~s), kempk(~z))
+    , !KemSecret(kempk(~z), ~z)
+    , Out(<xpk(~s), kempk(~z), ~s>) ]
+
+rule Break_KEM:
+    [ !KemSecret(P, z) ] --[ BrokenKEM(P) ]-> [ Out(z) ]
+
+/* ---------------- hybrid suite ---------------- */
+
+rule I_1:
+    let pkI  = xpk(~sI)
+        ct_s = kemenc(~ss_s, kemR)
+        psk0 = h(<'psk0', ~ss_s, ct_s, kemR, $c>)
+        eI   = xpk(~ei)
+        ekE  = kempk(~ze)
+        h0   = h(<'ct-e2e/1', $c, ct_s>)
+        k0   = h(<psk0, h0, eI>)
+        k1   = h(<k0, x25519(eI, pkR)>)
+        c_s  = senc(pkI, k1)
+        k2   = h(<x25519(pkI, pkR), k1, c_s>)
+        c_p  = senc(<ekE, $p1>, k2)
+        m1   = <ct_s, eI, c_s, c_p>
+    in
+    [ !Ltk($I, ~sI, ~zI), !Pk($R, pkR, kemR), Fr(~ss_s), Fr(~ei), Fr(~ze) ]
+  --[ IStart(pkI, pkR, kemR, $c, eI, ekE) ]->
+    [ Out(<m1, ~ei>)
+    , St_I(pkI, pkR, kemR, $c, eI, ~ze, k2, m1)
+    , !KemSecret(ekE, ~ze) ]
+
+rule R_1:
+    let pkR  = xpk(~sR)
+        kemR = kempk(~zR)
+        ct_s = kemenc(ss_s, kemR)
+        psk0 = h(<'psk0', ss_s, ct_s, kemR, $c>)
+        h0   = h(<'ct-e2e/1', $c, ct_s>)
+        k0   = h(<psk0, h0, eI>)
+        k1   = h(<k0, x25519(eI, pkR)>)
+        c_s  = senc(pkI, k1)
+        k2   = h(<x25519(pkI, pkR), k1, c_s>)
+        c_p  = senc(<ekE, p1>, k2)
+        m1   = <ct_s, eI, c_s, c_p>
+    in
+    [ !Ltk($R, ~sR, ~zR), !Pk($I, pkI, kemI), In(m1) ]
+  --[ RAccept(pkI, pkR, kemR, $c, eI, ekE) ]->
+    [ St_R(pkI, pkR, kemR, $c, eI, ekE, k2, m1) ]
+
+rule R_2:
+    let ct_e = kemenc(~ss_e, ekE)
+        eR   = xpk(~er)
+        psk2 = h(<'psk2', ~ss_e, ct_e, ekE, c>)
+        k3   = h(<psk2, k2, m1, ct_e, eR, x25519(eI, eR), x25519(pkI, eR)>)
+        m2   = <ct_e, eR, senc($p2, k3)>
+    in
+    [ St_R(pkI, pkR, kemR, c, eI, ekE, k2, m1), Fr(~ss_e), Fr(~er) ]
+  --[ RDone(pkI, pkR, kemR, c, eI, ekE, h(<'transport', k3>)) ]->
+    [ Out(<m2, ~er>) ]
+
+rule I_2:
+    let ekE  = kempk(~ze)
+        ct_e = kemenc(ss_e, ekE)
+        psk2 = h(<'psk2', ss_e, ct_e, ekE, c>)
+        k3   = h(<psk2, k2, m1, ct_e, eR, x25519(eI, eR), x25519(pkI, eR)>)
+    in
+    [ St_I(pkI, pkR, kemR, c, eI, ~ze, k2, m1), In(<ct_e, eR, senc(p2, k3)>) ]
+  --[ IDone(pkI, pkR, kemR, c, eI, ekE, h(<'transport', k3>)) ]->
+    [ ]
+
+/* ---------------- classical suite: nothing in it is secret here ---------------- */
+
+rule CI_1:
+    let pkI = xpk(~sI)
+        eI  = xpk(~ei)
+        k0  = h(<'Noise_IK', eI>)
+        k1  = h(<k0, x25519(eI, pkR)>)
+        c_s = senc(pkI, k1)
+        k2  = h(<x25519(pkI, pkR), k1, c_s>)
+        m1  = <eI, c_s, senc($p1, k2)>
+    in
+    [ !Ltk($I, ~sI, ~zI), !Pk($R, pkR, kemR), Fr(~ei) ]
+  -->
+    [ Out(<m1, ~ei>), St_CI(pkI, eI, k2, m1) ]
+
+rule CR_1:
+    let pkR = xpk(~sR)
+        k0  = h(<'Noise_IK', eI>)
+        k1  = h(<k0, x25519(eI, pkR)>)
+        c_s = senc(pkI, k1)
+        k2  = h(<x25519(pkI, pkR), k1, c_s>)
+        m1  = <eI, c_s, senc(p1, k2)>
+        eR  = xpk(~er)
+        k3  = h(<k2, m1, eR, x25519(eI, eR), x25519(pkI, eR)>)
+    in
+    [ !Ltk($R, ~sR, ~zR), !Pk($I, pkI, kemI), In(m1), Fr(~er) ]
+  --[ ClassicDone(h(<'transport', k3>)) ]->
+    [ Out(<eR, senc($p2, k3), ~er>) ]
+
+rule CI_2:
+    let k3 = h(<k2, m1, eR, x25519(eI, eR), x25519(pkI, eR)>)
+    in
+    [ St_CI(pkI, eI, k2, m1), In(<eR, senc(p2, k3)>) ]
+  --[ ClassicDone(h(<'transport', k3>)) ]->
+    [ ]
+
+/* ---------------- lemmas ---------------- */
+
+lemma executable:
+  exists-trace
+  "Ex pkI pkR kemR c eI ekE k #i #j.
+        IDone(pkI, pkR, kemR, c, eI, ekE, k) @ i
+      & RDone(pkI, pkR, kemR, c, eI, ekE, k) @ j
+      & not (Ex P #r. BrokenKEM(P) @ r)"
+
+/* With X25519 gone, the session key of an initiator is still secret unless the responder's
+   static ML-KEM key is broken. */
+lemma confidentiality_pq:
+  "All pkI pkR kemR c eI ekE k #i #j.
+        IDone(pkI, pkR, kemR, c, eI, ekE, k) @ i & K(k) @ j
+    ==> (Ex #r. BrokenKEM(kemR) @ r)"
+
+/* Post-quantum forward secrecy: a static ML-KEM key that leaks only after the session does
+   not open it, as long as that session's ephemeral ML-KEM key does not leak. */
+lemma forward_secrecy_pq:
+  "All pkI pkR kemR c eI ekE k #i #j.
+        IDone(pkI, pkR, kemR, c, eI, ekE, k) @ i & K(k) @ j
+    ==> (Ex #r. BrokenKEM(kemR) @ r & r < i)
+      | (Ex #r. BrokenKEM(ekE) @ r)"
+
+/* With X25519 gone, an initiator still completes only with the responder that holds the
+   pinned static ML-KEM key, on the same channel, with the same session key. */
+lemma authenticity_responder_pq:
+  "All pkI pkR kemR c eI ekE k #i.
+        IDone(pkI, pkR, kemR, c, eI, ekE, k) @ i
+    ==> (Ex #j. RDone(pkI, pkR, kemR, c, eI, ekE, k) @ j & j < i)
+      | (Ex #r. BrokenKEM(kemR) @ r & r < i)"
+
+lemma no_downgrade_initiator:
+  "All pkI pkR kemR c eI ekE k #i #j.
+        IDone(pkI, pkR, kemR, c, eI, ekE, k) @ i & ClassicDone(k) @ j ==> F"
+
+lemma no_downgrade_responder:
+  "All pkI pkR kemR c eI ekE k #i #j.
+        RDone(pkI, pkR, kemR, c, eI, ekE, k) @ i & ClassicDone(k) @ j ==> F"
+
+end

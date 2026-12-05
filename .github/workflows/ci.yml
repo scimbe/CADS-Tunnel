@@ -100,6 +100,34 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Build ct-common for wasm32-unknown-unknown (-D warnings)
         run: cargo build -p ct-common --target wasm32-unknown-unknown --locked
+      # The ct-wrap feature (hybrid suite ct-e2e/1, ML-KEM-768, ML-DSA-65) is off by default;
+      # the browser client switches it on, so it has to build for wasm32 as well.
+      - name: Build ct-common with ct-wrap for wasm32-unknown-unknown (-D warnings)
+        run: cargo build -p ct-common --features ct-wrap --target wasm32-unknown-unknown --locked
+
+  # Symbolic proofs of the ct-wrap handshake and the redemption protocol (Tamarin). Fails if
+  # a lemma is falsified, left open or removed. Runs only when the models, the modelled
+  # code or the runner changed.
+  ct-wrap-formal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Changed?
+        id: changed
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || ! git cat-file -e "$base" 2>/dev/null; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git diff --name-only "$base" HEAD | grep -qE '^(formal/ct-wrap/|scripts/ct-wrap-e2e/formal\.sh$|crates/common/src/ctwrap/|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prove (Tamarin)
+        if: steps.changed.outputs.run == 'true'
+        run: bash scripts/ct-wrap-e2e/formal.sh
 
   # Der Realm-Import laeuft bei JEDEM Keycloak-Start; eine schema-ungueltige Datei
   # verhindert ihn (2026-08-16: hinzugefuegte `_comment`-Felder nahmen die

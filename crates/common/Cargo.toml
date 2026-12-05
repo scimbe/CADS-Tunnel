@@ -12,6 +12,12 @@ license-file.workspace = true
 # `test-support`, consumed by ct-client. Empty until the first shared helper lands; a
 # dependent enables it on its dev-dependency, never in a production build.
 test-support = []
+# ct-wrap (profile `legacy-forward`): the hybrid end-to-end suite ct-e2e/1, hybrid signatures,
+# the self-certifying channel id, grant v2 and invitation v2 -- everything under
+# `ct_common::ctwrap`. Off by default: a crate that does not ask for it compiles exactly the
+# dependency set it compiled before, on every target. ct-common's own tests switch it on
+# through the self dev-dependency below, so `cargo test --workspace` always covers it.
+ct-wrap = ["dep:libcrux-ml-kem", "dep:libcrux-ml-dsa", "dep:rand_chacha"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -26,6 +32,16 @@ snow = "0.9"
 sha2 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "sync", "macros", "time"] }
+# ct-wrap only (feature `ct-wrap`). ML-KEM-768 and ML-DSA-65 from libcrux: pure Rust, builds
+# for wasm32-unknown-unknown, no system randomness of its own (every random input is passed
+# in). Pinned exactly: these are 0.0.x releases and the crates pin each other exactly too.
+# Checked against NIST ACVP vectors (tests/ctwrap_kat.rs) and against two independent
+# implementations (tests/ctwrap_cross.rs).
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"], optional = true }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"], optional = true }
+# The deterministic stream that feeds snow's ephemeral key in ct-e2e/1 (seeded from the
+# caller's generator). Already in the tree through rand 0.8.
+rand_chacha = { version = "0.3", default-features = false, optional = true }
 
 # WASM-in-browser spike (video conferencing): ct-common has no direct getrandom
 # dependency, but ed25519-dalek/rand/snow pull it in transitively for key
@@ -58,3 +74,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sy
 # ct-edge's own transport tests (crates/edge/Cargo.toml). Never part of a wasm32 or
 # production build.
 rcgen = { version = "0.13", features = ["zeroize"] }
+# Switches the `ct-wrap` feature on for this crate's own tests (unit and integration), and
+# only for them: a dev-dependency never reaches a dependent crate's build.
+ct-common = { path = ".", features = ["ct-wrap"] }
+# Independent ML-KEM-768 and ML-DSA-65 implementations for the cross tests
+# (tests/ctwrap_cross.rs). Test-only; never part of a production or wasm32 build.
+ml-kem = { version = "=0.3.4" }
+ml-dsa = { version = "=0.1.2" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Third implementation for the cross tests: AWS-LC through aws-lc-rs, the version already in
+# the tree for rustls.
+aws-lc-rs = "1"
