@@ -41,6 +41,17 @@
 //! 3. **v1 formats.** Grant v1, invitation v1, the noise attestation v1 preimage, the redeem
 //!    and revoke preimages and the link channel id, all with fixed keys (Ed25519 signatures
 //!    are deterministic).
+//!
+//! 4. **The classic formats next to the ones ct-wrap extends.** Grant v2 at the edge and the
+//!    revocation recheck sit right beside these, so they are pinned too: the join request an
+//!    agent presents to the edge (`ChannelJoinRequest::encode`), the grant-status and
+//!    channel-leave preimages, the membership staple (preimage and wire), every refusal frame
+//!    of the closed vocabulary, the phase preamble bytes, the pipeline-role channel id and the
+//!    topology-operator binding preimage.
+//!
+//! 5. **Delivery v2 records.** The real [`ct_common::delivery::noise_pump_v2`] runs on the
+//!    reference transcript's transport keys; the DATA, FIN and FIN_ACK frames it writes are
+//!    compared byte for byte (fixed keys and nonces 0, 1, 2 make them constants).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -50,11 +61,15 @@ use ct_common::a2a::{
     a2a_respond_with_peer_key, a2a_send,
 };
 use ct_common::channel::{
-    channel_id_for_link, grant_revoke_signing_bytes, invitation_redeem_bytes, invitation_redeem_challenge_bytes,
-    member_noise_attest_bytes, verify_invitation, verify_member_noise_attestation, verify_stateless, ChannelGrant,
-    ChannelId, ChannelInvitation, Direction, Rights, SignedChannelGrant, SignedChannelInvitation,
+    channel_id_for_link, channel_id_for_pipeline_role, channel_leave_signing_bytes, encode_channel_refusal,
+    grant_revoke_signing_bytes, grant_status_signing_bytes, invitation_redeem_bytes,
+    invitation_redeem_challenge_bytes, member_noise_attest_bytes, topology_operator_binding_bytes, verify_invitation,
+    verify_member_noise_attestation, verify_stateless, ChannelGrant, ChannelId, ChannelInvitation, ChannelJoinRequest,
+    Direction, MembershipStaple, Rights, SignedChannelGrant, SignedChannelInvitation, CHANNEL_ENDPOINT_RELAY_ONLY,
+    CHANNEL_REFUSAL_CATEGORIES,
 };
-use ct_common::delivery::SessionCaps;
+use ct_common::channel_wire::{PHASE_MARKER_RELAY, PHASE_MARKER_RENDEZVOUS, PHASE_PREAMBLE_MAGIC};
+use ct_common::delivery::{noise_pump_v2, FinReason, SessionCaps};
 use ct_common::noise::{
     client_handshake, direct_handshake_payload, frame, origin_handshake, origin_handshake_any, read_frame,
     NOISE_PARAMS,
@@ -212,8 +227,126 @@ fn compute_golden() -> BTreeMap<String, String> {
 
     g.insert("revoke.v1.signing_bytes".into(), hex(&grant_revoke_signing_bytes(&channel, &signed.digest(), 4_102_444_800)));
     g.insert("link.v1.channel_id".into(), hex(&channel_id_for_link(&operator_pk, &holder_pk, &invitee_pk).0));
+
+    // The classic formats next to the ones ct-wrap extends (grant v2 at the edge, recheck).
+    for (label, endpoint) in [("direct", "198.51.100.7:4433"), ("relay_only", CHANNEL_ENDPOINT_RELAY_ONLY)] {
+        let join = ChannelJoinRequest { grant: signed.clone(), endpoint: endpoint.to_string() };
+        assert_eq!(ChannelJoinRequest::decode(&join.encode()), Ok(join.clone()));
+        g.insert(format!("join.v1.{label}.encode"), hex(&join.encode()));
+    }
+    g.insert(
+        "grant_status.v1.signing_bytes".into(),
+        hex(&grant_status_signing_bytes(&channel, &invitee_pk, &signed.digest(), 1_800_000_000)),
+    );
+    g.insert("leave.v1.signing_bytes".into(), hex(&channel_leave_signing_bytes(&channel, &holder_pk, 1_800_000_000)));
+
+    let staple_bytes = MembershipStaple::signing_bytes(&channel, &holder_pk, 1_800_000_000, 1_800_003_600);
+    let staple = MembershipStaple {
+        channel,
+        holder: holder_pk,
+        stapled_at: 1_800_000_000,
+        expires_at: 1_800_003_600,
+        signature: operator.sign(&staple_bytes).to_bytes(),
+    };
+    assert!(staple.is_valid(&operator_pk, 1_800_000_001));
+    assert_eq!(MembershipStaple::decode(&staple.encode()), Ok(staple.clone()));
+    g.insert("staple.v1.signing_bytes".into(), hex(&staple_bytes));
+    g.insert("staple.v1.encode".into(), hex(&staple.encode()));
+
+    // Every refusal frame of the closed vocabulary, and the vocabulary itself: a category that
+    // is added or renamed shows up here.
+    g.insert("refusal.categories".into(), hex(CHANNEL_REFUSAL_CATEGORIES.join(",").as_bytes()));
+    for category in CHANNEL_REFUSAL_CATEGORIES {
+        g.insert(format!("refusal.{category}"), hex(&encode_channel_refusal(category)));
+    }
+    g.insert(
+        "phase.preamble".into(),
+        hex(&[PHASE_PREAMBLE_MAGIC, PHASE_MARKER_RENDEZVOUS, PHASE_PREAMBLE_MAGIC, PHASE_MARKER_RELAY]),
+    );
+    g.insert(
+        "pipeline_role.v1.channel_id".into(),
+        hex(&channel_id_for_pipeline_role(&operator_pk, "pipeline-1", "worker").0),
+    );
+    g.insert(
+        "topology_operator.v1.binding_bytes".into(),
+        hex(&topology_operator_binding_bytes("topology-1", &operator_pk)),
+    );
+
+    for (k, v) in delivery_v2_records() {
+        g.insert(k, v);
+    }
     g
 }
+
+/// The frames the real `noise_pump_v2` writes on the transport keys of the reference `caps`
+/// transcript: DATA (`abc`), FIN (3 bytes sent, normal end) and the FIN_ACK (5 bytes received)
+/// that answers the peer's FIN. The peer is driven by hand with the reference responder's transport state.
+fn delivery_v2_records() -> Vec<(String, String)> {
+    let offer = SessionCaps::DELIVERY_ACK.to_payload();
+    let mut i = reference_initiator();
+    let mut r = reference_responder();
+    let mut buf = vec![0u8; 4096];
+    let mut tmp = vec![0u8; 4096];
+    let n = i.write_message(&offer, &mut buf).unwrap();
+    r.read_message(&buf[..n], &mut tmp).unwrap();
+    let n = r.write_message(&offer, &mut buf).unwrap();
+    i.read_message(&buf[..n], &mut tmp).unwrap();
+    let it = i.into_transport_mode().unwrap();
+    let mut rt = r.into_transport_mode().unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async move {
+        let (cipher, mut peer) = tokio::io::duplex(1 << 16);
+        let (plain, mut app) = tokio::io::duplex(1 << 16);
+        let pump = noise_pump_v2(it, cipher, plain, std::time::Duration::from_secs(30), |e: Option<&std::io::Error>| {
+            if e.is_none() {
+                FinReason::Normal
+            } else {
+                FinReason::LocalError
+            }
+        });
+        let reference = async {
+            let mut out = Vec::new();
+            let mut tmp = vec![0u8; 4096];
+            let mut buf = vec![0u8; 4096];
+            // The member's local input: three bytes, then its end.
+            app.write_all(b"abc").await.unwrap();
+            app.shutdown().await.unwrap();
+
+            let data = read_frame(&mut peer).await.unwrap();
+            let m = rt.read_message(&data, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], b"\x00abc", "DATA record: tag 0x00, then the bytes");
+            out.push(("delivery.v2.data".to_string(), hex(&frame(&data))));
+
+            let fin = read_frame(&mut peer).await.unwrap();
+            let m = rt.read_message(&fin, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], &[0x01, 0, 0, 0, 0, 0, 0, 0, 3, 0], "FIN record: tag, sent u64 BE, reason");
+            out.push(("delivery.v2.fin".to_string(), hex(&frame(&fin))));
+
+            // The peer acknowledges the three bytes, sends five of its own and ends its direction.
+            for record in [&[0x02, 0, 0, 0, 0, 0, 0, 0, 3][..], b"\x00hello", &[0x01, 0, 0, 0, 0, 0, 0, 0, 5, 0]] {
+                let n = rt.write_message(record, &mut buf).unwrap();
+                peer.write_all(&frame(&buf[..n])).await.unwrap();
+            }
+
+            let fin_ack = read_frame(&mut peer).await.unwrap();
+            let m = rt.read_message(&fin_ack, &mut tmp).unwrap();
+            assert_eq!(&tmp[..m], &[0x02, 0, 0, 0, 0, 0, 0, 0, 5], "FIN_ACK record: tag, received u64 BE");
+            out.push(("delivery.v2.fin_ack".to_string(), hex(&frame(&fin_ack))));
+            out
+        };
+        let (report, out) = tokio::join!(pump, reference);
+        let report = report.expect("the v2 pump confirms delivery against the reference peer");
+        assert_eq!((report.sent, report.received), (3, 5));
+        out
+    })
+}
+
+/// How many values the fixture holds at least: 38 handshake and v1 values, 2 join requests,
+/// grant-status and leave preimages, 2 staple values, the refusal vocabulary and its 9
+/// frames, the phase preamble, the pipeline-role id, the topology binding and 3 delivery v2
+/// frames. A fixture that lost entries fails even if what is left still matches.
+const PINNED_VALUES: usize = 60;
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classic_wire_v1.txt")
@@ -265,7 +398,11 @@ fn classic_wire_matches_the_fixture_recorded_on_main() {
     for k in computed.keys() {
         assert!(fixture.contains_key(k), "value `{k}` is computed but not pinned; bless on main, not here");
     }
-    assert!(fixture.len() >= 30, "the fixture holds {} values, expected at least 30", fixture.len());
+    assert!(
+        fixture.len() >= PINNED_VALUES,
+        "the fixture holds {} values, expected at least {PINNED_VALUES}",
+        fixture.len()
+    );
 }
 
 /// The sizes the classic handshake has always had. Independent of the fixture, so a re-blessed
@@ -281,6 +418,17 @@ fn classic_message_sizes_are_the_noise_ik_sizes() {
     assert_eq!(String::from_utf8(fixture_bytes(&fx, "noise.params")).unwrap(), "Noise_IK_25519_ChaChaPoly_BLAKE2s");
     assert_eq!(fixture_bytes(&fx, "grant.v1.encode").len(), SignedChannelGrant::WIRE_LEN);
     assert_eq!(fixture_bytes(&fx, "invite.v1.encode").len(), SignedChannelInvitation::WIRE_LEN);
+    // The join request is the grant followed by the endpoint, with nothing between them.
+    assert_eq!(
+        fixture_bytes(&fx, "join.v1.direct.encode"),
+        [fixture_bytes(&fx, "grant.v1.encode"), b"198.51.100.7:4433".to_vec()].concat()
+    );
+    assert_eq!(fixture_bytes(&fx, "staple.v1.encode").len(), MembershipStaple::WIRE_LEN);
+    // Delivery v2 frames: 2 length + 1 tag + body + 16 AEAD tag.
+    assert_eq!(fixture_bytes(&fx, "delivery.v2.data").len(), 2 + 1 + 3 + 16);
+    assert_eq!(fixture_bytes(&fx, "delivery.v2.fin").len(), 28);
+    assert_eq!(fixture_bytes(&fx, "delivery.v2.fin_ack").len(), 27);
+    assert_eq!(fixture_bytes(&fx, "phase.preamble"), [0xFF, 0x01, 0xFF, 0x02]);
 }
 
 /// Which real responder entry point a case drives.

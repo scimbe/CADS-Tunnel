@@ -48,9 +48,23 @@
 //!
 //! ## Load
 //!
-//! The responder decapsulates before the initiator is authenticated. [`KemGate`] is asked
-//! after the preamble check and before message 1 is read; a refusal costs the responder
-//! no KEM operation.
+//! The responder decapsulates before the initiator is authenticated, so three things stand in
+//! front of the decapsulation in [`e2e_respond`]:
+//!
+//! - **A read deadline.** The preamble and message 1 must arrive completely within
+//!   `read_timeout` (at most [`MAX_HANDSHAKE_READ_TIMEOUT`]), or the handshake ends with
+//!   [`E2eError::HandshakeTimeout`]. A stream that sends a preamble and then nothing does not
+//!   hold a responder.
+//! - **The gate is asked last.** [`KemGate`] is asked only after message 1 has been read
+//!   completely, immediately before the decapsulation. Reading is cheap; a bare preamble, or
+//!   a stream that dies half-way, consumes no quota. A refusal costs no KEM operation.
+//! - **The gate is keyed.** The caller names the source of the handshake with a [`GateKey`]
+//!   that is known before any KEM operation: the holder key or grant digest the edge
+//!   authenticated for this stream, or the source address. [`WindowKemGate`] counts per source
+//!   and keeps a global ceiling on top, so one source cannot use up the quota of the others.
+//!
+//! What this does not bound is the number of streams that are open at the same time, each
+//! waiting for its deadline; that limit belongs to the listener that accepts the streams.
 //!
 //! ## Limits of the claim
 //!
@@ -158,6 +172,8 @@ pub enum E2eError {
     Noise(snow::Error),
     /// The responder's authorization callback rejected the initiator's static key.
     PeerNotAuthorized,
+    /// The preamble and message 1 did not arrive completely within the read deadline.
+    HandshakeTimeout,
     /// The underlying stream failed.
     Io(io::Error),
 }
@@ -184,6 +200,9 @@ impl std::fmt::Display for E2eError {
             E2eError::Kem => write!(f, "{SUITE_NAME}: peer's ML-KEM key is invalid"),
             E2eError::Noise(e) => write!(f, "{SUITE_NAME} handshake failed: {e}"),
             E2eError::PeerNotAuthorized => write!(f, "{SUITE_NAME}: peer's static key is not authorized"),
+            E2eError::HandshakeTimeout => {
+                write!(f, "{SUITE_NAME}: preamble and message 1 did not arrive within the read deadline")
+            }
             E2eError::Io(e) => write!(f, "{SUITE_NAME} handshake i/o: {e}"),
         }
     }
@@ -207,6 +226,7 @@ impl From<E2eError> for io::Error {
     fn from(e: E2eError) -> Self {
         match e {
             E2eError::Io(e) => e,
+            E2eError::HandshakeTimeout => io::Error::new(io::ErrorKind::TimedOut, e.to_string()),
             other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
         }
     }
@@ -488,18 +508,59 @@ fn finish(hs: snow::HandshakeState, payload: Vec<u8>) -> Result<Established, E2e
     Ok(Established { transport, handshake_hash, peer_static, payload })
 }
 
-/// Admission control in front of the responder's KEM operations.
+/// Who is asking for a handshake, named by something the responder knows **before** any KEM
+/// operation. The gate counts per key, so the key must not be chosen freely by the peer:
+/// use what the transport below already authenticated or cannot be spoofed cheaply.
 ///
-/// Asked once per incoming handshake, after the preamble was accepted and before message 1 is
-/// read. Returning `false` refuses the handshake with [`PqRefusal::Busy`].
-pub trait KemGate {
-    /// Whether this handshake may proceed to the decapsulation.
-    fn admit(&self) -> bool;
+/// Preference, best first: the holder key the edge authenticated for this stream
+/// ([`GateKey::holder`]), the digest of the grant it presented there
+/// ([`GateKey::grant_digest`]), the source address of the connection ([`GateKey::source`]).
+/// Never the initiator's Noise static key from message 1: it is only known after the
+/// decapsulation the gate is there to protect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GateKey([u8; 32]);
+
+impl GateKey {
+    fn derive(kind: u8, bytes: &[u8]) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"ct-e2e/1 kem-gate");
+        h.update([kind]);
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+        GateKey(h.finalize().into())
+    }
+
+    /// The Ed25519 holder key the edge authenticated for the stream (possession challenge).
+    pub fn holder(holder: &[u8; 32]) -> Self {
+        Self::derive(1, holder)
+    }
+
+    /// The digest of the grant the edge admitted the stream with.
+    pub fn grant_digest(digest: &[u8; 32]) -> Self {
+        Self::derive(2, digest)
+    }
+
+    /// A transport-level source, for example the bytes of the peer's IP address. Use the
+    /// address without the port: a port is free to choose.
+    pub fn source(bytes: &[u8]) -> Self {
+        Self::derive(3, bytes)
+    }
 }
 
-impl<F: Fn() -> bool> KemGate for F {
-    fn admit(&self) -> bool {
-        self()
+/// Admission control in front of the responder's KEM operations.
+///
+/// Asked once per incoming handshake, after the preamble was accepted and message 1 was read
+/// completely, immediately before the decapsulation. Returning `false` refuses the handshake
+/// with [`PqRefusal::Busy`]. A stream that never delivers a complete message 1 never reaches
+/// the gate.
+pub trait KemGate {
+    /// Whether the handshake from `source` may proceed to the decapsulation.
+    fn admit(&self, source: &GateKey) -> bool;
+}
+
+impl<F: Fn(&GateKey) -> bool> KemGate for F {
+    fn admit(&self, source: &GateKey) -> bool {
+        self(source)
     }
 }
 
@@ -509,35 +570,82 @@ impl<F: Fn() -> bool> KemGate for F {
 pub struct UnlimitedKemGate;
 
 impl KemGate for UnlimitedKemGate {
-    fn admit(&self) -> bool {
+    fn admit(&self, _source: &GateKey) -> bool {
         true
     }
 }
 
-/// A fixed-window [`KemGate`]: at most `max_per_window` handshakes per window for the whole
-/// listener. Wall-clock-free: the caller supplies the current window index (for example
-/// `now_secs / window_secs`), as with [`crate::ratelimit::KeyedRateLimiter`].
+struct WindowState {
+    window: u64,
+    total: u32,
+    per_source: std::collections::HashMap<GateKey, u32>,
+}
+
+/// A fixed-window [`KemGate`] with two limits: at most `max_per_source` handshakes per window
+/// from one [`GateKey`], and at most `max_total` per window for the whole listener.
+///
+/// The per-source limit is checked first, and a handshake refused by it does not count
+/// against the total. A source that floods therefore uses up its own budget and nothing
+/// else; the total is only the ceiling on the KEM work per window when many sources arrive.
+/// Choose `max_per_source` well below `max_total`.
+///
+/// Memory is bounded: a source is recorded only when it is admitted, so the table holds at
+/// most `max_total` entries, and it is emptied when the window advances.
+///
+/// Wall-clock-free: the caller supplies the current window index (for example
+/// `now_secs / window_secs`), as with [`crate::ratelimit::KeyedRateLimiter`]. A window index
+/// that goes backwards is treated as the current window, so a clock step cannot refill the
+/// budgets.
 pub struct WindowKemGate<C: Fn() -> u64> {
-    limiter: std::sync::Mutex<crate::ratelimit::KeyedRateLimiter<()>>,
+    max_per_source: u32,
+    max_total: u32,
+    state: std::sync::Mutex<WindowState>,
     window: C,
 }
 
 impl<C: Fn() -> u64> WindowKemGate<C> {
-    /// `max_per_window` handshakes per window; `window` returns the current window index.
-    pub fn new(max_per_window: u32, window: C) -> Self {
-        Self { limiter: std::sync::Mutex::new(crate::ratelimit::KeyedRateLimiter::new(max_per_window)), window }
+    /// `max_per_source` handshakes per window from one source, `max_total` per window in all;
+    /// `window` returns the current window index.
+    pub fn new(max_per_source: u32, max_total: u32, window: C) -> Self {
+        Self {
+            max_per_source,
+            max_total,
+            state: std::sync::Mutex::new(WindowState {
+                window: 0,
+                total: 0,
+                per_source: std::collections::HashMap::new(),
+            }),
+            window,
+        }
     }
 }
 
 impl<C: Fn() -> u64> KemGate for WindowKemGate<C> {
-    fn admit(&self) -> bool {
-        // A poisoned limiter fails closed: refuse rather than admit unmetered.
-        match self.limiter.lock() {
-            Ok(mut l) => l.allow(&(), (self.window)()),
-            Err(_) => false,
+    fn admit(&self, source: &GateKey) -> bool {
+        // A poisoned gate fails closed: refuse rather than admit unmetered.
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let now = (self.window)();
+        if now > state.window {
+            state.window = now;
+            state.total = 0;
+            state.per_source.clear();
         }
+        let used = state.per_source.get(source).copied().unwrap_or(0);
+        if used >= self.max_per_source || state.total >= self.max_total {
+            return false;
+        }
+        state.per_source.insert(*source, used + 1);
+        state.total += 1;
+        true
     }
 }
+
+/// Default read deadline of [`e2e_respond`] for the preamble and message 1 together.
+pub const DEFAULT_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest read deadline [`e2e_respond`] applies, whatever the caller passes.
+pub const MAX_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// When a session must be rebuilt. `ct-e2e/1` has no in-band rekey: after the first limit is
 /// reached the caller closes the session and runs a fresh handshake.
@@ -599,44 +707,50 @@ where
     initiator.finish(&message2)
 }
 
-/// Run the responder side of `ct-e2e/1` over `(send, recv)`.
-///
-/// Order of operations: read and check the preamble; ask `gate`; read message 1 and
-/// decapsulate; call `authorize` with the initiator's static key and payload. `authorize`
-/// returns the payload for message 2, or `None` to reject the initiator, in which case
-/// nothing is sent and the result is [`E2eError::PeerNotAuthorized`].
-#[allow(clippy::too_many_arguments)]
-pub async fn e2e_respond<W, R, G, K, A>(
-    send: &mut W,
-    recv: &mut R,
-    channel: &ChannelId,
-    own_noise_private: &[u8; 32],
-    own_mlkem: &MlKemKeypair,
-    gate: &K,
-    authorize: A,
-    rng: &mut G,
-) -> Result<Established, E2eError>
-where
-    W: AsyncWrite + Unpin,
-    R: AsyncRead + Unpin,
-    G: RngCore + CryptoRng,
-    K: KemGate + ?Sized,
-    A: FnOnce(&[u8; 32], &[u8]) -> Option<Vec<u8>>,
-{
+/// What stands in front of the responder's KEM operations: who is asking, the gate that
+/// decides, and how long the peer may take to deliver the preamble and message 1.
+pub struct Admission<'a, K: KemGate + ?Sized> {
+    /// The admission control.
+    pub gate: &'a K,
+    /// The source of this handshake, known before any KEM operation.
+    pub source: GateKey,
+    /// Deadline for the preamble and message 1 together. Capped at
+    /// [`MAX_HANDSHAKE_READ_TIMEOUT`]; [`DEFAULT_HANDSHAKE_READ_TIMEOUT`] is the profile value.
+    pub read_timeout: Duration,
+}
+
+impl<'a, K: KemGate + ?Sized> Admission<'a, K> {
+    /// `gate` for `source` with [`DEFAULT_HANDSHAKE_READ_TIMEOUT`].
+    pub fn new(gate: &'a K, source: GateKey) -> Self {
+        Self { gate, source, read_timeout: DEFAULT_HANDSHAKE_READ_TIMEOUT }
+    }
+
+    /// The same with another read deadline.
+    pub fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
+        self.read_timeout = read_timeout;
+        self
+    }
+}
+
+/// What the responder read before the gate is asked.
+enum Opening {
+    Refuse(PqRefusal),
+    Message1(Vec<u8>),
+}
+
+/// Read the preamble frame and the message-1 frame. No KEM operation, no gate.
+async fn read_opening<R: AsyncRead + Unpin>(recv: &mut R) -> Result<Opening, E2eError> {
     // The preamble frame has a known length. Anything else is refused without reading its
     // body, so a classical message 1 never reaches a KEM operation.
     let mut len = [0u8; 2];
     recv.read_exact(&mut len).await?;
     if u16::from_be_bytes(len) as usize != PREAMBLE.len() {
-        return refuse(send, PqRefusal::NoPreamble).await;
+        return Ok(Opening::Refuse(PqRefusal::NoPreamble));
     }
     let mut preamble = [0u8; PREAMBLE.len()];
     recv.read_exact(&mut preamble).await?;
     if let Err(reason) = check_preamble(&preamble) {
-        return refuse(send, reason).await;
-    }
-    if !gate.admit() {
-        return refuse(send, PqRefusal::Busy).await;
+        return Ok(Opening::Refuse(reason));
     }
 
     let mut len = [0u8; 2];
@@ -647,6 +761,56 @@ where
     }
     let mut message1 = vec![0u8; n];
     recv.read_exact(&mut message1).await?;
+    Ok(Opening::Message1(message1))
+}
+
+/// Run the responder side of `ct-e2e/1` over `(send, recv)`.
+///
+/// Order of operations:
+///
+/// 1. read and check the preamble, then read message 1 completely -- both within
+///    `admission.read_timeout` (capped at [`MAX_HANDSHAKE_READ_TIMEOUT`]), else
+///    [`E2eError::HandshakeTimeout`];
+/// 2. ask `admission.gate` for `admission.source`; a refusal is answered with
+///    [`PqRefusal::Busy`] and costs no KEM operation;
+/// 3. decapsulate and read message 1;
+/// 4. call `authorize` with the initiator's static key and payload. `authorize` returns the
+///    payload for message 2, or `None` to reject the initiator, in which case nothing is sent
+///    and the result is [`E2eError::PeerNotAuthorized`]. On a ct-wrap channel `authorize`
+///    checks the key with [`super::grant::authorize_handshake_peer`].
+///
+/// The deadline uses the tokio timer, so the caller runs inside a tokio runtime with the
+/// time driver (every native listener does; the browser side only initiates).
+#[allow(clippy::too_many_arguments)]
+pub async fn e2e_respond<W, R, G, K, A>(
+    send: &mut W,
+    recv: &mut R,
+    channel: &ChannelId,
+    own_noise_private: &[u8; 32],
+    own_mlkem: &MlKemKeypair,
+    admission: Admission<'_, K>,
+    authorize: A,
+    rng: &mut G,
+) -> Result<Established, E2eError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    G: RngCore + CryptoRng,
+    K: KemGate + ?Sized,
+    A: FnOnce(&[u8; 32], &[u8]) -> Option<Vec<u8>>,
+{
+    let limit = admission.read_timeout.min(MAX_HANDSHAKE_READ_TIMEOUT);
+    let message1 = match tokio::time::timeout(limit, read_opening(recv)).await {
+        Err(_elapsed) => return Err(E2eError::HandshakeTimeout),
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(Opening::Refuse(reason))) => return refuse(send, reason).await,
+        Ok(Ok(Opening::Message1(message1))) => message1,
+    };
+    // Only a complete message 1 reaches the gate: the quota is spent on handshakes that would
+    // otherwise cost a decapsulation, never on a bare preamble.
+    if !admission.gate.admit(&admission.source) {
+        return refuse(send, PqRefusal::Busy).await;
+    }
 
     let (responder, offer) = Responder::read_message1(channel, own_noise_private, own_mlkem, &message1, rng)?;
     let peer_static = *responder.peer_static();
@@ -712,15 +876,79 @@ mod tests {
         assert_eq!(MESSAGE2_MIN_LEN, 1136);
     }
 
+    fn key(n: u8) -> GateKey {
+        GateKey::holder(&[n; 32])
+    }
+
     #[test]
-    fn the_window_gate_limits_per_window_and_recovers_in_the_next() {
+    fn the_window_gate_limits_per_source_and_recovers_in_the_next_window() {
         let window = std::sync::atomic::AtomicU64::new(7);
-        let gate = WindowKemGate::new(2, || window.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(gate.admit());
-        assert!(gate.admit());
-        assert!(!gate.admit(), "third handshake in the same window is refused");
+        let gate = WindowKemGate::new(2, 100, || window.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(gate.admit(&key(1)));
+        assert!(gate.admit(&key(1)));
+        assert!(!gate.admit(&key(1)), "third handshake of one source in the same window is refused");
         window.store(8, std::sync::atomic::Ordering::SeqCst);
-        assert!(gate.admit(), "a new window admits again");
+        assert!(gate.admit(&key(1)), "a new window admits again");
+    }
+
+    /// Review finding (Kern, round 1): the gate was one counter for the whole listener, so
+    /// one source could use up everybody's quota.
+    #[test]
+    fn a_flooding_source_exhausts_only_its_own_budget() {
+        let gate = WindowKemGate::new(2, 10, || 1);
+        let attacker = key(0xEE);
+        let admitted = (0..1000).filter(|_| gate.admit(&attacker)).count();
+        assert_eq!(admitted, 2, "the attacker gets its per-source budget and nothing more");
+        for member in 1..=8u8 {
+            assert!(gate.admit(&key(member)), "member {member} is admitted despite the flood");
+        }
+    }
+
+    #[test]
+    fn the_total_is_a_ceiling_over_all_sources_and_refusals_do_not_count_against_it() {
+        let window = std::sync::atomic::AtomicU64::new(1);
+        let gate = WindowKemGate::new(1, 3, || window.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(gate.admit(&key(1)));
+        for _ in 0..50 {
+            assert!(!gate.admit(&key(1)), "over its own budget");
+        }
+        assert!(gate.admit(&key(2)), "the 50 refusals above did not use up the total");
+        assert!(gate.admit(&key(3)));
+        assert!(!gate.admit(&key(4)), "the total of 3 is reached");
+        assert!(gate.state.lock().unwrap().per_source.len() <= 3, "the table is bounded by the total");
+        window.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(gate.admit(&key(4)));
+        assert_eq!(gate.state.lock().unwrap().per_source.len(), 1, "the table is emptied with the window");
+    }
+
+    #[test]
+    fn a_window_index_that_goes_backwards_does_not_refill_the_budgets() {
+        let window = std::sync::atomic::AtomicU64::new(9);
+        let gate = WindowKemGate::new(1, 10, || window.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(gate.admit(&key(1)));
+        window.store(3, std::sync::atomic::Ordering::SeqCst);
+        assert!(!gate.admit(&key(1)), "a clock step backwards is still the same window");
+        window.store(9, std::sync::atomic::Ordering::SeqCst);
+        assert!(!gate.admit(&key(1)));
+        window.store(10, std::sync::atomic::Ordering::SeqCst);
+        assert!(gate.admit(&key(1)));
+    }
+
+    #[test]
+    fn gate_keys_of_different_kinds_never_collide() {
+        let bytes = [7u8; 32];
+        let keys = [GateKey::holder(&bytes), GateKey::grant_digest(&bytes), GateKey::source(&bytes)];
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[1], keys[2]);
+        assert_eq!(GateKey::holder(&bytes), GateKey::holder(&bytes));
+        assert_ne!(GateKey::source(b"192.0.2.1"), GateKey::source(b"192.0.2.2"));
+    }
+
+    #[test]
+    fn the_default_read_deadline_is_within_the_cap() {
+        assert!(DEFAULT_HANDSHAKE_READ_TIMEOUT <= MAX_HANDSHAKE_READ_TIMEOUT);
+        assert!(!DEFAULT_HANDSHAKE_READ_TIMEOUT.is_zero());
     }
 
     #[test]

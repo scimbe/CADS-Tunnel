@@ -15,7 +15,11 @@ test-support = []
 # ct-wrap (profile `legacy-forward`): the hybrid end-to-end suite ct-e2e/1, hybrid signatures,
 # the self-certifying channel id, grant v2 and invitation v2 -- everything under
 # `ct_common::ctwrap`. Off by default: a crate that does not ask for it compiles exactly the
-# dependency set it compiled before, on every target. ct-common's own tests switch it on
+# dependency set it compiled before, on every target -- same packages, same features, same
+# edges. The edges are a property of Cargo.lock, not of this file: when a dependency is added
+# here, do not let cargo re-resolve the lock freely (it moved quinn, quinn-udp and hyper-util
+# to another socket2 once); scripts/ct-wrap-e2e/dep-edges.py compares the production graph
+# with main and runs in CI for ct-wrap branches. ct-common's own tests switch the feature on
 # through the self dev-dependency below, so `cargo test --workspace` always covers it.
 ct-wrap = ["dep:libcrux-ml-kem", "dep:libcrux-ml-dsa", "dep:rand_chacha"]
 

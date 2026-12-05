@@ -15,8 +15,11 @@
 //!    [`issue_grant`], which checks the operator signature on the invitation, the journal
 //!    (issued, not yet redeemed), the seed proof and the attestation, signs a grant v2 with
 //!    the operator key, and records the redemption in the journal before returning. The grant
-//!    goes back through the control plane; `wrap` verifies it with
-//!    [`super::grant::verify_grant_for_wrap_channel`].
+//!    names the holder key **and** the Noise key from the request, both under the operator's
+//!    hybrid signature. It goes back through the control plane; `wrap` verifies it with
+//!    [`super::grant::verify_grant_for_wrap_channel`] against its own two keys, and `expose`
+//!    later authorizes a handshake key with [`super::grant::authorize_handshake_peer`] against
+//!    the grant, not against the journal or the attestation.
 //!
 //! The control plane can neither produce a seed proof (it never sees the seed) nor sign a
 //! grant (it never sees the operator key). A request it invents, or one that names a holder
@@ -574,10 +577,10 @@ impl RedemptionJournal for MemoryJournal {
 /// The result of a successful redemption on the provider's side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuedGrant {
-    /// The grant to hand back to the member.
+    /// The grant to hand back to the member. It names the member's holder key and Noise key
+    /// (`grant.grant.noise_pubkey`); the `ct-e2e/1` responder authorizes a handshake key
+    /// against it with [`super::grant::authorize_handshake_peer`].
     pub grant: SignedChannelGrantV2,
-    /// The member's Noise key, to authorize in the `ct-e2e/1` responder.
-    pub member_noise_pubkey: [u8; 32],
     /// True if this answers a retry of an earlier, identical redemption.
     pub replayed: bool,
 }
@@ -619,9 +622,12 @@ pub fn issue_grant<J: RedemptionJournal + ?Sized, R: RngCore + CryptoRng>(
             if holder != request.holder || noise_pubkey != request.noise_pubkey {
                 return Err(InviteError::AlreadyRedeemed);
             }
-            let grant = verify_grant_for_wrap_channel(descriptor, &grant, &request.holder, now)
-                .map_err(InviteError::Grant)?;
-            Ok(IssuedGrant { grant, member_noise_pubkey: request.noise_pubkey, replayed: true })
+            // The stored grant is re-verified, including that it names the requester's two
+            // keys: a journal that was tampered with cannot hand out another member's grant.
+            let grant =
+                verify_grant_for_wrap_channel(descriptor, &grant, &request.holder, &request.noise_pubkey, now)
+                    .map_err(InviteError::Grant)?;
+            Ok(IssuedGrant { grant, replayed: true })
         }
         Some(JournalEntry::Issued) => {
             let claims = ChannelGrantV2 {
@@ -633,12 +639,15 @@ pub fn issue_grant<J: RedemptionJournal + ?Sized, R: RngCore + CryptoRng>(
                     delegable: inv.delegable,
                     expires_at: inv.grant_expires_at,
                 },
+                // The key the seed's owner chose (covered by the seed proof) and the holder
+                // attested: from here on the operator's hybrid signature binds it.
+                noise_pubkey: request.noise_pubkey,
             };
             let grant = SignedChannelGrantV2::sign(claims, operator, rng).map_err(InviteError::Grant)?;
             journal
                 .record_redeemed(&inv.invitee_identity, &request.holder, &request.noise_pubkey, &grant.encode())
                 .map_err(|_| InviteError::Journal)?;
-            Ok(IssuedGrant { grant, member_noise_pubkey: request.noise_pubkey, replayed: false })
+            Ok(IssuedGrant { grant, replayed: false })
         }
     }
 }
@@ -711,13 +720,71 @@ mod tests {
         let req = RedeemRequest::decode(&request(&s, 0x41).encode()).unwrap();
         let out = issue_grant(&operator(), &s.descriptor, &req, &mut s.journal, 10, &mut rng(2)).unwrap();
         assert!(!out.replayed);
-        assert_eq!(out.member_noise_pubkey, member(0x41).1);
-        let holder_pk = member(0x41).0.verifying_key().to_bytes();
-        let g = verify_grant_for_wrap_channel(&s.descriptor, &out.grant.encode(), &holder_pk, 10).unwrap();
+        let (holder, noise) = member(0x41);
+        let holder_pk = holder.verifying_key().to_bytes();
+        assert_eq!(out.grant.grant.noise_pubkey, noise, "the grant names the Noise key of the request");
+        let g = verify_grant_for_wrap_channel(&s.descriptor, &out.grant.encode(), &holder_pk, &noise, 10).unwrap();
         assert_eq!(g.grant.base.expires_at, 5_000);
         assert_eq!(g.grant.base.direction, Direction::Initiate);
         assert_eq!(g.grant.base.rights, Rights::ReadWrite);
         assert!(!g.grant.base.delegable);
+    }
+
+    /// Review finding (Kern, round 1): the redemption must end in a grant whose hybrid
+    /// signature covers the member's Noise key, and both ends must check it. `wrap` refuses a
+    /// grant that names another Noise key; `expose` authorizes exactly the key in the grant.
+    #[test]
+    fn the_issued_grant_binds_the_members_noise_key_on_both_ends() {
+        use crate::ctwrap::grant::authorize_handshake_peer;
+        let mut s = setup();
+        let req = request(&s, 0x41);
+        let out = issue_grant(&operator(), &s.descriptor, &req, &mut s.journal, 10, &mut rng(2)).unwrap();
+        let (holder, noise) = member(0x41);
+        let holder_pk = holder.verifying_key().to_bytes();
+        let bytes = out.grant.encode();
+
+        // wrap: its own keys, or nothing.
+        assert!(verify_grant_for_wrap_channel(&s.descriptor, &bytes, &holder_pk, &noise, 10).is_ok());
+        assert_eq!(
+            verify_grant_for_wrap_channel(&s.descriptor, &bytes, &holder_pk, &[0x77; 32], 10),
+            Err(GrantV2Error::WrongNoiseKey)
+        );
+
+        // expose: the handshake key must be the one in the grant.
+        let authorized = authorize_handshake_peer(&s.descriptor, &bytes, &noise, 10).unwrap();
+        assert_eq!(authorized.grant.base.holder, holder_pk);
+        assert_eq!(
+            authorize_handshake_peer(&s.descriptor, &bytes, &[0x77; 32], 10),
+            Err(GrantV2Error::WrongNoiseKey)
+        );
+        // Another member's valid attestation for another key changes nothing: the grant decides.
+        let (_, other_noise) = member(0x42);
+        assert_eq!(
+            authorize_handshake_peer(&s.descriptor, &bytes, &other_noise, 10),
+            Err(GrantV2Error::WrongNoiseKey)
+        );
+    }
+
+    /// A journal entry whose stored grant names other keys than the entry itself is not
+    /// handed out on a retry.
+    #[test]
+    fn a_retry_never_returns_a_stored_grant_for_other_keys() {
+        let mut s = setup();
+        let req = request(&s, 0x41);
+        let first = issue_grant(&operator(), &s.descriptor, &req, &mut s.journal, 10, &mut rng(2)).unwrap();
+        // Tamper with the journal: keep the entry's keys, swap in a grant for another Noise key.
+        let mut claims = first.grant.grant.clone();
+        claims.noise_pubkey = [0x77; 32];
+        let swapped = SignedChannelGrantV2::sign(claims, &operator(), &mut rng(9)).unwrap();
+        let invitee = s.issued.signed.invitation.invitee_identity;
+        s.journal.entries.insert(
+            invitee,
+            JournalEntry::Redeemed { holder: req.holder, noise_pubkey: req.noise_pubkey, grant: swapped.encode() },
+        );
+        assert_eq!(
+            issue_grant(&operator(), &s.descriptor, &req, &mut s.journal, 11, &mut rng(3)).unwrap_err(),
+            InviteError::Grant(GrantV2Error::WrongNoiseKey)
+        );
     }
 
     #[test]

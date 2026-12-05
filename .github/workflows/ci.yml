@@ -105,6 +105,28 @@ jobs:
       - name: Build ct-common with ct-wrap for wasm32-unknown-unknown (-D warnings)
         run: cargo build -p ct-common --features ct-wrap --target wasm32-unknown-unknown --locked
 
+  # ct-wrap protection rule "existing services unchanged", dependency side. The production
+  # dependency graph (normal + build edges, all targets, no dev-dependencies) of a ct-wrap
+  # branch must give every third-party package the base already builds the same features and
+  # the same dependencies. ct-wrap/kern @ 8dfc4bd had moved quinn, quinn-udp and hyper-util
+  # from socket2 0.5.10 to 0.6.5 through a re-resolved Cargo.lock: same packages, same
+  # features, different QUIC/UDP base under ct-edge, ct-client, ct-control-plane and ct-dns.
+  # Build and tests were green, a diff of the package list was empty. Only for branches
+  # `ct-wrap/*`: a pull request whose purpose is a dependency update changes edges on purpose.
+  ct-wrap-dep-edges:
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'ct-wrap/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Production dependency edges unchanged against the base
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          python3 scripts/ct-wrap-e2e/dep-edges.py "$RUNNER_TEMP/base" .
+
   # Symbolic proofs of the ct-wrap handshake and the redemption protocol (Tamarin). Fails if
   # a lemma is falsified, left open or removed. Runs only when the models, the modelled
   # code or the runner changed.

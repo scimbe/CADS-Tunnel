@@ -14,6 +14,11 @@
  *   - The one-time seed is an Ed25519 key; the redeem proof is a signature with it over
  *     channel, invitee identity, holder key and Noise key.
  *   - The journal entry of an invitation is consumed by the first redemption.
+ *   - The signed body of a grant v2 names the channel, the holder key and the member's Noise
+ *     key, exactly as ChannelGrantV2::signing_bytes does ("ct-grant:v2|channel|holder|
+ *     noise=...|..."). wrap accepts a grant only for its own holder and Noise key
+ *     (verify_grant_for_wrap_channel); expose authorizes the X25519 key of a handshake only
+ *     if a grant v2 of its channel names exactly that key (authorize_handshake_peer).
  *   - The operator's Ed25519 key also signs grant v1 claims of the adversary's choice (the
  *     same key serves classical channels).
  *   - "Ed25519 is broken": Break_Ed hands out any Ed25519 secret, including one-time seeds.
@@ -106,6 +111,18 @@ rule Accept:
     , Accepted(c, opkE, opkP, holder, npk) ]->
     [ ]
 
+/* expose: authorizes the static X25519 key of a ct-e2e/1 initiator. The grant comes from the
+   network (the initiator presents it); the key is accepted only if a grant v2 of this
+   channel with both operator signatures names exactly that key. */
+rule Expose_Authorize:
+    let gbody = <'ct-grant:v2', c, holder, npk, 'legacy-forward', 'pq=required'>
+    in
+    [ !Op(c, ~e, ~q), In(<gbody, g1, g2>) ]
+  --[ Eq(verify(g1, gbody, pk(~e)), true)
+    , Eq(pqverify(g2, gbody, pqpk(~q)), true)
+    , Authorized(c, pk(~e), pqpk(~q), holder, npk) ]->
+    [ ]
+
 /* The classical grant path of the same operator key, as an oracle for the adversary. */
 rule Grant_V1_Oracle:
     [ !Op(c, ~e, ~q), In(claims) ]
@@ -114,10 +131,11 @@ rule Grant_V1_Oracle:
 
 lemma executable:
   exists-trace
-  "Ex c opkE opkP holder npk inv #i #j #k.
+  "Ex c opkE opkP holder npk inv #i #j #k #l.
         Requested(c, inv, holder, npk) @ i
       & Issued(c, inv, holder, npk) @ j
       & Accepted(c, opkE, opkP, holder, npk) @ k
+      & Authorized(c, opkE, opkP, holder, npk) @ l
       & not (Ex P #r. BrokenEd(P) @ r)
       & not (Ex P #r. BrokenPQ(P) @ r)
       & not (Ex x y #r. CodeLeaked(x, y) @ r)"
@@ -129,6 +147,17 @@ lemma executable:
 lemma grant_authentic_hybrid_no_downgrade:
   "All c opkE opkP holder npk #i.
         Accepted(c, opkE, opkP, holder, npk) @ i
+    ==> (Ex inv #j. Issued(c, inv, holder, npk) @ j & j < i)
+      | ( (Ex #r. BrokenEd(opkE) @ r & r < i) & (Ex #r. BrokenPQ(opkP) @ r & r < i) )"
+
+/* The binding member -> handshake key is hybrid. expose authorizes a Noise key for a holder
+   only if it issued a grant v2 for exactly this channel, holder and Noise key, unless
+   Ed25519 AND ML-DSA of the operator are both broken. In particular a forged v1 Noise
+   attestation (Ed25519 of the holder), a v1 grant, or a broken Ed25519 key alone does not
+   make expose accept another X25519 key. */
+lemma handshake_key_authorized_only_by_an_issued_grant:
+  "All c opkE opkP holder npk #i.
+        Authorized(c, opkE, opkP, holder, npk) @ i
     ==> (Ex inv #j. Issued(c, inv, holder, npk) @ j & j < i)
       | ( (Ex #r. BrokenEd(opkE) @ r & r < i) & (Ex #r. BrokenPQ(opkP) @ r & r < i) )"
 

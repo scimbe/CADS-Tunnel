@@ -16,10 +16,17 @@
 //! between `wrap` and `expose` stay confidential against a recorded transcript and a later
 //! quantum computer, as long as X25519 **or** ML-KEM-768 holds. Authentication of the
 //! handshake itself rests on X25519 static keys and is classical; grants, invitations and
-//! manifests are signed with both Ed25519 and ML-DSA-65.
+//! manifests are signed with both Ed25519 and ML-DSA-65. Which X25519 key belongs to which
+//! member is decided by the grant v2, which names the member's Noise key under the operator's
+//! hybrid signature ([`grant::authorize_handshake_peer`]); it does not rest on the holder's
+//! Ed25519 attestation.
 //!
 //! The whole module is behind the cargo feature `ct-wrap`, which is off by default, so a crate
-//! that does not ask for it compiles exactly the dependency set it compiled before.
+//! that does not ask for it compiles exactly the dependency set it compiled before: the same
+//! packages, the same features and the same edges between them. `Cargo.lock` is part of that
+//! promise (a re-resolved lock file can move an existing package to another version of a
+//! dependency without adding or removing anything); `scripts/ct-wrap-e2e/dep-edges.py`
+//! compares the production graph with `main` in CI.
 
 pub mod channel_id;
 pub mod e2e;

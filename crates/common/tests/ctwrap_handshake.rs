@@ -10,6 +10,10 @@
 //! - **Dependency probes.** An observer who holds every X25519 secret of a session but no
 //!   ML-KEM secret cannot open message 1 or derive the transport keys. These are probes of the
 //!   key schedule, not a proof; the proof obligations are in `formal/ct-wrap/`.
+//! - **Admission.** The responder's read deadline, the keyed KEM gate and the point at which
+//!   it is asked (review findings of round 1, each with the attack that found it).
+//! - **Grant binding.** The whole chain invitation -> redemption -> grant v2 -> handshake: the
+//!   responder authorizes exactly the Noise key the hybrid-signed grant names.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,11 +21,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ct_common::a2a::{a2a_initiate, a2a_recv, a2a_respond_with_peer_key, a2a_send};
-use ct_common::channel::ChannelId;
+use ct_common::channel::{ChannelId, Direction, Rights};
+use ct_common::ctwrap::channel_id::{edge_ca_list_hash, PolicyFlags, WrapChannelDescriptor};
 use ct_common::ctwrap::e2e::{
-    e2e_initiate, e2e_respond, E2eError, Established, Initiator, PqRefusal, Responder, UnlimitedKemGate,
-    MESSAGE1_MAX_PAYLOAD, MESSAGE1_MIN_LEN, MESSAGE2_MIN_LEN, NOISE_PARAMS_E2E1, PREAMBLE,
+    e2e_initiate, e2e_respond, Admission, E2eError, Established, GateKey, Initiator, KemGate, PqRefusal, Responder,
+    UnlimitedKemGate, WindowKemGate, DEFAULT_HANDSHAKE_READ_TIMEOUT, MAX_HANDSHAKE_READ_TIMEOUT,
+    MESSAGE1_MAX_PAYLOAD, MESSAGE1_MIN_LEN, MESSAGE2_MIN_LEN, NOISE_PARAMS_E2E1, PREAMBLE, SUITE_ID_E2E1,
 };
+use ct_common::ctwrap::grant::{authorize_handshake_peer, verify_grant_for_wrap_channel};
+use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+use ct_common::ctwrap::invite::{create_invitation, issue_grant, MemoryJournal, RedeemRequest, RedemptionJournal};
 use ct_common::ctwrap::mlkem::{MlKemKeypair, MLKEM768_CT_LEN, MLKEM768_EK_LEN};
 use ct_common::delivery::SessionCaps;
 use ct_common::noise::{frame, origin_handshake, NOISE_PARAMS};
@@ -36,6 +45,11 @@ const CHANNEL: ChannelId = ChannelId([0x77; 32]);
 
 fn x25519_public(private: &[u8; 32]) -> [u8; 32] {
     x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*private)).to_bytes()
+}
+
+/// The source every test handshake is attributed to unless the test is about sources.
+fn source() -> GateKey {
+    GateKey::holder(&[0xA0; 32])
 }
 
 fn rng(n: u8) -> ChaCha20Rng {
@@ -705,14 +719,14 @@ async fn drive(
     };
     let responder = async {
         let mut g = rng(2);
-        let gate = move || gate_admits;
+        let gate = move |_: &GateKey| gate_admits;
         let r = e2e_respond(
             &mut r_send,
             &mut r_recv,
             &r_channel,
             &R_NOISE,
             &kem,
-            &gate,
+            Admission::new(&gate, source()),
             |peer, offer| match authorized {
                 Some(expected) if &expected != peer => None,
                 _ => Some(offer.to_vec()),
@@ -748,12 +762,26 @@ async fn the_drivers_establish_a_session_that_the_a2a_transport_functions_carry(
     assert_eq!(a2a_recv(&mut a, &mut i.transport).await.unwrap(), b"and back");
 }
 
+/// The gate is asked once message 1 is there in full, and its refusal comes before the KEM:
+/// a message 1 that would fail in the decapsulation/Noise step is answered with `busy`, not
+/// with a Noise error, when the gate refuses.
 #[tokio::test]
-async fn the_kem_gate_refuses_before_message_1_is_read() {
+async fn the_kem_gate_refuses_after_message_1_is_read_and_before_any_kem_operation() {
     let (i, r, read) = drive(CHANNEL, CHANNEL, false, None).await;
     assert!(matches!(r, Err(E2eError::PqRefused(PqRefusal::Busy))));
     assert!(matches!(i, Err(E2eError::RefusedByPeer(Some(PqRefusal::Busy)))));
-    assert_eq!(read, 2 + 5, "only the preamble frame was read: no KEM operation happened");
+    assert_eq!(read, 2 + 5 + 2 + MESSAGE1_MIN_LEN + 6, "preamble and message 1 were read");
+
+    let mut garbage = frame(&PREAMBLE);
+    garbage.extend_from_slice(&frame(&[0x5a; MESSAGE1_MIN_LEN]));
+    let refusing = |_: &GateKey| false;
+    let (r, answer, _) = respond_on_raw_bytes(&garbage, &refusing, source()).await;
+    assert!(matches!(r, Err(E2eError::PqRefused(PqRefusal::Busy))), "{r:?}");
+    assert_eq!(answer, frame(&[b'C', b'T', b'N', 1, PqRefusal::Busy as u8]));
+    // Control: with an admitting gate the same bytes reach the KEM and fail there.
+    let (r, answer, _) = respond_on_raw_bytes(&garbage, &UnlimitedKemGate, source()).await;
+    assert!(matches!(r, Err(E2eError::Noise(_))), "{r:?}");
+    assert!(answer.is_empty());
 }
 
 #[tokio::test]
@@ -786,7 +814,8 @@ async fn a_classical_initiator_is_refused_by_the_hybrid_responder() {
     let classical = a2a_initiate(&mut i_send, &mut i_recv, &I_NOISE, &peer);
     let hybrid = async {
         let mut g = rng(2);
-        let r = e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, &UnlimitedKemGate, |_, o| Some(o.to_vec()), &mut g)
+        let admission = Admission::new(&UnlimitedKemGate, source());
+        let r = e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, admission, |_, o| Some(o.to_vec()), &mut g)
             .await;
         let _ = r_send.shutdown().await;
         r
@@ -826,14 +855,27 @@ async fn a_hybrid_initiator_gets_no_session_from_a_classical_responder() {
 }
 
 async fn responder_on_raw_bytes(bytes: &[u8]) -> (Result<Established, E2eError>, Vec<u8>, usize) {
+    respond_on_raw_bytes(bytes, &UnlimitedKemGate, source()).await
+}
+
+/// One responder on `bytes`, after which the peer closes its sending side (what a client that
+/// gives up does). Returns the result, what the responder answered, and how much it read.
+async fn respond_on_raw_bytes<K: KemGate + ?Sized>(
+    bytes: &[u8],
+    gate: &K,
+    from: GateKey,
+) -> (Result<Established, E2eError>, Vec<u8>, usize) {
     let kem = responder_kem();
-    let (mut peer, side) = tokio::io::duplex(1 << 17);
+    let (peer, side) = tokio::io::duplex(1 << 17);
+    let (mut peer, mut peer_send) = tokio::io::split(peer);
     let (r_recv, mut r_send) = tokio::io::split(side);
     let read = Arc::new(AtomicUsize::new(0));
     let mut r_recv = Counting { inner: r_recv, read: read.clone() };
-    peer.write_all(bytes).await.unwrap();
+    peer_send.write_all(bytes).await.unwrap();
+    peer_send.shutdown().await.unwrap();
     let mut g = rng(2);
-    let r = e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, &UnlimitedKemGate, |_, o| Some(o.to_vec()), &mut g)
+    let admission = Admission::new(gate, from);
+    let r = e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, admission, |_, o| Some(o.to_vec()), &mut g)
         .await;
     drop(r_send);
     drop(r_recv);
@@ -877,4 +919,340 @@ async fn a_short_message_1_is_refused_before_it_is_read_into_the_kem() {
     assert!(matches!(r, Err(E2eError::Format(_))));
     assert!(answer.is_empty());
     assert_eq!(read, 2 + 5 + 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// Admission: read deadline, keyed gate, gate after message 1 (review findings, round 1).
+// ---------------------------------------------------------------------------------------
+
+/// A genuine handshake against one responder that uses `gate` for `from`.
+async fn genuine_handshake<K: KemGate + ?Sized>(
+    gate: &K,
+    from: GateKey,
+) -> (Result<Established, E2eError>, Result<Established, E2eError>) {
+    let kem = responder_kem();
+    let ek = kem.public().clone();
+    let (a, b) = tokio::io::duplex(1 << 17);
+    let (mut i_recv, mut i_send) = tokio::io::split(a);
+    let (mut r_recv, mut r_send) = tokio::io::split(b);
+    let initiator = async {
+        let mut g = rng(1);
+        let r =
+            e2e_initiate(&mut i_send, &mut i_recv, &CHANNEL, &I_NOISE, &x25519_public(&R_NOISE), &ek, b"", &mut g).await;
+        if r.is_err() {
+            let _ = i_send.shutdown().await;
+        }
+        r
+    };
+    let responder = async {
+        let mut g = rng(2);
+        let admission = Admission::new(gate, from);
+        let r = e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, admission, |_, o| Some(o.to_vec()), &mut g)
+            .await;
+        if r.is_err() {
+            let _ = r_send.shutdown().await;
+        }
+        r
+    };
+    tokio::join!(initiator, responder)
+}
+
+/// The attack that found it (review break test b3): streams that send only the 7-byte
+/// preamble frame and close. Before the fix each of them used up one unit of a listener-wide
+/// quota, so after `quota` such streams a legitimate member was answered with `busy`.
+#[tokio::test]
+async fn preamble_only_streams_do_not_use_up_the_kem_gate() {
+    let asked = AtomicUsize::new(0);
+    let window = WindowKemGate::new(2, 2, || 1u64);
+    let gate = |k: &GateKey| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        window.admit(k)
+    };
+    let attacker = GateKey::source(b"198.51.100.66");
+    for _ in 0..50 {
+        let (r, answer, read) = respond_on_raw_bytes(&frame(&PREAMBLE), &gate, attacker).await;
+        assert!(matches!(r, Err(E2eError::Io(_))), "{r:?}");
+        assert!(answer.is_empty());
+        assert_eq!(read, 7);
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "a bare preamble never reaches the gate");
+
+    // Even from the attacker's own source the quota is untouched; a member is served.
+    let (i, r) = genuine_handshake(&gate, attacker).await;
+    assert!(i.is_ok(), "legitimate initiator: {:?}", i.err());
+    assert!(r.is_ok(), "responder: {:?}", r.err());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// A stream that dies in the middle of message 1 does not reach the gate either.
+#[tokio::test]
+async fn a_truncated_message_1_does_not_reach_the_kem_gate() {
+    let asked = AtomicUsize::new(0);
+    let gate = |_: &GateKey| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        true
+    };
+    let (_, msg1) = genuine_msg1();
+    let mut bytes = frame(&PREAMBLE);
+    bytes.extend_from_slice(&frame(&msg1));
+    bytes.truncate(bytes.len() - 1);
+    let (r, _, _) = respond_on_raw_bytes(&bytes, &gate, source()).await;
+    assert!(matches!(r, Err(E2eError::Io(_))), "{r:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+/// One source that sends complete (and worthless) message-1 frames gets its own budget of
+/// decapsulations and is then refused; every other source is still served.
+#[tokio::test]
+async fn a_flooding_source_does_not_lock_out_other_sources() {
+    let gate = WindowKemGate::new(2, 16, || 1u64);
+    let attacker = GateKey::source(b"198.51.100.66");
+    let mut flood = frame(&PREAMBLE);
+    flood.extend_from_slice(&frame(&[0x5a; MESSAGE1_MIN_LEN]));
+    let mut reached_kem = 0;
+    let mut refused = 0;
+    for _ in 0..20 {
+        match respond_on_raw_bytes(&flood, &gate, attacker).await.0 {
+            Err(E2eError::Noise(_)) => reached_kem += 1,
+            Err(E2eError::PqRefused(PqRefusal::Busy)) => refused += 1,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!((reached_kem, refused), (2, 18), "the attacker costs two decapsulations per window");
+
+    for member in 1..=5u8 {
+        let (i, r) = genuine_handshake(&gate, GateKey::holder(&[member; 32])).await;
+        assert!(i.is_ok() && r.is_ok(), "member {member}: {:?} / {:?}", i.err(), r.err());
+    }
+}
+
+/// One responder that is handed `sent` and then nothing, with the stream held open.
+async fn respond_to_a_stalled_peer<K: KemGate + ?Sized>(
+    sent: &[u8],
+    admission: Admission<'_, K>,
+) -> (Result<Established, E2eError>, std::time::Duration) {
+    let kem = responder_kem();
+    let (mut peer, side) = tokio::io::duplex(1 << 17);
+    let (mut r_recv, mut r_send) = tokio::io::split(side);
+    peer.write_all(sent).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let mut g = rng(2);
+    let respond = e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, admission, |_, o| Some(o.to_vec()), &mut g);
+    // The outer bound only keeps a regression from hanging the test run: a responder without
+    // a deadline of its own fails here instead of waiting for ever.
+    let r = tokio::time::timeout(std::time::Duration::from_secs(24 * 3600), respond)
+        .await
+        .expect("the responder has no read deadline: still waiting after a day");
+    let elapsed = started.elapsed();
+    drop(peer); // held open until here
+    (r, elapsed)
+}
+
+/// The attack that found it: a preamble and then silence, with the stream held open. Before
+/// the fix `e2e_respond` waited for message 1 without any bound.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_goes_silent_is_dropped_at_the_read_deadline() {
+    let asked = AtomicUsize::new(0);
+    let gate = |_: &GateKey| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        true
+    };
+    let half_message_1 = [frame(&PREAMBLE), vec![0x09, 0x40], vec![0u8; 100]].concat();
+    for sent in [&b""[..], &frame(&PREAMBLE)[..], &half_message_1[..]] {
+        let (r, elapsed) = respond_to_a_stalled_peer(sent, Admission::new(&gate, source())).await;
+        assert!(matches!(r, Err(E2eError::HandshakeTimeout)), "{} bytes sent: {r:?}", sent.len());
+        assert_eq!(elapsed, DEFAULT_HANDSHAKE_READ_TIMEOUT, "{} bytes sent", sent.len());
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "a handshake that timed out never reached the gate");
+}
+
+/// The deadline is one bound for preamble and message 1 together, not one per read: a peer
+/// that drips a byte every few seconds is dropped at the same instant.
+#[tokio::test(start_paused = true)]
+async fn a_slow_drip_does_not_extend_the_read_deadline() {
+    let kem = responder_kem();
+    let (_, msg1) = genuine_msg1();
+    let mut bytes = frame(&PREAMBLE);
+    bytes.extend_from_slice(&frame(&msg1));
+    let (mut peer, side) = tokio::io::duplex(1 << 17);
+    let (mut r_recv, mut r_send) = tokio::io::split(side);
+    let drip = async {
+        for b in bytes {
+            if peer.write_all(&[b]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let respond = async {
+        let mut g = rng(2);
+        let admission = Admission::new(&UnlimitedKemGate, source());
+        e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, admission, |_, o| Some(o.to_vec()), &mut g).await
+    };
+    tokio::pin!(drip);
+    let r = tokio::select! {
+        r = respond => r,
+        _ = &mut drip => panic!("the drip finished before the deadline"),
+    };
+    assert!(matches!(r, Err(E2eError::HandshakeTimeout)), "{r:?}");
+    assert_eq!(started.elapsed(), DEFAULT_HANDSHAKE_READ_TIMEOUT);
+}
+
+/// A caller cannot switch the deadline off: whatever it passes is capped.
+#[tokio::test(start_paused = true)]
+async fn the_read_deadline_is_capped_and_configurable_below_the_cap() {
+    for (asked_for, applied) in [
+        (std::time::Duration::MAX, MAX_HANDSHAKE_READ_TIMEOUT),
+        (std::time::Duration::from_secs(3600), MAX_HANDSHAKE_READ_TIMEOUT),
+        (std::time::Duration::from_secs(2), std::time::Duration::from_secs(2)),
+    ] {
+        let admission = Admission::new(&UnlimitedKemGate, source()).with_read_timeout(asked_for);
+        let (r, elapsed) = respond_to_a_stalled_peer(&frame(&PREAMBLE), admission).await;
+        assert!(matches!(r, Err(E2eError::HandshakeTimeout)), "{r:?}");
+        assert_eq!(elapsed, applied);
+    }
+}
+
+/// The deadline does not get in the way of a handshake that is merely not instantaneous.
+#[tokio::test(start_paused = true)]
+async fn a_handshake_that_arrives_before_the_deadline_is_served() {
+    let kem = responder_kem();
+    let (_, msg1) = genuine_msg1();
+    let (mut peer, side) = tokio::io::duplex(1 << 17);
+    let (mut r_recv, mut r_send) = tokio::io::split(side);
+    let late = async {
+        peer.write_all(&frame(&PREAMBLE)).await.unwrap();
+        tokio::time::sleep(DEFAULT_HANDSHAKE_READ_TIMEOUT - std::time::Duration::from_millis(1)).await;
+        peer.write_all(&frame(&msg1)).await.unwrap();
+    };
+    let respond = async {
+        let mut g = rng(2);
+        let admission = Admission::new(&UnlimitedKemGate, source());
+        e2e_respond(&mut r_send, &mut r_recv, &CHANNEL, &R_NOISE, &kem, admission, |_, o| Some(o.to_vec()), &mut g).await
+    };
+    let (_, r) = tokio::join!(late, respond);
+    assert!(r.is_ok(), "{:?}", r.err());
+}
+
+// ---------------------------------------------------------------------------------------
+// Grant binding: the handshake key is authorized by the hybrid-signed grant (round 1).
+// ---------------------------------------------------------------------------------------
+
+/// Run the handshake with `initiator_noise` presenting `grant` in message 1 against an
+/// `expose` side that authorizes with [`authorize_handshake_peer`].
+async fn handshake_presenting_grant(
+    descriptor: &WrapChannelDescriptor,
+    kem: &MlKemKeypair,
+    initiator_noise: &[u8; 32],
+    grant: &[u8],
+    now: u64,
+) -> (Result<Established, E2eError>, Result<Established, E2eError>) {
+    let channel = descriptor.channel_id();
+    let (a, b) = tokio::io::duplex(1 << 17);
+    let (mut i_recv, mut i_send) = tokio::io::split(a);
+    let (mut r_recv, mut r_send) = tokio::io::split(b);
+    let initiator = async {
+        let mut g = rng(1);
+        let r = e2e_initiate(
+            &mut i_send,
+            &mut i_recv,
+            &channel,
+            initiator_noise,
+            &descriptor.noise,
+            &descriptor.mlkem,
+            grant,
+            &mut g,
+        )
+        .await;
+        if r.is_err() {
+            let _ = i_send.shutdown().await;
+        }
+        r
+    };
+    let responder = async {
+        let mut g = rng(2);
+        let authorize = |peer: &[u8; 32], offer: &[u8]| {
+            authorize_handshake_peer(descriptor, offer, peer, now).ok().map(|grant| grant.grant.base.holder.to_vec())
+        };
+        let admission = Admission::new(&UnlimitedKemGate, source());
+        let r = e2e_respond(&mut r_send, &mut r_recv, &channel, &R_NOISE, kem, admission, authorize, &mut g).await;
+        if r.is_err() {
+            let _ = r_send.shutdown().await;
+        }
+        r
+    };
+    tokio::join!(initiator, responder)
+}
+
+/// Review finding (Kern, round 1): the formal model has the operator's hybrid signature
+/// cover the member's Noise key; the code's grant v2 did not name it. The whole chain, with
+/// the attack: a grant issued for Noise key A, presented in a handshake made with key B.
+#[tokio::test]
+async fn a_redeemed_grant_authorizes_exactly_its_noise_key_in_the_handshake() {
+    let operator = HybridSigningKey::from_secret_bytes(&[0x51; 64]);
+    let kem = responder_kem();
+    let descriptor = WrapChannelDescriptor {
+        operator: operator.public().clone(),
+        suite: SUITE_ID_E2E1,
+        policy: PolicyFlags::legacy_forward(false),
+        holder: ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]).verifying_key().to_bytes(),
+        noise: x25519_public(&R_NOISE),
+        mlkem: kem.public().clone(),
+        edge_ca_hash: edge_ca_list_hash(&[b"test edge ca".to_vec()]),
+        salt: [0x24; 32],
+    };
+    let now = 100;
+
+    // expose invites, wrap redeems with its holder key and Noise key A, expose issues.
+    let invitation = create_invitation(
+        &operator,
+        &descriptor,
+        Direction::Initiate,
+        Rights::ReadWrite,
+        1_000,
+        5_000,
+        "https://cp.example.test",
+        &mut rng(3),
+    )
+    .unwrap();
+    let mut journal = MemoryJournal::new();
+    journal.record_issued(&invitation.signed.invitation.invitee_identity).unwrap();
+    let holder = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+    let holder_pk = holder.verifying_key().to_bytes();
+    let key_a = I_NOISE;
+    let request =
+        RedeemRequest::build(&invitation.code, &invitation.signed, &descriptor, &holder, &x25519_public(&key_a), now)
+            .unwrap();
+    let issued = issue_grant(&operator, &descriptor, &request, &mut journal, now, &mut rng(4)).unwrap();
+    let grant = issued.grant.encode();
+    assert_eq!(issued.grant.grant.noise_pubkey, x25519_public(&key_a));
+    verify_grant_for_wrap_channel(&descriptor, &grant, &holder_pk, &x25519_public(&key_a), now).unwrap();
+
+    // The member, with the key the grant names: a session, and expose learns who it is.
+    let (i, r) = handshake_presenting_grant(&descriptor, &kem, &key_a, &grant, now).await;
+    let (i, r) = (i.expect("member"), r.expect("expose"));
+    assert_eq!(i.handshake_hash, r.handshake_hash);
+    assert_eq!(r.peer_static, x25519_public(&key_a));
+    assert_eq!(i.payload, holder_pk, "expose answered with the holder it authorized");
+
+    // Somebody else who got hold of the grant bytes (they pass through the control plane),
+    // with a Noise key B of their own: a complete, cryptographically valid message 1, refused.
+    let key_b = [0x66; 32];
+    let (i, r) = handshake_presenting_grant(&descriptor, &kem, &key_b, &grant, now).await;
+    assert!(matches!(r, Err(E2eError::PeerNotAuthorized)), "{r:?}");
+    assert!(matches!(i, Err(E2eError::PeerClosed)), "{i:?}");
+
+    // The same with the Noise key rewritten inside the grant: the hybrid signature breaks.
+    let mut rewritten = grant.clone();
+    rewritten[4 + 64..4 + 96].copy_from_slice(&x25519_public(&key_b));
+    let (i, r) = handshake_presenting_grant(&descriptor, &kem, &key_b, &rewritten, now).await;
+    assert!(matches!(r, Err(E2eError::PeerNotAuthorized)), "{r:?}");
+    assert!(i.is_err());
+
+    // Without a grant, or after its expiry: refused as well.
+    let (_, r) = handshake_presenting_grant(&descriptor, &kem, &key_a, b"", now).await;
+    assert!(matches!(r, Err(E2eError::PeerNotAuthorized)), "{r:?}");
+    let (_, r) = handshake_presenting_grant(&descriptor, &kem, &key_a, &grant, 5_000).await;
+    assert!(matches!(r, Err(E2eError::PeerNotAuthorized)), "{r:?}");
 }
