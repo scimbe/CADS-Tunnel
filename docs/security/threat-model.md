@@ -239,3 +239,164 @@ silently forces this same rotation-and-re-pin path on every reschedule).
    the revoke gap on QUIC, open direct sessions, the fail-open start, the shared token (the
    "Ex-grantee" row above) and the p2p fallback of old clients. The opt-out is the operator's
    own, logged choice.** The runbook's #554 section states the scope for incident response.
+
+## ct-wrap (`legacy-forward` profile)
+
+ct-wrap carries an unchanged legacy application through a channel whose
+end-to-end handshake is the hybrid suite `ct-e2e/1` (X25519 and ML-KEM-768).
+Design: [ADR-0027](../adr/0027-hybrid-e2e-handshake.md). What is promised and
+what is not: [ADR-0028](../adr/0028-ct-wrap-pq-commitment.md). This section
+applies to channels of the `legacy-forward` profile only; every other channel,
+the mesh plane and the browser plane are as described above.
+
+**State.** The core (`crates/common/src/ctwrap/`, cargo feature `ct-wrap`, off
+by default) is on branch `ct-wrap/kern`. No deployed service uses it. Until the
+gates named in ADR-0028 are green on the final build, the accurate statement is
+"only the TLS hop is hybrid".
+
+### Attackers
+
+1. **Passive recorder today, quantum computer later**: the line, the edge, the
+   relay, a TLS-terminating middlebox, a recording kept by the operator.
+2. **Active operator or compromised control plane today**: delivers, withholds,
+   replays or replaces identities, invitations, manifests and stored grants.
+3. **Active attacker with a quantum computer in the future**: forges classical
+   signatures, computes classical private keys from public keys.
+
+### What each party sees on a ct-wrap channel
+
+| Party | Sees | Does **not** see |
+|-------|------|------------------|
+| Edge / relay | Ciphertext of the handshake and the session, channel id, membership, time, volume | Payload; any input from which the session keys follow without X25519 **and** ML-KEM-768 secrets |
+| Control plane | Manifest, invitations (with a hash commitment to the one-time seed), redemption requests (with a MAC), grants v2, revocations | The one-time seed, the MAC key, the operator's private key, any private key of a member |
+| Provider host (`expose`) | Operator key, redemption journal, its own static keys, the payload in the legacy protocol | The members' private keys |
+| Member (`wrap`) | Its own keys, the invite code, the payload in the legacy protocol | Other members' traffic |
+
+### Adversaries & controls
+
+| Adversary / abuse | Control | Status |
+|-------------------|---------|--------|
+| Record now, decrypt later (attacker 1) | `Noise_IKpsk0+psk2` with both pre-shared keys from ML-KEM-768; no classical state exists for a ct-wrap channel | core built; recording test on a real relay (G3) pending |
+| Downgrade to the classical suite | No negotiation; preamble and channel id in the Noise prologue; the channel id commits to the suite and `pq=required`; refusal `pq_refused` before any KEM operation | core built; formal lemmas `no_downgrade_*` |
+| Control plane swaps a key or clears a policy flag | Self-certifying channel id from the invite code; `wrap` recomputes and refuses | core built; end-to-end gate G19 pending |
+| Control plane issues itself a grant | Operator key and journal only on the provider host; proof of the code is a MAC over the member's three keys; grant v2 hybrid-signed | core built; formal lemma `issue_only_for_the_code_holder`; end-to-end gate G20 pending |
+| Impersonating a member with a quantum computer | The responder encapsulates against the ML-KEM key in the member's grant and has no session before the key confirmation | core built; formal lemmas `authenticity_initiator`, `authenticity_initiator_pq` |
+| Replay of message 1 | No session without the confirmation; KEM gate per source bounds the cost | core built; formal lemma `injective_agreement_initiator` |
+| Flood of handshakes at `expose` | Read deadline, gate asked after message 1 is complete, per-source and global limits | core built; listener limits are the agent's |
+| Revoked member keeps a stream | `require` mode on both ends, 5-second re-check, edge sweep on relayed legs | measured on one node with v0.8.1 only; two-node gate G9 pending |
+| Invite code intercepted on its delivery path | **none** if the path is the portal or e-mail (N2); TOFU pin and fingerprint from the second contact on; `expose --confirm` | by design |
+| Service that trusts loopback exposed to all members | `expose` refuses without `--accept-loopback-trust`; audit event per stream names the member | agent work stream |
+
+### Commitments
+
+- **Z1, against attacker 1: yes.** The confidentiality of the payload between
+  `wrap` and `expose` depends on X25519 and ML-KEM-768 together; a classical
+  handshake is refused, not downgraded.
+- **Z2, against attacker 2: only if the invite code was handed over outside the
+  portal and outside e-mail.**
+- **Z3, against attacker 3: no commitment.**
+
+The full wording and the conditions are in ADR-0028.
+
+### Non-commitments
+
+The list is identical, byte for byte, to the one in ADR-0028
+(`scripts/ct-wrap-e2e/docs-check.py` checks it).
+
+<!-- ct-wrap-non-commitments:begin -->
+- **N1 Classical signatures.** Grants v2, invitations and manifests of a ct-wrap
+  channel carry a hybrid signature (Ed25519 and ML-DSA-65). Everything else is
+  classical: the holder's identity key and its attestation of the Noise key
+  (still carried; nothing in ct-wrap rests on it), the request with which an
+  endpoint asks the control plane about a revocation, the OIDC tokens of the
+  control plane, every TLS certificate, and the release signature of `ct-agent`
+  until a release ships whose manifest is hybrid-signed. Against an active
+  attacker with a quantum computer these links give no protection.
+- **N2 Active operator and control plane.** The only anchor outside the control
+  plane is the channel id in the invite code. If the code travels through the
+  portal or by e-mail, whoever controls that path can redeem it first or replace
+  it with a code for a channel of their own, and then sits in the middle.
+  The pin `wrap` stores at first contact protects from the second contact on,
+  not the first. Admission at the edge is no barrier against an active control
+  plane, which can replace the operator key it stores for a channel; only the
+  checks the two endpoints run themselves are.
+- **N3 Grant issuance.** The commitment assumes that the operator's private key
+  and the redemption journal never leave the provider's host. Whoever obtains
+  the operator key can issue grants; whoever obtains the journal before an
+  invitation is redeemed can redeem it. Losing the host means a new channel and
+  new invitations for every member. If `expose` is offline, a redemption waits.
+- **N4 Revocation.** Revocation depends on the control plane being reachable.
+  In the profile both ends ask it every 5 seconds and refuse to start without
+  its address; the target is that a revoked member's streams end within
+  10 seconds. A single unanswered query makes it longer. If no valid answer
+  arrives for the grace period (default 90 seconds), the session ends: an outage
+  of the control plane ends all forward streams, and while it lasts no
+  revocation can be issued at all. The query is classically signed and travels
+  over web TLS. The edge cuts only relayed legs, and only where its membership
+  re-check runs; a direct leg is ended by the accept side alone.
+- **N5 Edge TLS certificates and the hop.** In the profile the edge connection
+  must present a certificate under the CA list of the manifest. That
+  authenticates the edge classically; it does not make the hop post-quantum
+  secure. Direct legs between two members use self-signed certificates and are
+  not pinned; there the end-to-end handshake is the authentication. The hybrid
+  key exchange of the hop (`X25519MLKEM768`) is displayed and is not a
+  condition of the commitment.
+- **N6 Web certificates.** Certificates for `--web` hostnames are classical.
+  Where the hostname's DNS-01 validation runs through the control plane, the
+  operator can obtain a certificate for that hostname.
+- **N7 Remaining legs.** Application to `wrap`, and `expose` to the legacy
+  service, carry the unchanged original protocol. With `--allow-remote` that
+  also holds inside the provider's network.
+- **N8 Loopback effects at the legacy service.** Every connection reaches the
+  service from the agent's address, 127.0.0.1 by default. IP allowlists, rate
+  limits, block lists and audit logs no longer see the source. A service that
+  trusts loopback gives every member of the channel the rights of a local user.
+  If the service does not listen on loopback, its configuration has to change
+  after all. "Byte for byte unchanged" holds for the data stream, not for the
+  security posture of the service.
+- **N9 Metadata.** Time, volume, channel id, membership and SNI are visible to
+  the edge and the control plane.
+- **N10 Display of the PQ state.** The PQ state per session shown in the portal
+  is what the endpoints report about themselves, not a proof.
+- **N11 Static ML-KEM keys.** Message 1 of the handshake has no forward
+  secrecy: it is protected by the two static keys of `expose`. If the static
+  ML-KEM key of `expose` is stolen later, only X25519 still protects the
+  member's identity and the payload of message 1 in a recording; the transport
+  keys still depend on the ephemeral ML-KEM secret. If a member's static ML-KEM
+  key is stolen, that member's authentication rests on X25519 alone until its
+  grant is revoked.
+- **N12 Supply chain.** Installation with `curl | bash`, the self-update and the
+  release signature depend on web TLS and on classical signatures until a
+  hybrid-signed release manifest ships. A manipulated binary defeats every
+  commitment.
+- **N13 Implementation.** The handshake and the redemption protocol are designs
+  of our own. They are proved in a symbolic model with idealised primitives and
+  were reviewed by a second model, not by an external cryptographer; there is no
+  computational proof. Constant-time behaviour of ML-KEM and ML-DSA was not
+  measured, neither natively nor in wasm. The formal-verification statement of
+  the ML-KEM library does not cover the code path used on aarch64.
+- **N14 Browser path.** The client is loaded over ordinary web TLS. An XSS flaw
+  in the legacy application shares the origin with the service worker. For a
+  high need for protection only the native path applies.
+- **N15 Other modes of operation.** Browser-plane passthrough, the libp2p direct
+  path and every classical channel are outside the commitment. The mesh plane
+  and `ct-client` tunnels are outside it as long as the mesh in question has not
+  been switched to the hybrid profile; classical is their default.
+- **N16 Changes in behaviour.** Forward streams end after 300 seconds without
+  bytes unless the profile's keepalive is active; 16 concurrent streams per
+  channel are the default; a session is rebuilt after 1 GiB or 1 hour. Long idle
+  database and SSH connections behave differently from a direct connection.
+- **N17 Application classes that do not work or work only in part.**
+  - Services that tell the client follow-up addresses: MongoDB replica sets,
+    Redis Cluster and Sentinel, Kafka, Oracle TNS redirect, passive FTP,
+    absolute HTTP redirects.
+  - Connections initiated by the server: active FTP, callbacks, replication.
+  - Clients with a hard-wired IP address.
+  - Clients on which nothing can be installed: smartphones, embedded devices,
+    printers, managed machines without administrator rights.
+  - Public services with anonymous users.
+  - Services on occupied system ports (for example SMB 445) and applications
+    with several coupled ports (Kerberos, Active Directory).
+  - ICMP, arbitrary IP routing, multicast, WebRTC media; UDP only through the
+    UDP forward of a named service.
+<!-- ct-wrap-non-commitments:end -->
