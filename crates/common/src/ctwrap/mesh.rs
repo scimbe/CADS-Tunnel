@@ -1071,4 +1071,30 @@ mod tests {
         assert_ne!(tunnel_context(&b), tunnel_context(&b2));
         assert_ne!(tunnel_context(&b), base);
     }
+
+    /// The context id is part of what two versions have to agree on: the preimage is written
+    /// out here a second time, byte by byte, so that a changed plane byte, domain or order
+    /// fails here and not as a handshake that no longer decrypts between two releases.
+    #[test]
+    fn the_context_preimage_is_domain_plane_and_the_keys_in_this_order() {
+        let a = MeshPqPeer { noise: [1; 32], mlkem: mlkem(1).public().clone() };
+        let b = MeshPqPeer { noise: [2; 32], mlkem: mlkem(2).public().clone() };
+        let preimage = |plane: u8, parts: &[&[u8]]| {
+            let mut h = Sha256::new();
+            h.update((CONTEXT_DOMAIN.len() as u32).to_le_bytes());
+            h.update(CONTEXT_DOMAIN);
+            h.update([plane]);
+            for p in parts {
+                h.update(p);
+            }
+            let digest: [u8; 32] = h.finalize().into();
+            digest
+        };
+        assert_eq!(tunnel_context(&b).0, preimage(2, &[&b.noise, b.mlkem.as_bytes()]), "tunnel plane is 2");
+        assert_eq!(
+            channel_context(&[7; 32], &a, &b).0,
+            preimage(1, &[&[7; 32], &a.noise, a.mlkem.as_bytes(), &b.noise, b.mlkem.as_bytes()]),
+            "channel plane is 1"
+        );
+    }
 }
