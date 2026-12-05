@@ -6,8 +6,12 @@
 
 pub mod bench;
 pub mod config;
+pub mod e2e_mode;
 pub mod ladder;
 pub mod noise;
+/// `ct-e2e/1` for the forward tunnel (profile `mesh-pq`). Behind the cargo feature `ct-wrap`.
+#[cfg(feature = "ct-wrap")]
+pub mod pq;
 pub mod transport;
 
 /// Stable crate identifier.

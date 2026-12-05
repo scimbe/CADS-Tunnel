@@ -261,7 +261,7 @@ pub const DEFAULT_STREAM_SETUP_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A tunnel-operation timeout error (issue #2): the edge accepted the connection
 /// but never relayed, so the client would otherwise block indefinitely.
-fn tunnel_timeout_error(deadline: Duration) -> BoxError {
+pub(crate) fn tunnel_timeout_error(deadline: Duration) -> BoxError {
     format!(
         "tunnel operation timed out after {}s (edge reachable but no relay — is an agent registered for this token?)",
         deadline.as_secs()
@@ -383,7 +383,7 @@ where
 /// dead/missing connection redials once and caches it; every other task
 /// blocked on the lock in the meantime simply reuses what it just cached,
 /// instead of each independently paying for its own redundant QUIC handshake.
-async fn client_forward_conn(
+pub(crate) async fn client_forward_conn(
     shared: &tokio::sync::Mutex<Option<Connection>>,
     edge_addr: SocketAddr,
     edge_cert: CertificateDer<'static>,
