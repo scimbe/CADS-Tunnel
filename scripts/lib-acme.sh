@@ -41,7 +41,7 @@ ensure_acme_sh() {
     # install without the cron entry; on a host with crontab nothing changes.
     local cron_flag=()
     command -v crontab >/dev/null 2>&1 || cron_flag=(--nocron)
-    (cd "$tmp_dir/acme.sh" && ./acme.sh --install -m "$acme_email" "${cron_flag[@]}" >/dev/null) || die "acme.sh --install failed"
+    (cd "$tmp_dir/acme.sh" && ./acme.sh --install -m "$acme_email" ${cron_flag[@]+"${cron_flag[@]}"} >/dev/null) || die "acme.sh --install failed"
   fi
   [ -n "${DESEC_TOKEN:-}" ] || die "DESEC_TOKEN not set for acme.sh"
   # acme.sh's dns_desec hook uses the legacy dedyn.io variable name, not DESEC_TOKEN.
