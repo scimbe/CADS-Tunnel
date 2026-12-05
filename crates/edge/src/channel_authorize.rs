@@ -66,6 +66,10 @@ struct AuthorizeResp {
     noise_pubkey: Option<String>,
     #[serde(default)]
     noise_attestation: Option<String>,
+    /// ct-wrap: `"legacy-forward"` for a channel of that profile; absent for every other
+    /// channel (and from a control plane that predates the profile).
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 /// A resolved channel membership: the operator key (verifies the grant), the member's
@@ -77,6 +81,10 @@ pub struct MemberResolution {
     pub operator_pubkey: [u8; 32],
     pub noise_pubkey: Option<[u8; 32]>,
     pub noise_attestation: Option<[u8; 64]>,
+    /// ct-wrap: the control plane lists this channel with profile `legacy-forward`. Members
+    /// of such a channel are admitted with a grant v2 only, members of every other channel
+    /// with a grant v1 only (`wrap_admission.rs`).
+    pub legacy_forward: bool,
 }
 
 /// How long a successful resolution stays usable as a fail-*static* fallback after a
@@ -356,6 +364,7 @@ impl ChannelAuthorizer {
             operator_pubkey,
             noise_pubkey: body.noise_pubkey.as_deref().and_then(hex_decode_32),
             noise_attestation: body.noise_attestation.as_deref().and_then(hex_decode_64),
+            legacy_forward: body.profile.as_deref() == Some(crate::wrap_admission::PROFILE_LEGACY_FORWARD),
         })
     }
 
@@ -408,6 +417,18 @@ impl ChannelAuthorizer {
     }
 
     pub async fn resolve(&self, channel: &ChannelId, holder: &[u8; 32]) -> Option<MemberResolution> {
+        let resolved = self.resolve_membership(channel, holder).await;
+        // ct-wrap: the admission that asked reads the channel's profile from here, whichever
+        // way the answer was produced (fresh, or the fail-static entry of #231). Admission's
+        // `authorize` callback carries the operator key and the Noise key; the profile takes
+        // this side path so that callback keeps its shape for every existing caller.
+        if let Some(m) = &resolved {
+            crate::wrap_admission::note_channel_profile(channel, m.legacy_forward);
+        }
+        resolved
+    }
+
+    async fn resolve_membership(&self, channel: &ChannelId, holder: &[u8; 32]) -> Option<MemberResolution> {
         self.maybe_sweep_expired();
         let key: CacheKey = (*channel, *holder);
         // #248-follow: a repeated, still-fresh definitive refusal skips the CP round-trip

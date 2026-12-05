@@ -769,6 +769,7 @@ dependencies = [
  "ct-control-plane",
  "ed25519-dalek",
  "futures-util",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
