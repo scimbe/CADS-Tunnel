@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Invitation source of the public ct-wrap demo page.
 
-Runs next to the `ct-agent expose --web` of the demo channel, on loopback only. Every GET /
+Runs next to the `ct-agent expose --web` of the demo channel, on loopback (or a private\ncontainer network) only. Every GET /
 runs `ct-agent expose invite <name>` once and answers with the code (text/plain). The control
 plane's `GET /ct-wrap/live` (crates/control-plane/src/wrap_demo.rs) asks here and redirects
 the visitor to `https://<demo host>/#<code>`; the ct-wrap shell redeems it in the browser.
@@ -57,8 +57,11 @@ def main():
     args = ap.parse_args()
 
     host, _, port = args.listen.rpartition(":")
-    if not ipaddress.ip_address(host.strip("[]")).is_loopback:
-        sys.exit("einladung.py: --listen must be a loopback address")
+    addr = ipaddress.ip_address(host.strip("[]"))
+    # Loopback, or a private address for a control plane in a neighbouring container; never
+    # a public one: every request makes a member of the channel.
+    if not (addr.is_loopback or addr.is_private):
+        sys.exit("einladung.py: --listen must be a loopback or private address")
     budget = Budget(max(1, args.per_minute))
     one_at_a_time = threading.Lock()
 
