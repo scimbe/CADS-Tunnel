@@ -47,6 +47,7 @@ pub mod mesh;
 pub mod mlkem;
 pub mod report;
 pub mod request;
+pub mod shell;
 pub mod revocation;
 mod wire;
 
