@@ -6,7 +6,7 @@ end-to-end handshake is hybrid, without touching the service.
 
 > **State.** The commands of steps 2, 3 and 5 are the ones of the branch
 > `ct-wrap/integration` of `ct-agent` and were replayed there on Linux (gates
-> G13 and G18). They are in the candidate `v0.9.0-ctwrap.rc.1`, a pre-release that is
+> G13 and G18). They are in the candidate `v0.9.0-ctwrap.rc.2`, a pre-release that is
 > not for production: step 1 installs it by name. Without `--version` the
 > installers install v0.8.1, which has neither `expose` nor `wrap`. The install
 > command and one command per side were replayed on Linux, macOS and Windows
@@ -40,8 +40,8 @@ end-to-end handshake is hybrid, without touching the service.
 ### Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.1/scripts/setup.sh -o setup.sh
-bash setup.sh --client-only --version 0.9.0-ctwrap.rc.1
+curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.sh -o setup.sh
+bash setup.sh --client-only --version 0.9.0-ctwrap.rc.2
 ```
 
 The script checks the checksum and the release signature (Ed25519 and
@@ -65,8 +65,8 @@ In PowerShell (replayed on `x86_64`):
 $dir = "$env:LOCALAPPDATA\ct-agent"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Set-Location $dir
-Invoke-WebRequest https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.1/scripts/setup.ps1 -OutFile setup.ps1
-.\setup.ps1 -ClientOnly -Version 0.9.0-ctwrap.rc.1
+Invoke-WebRequest https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.ps1 -OutFile setup.ps1
+.\setup.ps1 -ClientOnly -Version 0.9.0-ctwrap.rc.2
 $env:Path += ";$dir"
 ```
 
