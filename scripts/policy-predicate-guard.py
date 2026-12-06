@@ -65,7 +65,29 @@ DECL = re.compile(
 )
 
 
+# Aussage ueber den ERKENNER: welche cfg-Attribute reinen Testcode kennzeichnen. Ein
+# Testmodul hinter `#[cfg(all(test, feature = "ct-wrap"))]` galt als Produktionscode, und
+# eine Testfunktion mit `is_` im Namen zaehlte als Regel ohne Aufrufer (ct-wrap, Runde 2).
+# Umgekehrt darf `any(test, ...)` oder `not(test)` nie als Test gelten: dort steht Code,
+# der auch im Betrieb laeuft, und seine Aufrufe sind echte Aufrufer.
+CFG_CASES = [
+    ('#[cfg(test)]', True),
+    ('#[cfg(all(test, feature = "ct-wrap"))]', True),
+    ('#[cfg(all(feature = "ct-wrap", test))]', True),
+    ('#[cfg(all(test, not(target_os = "windows")))]', True),
+    ('#[cfg(any(test, feature = "x"))]', False),
+    ('#[cfg(not(test))]', False),
+    ('#[cfg(all(not(test), unix))]', False),
+    ('#[cfg(all(any(test, a), b))]', False),
+    ('#[cfg(feature = "test")]', False),
+]
+
+
 def main() -> int:
+    for attr, want in CFG_CASES:
+        if survey.is_test_only_cfg(attr) != want:
+            print(f"FEHLER: Test-Einstufung von {attr!r} ist {not want}, erwartet {want}.", file=sys.stderr)
+            return 2
     root = REPO / "crates"
     files = sorted(root.rglob("*.rs"))
     spanned = sum(1 for p in files if survey.test_spans(p))
