@@ -32,6 +32,7 @@ mkenv() { # node, mode
   if [ "$mode" != unset ]; then
     cat "$R"/pub/*.descriptor > "$R/$n/peers"
     printf 'CT_MESH_E2E=%s\nCT_MESH_PQ_KEY=%s\nCT_MESH_PQ_PEERS=%s\n' "$mode" "$R/$n/pq.key" "$R/$n/peers" >> "$R/$n/session.env"
+    case "$mode" in pq-accept|pq-prefer) printf 'CT_MESH_E2E_UNTIL=%s\n' "$(date -u -d '+7 days' +%F)" >> "$R/$n/session.env" ;; esac
   fi
   [ -z "${EXTRA:-}" ] || printf '%s\n' "$EXTRA" >> "$R/$n/session.env"
 }

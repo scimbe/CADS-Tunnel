@@ -92,9 +92,12 @@ called post-quantum secure.
   classical: the holder's identity key and its attestation of the Noise key
   (still carried; nothing in ct-wrap rests on it), the request with which an
   endpoint asks the control plane about a revocation, the OIDC tokens of the
-  control plane, every TLS certificate, and the release signature of `ct-agent`
-  until a release ships whose manifest is hybrid-signed. Against an active
-  attacker with a quantum computer these links give no protection.
+  control plane (since order 30 an owner request to the ct-wrap routes is
+  accepted on the operator's hybrid signature, not on a token), every TLS
+  certificate, and the release signature of `ct-agent` until a release ships
+  whose manifest is hybrid-signed. Against an active attacker with a quantum
+  computer these links give no protection. The code a browser runs is delivered
+  under a TLS certificate: see "Browser path" in ADR-0028.
 - **N2 Active operator and control plane.** The only anchor outside the control
   plane is the channel id in the invite code. If the code travels through the
   portal or by e-mail, whoever controls that path can redeem it first or replace
@@ -218,6 +221,95 @@ This is deliberate. A mutable CA list would mean the id binds only the initial
 state, and whoever controls the delivery path of the manifest could introduce a
 CA of their own later.
 
+### Hardening against broken classic cryptography (order 30, 2026-12-06)
+
+From this order on the attacker model for ct-wrap is: RSA and elliptic curves
+(X25519, Ed25519, ECDSA) are broken, ML-KEM-768 and ML-DSA-65 hold. A link whose
+security rests on RSA or elliptic curves alone is a finding. What was changed,
+and what stays:
+
+**Mesh and tunnels (a).** A plane with pinned hybrid keys (`CT_MESH_PQ_PEERS`,
+`CT_TUNNEL_PQ_CLIENTS`, `CT_CLIENT_PQ_ORIGIN`) runs `pq-required` unless a mode
+is named. `pq-accept` and `pq-prefer` are a transition: they need an end date
+(`CT_MESH_E2E_UNTIL`, `CT_TUNNEL_E2E_UNTIL`, `CT_CLIENT_E2E_UNTIL`, a day or unix
+seconds, at most 90 days ahead), warn at start and in `ct-agent mesh-pq status`,
+and are `pq-required` from that day on. Without an end date the process does not
+start. A plane without pinned hybrid keys is the classic plane, unchanged
+(golden tests). Stays: a classic session that was set up during a transition
+lives until it ends; the end date stops new ones.
+
+**Browser path (b).** The operator signs, with its hybrid key, the manifest of
+the shell its agent delivers (`ct_common::ctwrap::shell`, channel id and SHA-256
+of `manifest.json`; delivered as `/.ct-wrap/shell.sig`). The anchor is the
+channel id in the invite code, later the one stored with the member. The shell
+checks the statement, the build it was built as and the hash of every delivered
+file before it redeems a code and before it registers a worker; a worker checks
+it before it installs (never `skipWaiting` before that) and before it follows
+the control document to another build. Stays, and cannot be closed in a browser:
+the page and the worker script are fetched under a WebPKI certificate, on the
+first call and on every later one (a browser re-fetches `sw.js` by itself). Who
+can forge that certificate and replaces `index.html` and `shell.js`, or `sw.js`,
+as a whole runs code that makes no check and can read the invite code from the
+address and the keys from the browser's storage. The check stops everything
+short of that: a single changed file, an older or foreign build that is
+consistent in itself, a manifest that was rewritten to match. A member that
+needs more than this uses the native path (`ct-agent wrap`), whose binary is
+verified under the hybrid release signature.
+A navigation without a referrer counts as cross-site in the worker (it cannot
+be told from another site that suppresses the referrer): `SameSite=Strict`
+cookies do not travel with it, so a typed address or a bookmark arrives without
+a Strict session cookie.
+
+**Control plane (c).** Every request below `/me/wrap/` carries the header
+`ct-wrap-auth`: a hybrid signature of the channel's operator key over method,
+path with query, SHA-256 of the body, a time (accepted within 120 s) and a nonce
+that is accepted once per key (`ct_common::ctwrap::request`). A login is asked
+for at the first registration of a channel only, next to the operator's
+signature; an account that already has a service takes another operator key
+only with an endorsement signed by one of its keys. The portal's service pages
+open with a pass the control plane gives to a signed request. Stays: the first
+service of an account that has none is registered on login and the new key's
+own signature (a forged token can create a service of its own under a foreign
+account, and nothing else); the portal pass and its cookie travel over TLS;
+the host name is not part of the signed bytes; the status report of a member is
+signed with its Ed25519 holder key (it changes no state).
+
+**First installation (d).** `setup.sh` and `setup.ps1` carry their own verifier
+of the hybrid release manifest (`scripts/ct-release-verify.py` in ct-agent:
+ML-DSA-65 per FIPS 204 and Ed25519, Python 3 standard library, verification
+only) and the pinned hybrid release key. The downloaded binary is never asked
+about itself. A release without a hybrid manifest is installed only if the file
+hashes to a pinned v0.8.1 asset. Without Python 3 and without an installed
+ct-agent named as the checker the installation is refused. Stays: the script
+itself is fetched over TLS; `docker/verify-release.sh` (image build) checks
+Ed25519 only; `setup.ps1` was not run in this work (no PowerShell on the build
+host).
+
+**Edge and TLS hop (e).** The hop between an endpoint and an edge, and between a
+browser and the web entrance, is authenticated by a certificate: classic, even
+where the key agreement of the hop is X25519MLKEM768. Confidentiality and
+integrity of a channel do not rest on it. They rest on `ct-e2e/1` end to end:
+ML-KEM-768 in the key agreement, and admission by a grant v2 under the
+operator's hybrid signature. An attacker who owns the hop has a ciphertext
+stream and can cut it. No entrance takes application data before the handshake
+with grant and key confirmation is complete: the QUIC listener (tests
+`a_peer_without_the_suite_is_refused_and_no_byte_reaches_the_service`,
+`a_replayed_first_message_never_becomes_a_session`), the browser's tunnel socket
+(browser test "a tunnel socket without the end-to-end handshake carries nothing
+to the application"). Stays: the key agreement of `ct-e2e/1` authenticates the
+two ends by their static X25519 keys and the ML-KEM encapsulation against the
+static ML-KEM key of the expose side and of the member's grant; a member is
+authenticated towards expose by decapsulating under the ML-KEM key its grant
+names (ADR-0027).
+
+**Inventory (f).** `scripts/ct-wrap-e2e/crypto-inventory.py` lists, per host,
+the SSH key exchange and host key, the TLS group and certificate key of every
+listening port and the mesh-pq settings of running agents, and exits with 1
+while a row is classic in both key agreement and authentication.
+
+Model: `formal/ct-wrap/hardening.spthy`, 7 lemmas (`request_authentic_with_ed25519_broken`,
+`request_not_replayed`, `shell_authentic_with_ed25519_broken`).
+
 ### Additional gates
 
 - A manifest from the portal with another operator key, another edge CA or the
@@ -243,6 +335,10 @@ CA of their own later.
   review.
 
 ## Evidence
+
+- `formal/ct-wrap/hardening.spthy`, 7 lemmas: an owner request and a shell
+  statement are the operator's with Ed25519 broken, and with ML-DSA broken; a
+  request is accepted once.
 
 - `formal/ct-wrap/redeem.spthy`, 6 lemmas, with the control plane as the
   adversary: `issue_only_for_the_code_holder` without any assumption on a

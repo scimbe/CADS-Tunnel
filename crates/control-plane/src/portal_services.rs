@@ -1,9 +1,10 @@
 //! Portal page "Services": the owner's view of the channels with profile `legacy-forward`
 //! (ct-wrap, see [`crate::wrap`]).
 //!
-//! Two pages and two actions, all behind the portal session:
+//! Two pages and two actions, behind the portal session **and a pass for the service**:
 //!
-//! - `GET  /portal/services`: the owner's services
+//! - `GET  /portal/services/unlock?pass=...`: hand in a pass, get the service's pages
+//! - `GET  /portal/services`: the owner's unlocked services
 //! - `GET  /portal/services/:channel`: one service: what it offers, its members with their
 //!   last connection and the post-quantum status each end reports, the open invitations
 //! - `POST /portal/services/:channel/members/:holder/revoke`
@@ -24,11 +25,28 @@
 //!
 //! Members and invitations are created by the provider's `ct-agent expose`, which holds the
 //! operator key; the portal cannot create either. It can end them.
+//!
+//! ## A sign-in alone opens nothing here
+//!
+//! The portal session comes from an OIDC login, and an OIDC token is an RS256 signature. With
+//! RSA and elliptic curves counted as broken (decision 30) a session proves nothing, so it
+//! lists no service, shows no member and revokes nobody. A service's pages open with a
+//! **pass**: `ct-agent expose portal-pass` asks the control plane for one with a request
+//! signed by the service's operator key (Ed25519 and ML-DSA-65, [`crate::wrap`]) and prints a
+//! link; opening it in the signed-in browser sets a cookie for that one service, for
+//! [`UNLOCK_TTL_SECS`]. Pass and cookie are HMACs under the control plane's session key and
+//! name the service and the account; neither is a signature.
+//!
+//! What this does not cover: pass and cookie travel over the browser's TLS connection, whose
+//! server authentication is a classical certificate. Someone who can impersonate the portal
+//! to the browser can take them while they are valid. Whoever needs more than that runs the
+//! same actions from the provider's host (`ct-agent expose revoke`, `expose invite`), which
+//! sign every request.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -42,6 +60,9 @@ use crate::portal::escape;
 use crate::portal_api::{page, utc_ymd_hm};
 use crate::storage::SqliteChannelStore;
 use crate::wrap::{report_view, OpenInvitationRow, ReportView, WrapMemberRow};
+
+/// How long a service's pages stay open after a pass was handed in.
+pub const UNLOCK_TTL_SECS: u64 = 8 * 3600;
 
 /// A status report older than this is shown as stale. Agents report at start, on every
 /// change and every five minutes.
@@ -63,6 +84,7 @@ pub fn services_portal_router(
 ) -> Router {
     Router::new()
         .route("/portal/services", get(services_page))
+        .route("/portal/services/unlock", get(unlock_route))
         .route("/portal/services/:channel", get(service_page))
         .route("/portal/services/:channel/members/:holder/revoke", post(revoke_route))
         .route("/portal/services/:channel/invitations/:commit/withdraw", post(withdraw_route))
@@ -78,8 +100,57 @@ fn internal(context: &str, e: impl std::fmt::Display) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()).into_response()
 }
 
+/// The one answer for a service that does not exist, is another account's, or is not
+/// unlocked: a session that proves nothing must not be able to tell them apart.
 fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, "no such service".to_string()).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        "no such service, or its page is locked: run `ct-agent expose portal-pass` on the provider's host and open the link it prints"
+            .to_string(),
+    )
+        .into_response()
+}
+
+fn unlock_cookie_name(channel: &ChannelId) -> String {
+    format!("ct_wrap_pass_{}", &hex::encode(&channel.0)[..16])
+}
+
+/// True if this browser handed in a pass for `channel` under the account `subject`.
+fn unlocked(st: &ServicesState, headers: &HeaderMap, subject: &str, channel: &ChannelId) -> bool {
+    crate::portal::cookie_value(headers, &unlock_cookie_name(channel))
+        .and_then(|token| crate::wrap::portal_pass_channel(&st.session_key, 'c', &token, subject, unix_now()))
+        .is_some_and(|c| c == *channel)
+}
+
+#[derive(Deserialize)]
+struct UnlockQuery {
+    #[serde(default)]
+    pass: String,
+}
+
+/// Exchange a pass for the cookie that opens one service's pages in this browser.
+async fn unlock_route(State(st): State<ServicesState>, headers: HeaderMap, Query(q): Query<UnlockQuery>) -> Response {
+    let Some(subject) = crate::portal::session_subject_for(&st.session_key, &headers) else {
+        return Redirect::to("/portal").into_response();
+    };
+    let now = unix_now();
+    let Some(channel) = crate::wrap::portal_pass_channel(&st.session_key, 'p', q.pass.trim(), &subject, now) else {
+        return (
+            StatusCode::FORBIDDEN,
+            "this pass is not valid for this account, or it has expired; run `ct-agent expose portal-pass` again".to_string(),
+        )
+            .into_response();
+    };
+    let cookie = format!(
+        "{}={}; Path=/portal/services; Max-Age={UNLOCK_TTL_SECS}; HttpOnly; Secure; SameSite=Lax",
+        unlock_cookie_name(&channel),
+        crate::wrap::portal_pass_token(&st.session_key, 'c', &channel, &subject, now + UNLOCK_TTL_SECS),
+    );
+    let mut resp = Redirect::to(&format!("/portal/services/{}", hex::encode(&channel.0))).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
+    }
+    resp
 }
 
 async fn services_page(State(st): State<ServicesState>, headers: HeaderMap) -> Response {
@@ -92,7 +163,12 @@ async fn services_page(State(st): State<ServicesState>, headers: HeaderMap) -> R
     };
     let now = unix_now();
     let mut cards = String::new();
+    let mut locked = 0usize;
     for (channel, row) in &owned {
+        if !unlocked(&st, &headers, &claims.subject, channel) {
+            locked += 1;
+            continue;
+        }
         let manifest = WrapManifest::decode(&row.manifest).ok();
         let members = st.channels.wrap_members(channel, &claims.subject).ok().flatten().unwrap_or_default();
         let open =
@@ -115,6 +191,13 @@ async fn services_page(State(st): State<ServicesState>, headers: HeaderMap) -> R
         cards.push_str(
             r#"<p class="help">No services yet. A service appears here once <code>ct-agent expose</code> has registered it with this account.</p>"#,
         );
+    }
+    if locked > 0 {
+        cards.push_str(&format!(
+            r#"<p class="help">{locked} service{s} of this account {are} locked in this browser. A sign-in alone does not open a service's page: run <code>ct-agent expose portal-pass</code> on the provider's host and open the link it prints.</p>"#,
+            s = if locked == 1 { "" } else { "s" },
+            are = if locked == 1 { "is" } else { "are" },
+        ));
     }
     let body = format!(
         r#"<h1>Services</h1>
@@ -355,6 +438,9 @@ async fn service_page(State(st): State<ServicesState>, headers: HeaderMap, Path(
     let Some(channel) = hex::decode_32(&channel_hex).map(ChannelId) else {
         return not_found();
     };
+    if !unlocked(&st, &headers, &claims.subject, &channel) {
+        return not_found();
+    }
     // Owner-scoped: a channel of another account answers exactly like one that does not exist.
     let members = match st.channels.wrap_members(&channel, &claims.subject) {
         Ok(Some(m)) => m,
@@ -449,6 +535,9 @@ async fn revoke_route(
     else {
         return not_found();
     };
+    if !unlocked(&st, &headers, &subject, &channel) {
+        return not_found();
+    }
     match st.channels.wrap_revoke_member(&channel, &subject, &holder, unix_now()) {
         Ok(Some(digest)) => {
             eprintln!(
@@ -476,6 +565,9 @@ async fn withdraw_route(
     else {
         return not_found();
     };
+    if !unlocked(&st, &headers, &subject, &channel) {
+        return not_found();
+    }
     match st.channels.wrap_withdraw_invitation(&channel, &subject, &commit, unix_now()) {
         Ok(Some(true)) => Redirect::to(&format!("/portal/services/{}", hex::encode(&channel.0))).into_response(),
         Ok(Some(false)) | Ok(None) => not_found(),
@@ -498,10 +590,17 @@ mod tests {
         format!("ct_portal_session={}", sign_session_with_email_for_test(KEY, subject, &format!("{subject}@example.org")))
     }
 
-    async fn get_page(app: &Router, path: &str, subject: Option<&str>) -> (StatusCode, String) {
+    /// The session of `subject` together with the unlock cookie of the fixture's service, as
+    /// the browser holds them after a pass was handed in.
+    fn open(subject: &str, fx: &Fixture) -> String {
+        let token = crate::wrap::portal_pass_token(KEY, 'c', &fx.channel(), subject, unix_now() + 600);
+        format!("{}; {}={token}", cookie(subject), unlock_cookie_name(&fx.channel()))
+    }
+
+    async fn get_page(app: &Router, path: &str, cookies: Option<&str>) -> (StatusCode, String) {
         let mut req = Request::get(path);
-        if let Some(s) = subject {
-            req = req.header("cookie", cookie(s));
+        if let Some(c) = cookies {
+            req = req.header("cookie", c);
         }
         let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
         let status = resp.status();
@@ -509,10 +608,10 @@ mod tests {
         (status, body)
     }
 
-    async fn post_form(app: &Router, path: &str, subject: Option<&str>) -> (StatusCode, Option<String>) {
+    async fn post_form(app: &Router, path: &str, cookies: Option<&str>) -> (StatusCode, Option<String>) {
         let mut req = Request::post(path);
-        if let Some(s) = subject {
-            req = req.header("cookie", cookie(s));
+        if let Some(c) = cookies {
+            req = req.header("cookie", c);
         }
         let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
         (resp.status(), resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string))
@@ -582,19 +681,19 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER, "logged out: bounced to the login");
         assert_eq!(resp.headers().get("location").unwrap(), "/portal");
 
-        let (status, body) = get_page(&app, "/portal/services", Some("alice")).await;
+        let (status, body) = get_page(&app, "/portal/services", Some(&open("alice", &fx))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&short_fingerprint(&fx.channel())), "the owner sees the service");
         assert!(body.contains("<code>ssh</code> (tcp/2222)"), "and what it offers: {body}");
 
-        let (status, body) = get_page(&app, "/portal/services", Some("mallory")).await;
+        let (status, body) = get_page(&app, "/portal/services", Some(&open("mallory", &fx))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains(&short_fingerprint(&fx.channel())), "another account does not");
         assert!(body.contains("No services yet"));
 
-        let (status, _) = get_page(&app, &format!("/portal/services/{channel_hex}"), Some("mallory")).await;
+        let (status, _) = get_page(&app, &format!("/portal/services/{channel_hex}"), Some(&open("mallory", &fx))).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "nor the detail page");
-        let (status, _) = get_page(&app, "/portal/services/zz", Some("alice")).await;
+        let (status, _) = get_page(&app, "/portal/services/zz", Some(&open("alice", &fx))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
@@ -610,7 +709,7 @@ mod tests {
         let app = services_portal_router(KEY, fx.channels.clone(), None);
         let channel_hex = hex::encode(&fx.channel().0);
         let path = format!("/portal/services/{channel_hex}");
-        let (status, body) = get_page(&app, &path, Some("alice")).await;
+        let (status, body) = get_page(&app, &path, Some(&open("alice", &fx))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("<strong>provider</strong>"), "the provider's own membership");
         assert!(body.contains("Bob &lt;laptop&gt;"), "labels are escaped: {body}");
@@ -627,20 +726,20 @@ mod tests {
         let user_hex = hex::encode(&user.verifying_key().to_bytes());
         let revoke = format!("{path}/members/{user_hex}/revoke");
         let withdraw = format!("{path}/invitations/{}/withdraw", hex::encode(&open_commit));
-        assert_eq!(post_form(&app, &revoke, Some("mallory")).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(post_form(&app, &withdraw, Some("mallory")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(post_form(&app, &revoke, Some(&open("mallory", &fx))).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(post_form(&app, &withdraw, Some(&open("mallory", &fx))).await.0, StatusCode::NOT_FOUND);
         assert_eq!(post_form(&app, &revoke, None).await, (StatusCode::SEE_OTHER, Some("/portal".to_string())));
         assert!(fx.channels.is_member(&fx.channel(), &user.verifying_key().to_bytes()).unwrap());
 
         // The owner revokes the user: gone from the members, grant on the revocation list.
         let digest = fx.grant_digest(&user.verifying_key().to_bytes()).expect("grant stored");
-        assert_eq!(post_form(&app, &revoke, Some("alice")).await, (StatusCode::SEE_OTHER, Some(path.clone())));
+        assert_eq!(post_form(&app, &revoke, Some(&open("alice", &fx))).await, (StatusCode::SEE_OTHER, Some(path.clone())));
         assert!(!fx.channels.is_member(&fx.channel(), &user.verifying_key().to_bytes()).unwrap());
         assert!(fx.channels.is_grant_revoked(&fx.channel(), &digest).unwrap());
         assert!(fx.channels.is_member(&fx.channel(), &provider).unwrap(), "nobody else is touched");
 
-        assert_eq!(post_form(&app, &withdraw, Some("alice")).await, (StatusCode::SEE_OTHER, Some(path.clone())));
-        let (_, body) = get_page(&app, &path, Some("alice")).await;
+        assert_eq!(post_form(&app, &withdraw, Some(&open("alice", &fx))).await, (StatusCode::SEE_OTHER, Some(path.clone())));
+        let (_, body) = get_page(&app, &path, Some(&open("alice", &fx))).await;
         assert!(!body.contains("Carol"), "the withdrawn invitation is gone");
         assert!(!body.contains("Bob"), "and so is the revoked member");
     }
@@ -654,9 +753,103 @@ mod tests {
         fx.inject_member_row(&injected);
         let app = services_portal_router(KEY, fx.channels.clone(), None);
         let (status, body) =
-            get_page(&app, &format!("/portal/services/{}", hex::encode(&fx.channel().0)), Some("alice")).await;
+            get_page(&app, &format!("/portal/services/{}", hex::encode(&fx.channel().0)), Some(&open("alice", &fx))).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&short_hex(&injected)));
         assert!(body.contains("no grant: cannot connect"));
+    }
+
+    /// Decision 30: a session is an OIDC login, and an OIDC token is an RS256 signature. A
+    /// session alone lists nothing, shows nothing and ends nothing.
+    #[tokio::test]
+    async fn a_session_alone_lists_shows_and_revokes_nothing() {
+        let fx = Fixture::new(0x44, "alice");
+        let now = unix_now();
+        let (user, _) = fx.invite_and_issue(0x52, Some("Bob"), now);
+        let open_commit = fx.invite(Some("Carol"), now);
+        let app = services_portal_router(KEY, fx.channels.clone(), None);
+        let channel_hex = hex::encode(&fx.channel().0);
+        let path = format!("/portal/services/{channel_hex}");
+        let session = cookie("alice");
+
+        let (status, body) = get_page(&app, "/portal/services", Some(&session)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&short_fingerprint(&fx.channel())), "the list names no service: {body}");
+        assert!(!body.contains(&channel_hex));
+        assert!(body.contains("1 service of this account is locked"), "it says why: {body}");
+        assert!(body.contains("ct-agent expose portal-pass"));
+
+        let (status, body) = get_page(&app, &path, Some(&session)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("Bob"));
+        let (_, no_such) = get_page(&app, &format!("/portal/services/{}", "ab".repeat(32)), Some(&session)).await;
+        assert_eq!(body, no_such, "a locked service answers like one that does not exist");
+
+        let user_pk = user.verifying_key().to_bytes();
+        let revoke = format!("{path}/members/{}/revoke", hex::encode(&user_pk));
+        let withdraw = format!("{path}/invitations/{}/withdraw", hex::encode(&open_commit));
+        assert_eq!(post_form(&app, &revoke, Some(&session)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(post_form(&app, &withdraw, Some(&session)).await.0, StatusCode::NOT_FOUND);
+        assert!(fx.channels.is_member(&fx.channel(), &user_pk).unwrap(), "nobody was revoked");
+        assert_eq!(fx.channels.wrap_open_invitations(&fx.channel(), "alice", now).unwrap().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pass_opens_one_service_for_one_account_and_nothing_else_is_a_pass() {
+        let fx = Fixture::new(0x45, "alice");
+        let app = services_portal_router(KEY, fx.channels.clone(), None);
+        let channel = fx.channel();
+        let channel_hex = hex::encode(&channel.0);
+        let now = unix_now();
+        let pass = crate::wrap::portal_pass_token(KEY, 'p', &channel, "alice", now + 60);
+
+        let unlock = |pass: &str, cookies: Option<String>| {
+            let app = app.clone();
+            let mut req = Request::get(format!("/portal/services/unlock?pass={pass}"));
+            if let Some(c) = cookies {
+                req = req.header("cookie", c);
+            }
+            async move { app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap() }
+        };
+
+        let resp = unlock(&pass, None).await;
+        assert_eq!(resp.headers().get("location").unwrap(), "/portal", "no session: the login first");
+        assert!(resp.headers().get("set-cookie").is_none());
+
+        for (what, bad_pass, subject) in [
+            ("another account's session", pass.clone(), "mallory"),
+            ("an expired pass", crate::wrap::portal_pass_token(KEY, 'p', &channel, "alice", now - 1), "alice"),
+            ("a cookie token handed in as a pass", crate::wrap::portal_pass_token(KEY, 'c', &channel, "alice", now + 60), "alice"),
+            ("a pass under another key", crate::wrap::portal_pass_token(b"other-key", 'p', &channel, "alice", now + 60), "alice"),
+            ("a pass with a later expiry written in", pass.replace(&format!(".{}.", now + 60), &format!(".{}.", now + 6000)), "alice"),
+            ("no pass", String::new(), "alice"),
+        ] {
+            let resp = unlock(&bad_pass, Some(cookie(subject))).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
+            assert!(resp.headers().get("set-cookie").is_none(), "{what}");
+        }
+
+        let resp = unlock(&pass, Some(cookie("alice"))).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get("location").unwrap().to_str().unwrap(), format!("/portal/services/{channel_hex}"));
+        let set = resp.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+        assert!(set.contains("HttpOnly; Secure; SameSite=Lax") && set.contains("Path=/portal/services"), "{set}");
+        let unlock_cookie = set.split(';').next().unwrap().to_string();
+
+        let cookies = format!("{}; {unlock_cookie}", cookie("alice"));
+        let (status, body) = get_page(&app, &format!("/portal/services/{channel_hex}"), Some(&cookies)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, list) = get_page(&app, "/portal/services", Some(&cookies)).await;
+        assert!(list.contains(&short_fingerprint(&channel)));
+
+        // The cookie is bound to the account and to the service.
+        let stolen = format!("{}; {unlock_cookie}", cookie("mallory"));
+        assert_eq!(get_page(&app, &format!("/portal/services/{channel_hex}"), Some(&stolen)).await.0, StatusCode::NOT_FOUND);
+        // The pass itself is not the cookie.
+        let pass_as_cookie = format!("{}; {}={pass}", cookie("alice"), unlock_cookie_name(&channel));
+        assert_eq!(
+            get_page(&app, &format!("/portal/services/{channel_hex}"), Some(&pass_as_cookie)).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 }

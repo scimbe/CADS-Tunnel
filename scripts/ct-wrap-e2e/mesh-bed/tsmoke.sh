@@ -18,6 +18,8 @@ aenv=(PATH="$PATH" HOME="$HOME" CT_AGENT_STATE_DIR="$w/agent" CT_AGENT_EDGE=127.
 if [ "$amode" != unset ]; then
   CT_MESH_PQ_KEY="$w/agent/pq.key" "$B/ct-agent-new" mesh-pq keygen 2>/dev/null
   aenv+=(CT_TUNNEL_E2E="$amode" CT_MESH_PQ_KEY="$w/agent/pq.key")
+  # A transition has an end date (the agent refuses to start without one): a week ahead.
+  case "$amode" in pq-accept|pq-prefer) aenv+=(CT_TUNNEL_E2E_UNTIL="$(date -u -d '+7 days' +%F)") ;; esac
 fi
 ( cd "$w/agent" && exec setsid env -i "${aenv[@]}" timeout 85 "$agent" ) > "$w/agent/agent.log" 2>&1 & pids+=($!)
 for _ in $(seq 60); do [ -s "$w/agent/capability.bin" ] && break; sleep 0.25; done
@@ -26,6 +28,7 @@ cenv=(PATH="$PATH" HOME="$HOME" CT_CLIENT_CAPABILITY="$w/agent/capability.bin" C
       CT_CLIENT_MODE=forward CT_CLIENT_LISTEN=127.0.0.1:27461)
 if [ "$cmode" != unset ]; then
   cenv+=(CT_CLIENT_E2E="$cmode")
+  case "$cmode" in pq-accept|pq-prefer) cenv+=(CT_CLIENT_E2E_UNTIL="$(date -u -d '+7 days' +%F)") ;; esac
   if [ "$cmode" = pq-prefer ] || [ "$cmode" = pq-required ]; then
     if [ -s "$w/agent/pq.key" ]; then
       CT_MESH_PQ_KEY="$w/agent/pq.key" "$B/ct-agent-new" mesh-pq descriptor "$w/agent/capability.bin" > "$w/client/origin.descriptor" 2>/dev/null

@@ -325,6 +325,51 @@ were reset for it (on either side) since the process started.
 Connections on the new session are not touched, and a connection that ends
 before the limit is not reset.
 
+## Hardening settings (order 30)
+
+### Transition modes of mesh-pq have an end date
+
+`pq-accept` and `pq-prefer` allow the classic suite and are a transition. Each
+needs its end: `CT_MESH_E2E_UNTIL`, `CT_TUNNEL_E2E_UNTIL` (agent) and
+`CT_CLIENT_E2E_UNTIL` (`ct-client`), as `YYYY-MM-DD` (UTC) or unix seconds, at
+most 90 days ahead. Without it the process does not start and says which
+variable is missing. From that day on the mode is `pq-required`; sessions that
+run under the classic suite at that moment end when they end. With pinned
+hybrid keys and no mode named, the mode is `pq-required`.
+
+```
+ct-agent mesh-pq status          # mode, end date, days left, warnings
+ct-agent mesh-pq status --json
+```
+
+### Requests to the control plane are signed
+
+`ct-agent expose` signs every request to the control plane with the channel's
+operator key; there is nothing to configure. A second service under an account
+that already has one needs the endorsement of an existing one:
+`ct-agent expose init <name> ... --endorse-with <existing service>` on the host
+that holds that service's key. The portal's service pages open with
+`ct-agent expose portal-pass <name>`, which prints a link valid for ten
+minutes. Clocks: a request is accepted within 120 seconds of the control
+plane's time.
+
+### Installing
+
+`setup.sh` and `setup.ps1` check the hybrid release signature themselves and
+need Python 3 for it (`CT_AGENT_PYTHON` names another one). Where there is none,
+name a ct-agent that is already installed as the checker
+(`CT_AGENT_VERIFIER=/usr/local/bin/ct-agent`). A release without a hybrid
+manifest installs only if it is v0.8.1 (pinned by SHA-256);
+`CT_AGENT_ALLOW_CLASSIC_RELEASE=1` is for a private mirror of an older build
+and says so in the output.
+
+### Inventory
+
+`scripts/ct-wrap-e2e/crypto-inventory.py` reads the hosts over SSH and changes
+nothing; exit 1 means at least one path is classic in key agreement and
+authentication. `--host NAME=SSH_TARGET` or `--hosts-file FILE` name the hosts
+(the script carries none), `--json FILE` keeps the raw result.
+
 ## Teardown
 
 ### User side

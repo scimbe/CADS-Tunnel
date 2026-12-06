@@ -396,6 +396,7 @@ open, missing, or if the prover warns.
 | `handshake_pq.spthy` | 9 | the same with every X25519 shared secret public from the start: confidentiality, forward secrecy against a later leak of a static ML-KEM key, authenticity of both ends, no downgrade, on ML-KEM alone |
 | `renewal_pq.spthy` | 10 | in-band key renewal (section 7.1) against the same adversary, who in addition gets the renewal's messages in the clear, to read and to replace, which is all the keys of the generation before could give: confidentiality and forward secrecy of each generation's key, authenticity of both ends with agreement on the generation, one key for one generation and channel without any assumption, no downgrade, no replay |
 | `redeem.spthy` | 6 | the redemption protocol with the control plane as the adversary (ADR-0028) |
+| `hardening.spthy` | 7 | the signed owner request and the operator's statement about the browser shell, with the login and the web entrance as the adversary's (ADR-0028, order 30) |
 
 `authenticity_initiator` holds without a disjunct that assumes X25519 alone, and
 `issue_only_for_the_code_holder` holds without any assumption on a signature

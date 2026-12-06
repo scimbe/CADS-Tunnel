@@ -213,6 +213,98 @@ async fn a_pq_required_responder_answers_a_classic_message_1_with_the_refusal_fr
     assert_eq!(wire, frame(&e2e::refusal_frame(PqRefusal::NoPreamble)));
 }
 
+/// Decision 30a, the downgrade test. The attacker of the model has broken X25519: he holds
+/// the static X25519 private keys of both members. He sits on the wire between two pinned
+/// members, swallows the `ct-e2e/1` opening and speaks a flawless classic `Noise_IK` to each
+/// side as the other. Against `pq-required` (configured, by default, or a transition past its
+/// end) both ends abort: no session, no classic retry, nothing but the refusal on the wire.
+/// The same attack succeeds against a transition that has not ended, which is why a
+/// transition has an end.
+#[tokio::test]
+async fn an_attacker_who_forces_the_classic_suite_gets_an_abort_and_no_session() {
+    use ct_common::ctwrap::mesh::ModePolicy;
+    const NOW: u64 = 1_800_000_000;
+    let k = keys();
+    let transition = |mode| ModePolicy::transition(mode, NOW + 86_400).unwrap();
+    let policies = [
+        ("pq-required", ModePolicy::fixed(MeshE2eMode::PqRequired).unwrap(), NOW, false),
+        ("the default of a configured plane", ModePolicy::resolve("M", None, "U", None, true, NOW).unwrap(), NOW, false),
+        ("pq-prefer past its end", transition(MeshE2eMode::PqPrefer), NOW + 86_400, false),
+        ("pq-accept past its end", transition(MeshE2eMode::PqAccept), NOW + 86_400 + 1, false),
+        ("pq-prefer before its end", transition(MeshE2eMode::PqPrefer), NOW, true),
+        ("pq-accept before its end", transition(MeshE2eMode::PqAccept), NOW, true),
+    ];
+    for (what, policy, at, classic_gets_in) in policies {
+        let mode = policy.effective(at);
+
+        // ---- towards the responder: the attacker as the initiating member, classically,
+        //      with that member's real static key.
+        let (mut attacker, mut ra) = link();
+        let pq = k.responder(mode);
+        let responder = async {
+            let res = mesh_respond_verified(&mut ra.1, &mut ra.0, &R_STATIC, &k.i_pub, SessionCaps::NONE, Some(&pq)).await;
+            if res.is_err() {
+                let _ = ra.1.shutdown().await;
+            }
+            res
+        };
+        let forged = a2a_initiate(&mut attacker.1, &mut attacker.0, &I_STATIC, &k.r_pub);
+        let (forged, answered) = within("forged classic initiator", async { tokio::join!(forged, responder) }).await;
+        if classic_gets_in {
+            assert!(forged.is_ok(), "{what}: this is the hole a transition leaves open");
+            assert_eq!(answered.unwrap().suite, MeshSuite::Classic, "{what}");
+        } else {
+            assert!(answered.is_err(), "{what}: the responder holds no session");
+            assert!(forged.is_err(), "{what}: and the attacker has none");
+            drop(ra);
+            let mut rest = Vec::new();
+            within("refusal", attacker.0.read_to_end(&mut rest)).await.unwrap();
+            assert!(rest.is_empty(), "{what}: nothing after the refusal the attacker's handshake already consumed");
+        }
+
+        // ---- towards the initiator: the attacker as the responding member. He drops the
+        //      ct-e2e/1 opening and answers with a genuine classic message 2 under the
+        //      responder's real static key, or with a refusal that asks for the classic suite.
+        if !mode.initiates_pq() {
+            continue; // pq-accept before its end opens classically by itself
+        }
+        for answer in ["classic message 2", "refusal frame"] {
+            let (mut ia, mut attacker) = link();
+            let pq = k.initiator(mode);
+            let initiator = async {
+                let res = mesh_initiate(&mut ia.1, &mut ia.0, &I_STATIC, &k.r_pub, SessionCaps::NONE, Some(&pq)).await;
+                let _ = ia.1.shutdown().await;
+                res
+            };
+            let attack = async {
+                // The opening: the preamble frame, then message 1.
+                assert_eq!(read_frame(&mut attacker.0).await.unwrap(), PREAMBLE.to_vec(), "{what}");
+                let message1 = read_frame(&mut attacker.0).await.unwrap();
+                assert!(message1.len() >= MESSAGE1_MIN_LEN);
+                let reply = match answer {
+                    "classic message 2" => {
+                        let (mut i, mut r) = (reference_initiator(), reference_responder());
+                        let (mut m1, mut m2, mut scratch) = (vec![0u8; 1024], vec![0u8; 1024], vec![0u8; 1024]);
+                        let n = i.write_message(&[], &mut m1).unwrap();
+                        r.read_message(&m1[..n], &mut scratch).unwrap();
+                        let n = r.write_message(&[], &mut m2).unwrap();
+                        m2[..n].to_vec()
+                    }
+                    _ => e2e::refusal_frame(PqRefusal::NoPreamble).to_vec(),
+                };
+                attacker.1.write_all(&frame(&reply)).await.unwrap();
+                // Whatever the initiator still sends: it must not be a classic message 1.
+                let mut rest = Vec::new();
+                attacker.0.read_to_end(&mut rest).await.unwrap();
+                rest
+            };
+            let (res, rest) = within("forged classic responder", async { tokio::join!(initiator, attack) }).await;
+            assert!(res.is_err(), "{what}, {answer}: the initiator holds no session");
+            assert!(rest.is_empty(), "{what}, {answer}: and sends nothing more, in particular no classic opening: {} bytes", rest.len());
+        }
+    }
+}
+
 /// A new initiator against a build from before this profile, as responder.
 #[tokio::test]
 async fn a_new_initiator_reaches_an_old_responder_only_while_it_initiates_classically() {

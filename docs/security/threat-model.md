@@ -309,9 +309,12 @@ The list is identical, byte for byte, to the one in ADR-0028
   classical: the holder's identity key and its attestation of the Noise key
   (still carried; nothing in ct-wrap rests on it), the request with which an
   endpoint asks the control plane about a revocation, the OIDC tokens of the
-  control plane, every TLS certificate, and the release signature of `ct-agent`
-  until a release ships whose manifest is hybrid-signed. Against an active
-  attacker with a quantum computer these links give no protection.
+  control plane (since order 30 an owner request to the ct-wrap routes is
+  accepted on the operator's hybrid signature, not on a token), every TLS
+  certificate, and the release signature of `ct-agent` until a release ships
+  whose manifest is hybrid-signed. Against an active attacker with a quantum
+  computer these links give no protection. The code a browser runs is delivered
+  under a TLS certificate: see "Browser path" in ADR-0028.
 - **N2 Active operator and control plane.** The only anchor outside the control
   plane is the channel id in the invite code. If the code travels through the
   portal or by e-mail, whoever controls that path can redeem it first or replace
