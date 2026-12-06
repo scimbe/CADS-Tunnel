@@ -277,6 +277,41 @@ pub struct ManifestBody {
     pub services: Vec<WrapService>,
 }
 
+/// Prefix of a manifest edge entry that names an edge's channel relay.
+pub const EDGE_RELAY_SCHEME: &str = "relay://";
+
+/// One entry of [`ManifestBody::edges`], by how a member reaches the provider through it.
+///
+/// | entry | meaning |
+/// |---|---|
+/// | `host:port` | the provider's own session listener: the member dials it and speaks `ct-e2e/1` on the connection's first stream |
+/// | `relay://host:port` | the channel relay of an edge: the member presents a join v2 there, the edge pairs it with the provider's parked leg and splices one stream, and `ct-e2e/1` runs on that stream |
+///
+/// Either way the QUIC hop is dialled with the manifest's CA list as the only trust anchors.
+/// An entry with another scheme is one this version does not know; a member skips it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EdgeEntry<'a> {
+    /// The provider's session listener at `host:port`.
+    Direct(&'a str),
+    /// An edge's channel relay at `host:port`.
+    Relay(&'a str),
+    /// An entry with a scheme this version does not know.
+    Unknown(&'a str),
+}
+
+impl<'a> EdgeEntry<'a> {
+    /// Classify one entry of [`ManifestBody::edges`].
+    pub fn parse(entry: &'a str) -> Self {
+        if let Some(addr) = entry.strip_prefix(EDGE_RELAY_SCHEME) {
+            return if addr.is_empty() || addr.contains('/') { EdgeEntry::Unknown(entry) } else { EdgeEntry::Relay(addr) };
+        }
+        if entry.contains("://") {
+            return EdgeEntry::Unknown(entry);
+        }
+        EdgeEntry::Direct(entry)
+    }
+}
+
 const MAX_URL: usize = 512;
 const MAX_EDGES: usize = 16;
 const MAX_EDGE_LEN: usize = 255;
@@ -755,5 +790,18 @@ mod tests {
         assert_eq!(fp.split('-').count(), 4);
         assert!(fp.split('-').all(|g| g.len() == 5));
         assert_ne!(fp, short_fingerprint(&ChannelId([0xAC; 32])));
+    }
+    #[test]
+    fn edge_entries_are_direct_unless_they_carry_the_relay_scheme() {
+        assert_eq!(EdgeEntry::parse("provider.example:4433"), EdgeEntry::Direct("provider.example:4433"));
+        assert_eq!(EdgeEntry::parse("[2001:db8::1]:4433"), EdgeEntry::Direct("[2001:db8::1]:4433"));
+        // A host that happens to be called "relay" is a host.
+        assert_eq!(EdgeEntry::parse("relay:4436"), EdgeEntry::Direct("relay:4436"));
+        assert_eq!(EdgeEntry::parse("relay://edge.example:4436"), EdgeEntry::Relay("edge.example:4436"));
+        assert_eq!(EdgeEntry::parse("relay://[2001:db8::1]:4436"), EdgeEntry::Relay("[2001:db8::1]:4436"));
+        // Nothing this version does not know is dialled as if it were a session listener.
+        for unknown in ["relay://", "relay://edge.example:4436/x", "wss://edge.example/ws", "https://x"] {
+            assert_eq!(EdgeEntry::parse(unknown), EdgeEntry::Unknown(unknown), "{unknown}");
+        }
     }
 }

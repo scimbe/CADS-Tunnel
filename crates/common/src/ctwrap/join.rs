@@ -154,6 +154,35 @@ impl WrapJoinRequest {
     }
 }
 
+/// Present a join v2 on `conn` and complete the edge's possession handshake, signing the
+/// edge's challenge with `holder` (whose public key must be the grant's holder). The QUIC
+/// leg of a `legacy-forward` member, the counterpart of
+/// [`crate::channel_quic::present_channel_join_quic`] for a grant v2: one bi-stream, the
+/// optional phase preamble, the join v2 frame, challenge and signature, the edge's ack.
+///
+/// The exchange is the shared one ([`crate::channel_wire::io::present_join_body_on_stream`]);
+/// only the body differs. An edge that does not serve `legacy-forward` channels refuses the
+/// frame by its length (`len-oob`), which arrives here as `Refused`.
+///
+/// The ack's peer material (endpoint, Noise key, attestation) is not what a member of the
+/// profile authenticates its peer with: that is the `ct-e2e/1` handshake against the keys
+/// the channel id commits to and the grant v2 names. It is returned as the edge sent it.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn present_wrap_join_quic(
+    conn: &quinn::Connection,
+    request: &WrapJoinRequest,
+    holder: &ed25519_dalek::SigningKey,
+    phase_marker: Option<u8>,
+) -> Result<crate::channel_wire::ChannelJoinOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::channel_wire::io::{present_join_body_on_stream, ADMISSION_EXCHANGE_TIMEOUT};
+    let body = request.encode().ok_or("join v2: the endpoint is empty or too long")?;
+    let (send, recv) = tokio::time::timeout(ADMISSION_EXCHANGE_TIMEOUT, conn.open_bi())
+        .await
+        .map_err(|_| "join v2: open_bi stalled after connect")??;
+    // finish_send_after_sig = true: quinn's per-stream finish, as on every QUIC join leg.
+    present_join_body_on_stream(send, recv, &body, holder, ADMISSION_EXCHANGE_TIMEOUT, true, phase_marker, false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

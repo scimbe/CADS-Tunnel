@@ -74,9 +74,44 @@ pub const KA_PARK_INACTIVITY_BOUND: std::time::Duration = std::time::Duration::f
 
 // ported verbatim from ct-agent native/src/channel.rs:289-483 @ v0.7.23
 pub async fn present_channel_join_on_stream<W, R>(
+    send: W,
+    recv: R,
+    request: &ChannelJoinRequest,
+    holder: &SigningKey,
+    exchange_timeout: std::time::Duration,
+    finish_send_after_sig: bool,
+    phase_marker: Option<u8>,
+    ka_tick_wait: bool,
+) -> Result<ChannelJoinOutcome, BoxError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
+    present_join_body_on_stream(
+        send,
+        recv,
+        &request.encode(),
+        holder,
+        exchange_timeout,
+        finish_send_after_sig,
+        phase_marker,
+        ka_tick_wait,
+    )
+    .await
+}
+
+/// [`present_channel_join_on_stream`] for a join body that is already encoded. The exchange
+/// around the body is the same for every join the edge knows -- optional phase preamble,
+/// `u16`-BE length, body, possession challenge and signature, ack -- so the classic join
+/// (a [`ChannelJoinRequest`], at most 1024 bytes) and the join v2 of a `legacy-forward`
+/// channel (`ctwrap::join::WrapJoinRequest`, told apart by its length alone) share this one
+/// implementation. The classic entry point above passes `request.encode()` and nothing else
+/// changed for it: the bytes on the wire are the ones it wrote before this function existed.
+#[allow(clippy::too_many_arguments)]
+pub async fn present_join_body_on_stream<W, R>(
     mut send: W,
     mut recv: R,
-    request: &ChannelJoinRequest,
+    body: &[u8],
     holder: &SigningKey,
     exchange_timeout: std::time::Duration,
     finish_send_after_sig: bool,
@@ -98,7 +133,7 @@ where
     // SILENCE (dead park / wedged edge) fails the wait.
     let deadline = tokio::time::Instant::now() + exchange_timeout;
     let pre = async {
-    let bytes = request.encode();
+    let bytes: &[u8] = body;
     let len = u16::try_from(bytes.len()).map_err(|_| "channel join request too large")?;
     if let Some(phase) = phase_marker {
         // #495 slice 2a: KA-negotiated legs mark their phase so the edge pairs
@@ -106,7 +141,7 @@ where
         send.write_all(&[PHASE_PREAMBLE_MAGIC, phase]).await?;
     }
     send.write_all(&len.to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
+    send.write_all(bytes).await?;
     // Flush before awaiting the challenge. On a quinn stream this is a no-op, but this
     // same function carries the `:443` front-door legs over a tokio-rustls TLS stream
     // (#106), and tokio-rustls documents that `poll_write` does NOT guarantee

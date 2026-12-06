@@ -13,6 +13,7 @@
 //! | [`invite`] | invitation v2, the invite code and the one-time-seed redemption protocol (MAC) |
 //! | [`join`] | join request v2: how a member presents a grant v2 to the edge |
 //! | [`report`] | the self-reported status an end sends for the provider's portal page |
+//! | [`revocation`] | the operator-signed list of a channel's revoked grants |
 //!
 //! Scope of the post-quantum claim (see `formal/ct-wrap/`): the bytes between `wrap` and
 //! `expose` stay confidential against a recorded transcript and a later quantum computer, as
@@ -40,6 +41,7 @@ pub mod invite;
 pub mod join;
 pub mod mlkem;
 pub mod report;
+pub mod revocation;
 mod wire;
 
 /// Profile name carried in grant v2 and invitation v2.
