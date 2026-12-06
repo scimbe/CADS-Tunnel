@@ -7451,6 +7451,10 @@ pub fn persistent_control_plane_router(
         Some(per_min) => with_unauth_write_limit(app, per_min),
         None => app,
     };
+    // The public ct-wrap demo page (crate::wrap_demo): outermost, so under its host name
+    // nothing else of the control plane answers. Off unless CT_WRAP_DEMO_HOST and
+    // CT_WRAP_DEMO_DIR are set.
+    let app = crate::wrap_demo::with_wrap_demo(app, crate::wrap_demo::WrapDemoConfig::from_env());
     Ok(app)
 }
 
