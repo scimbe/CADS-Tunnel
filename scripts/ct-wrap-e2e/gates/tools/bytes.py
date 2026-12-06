@@ -164,14 +164,16 @@ def main():
     p.add_argument("--parallel", type=int, default=64)
     p.add_argument("--seed", type=int, default=int(time.time()))
     p.add_argument("--only-big", action="store_true", help="skip the small, parallel and udp cases")
+    p.add_argument("--pre", type=int, default=0, help="with --only-big: first one stream of this many bytes up, so that the big stream starts at a known count of session bytes")
     a = p.parse_args()
     rnd = random.Random(a.seed)
     print(f"note seed {a.seed}", flush=True)
 
     if a.only_big:
+        pre = run(f"pre: {a.pre} bytes up in one stream", up_down, a.tcp, a.pre, 0, f"{a.seed}pre") if a.pre else True
         up = run(f"big: {a.big} bytes up in one stream", up_down, a.tcp, a.big, 0, f"{a.seed}bigu")
         down = run(f"big: {a.big} bytes down in one stream", up_down, a.tcp, 0, a.big, f"{a.seed}bigd")
-        sys.exit(0 if up and down else 1)
+        sys.exit(0 if pre and up and down else 1)
 
     sizes = [0, 1, 2, 255, 256, 1023, 1024, 16383, 16384, 65535, 65536, 65537, BLOCK - 1, BLOCK, BLOCK + 1] + [rnd.randint(0, 8 * BLOCK) for _ in range(6)]
     good = sum(run(f"up {n} bytes, then the client's half-close", up_down, a.tcp, n, 0, f"{a.seed}a{n}") for n in sizes)

@@ -24,4 +24,23 @@ grep -E '^(ok|RED)' "$OUT/bytes.log" | sed 's/^ok   /ok\t/; s/^RED  /red\t/' | s
 [ "$rc" = 0 ] || { RED=1; RED_BY[G7]=1; [ "$rc" != 124 ] || echo "RED  the byte test did not finish within its time limit"; }
 grep -E 'rekey|rebuilt|pq_e2e_established' "$OUT/wrap-g7.log" | tail -4 | sed 's/^/     /'
 agent_u wrap status g7 | sed 's/^/     /'
+
+# Across the key bound, on purpose (integration round 4). The cases above reach the key bound
+# of a session (1 GiB) wherever their random sizes put it: the same commit was red with seed
+# 1796550358 and green with seed 1796552772. Here the place is fixed: a new session carries
+# 384 MiB, then one stream of 1 GiB. The session reaches its bound 640 MiB into that stream,
+# which then has 384 MiB left -- more than the default rekey drain limit of 256 MiB (with
+# CT_REKEY_DRAIN_MAX_BYTES=2147483648 the case is green: that isolates the cause).
+# Byte transparency asks that the stream arrives whole.
+BIG=${G7_BIG:-1073741824}
+if [ "$BIG" -ge 1073741824 ]; then
+  stop wrap-g7; sleep 1
+  wrap_up g7
+  set +e; timeout 900 python3 "$GATES_DIR/tools/bytes.py" --tcp "$LOCAL" --stub-dir "$OUT/svc" --only-big --pre $((384 << 20)) --big "$BIG" ${G7_SEED:+--seed "$G7_SEED"} >"$OUT/bound.log" 2>&1; rc=$?; set -e
+  sed 's/^/     /' "$OUT/bound.log"
+  check "a stream that is open when its session reaches the key bound and has 384 MiB left to carry arrives whole (384 MiB before it, then $BIG bytes up, then $BIG bytes down)" [ "$rc" = 0 ]
+  grep -h -E 'rekey drain limit \(|resetting' "$OUT/wrap-g7.log" | tail -2 | sed 's/^/     /' || true
+else
+  note "across the key bound: not measured with G7_BIG=$BIG (needs a stream of 1 GiB)"
+fi
 finish
