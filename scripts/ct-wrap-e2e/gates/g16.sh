@@ -41,6 +41,6 @@ check "1 GiB up and 1 GiB down in one stream each, digests intact" [ "$rc" = 0 ]
 RATE=$(python3 -c "print(f'{2*1024/($T1-$T0):.0f}')")
 check "transfer rate at least $MIBS MiB/s (measured $RATE MiB/s over both directions, including digest computation)" [ "$RATE" -ge "$MIBS" ]
 agent_u wrap status g16 | tail -1 | sed 's/^/     /'
-grep -h -E 'ended \(rekey\)' "$OUT/expose-g16.log" | tail -2 | sed 's/^/     /'
+grep -h -E 'ended \(rekey\)' "$OUT/expose-g16.log" | tail -2 | sed 's/^/     /' || true
 bad "an RDP session was not run (no pinned xrdp image on the test node)"
 finish

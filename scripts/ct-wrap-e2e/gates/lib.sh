@@ -110,8 +110,16 @@ agent_p() { CT_AGENT_STATE_DIR=$P_STATE "$CT_AGENT_BIN" "$@"; }
 agent_u() { CT_AGENT_STATE_DIR=$U_STATE "$CT_AGENT_BIN" "$@"; }
 
 stub() { # name dir tcp-port [udp-port]
-  spawn "$1" python3 "$GATES_DIR/tools/stub.py" --dir "$2" --tcp "$3" ${4:+--udp "$4"}
-  wait_tcp 127.0.0.1 "$3" || { echo "stub $1 did not start" >&2; exit 2; }
+  # The port block lies inside the kernel's ephemeral range: an outgoing connection of some
+  # other process can hold the port for a moment. Try again before giving up.
+  local try
+  for try in 1 2 3 4 5 6; do
+    spawn "$1" python3 "$GATES_DIR/tools/stub.py" --dir "$2" --tcp "$3" ${4:+--udp "$4"}
+    sleep 0.3
+    if ! grep -q 'Address already in use' "$OUT/$1.log" 2>/dev/null && wait_tcp 127.0.0.1 "$3" 5; then return 0; fi
+    stop "$1"; sleep 2
+  done
+  echo "stub $1 did not start on port $3" >&2; tail -3 "$OUT/$1.log" >&2; exit 2
 }
 stub_stat() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+"/stats.json"))[sys.argv[2]])' "$1" "$2"; }
 
