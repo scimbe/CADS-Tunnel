@@ -381,7 +381,7 @@ impl SqliteChannelStore {
         let encoded = manifest.encode();
         let digest = manifest.digest();
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let existing: Option<(Vec<u8>, String)> = tx
             .query_row("SELECT operator, owner FROM channels WHERE channel = ?1", params![&channel.0[..]], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -509,7 +509,7 @@ impl SqliteChannelStore {
         now: u64,
     ) -> rusqlite::Result<bool> {
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         if !owns(&tx, channel, owner)? || !is_wrap(&tx, channel)? {
             return Ok(false);
         }
@@ -530,7 +530,7 @@ impl SqliteChannelStore {
         let commit = invitation.invitation.seed_commit;
         let encoded = invitation.encode();
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         if !owns(&tx, channel, owner)? || !is_wrap(&tx, channel)? {
             return Ok(InvitationOutcome::NotOwner);
         }
@@ -582,7 +582,7 @@ impl SqliteChannelStore {
         now: u64,
     ) -> rusqlite::Result<Option<bool>> {
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         if !owns(&tx, channel, owner)? {
             return Ok(None);
         }
@@ -620,7 +620,7 @@ impl SqliteChannelStore {
         let commit = inv.seed_commit;
         let encoded = request.encode();
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let stored: Option<(Vec<u8>, Option<i64>)> = tx
             .query_row(
                 "SELECT invitation, withdrawn_at FROM wrap_invitations WHERE channel = ?1 AND seed_commit = ?2",
@@ -753,7 +753,7 @@ impl SqliteChannelStore {
     ) -> rusqlite::Result<AnswerOutcome> {
         let commit = request.invitation.invitation.seed_commit;
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         if !owns(&tx, channel, owner)? || !is_wrap(&tx, channel)? {
             return Ok(AnswerOutcome::NotOwner);
         }
@@ -808,7 +808,7 @@ impl SqliteChannelStore {
         now: u64,
     ) -> rusqlite::Result<AnswerOutcome> {
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         if !owns(&tx, channel, owner)? {
             return Ok(AnswerOutcome::NotOwner);
         }
@@ -882,7 +882,7 @@ impl SqliteChannelStore {
     ) -> rusqlite::Result<ReportOutcome> {
         let r = &report.report;
         let mut guard = self.wrap_writer();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let member: bool = tx
             .query_row(
                 "SELECT 1 FROM channel_members m JOIN wrap_channels w ON w.channel = m.channel \
@@ -1162,6 +1162,16 @@ fn write_member(
 /// Drop rows that no longer matter: answered or abandoned redemptions and dead invitations,
 /// [`RETAIN_SECS`] after the fact. Runs inside the writes that add rows, so the tables stay
 /// bounded without a separate job.
+/// The transaction of a method that reads and then writes. It takes the write lock at once
+/// (`BEGIN IMMEDIATE`). Every store of the control plane has a connection of its own to the
+/// same file; a deferred transaction that has read and then finds another connection's commit
+/// in between cannot be upgraded, and SQLite fails it at once with "database is locked"
+/// without waiting for `busy_timeout`. That made a provider's upload answer 500 whenever the
+/// control plane wrote anything else at that moment.
+fn write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+}
+
 fn prune(tx: &Connection, now: u64) -> rusqlite::Result<()> {
     let cutoff = db_time(now.saturating_sub(RETAIN_SECS));
     tx.execute(
@@ -3155,6 +3165,56 @@ mod tests {
         let reopened = SqliteChannelStore::open(&path_str).unwrap();
         assert_eq!(reopened.wrap_channels_owned_by("alice").unwrap().len(), 1);
         drop(reopened);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
+        }
+    }
+
+    #[test]
+    fn a_write_of_another_store_in_between_never_fails_a_write_of_this_one() {
+        // The control plane's stores share one database file, each through its own
+        // connection. While a provider's requests are served, another store commits (here: a
+        // second connection writing a table of its own, as the ledger or the audit log do).
+        // Found on the host test: `ct-agent expose` got "500 database is locked" for its
+        // first invitation while the control plane was writing something else.
+        let path = std::env::temp_dir().join(format!(
+            "ct-wrap-busy-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap().to_string();
+        let store = Arc::new(SqliteChannelStore::open(&path_str).unwrap());
+        let fx = Fixture::unregistered_in(store, 0x2d, "alice");
+        assert_eq!(fx.channels.wrap_register(&fx.manifest, "alice", 100, 1_000).unwrap(), WrapRegisterOutcome::Registered);
+        let commit = fx.invite(None, 2_000);
+        let other = crate::storage::open_tuned(&path_str).unwrap();
+        other.execute_batch("CREATE TABLE another_store (n INTEGER)").unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut commits = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    other.execute("INSERT INTO another_store (n) VALUES (?1)", params![commits as i64]).unwrap();
+                    commits += 1;
+                    // A busy store, not a spinning one: this store's writes get their turn.
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                commits
+            })
+        };
+        // The same read-then-write transaction every owner route runs, 2000 times.
+        let mut failed = Vec::new();
+        for i in 0..2_000u64 {
+            let outcome = fx.channels.wrap_withdraw_invitation(&fx.channel(), "alice", &commit, 3_000 + i);
+            if !matches!(outcome, Ok(Some(true))) {
+                failed.push(format!("write {i}: {outcome:?}"));
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let commits = writer.join().unwrap();
+        assert!(commits > 200, "the other store wrote in between ({commits} commits)");
+        assert!(failed.is_empty(), "{} of 2000 writes failed, first: {}", failed.len(), failed[0]);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
         }
