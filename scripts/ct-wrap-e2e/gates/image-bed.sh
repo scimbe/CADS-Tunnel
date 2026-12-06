@@ -106,6 +106,11 @@ if [ "$IMAGE_VARIANT" = default ]; then
 else
   check "the routes of the profile exist at this control plane (manifest of an unknown channel $c_manifest, status with an empty report $c_status, owner list $c_owner)" bash -c "[ '$c_status' != 404 ] && [ '$c_owner' != 404 ]"
   CODE=$(invite_code "$OUT/expose-image.log" || true)
+  # expose prints the code as soon as the invitation exists and reports the publication when
+  # the control plane has answered: the second line comes after the first (15 ms in the
+  # recorded demo take, more against a control plane in a container). Wait for it, or for
+  # the line that says it failed, before reading the log.
+  wait_log "$OUT/expose-image.log" 'channel published at|cannot publish' 30 || true
   check "expose printed an invite code after publishing at the control plane" bash -c "[ -n '$CODE' ] && grep -q 'channel published at' '$OUT/expose-image.log'"
   if [ -n "$CODE" ]; then
     spawn wrap-image env CT_AGENT_STATE_DIR="$U_STATE" "$CT_AGENT_BIN" wrap "$CODE" --name image --map "image=$LOCAL"

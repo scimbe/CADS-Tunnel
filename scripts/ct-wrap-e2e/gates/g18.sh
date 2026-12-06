@@ -50,6 +50,8 @@ fi
 stub svc "$OUT/svc" "$SVC"
 spawn expose-g18 env CT_AGENT_STATE_DIR="$P_STATE" CT_OIDC_TOKEN_FILE="$BED/provider.jwt" "$CT_AGENT_BIN" expose "127.0.0.1:$SVC" --name g18 --control-plane "$BED_CP" --edge "$BED_RELAY" --edge-ca "$BED_CA"
 CODE=$(invite_code "$OUT/expose-g18.log" || true)
+# The publication is reported after the code is printed (see image-bed.sh): wait for it.
+wait_log "$OUT/expose-g18.log" 'channel published at|cannot publish' 30 || true
 ID=$(agent_p expose show g18 2>/dev/null | awk '$1=="channel" && !n++ {print $2}')
 grep -h -E 'published|relay|cannot' "$OUT/expose-g18.log" | head -4 | sed 's/^/     /' | cut -c1-240
 check "expose printed an invite code after publishing at the control plane (channel ${ID:-none})" bash -c "[ -n '$CODE' ] && grep -q 'channel published at' '$OUT/expose-g18.log'"
