@@ -40,7 +40,19 @@
 //!
 //! ## HTTP surface
 //!
-//! Owner, authenticated like every `/me/channels` route (bearer or portal session):
+//! Owner. **A login alone opens none of these** (decision 30: an OIDC token is an RS256
+//! signature, and RSA and elliptic curves count as broken). Every request carries a hybrid
+//! signature (Ed25519 and ML-DSA-65, [`ct_common::ctwrap::request`]) by the channel's operator
+//! key over method, path, body hash, a timestamp and a nonce; the key is the one in the
+//! channel's descriptor, which hashes to the channel id. A request is accepted once.
+//!
+//! The login is looked at in exactly one place, the first registration of a channel id,
+//! where it says which account the channel counts against; it is not enough there either:
+//! the request must be signed by the operator key the manifest names, and an account that
+//! already has a service takes a new operator key only with the endorsement of one it has
+//! (header `ct-wrap-endorse`, signed by the operator key of an existing service). The one
+//! thing a forged token gets is the first service of an account that has none: a channel of
+//! the forger's own key, counted against that account.
 //!
 //! - `POST /me/wrap/channels` `{manifest}`: register a channel of the profile, or publish a
 //!   newer manifest for it
@@ -54,6 +66,8 @@
 //! - `GET  /me/wrap/channels/:channel/redemptions`: the open ones
 //! - `POST /me/wrap/channels/:channel/redemptions/:id/grant` `{grant}`
 //! - `POST /me/wrap/channels/:channel/redemptions/:id/reject` `{reason}`
+//! - `POST /me/wrap/channels/:channel/portal-pass`: a short-lived pass that opens this
+//!   service's portal page for the signed-in owner (see [`crate::portal_services`])
 //!
 //! Public (no account; what is served is either public or useless without a secret):
 //!
@@ -73,15 +87,19 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use ct_common::channel::{verify_member_noise_attestation, ChannelId};
 use ct_common::ctwrap::channel_id::{short_fingerprint, ManifestError, ManifestPin, WrapManifest};
 use ct_common::ctwrap::grant::{verify_grant_for_wrap_channel, GrantAny, SignedChannelGrantV2};
 use ct_common::ctwrap::invite::{RedeemRequest, SignedWrapInvitation};
+use ct_common::ctwrap::hybrid_sig::HybridPublicKey;
 use ct_common::ctwrap::report::SignedWrapStatusReport;
+use ct_common::ctwrap::request::{Purpose, RequestAuth, RequestAuthError, AUTH_HEADER, ENDORSE_HEADER, MAX_SKEW_SECS};
 use ct_common::ctwrap::revocation::RevocationList;
 use ct_common::hex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -95,13 +113,14 @@ pub const PROFILE_LEGACY_FORWARD: &str = ct_common::ctwrap::PROFILE_LEGACY_FORWA
 
 /// Tables of this module keyed by `channel`. `SqliteChannelStore::delete_channel` deletes
 /// their rows together with the classic dependent tables.
-pub(crate) const WRAP_CHANNEL_TABLES: [&str; 6] = [
+pub(crate) const WRAP_CHANNEL_TABLES: [&str; 7] = [
     "wrap_channels",
     "wrap_invitations",
     "wrap_redemptions",
     "wrap_grants",
     "wrap_status_reports",
     "wrap_revocations",
+    "wrap_operator_keys",
 ];
 
 /// Invitations a channel may hold that are neither redeemed nor withdrawn nor expired.
@@ -115,6 +134,13 @@ pub const STATUS_SKEW_SECS: u64 = 300;
 /// Rows of answered or abandoned redemptions and of dead invitations are dropped this long
 /// after they stopped mattering.
 const RETAIN_SECS: u64 = 30 * 24 * 3600;
+/// Largest body of a signed owner request.
+pub const MAX_SIGNED_BODY: usize = 256 * 1024;
+/// A nonce is kept this long: a timestamp `MAX_SKEW_SECS` ahead stays acceptable for twice
+/// the window.
+const NONCE_RETAIN_SECS: u64 = 2 * MAX_SKEW_SECS + 60;
+/// How long a portal pass can be handed in after it was issued.
+pub const PORTAL_PASS_TTL_SECS: u64 = 10 * 60;
 const MAX_LABEL: usize = 80;
 const MAX_REASON: usize = 40;
 
@@ -176,8 +202,38 @@ pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
              list       BLOB NOT NULL,
              issued_at  INTEGER NOT NULL,
              updated_at INTEGER NOT NULL
-         );",
-    )
+         );
+         CREATE TABLE IF NOT EXISTS wrap_operator_keys (
+             key_fp  BLOB NOT NULL,
+             channel BLOB NOT NULL,
+             PRIMARY KEY (key_fp, channel)
+         );
+         CREATE TABLE IF NOT EXISTS wrap_request_nonces (
+             key_fp  BLOB NOT NULL,
+             nonce   BLOB NOT NULL,
+             seen_at INTEGER NOT NULL,
+             PRIMARY KEY (key_fp, nonce)
+         );
+         CREATE INDEX IF NOT EXISTS wrap_request_nonces_seen ON wrap_request_nonces (seen_at);",
+    )?;
+    // Channels registered before the operator index existed.
+    let missing: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT w.channel, w.manifest FROM wrap_channels w \
+             WHERE NOT EXISTS (SELECT 1 FROM wrap_operator_keys k WHERE k.channel = w.channel)",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (channel, manifest) in missing {
+        if let Ok(manifest) = WrapManifest::decode(&manifest) {
+            conn.execute(
+                "INSERT OR IGNORE INTO wrap_operator_keys (key_fp, channel) VALUES (?1, ?2)",
+                params![&manifest.descriptor.operator.fingerprint()[..], &channel],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn db_time(t: u64) -> i64 {
@@ -420,6 +476,10 @@ impl SqliteChannelStore {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
                     params![&channel.0[..], &encoded, db_time(manifest.body.serial), &digest[..], db_time(now)],
                 )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO wrap_operator_keys (key_fp, channel) VALUES (?1, ?2)",
+                    params![&manifest.descriptor.operator.fingerprint()[..], &channel.0[..]],
+                )?;
                 WrapRegisterOutcome::Registered
             }
             Some((serial, stored_digest)) => {
@@ -494,6 +554,58 @@ impl SqliteChannelStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows.into_iter().filter_map(|(c, row)| blob32(c).map(|c| (ChannelId(c), row))).collect())
+    }
+
+    /// The channels of the profile whose operator key has the fingerprint `key_fp`, with their
+    /// stored manifests, sorted by id.
+    pub fn wrap_channels_of_operator(&self, key_fp: &[u8; 32]) -> rusqlite::Result<Vec<(ChannelId, WrapChannelRow)>> {
+        let conn = self.wrap_reader();
+        let mut stmt = conn.prepare(
+            "SELECT w.channel, w.manifest, w.serial, w.registered_at, w.updated_at FROM wrap_channels w \
+             JOIN wrap_operator_keys k ON k.channel = w.channel WHERE k.key_fp = ?1 ORDER BY w.channel",
+        )?;
+        let rows = stmt
+            .query_map(params![&key_fp[..]], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    WrapChannelRow {
+                        manifest: r.get(1)?,
+                        serial: r.get::<_, i64>(2)? as u64,
+                        registered_at: r.get::<_, i64>(3)? as u64,
+                        updated_at: r.get::<_, i64>(4)? as u64,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter_map(|(c, row)| blob32(c).map(|c| (ChannelId(c), row))).collect())
+    }
+
+    /// The account subject a channel of the profile is registered for.
+    pub fn wrap_owner_of(&self, channel: &ChannelId) -> rusqlite::Result<Option<String>> {
+        self.wrap_reader()
+            .query_row(
+                "SELECT c.owner FROM channels c JOIN wrap_channels w ON w.channel = c.channel WHERE c.channel = ?1",
+                params![&channel.0[..]],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Remember that a signed request with this `(key, nonce)` was accepted. `false` if the
+    /// pair was seen before: a replay. Pairs older than a timestamp can be are dropped.
+    pub fn wrap_request_seen(&self, key_fp: &[u8; 32], nonce: &[u8; 16], now: u64) -> rusqlite::Result<bool> {
+        let mut guard = self.wrap_writer();
+        let tx = write_tx(&mut guard)?;
+        tx.execute(
+            "DELETE FROM wrap_request_nonces WHERE seen_at < ?1",
+            params![db_time(now.saturating_sub(NONCE_RETAIN_SECS))],
+        )?;
+        let fresh = tx.execute(
+            "INSERT OR IGNORE INTO wrap_request_nonces (key_fp, nonce, seen_at) VALUES (?1, ?2, ?3)",
+            params![&key_fp[..], &nonce[..], db_time(now)],
+        )? == 1;
+        tx.commit()?;
+        Ok(fresh)
     }
 
     /// Store a member together with the grant v2 that makes it one. The caller has verified
@@ -1218,7 +1330,7 @@ fn manifest_of(channels: &SqliteChannelStore, channel: &ChannelId) -> Result<Wra
     WrapManifest::decode(&row.manifest).map_err(internal)
 }
 
-/// State of the owner routes: the same three things every `/me/channels` route needs.
+/// State of the owner routes.
 #[derive(Clone)]
 pub struct WrapOwnerState {
     channels: Arc<SqliteChannelStore>,
@@ -1229,10 +1341,6 @@ pub struct WrapOwnerState {
 }
 
 impl WrapOwnerState {
-    fn owner(&self, headers: &HeaderMap) -> Result<String, ApiError> {
-        crate::service::subject_of_channel(&self.session_key, &self.verifier, headers)
-    }
-
     fn audit(&self, owner: &str, action: &str, channel_hex: &str, detail: &str) {
         if let Some(audit) = &self.audit {
             let _ = audit.record(owner, action, Some(channel_hex), Some(detail));
@@ -1240,7 +1348,195 @@ impl WrapOwnerState {
     }
 }
 
-/// The owner routes (`/me/wrap/...`).
+/// What [`require_signed_request`] established about an owner request, for its handler.
+#[derive(Clone, Debug)]
+pub(crate) struct Signed {
+    /// The account the channel is (or, at its first registration, will be) registered for.
+    owner: String,
+    /// Fingerprint of the operator key that signed the request.
+    key_fp: [u8; 32],
+}
+
+const NOT_OWNER: &str = "not the owner of a legacy-forward channel with this id";
+
+fn unauthorized(text: impl Into<String>) -> Response {
+    (StatusCode::UNAUTHORIZED, text.into()).into_response()
+}
+
+fn auth_refusal(e: RequestAuthError) -> Response {
+    match e {
+        // Signed with some other key: the caller is not this channel's operator.
+        RequestAuthError::WrongKey => (StatusCode::FORBIDDEN, NOT_OWNER.to_string()).into_response(),
+        other => unauthorized(other.to_string()),
+    }
+}
+
+fn header_auth(headers: &HeaderMap, name: &str) -> Result<Option<RequestAuth>, RequestAuthError> {
+    match headers.get(name) {
+        None => Ok(None),
+        Some(value) => RequestAuth::parse(value.to_str().map_err(|_| RequestAuthError::Malformed)?).map(Some),
+    }
+}
+
+/// Verify `auth` under `key` for this request, then take its nonce. Signature first: only a
+/// request that verifies costs a row.
+#[allow(clippy::too_many_arguments)]
+fn accept_signature(
+    channels: &SqliteChannelStore,
+    auth: &RequestAuth,
+    key: &HybridPublicKey,
+    purpose: Purpose,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    now: u64,
+) -> Result<(), Box<Response>> {
+    auth.verify(key, purpose, method, target, body, now).map_err(|e| Box::new(auth_refusal(e)))?;
+    match channels.wrap_request_seen(&auth.key_fingerprint, &auth.nonce, now) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Box::new(unauthorized("signed request: this request was already accepted once (replay)"))),
+        Err(e) => Err(Box::new(internal(e).into_response())),
+    }
+}
+
+/// The gate of every owner route: a hybrid signed request by the channel's operator key, or
+/// nothing. See the module documentation for what a login still means.
+async fn require_signed_request(State(state): State<WrapOwnerState>, request: Request, next: Next) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, MAX_SIGNED_BODY).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large".to_string()).into_response(),
+    };
+    let auth = match header_auth(&parts.headers, AUTH_HEADER) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return unauthorized(format!(
+                "this route takes a hybrid signed request (header {AUTH_HEADER}: Ed25519 and ML-DSA-65 by the \
+                 service's operator key); a login alone is not accepted here"
+            ))
+        }
+        Err(e) => return unauthorized(e.to_string()),
+    };
+    let method = parts.method.as_str().to_string();
+    let target = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| parts.uri.path().to_string());
+    let now = unix_now();
+    let rest = parts.uri.path().strip_prefix("/me/wrap/channels").unwrap_or("").trim_start_matches('/').to_string();
+    let channels = &state.channels;
+
+    let signed = if let Some(channel_hex) = rest.split('/').next().filter(|c| !c.is_empty()) {
+        // A route of one channel: its operator key, from the descriptor it is registered with.
+        let Some(channel) = hex::decode_32(channel_hex).map(ChannelId) else {
+            return bad("malformed channel").into_response();
+        };
+        let row = match channels.wrap_channel(&channel) {
+            Ok(Some(row)) => row,
+            Ok(None) => return (StatusCode::FORBIDDEN, NOT_OWNER.to_string()).into_response(),
+            Err(e) => return internal(e).into_response(),
+        };
+        let manifest = match WrapManifest::decode(&row.manifest) {
+            Ok(m) => m,
+            Err(e) => return internal(e).into_response(),
+        };
+        if let Err(refusal) =
+            accept_signature(channels, &auth, &manifest.descriptor.operator, Purpose::Request, &method, &target, &body, now)
+        {
+            return *refusal;
+        }
+        match channels.wrap_owner_of(&channel) {
+            Ok(Some(owner)) => Signed { owner, key_fp: auth.key_fingerprint },
+            Ok(None) => return (StatusCode::FORBIDDEN, NOT_OWNER.to_string()).into_response(),
+            Err(e) => return internal(e).into_response(),
+        }
+    } else if parts.method == axum::http::Method::GET {
+        // The list: the channels of the key that asks. A key that has none learns that, and
+        // nothing was verified or stored for it.
+        let owned = match channels.wrap_channels_of_operator(&auth.key_fingerprint) {
+            Ok(v) => v,
+            Err(e) => return internal(e).into_response(),
+        };
+        let key = owned.first().and_then(|(_, row)| WrapManifest::decode(&row.manifest).ok()).map(|m| m.descriptor.operator);
+        match key {
+            None => return Json(ChannelsResp { channels: Vec::new() }).into_response(),
+            Some(key) => {
+                if let Err(refusal) = accept_signature(channels, &auth, &key, Purpose::Request, &method, &target, &body, now) {
+                    return *refusal;
+                }
+            }
+        }
+        Signed { owner: String::new(), key_fp: auth.key_fingerprint }
+    } else {
+        // Registration: the key is the operator key the manifest itself names. The handler
+        // decodes and verifies the manifest again; here it only has to yield the key.
+        let manifest = serde_json::from_slice::<ManifestReq>(&body)
+            .ok()
+            .and_then(|req| hex::decode(req.manifest.trim()))
+            .and_then(|bytes| WrapManifest::decode(&bytes).ok());
+        let Some(manifest) = manifest else {
+            return bad("manifest rejected: not a manifest").into_response();
+        };
+        let operator = &manifest.descriptor.operator;
+        let channel = manifest.descriptor.channel_id();
+        if let Err(refusal) = accept_signature(channels, &auth, operator, Purpose::Request, &method, &target, &body, now) {
+            return *refusal;
+        }
+        match channels.wrap_owner_of(&channel) {
+            Ok(Some(owner)) => Signed { owner, key_fp: auth.key_fingerprint },
+            Err(e) => return internal(e).into_response(),
+            Ok(None) => {
+                // The first registration of this channel id: the one place a login counts,
+                // and only to say which account the channel belongs to.
+                let subject = match crate::service::subject_of_channel(&state.session_key, &state.verifier, &parts.headers) {
+                    Ok(s) => s,
+                    Err((status, text)) => {
+                        return (status, format!("the first registration of a service needs the account's login as well: {text}"))
+                            .into_response()
+                    }
+                };
+                let existing = match channels.wrap_channels_owned_by(&subject) {
+                    Ok(v) => v,
+                    Err(e) => return internal(e).into_response(),
+                };
+                let enrolled: Vec<HybridPublicKey> = existing
+                    .iter()
+                    .filter_map(|(_, row)| WrapManifest::decode(&row.manifest).ok())
+                    .map(|m| m.descriptor.operator)
+                    .collect();
+                // An account that has a service takes a new operator key only on the word of
+                // a key it already has. The same key again (a rotated channel) is its own word.
+                if !enrolled.is_empty() && !enrolled.iter().any(|k| k.fingerprint() == auth.key_fingerprint) {
+                    let endorsement = match header_auth(&parts.headers, ENDORSE_HEADER) {
+                        Ok(Some(e)) => e,
+                        Ok(None) => {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                // Short enough to reach the provider's terminal whole.
+                                "this account already has a service: a new operator key needs an endorsement \
+                                 (expose --endorse-with NAME)"
+                                    .to_string(),
+                            )
+                                .into_response()
+                        }
+                        Err(e) => return unauthorized(e.to_string()),
+                    };
+                    let Some(endorser) = enrolled.iter().find(|k| k.fingerprint() == endorsement.key_fingerprint) else {
+                        return (StatusCode::FORBIDDEN, "the endorsement is not by a service of this account".to_string())
+                            .into_response();
+                    };
+                    if let Err(refusal) =
+                        accept_signature(channels, &endorsement, endorser, Purpose::Endorsement, &method, &target, &body, now)
+                    {
+                        return *refusal;
+                    }
+                }
+                Signed { owner: subject, key_fp: auth.key_fingerprint }
+            }
+        }
+    };
+    parts.extensions.insert(signed);
+    next.run(Request::from_parts(parts, axum::body::Body::from(body))).await
+}
+
+/// The owner routes (`/me/wrap/...`), every one behind [`require_signed_request`].
 pub fn wrap_owner_router(
     channels: Arc<SqliteChannelStore>,
     verifier: OidcVerifierHandle,
@@ -1248,6 +1544,7 @@ pub fn wrap_owner_router(
     ledger: Arc<SqliteLedger>,
     audit: Option<Arc<crate::audit_log::SqliteAuditLog>>,
 ) -> Router {
+    let state = WrapOwnerState { channels, verifier, session_key, ledger, audit };
     Router::new()
         .route("/me/wrap/channels", post(register_channel).get(list_channels))
         .route("/me/wrap/channels/:channel/members", post(add_member).get(list_members))
@@ -1258,7 +1555,78 @@ pub fn wrap_owner_router(
         .route("/me/wrap/channels/:channel/redemptions/:id/grant", post(answer_grant))
         .route("/me/wrap/channels/:channel/redemptions/:id/reject", post(answer_reject))
         .route("/me/wrap/channels/:channel/revocations", post(put_revocations))
-        .with_state(WrapOwnerState { channels, verifier, session_key, ledger, audit })
+        .route("/me/wrap/channels/:channel/portal-pass", post(portal_pass))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_signed_request))
+        .with_state(state)
+}
+
+/// Domain of the MAC in a portal pass and in the cookie it is exchanged for.
+const PORTAL_PASS_CTX: &[u8] = b"ct-wrap-portal-pass-v1";
+
+/// A portal pass or unlock cookie for `channel`, valid until `expires_at`:
+/// `<kind>.<channel hex>.<expires_at>.<HMAC-SHA-256 hex>`. `kind` is `p` for the pass the
+/// agent fetches and `c` for the cookie the portal sets, so one is never valid as the other.
+/// The MAC key is the control plane's session key; no signature is involved.
+pub(crate) fn portal_pass_token(session_key: &[u8], kind: char, channel: &ChannelId, subject: &str, expires_at: u64) -> String {
+    use hmac::Mac;
+    let mac = portal_pass_mac(session_key, kind, channel, subject, expires_at).finalize().into_bytes();
+    format!("{kind}.{}.{expires_at}.{}", hex::encode(&channel.0), hex::encode(&mac))
+}
+
+fn portal_pass_mac(
+    session_key: &[u8],
+    kind: char,
+    channel: &ChannelId,
+    subject: &str,
+    expires_at: u64,
+) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(session_key).expect("HMAC accepts any key length");
+    mac.update(PORTAL_PASS_CTX);
+    mac.update(&[kind as u8]);
+    mac.update(&channel.0);
+    mac.update(&expires_at.to_le_bytes());
+    mac.update(&(subject.len() as u64).to_le_bytes());
+    mac.update(subject.as_bytes());
+    mac
+}
+
+/// The channel a pass or cookie of `kind` opens for `subject`, if it is genuine and not expired.
+pub(crate) fn portal_pass_channel(session_key: &[u8], kind: char, token: &str, subject: &str, now: u64) -> Option<ChannelId> {
+    use hmac::Mac;
+    let mut parts = token.split('.');
+    let (k, channel_hex, expires_at, mac) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || k.len() != 1 || !k.starts_with(kind) {
+        return None;
+    }
+    let channel = hex::decode_32(channel_hex).map(ChannelId)?;
+    let expires_at: u64 = expires_at.parse().ok()?;
+    let mac = hex::decode(mac)?;
+    // Constant-time comparison of the MAC.
+    portal_pass_mac(session_key, kind, &channel, subject, expires_at).verify_slice(&mac).ok()?;
+    (now < expires_at).then_some(channel)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PortalPassResp {
+    /// Hand this to `GET /portal/services/unlock?pass=...` in the owner's signed-in browser.
+    pass: String,
+    expires_at: u64,
+}
+
+/// Issue a portal pass for the channel's account. Reached only with the operator's signature.
+async fn portal_pass(
+    State(state): State<WrapOwnerState>,
+    Extension(signed): Extension<Signed>,
+    Path(channel_hex): Path<String>,
+) -> Result<Json<PortalPassResp>, ApiError> {
+    let channel = channel_of(&channel_hex)?;
+    let expires_at = unix_now() + PORTAL_PASS_TTL_SECS;
+    state.audit(&signed.owner, "wrap_portal_pass_issued", &channel_hex, &format!("expires_at={expires_at}"));
+    Ok(Json(PortalPassResp {
+        pass: portal_pass_token(&state.session_key, 'p', &channel, &signed.owner, expires_at),
+        expires_at,
+    }))
 }
 
 /// The public routes (`/wrap/v1/...`). The two `POST`s write rows without an account; they
@@ -1299,10 +1667,10 @@ fn manifest_error_status(e: ManifestError) -> ApiError {
 
 async fn register_channel(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Json(req): Json<ManifestReq>,
 ) -> Result<Json<RegisterResp>, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let manifest = WrapManifest::decode(&bytes_of("manifest", &req.manifest)?).map_err(manifest_error_status)?;
     // Self-certifying: the id is whatever the descriptor hashes to. A manifest that names
     // another operator, another policy or another CA list is simply another channel.
@@ -1369,11 +1737,10 @@ struct ChannelsResp {
     channels: Vec<ChannelView>,
 }
 
-async fn list_channels(State(state): State<WrapOwnerState>, headers: HeaderMap) -> Result<Json<ChannelsResp>, ApiError> {
-    let owner = state.owner(&headers)?;
+async fn list_channels(State(state): State<WrapOwnerState>, Extension(signed): Extension<Signed>) -> Result<Json<ChannelsResp>, ApiError> {
     let channels = state
         .channels
-        .wrap_channels_owned_by(&owner)
+        .wrap_channels_of_operator(&signed.key_fp)
         .map_err(internal)?
         .into_iter()
         .map(|(c, row)| ChannelView { fingerprint: short_fingerprint(&c), channel: hex::encode(&c.0), serial: row.serial })
@@ -1410,11 +1777,11 @@ struct AddMemberReq {
 
 async fn add_member(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path(channel_hex): Path<String>,
     Json(req): Json<AddMemberReq>,
 ) -> Result<StatusCode, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     // Ownership first, so a stranger learns nothing about the channel from the errors below.
     if state.channels.wrap_members(&channel, &owner).map_err(internal)?.is_none() {
@@ -1510,10 +1877,10 @@ struct MembersResp {
 
 async fn list_members(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path(channel_hex): Path<String>,
 ) -> Result<Json<MembersResp>, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     let rows = state
         .channels
@@ -1544,10 +1911,10 @@ struct RevokeResp {
 
 async fn revoke_member(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path((channel_hex, holder_hex)): Path<(String, String)>,
 ) -> Result<Json<RevokeResp>, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     let holder = hex::decode_32(&holder_hex).ok_or_else(|| bad("malformed holder"))?;
     let digest = state
@@ -1581,11 +1948,11 @@ fn clean_label(label: Option<String>) -> Result<Option<String>, ApiError> {
 
 async fn put_invitation(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path(channel_hex): Path<String>,
     Json(req): Json<InvitationReq>,
 ) -> Result<StatusCode, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     if state.channels.wrap_members(&channel, &owner).map_err(internal)?.is_none() {
         return Err((StatusCode::FORBIDDEN, "not the owner of a legacy-forward channel with this id".to_string()));
@@ -1612,10 +1979,10 @@ async fn put_invitation(
 
 async fn withdraw_invitation(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path((channel_hex, commit_hex)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     let commit = hex::decode_32(&commit_hex).ok_or_else(|| bad("malformed commitment"))?;
     match state.channels.wrap_withdraw_invitation(&channel, &owner, &commit, unix_now()).map_err(internal)? {
@@ -1642,10 +2009,10 @@ struct PendingResp {
 
 async fn pending_redemptions(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path(channel_hex): Path<String>,
 ) -> Result<Json<PendingResp>, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     let rows = state
         .channels
@@ -1680,11 +2047,11 @@ struct GrantReq {
 
 async fn answer_grant(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path((channel_hex, id)): Path<(String, i64)>,
     Json(req): Json<GrantReq>,
 ) -> Result<StatusCode, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     let stored = state
         .channels
@@ -1727,11 +2094,11 @@ fn reason_ok(reason: &str) -> bool {
 
 async fn answer_reject(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path((channel_hex, id)): Path<(String, i64)>,
     Json(req): Json<RejectReq>,
 ) -> Result<StatusCode, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     if !reason_ok(&req.reason) {
         return Err(bad("reason must be a short token of a-z, 0-9 and -"));
@@ -1757,11 +2124,11 @@ struct RevocationsStored {
 
 async fn put_revocations(
     State(state): State<WrapOwnerState>,
-    headers: HeaderMap,
+    Extension(signed): Extension<Signed>,
     Path(channel_hex): Path<String>,
     Json(req): Json<RevocationsBody>,
 ) -> Result<Json<RevocationsStored>, ApiError> {
-    let owner = state.owner(&headers)?;
+    let owner = signed.owner.clone();
     let channel = channel_of(&channel_hex)?;
     let bytes = bytes_of("revocations", &req.revocations)?;
     let manifest = manifest_of(&state.channels, &channel)?;
@@ -2246,7 +2613,34 @@ mod tests {
         unix_now()
     }
 
+    thread_local! {
+        /// Who signs for which test subject: the operator key a subject's agent holds.
+        static KEYS: std::cell::RefCell<std::collections::HashMap<String, [u8; 64]>> = Default::default();
+    }
+
+    /// `subject`'s agent signs its requests with `key` from here on (this test's thread).
+    fn signs_with(subject: &str, key: &HybridSigningKey) {
+        KEYS.with(|k| k.borrow_mut().insert(subject.to_string(), *key.to_secret_bytes()));
+    }
+
+    fn key_of(subject: &str) -> Option<HybridSigningKey> {
+        KEYS.with(|k| k.borrow().get(subject).map(HybridSigningKey::from_secret_bytes))
+    }
+
+    /// The `ct-wrap-auth` header for one request, signed now with a fresh nonce.
+    fn auth_header(key: &HybridSigningKey, purpose: Purpose, method: &str, path: &str, body: &[u8], at: u64) -> String {
+        use rand::RngCore;
+        let (mut nonce, mut rnd) = ([0u8; 16], [0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        rand::rngs::OsRng.fill_bytes(&mut rnd);
+        RequestAuth::sign(key, purpose, method, path, body, at, nonce, rnd).unwrap().to_header()
+    }
+
+    /// The control plane of a test. The fixture's owner signs with the fixture's operator
+    /// key; `mallory` is another account with an operator key of her own.
     fn app(fx: &Fixture) -> Router {
+        signs_with(&fx.owner, &fx.operator);
+        signs_with("mallory", &HybridSigningKey::from_secret_bytes(&[0xEE; 64]));
         let verifier = Arc::new(crate::oidc::OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct"));
         wrap_owner_router(
             fx.channels.clone(),
@@ -2258,16 +2652,31 @@ mod tests {
         .merge(wrap_public_router(fx.channels.clone()))
     }
 
-    /// One request; `subject` signs in through the portal session cookie.
+    /// One request. `subject` is signed in through the portal session cookie, and its agent
+    /// signs the request with its operator key ([`signs_with`]).
     async fn call(app: &Router, method: &str, path: &str, subject: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
-        let mut req = Request::builder().method(method).uri(path);
+        let body = body.map(|b| b.to_string());
+        let mut headers = Vec::new();
         if let Some(s) = subject {
-            req = req.header("cookie", format!("ct_portal_session={}", sign_session_for_test(KEY, s)));
+            headers.push(("cookie".to_string(), format!("ct_portal_session={}", sign_session_for_test(KEY, s))));
+            if let Some(key) = key_of(s) {
+                let bytes = body.as_deref().unwrap_or("").as_bytes();
+                headers.push((AUTH_HEADER.to_string(), auth_header(&key, Purpose::Request, method, path, bytes, unix_now())));
+            }
+        }
+        raw(app, method, path, &headers, body).await
+    }
+
+    /// One request with exactly these headers.
+    async fn raw(app: &Router, method: &str, path: &str, headers: &[(String, String)], body: Option<String>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            req = req.header(name.as_str(), value.as_str());
         }
         if body.is_some() {
             req = req.header("content-type", "application/json");
         }
-        let body = body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty);
+        let body = body.map(Body::from).unwrap_or_else(Body::empty);
         let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
@@ -2414,14 +2823,32 @@ mod tests {
             // 1. The control plane does not store it under the real id. A variant that is
             //    consistent in itself (the attacker's own key, own signature) is simply
             //    another channel under another id; every other variant is refused.
-            let (status, v) =
-                call(&app, "POST", "/me/wrap/channels", Some("alice"), Some(json!({ "manifest": h(&m.encode()) }))).await;
-            if what == "operator key swapped and manifest re-signed" {
-                assert_eq!(status, StatusCode::OK, "{what}: {v}");
-                assert_ne!(v["channel"], ch, "{what}: registered, but not as this channel");
+            //    The request is signed by whoever the manifest names as operator: the real
+            //    operator for a manifest that still names it, the attacker's own key for one
+            //    that names the attacker (the best an attacker with alice's login can do).
+            let attacker = HybridSigningKey::from_secret_bytes(&[0x66; 64]);
+            let body = json!({ "manifest": h(&m.encode()) }).to_string();
+            let attackers = m.descriptor.operator.fingerprint() == attacker.public().fingerprint();
+            let signer = if attackers { &attacker } else { &fx.operator };
+            let headers = [session("alice"), signature(signer, "POST", "/me/wrap/channels", &body)];
+            let (status, v) = raw(&app, "POST", "/me/wrap/channels", &headers, Some(body.clone())).await;
+            if attackers {
+                // Under the attacker's key it is another channel id at best (the re-signed
+                // variant is consistent in itself). On alice's account it is not even that:
+                // a new operator key needs the endorsement of a service she has (decision 30).
+                assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {v}");
+                assert!(v.as_str().unwrap_or("").contains("endorsement"), "{what}: {v}");
+                assert_eq!(fx.channels.wrap_channels_owned_by("alice").unwrap().len(), 1, "{what}");
             } else {
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {v}");
             }
+            if attackers {
+                // Signed by the real operator instead, it is not the key the manifest names.
+                let headers = [session("alice"), signature(&fx.operator, "POST", "/me/wrap/channels", &body)];
+                let (status, v) = raw(&app, "POST", "/me/wrap/channels", &headers, Some(body)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {v}");
+            }
+            let _ = &ch;
             assert_eq!(
                 fx.channels.wrap_channel(&fx.channel()).unwrap().unwrap().manifest,
                 fx.manifest.encode(),
@@ -2514,7 +2941,7 @@ mod tests {
         let grant = fx.expose_issue(&collected, t);
         let grant_path = format!("/me/wrap/channels/{ch}/redemptions/{id}/grant");
         let grant_body = json!({ "grant": h(&grant.encode()) });
-        assert_eq!(call(&app, "POST", &grant_path, Some("mallory"), Some(grant_body.clone())).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "POST", &grant_path, Some("mallory"), Some(grant_body.clone())).await.0, StatusCode::FORBIDDEN);
         assert_eq!(call(&app, "POST", &grant_path, Some("alice"), Some(grant_body.clone())).await.0, StatusCode::OK);
         assert_eq!(
             call(&app, "POST", &grant_path, Some("alice"), Some(grant_body)).await.0,
@@ -3230,5 +3657,260 @@ mod tests {
         assert_eq!(clean_label(Some("   ".into())).unwrap(), None);
         assert!(clean_label(Some("a\nb".into())).is_err());
         assert!(clean_label(Some("x".repeat(MAX_LABEL + 1))).is_err());
+    }
+
+    // ----- decision 30: a login alone reaches nothing; requests are hybrid signed -----
+
+    const ISSUER: &str = "https://kc/realms/ct";
+
+    /// A bearer token the control plane's verifier accepts for `subject`: what an attacker
+    /// who can forge the identity provider's signature holds.
+    fn bearer(subject: &str) -> (String, String) {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let claims = json!({ "sub": subject, "iss": ISSUER, "exp": unix_now() + 600 });
+        let token = encode(&Header::new(Algorithm::HS256), &claims, &EncodingKey::from_secret(b"realm-secret")).unwrap();
+        ("authorization".to_string(), format!("Bearer {token}"))
+    }
+
+    fn session(subject: &str) -> (String, String) {
+        ("cookie".to_string(), format!("ct_portal_session={}", sign_session_for_test(KEY, subject)))
+    }
+
+    fn signature(key: &HybridSigningKey, method: &str, path: &str, body: &str) -> (String, String) {
+        (AUTH_HEADER.to_string(), auth_header(key, Purpose::Request, method, path, body.as_bytes(), unix_now()))
+    }
+
+    /// Everything the owner routes can change or reveal, as one comparable value.
+    fn snapshot(fx: &Fixture) -> String {
+        let ch = fx.channel();
+        format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}",
+            fx.channels.wrap_channel(&ch).unwrap().map(|r| (r.serial, r.manifest)),
+            fx.channels.wrap_members(&ch, &fx.owner).unwrap().map(|m| m.iter().map(|m| (m.holder, m.grant_digest)).collect::<Vec<_>>()),
+            fx.channels.wrap_open_invitations(&ch, &fx.owner, unix_now()).unwrap().map(|i| i.len()),
+            fx.channels.wrap_pending_redemptions(&ch, &fx.owner).unwrap().map(|p| p.len()),
+            fx.channels.wrap_revocations(&ch).unwrap().map(|(_, at)| at),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_forged_login_alone_stores_collects_revokes_and_lists_nothing() {
+        let fx = Fixture::new(0x60, "alice");
+        let app = app(&fx);
+        let ch = h(&fx.channel().0);
+        let t = now();
+        let provider = fx.add_provider(t);
+        let (bob, _) = fx.invite_and_issue(0x61, Some("Bob"), t);
+        let bob_pk = bob.verifying_key().to_bytes();
+        let open_commit = fx.invite(Some("Carol"), t);
+        // A request is waiting for the provider: what "collect" would reveal.
+        let issued = fx.issue_invitation(t);
+        fx.store_invitation(&issued, None, t);
+        let dave = User::new(0x62);
+        let waiting = fx.request(&issued, &dave, t);
+        assert_eq!(fx.channels.wrap_deposit_redemption(&waiting, t).unwrap(), DepositOutcome::Pending);
+        let id = fx.channels.wrap_pending_redemptions(&fx.channel(), "alice").unwrap().unwrap()[0].id;
+        let before = snapshot(&fx);
+
+        let eve = User::new(0x63);
+        let eve_grant = fx.grant_signed_by(&fx.operator, &eve, Direction::Both, t + 600);
+        let routes: Vec<(&str, String, Option<Value>)> = vec![
+            ("POST", "/me/wrap/channels".into(), Some(json!({ "manifest": h(&fx.manifest_with(Fixture::body(2, 1)).encode()) }))),
+            ("GET", "/me/wrap/channels".into(), None),
+            ("POST", format!("/me/wrap/channels/{ch}/members"), Some(json!({ "grant": h(&eve_grant.encode()), "noise_attestation": h(&fx.attestation(&eve)) }))),
+            ("GET", format!("/me/wrap/channels/{ch}/members"), None),
+            ("POST", format!("/me/wrap/channels/{ch}/members/{}/revoke", h(&bob_pk)), None),
+            ("POST", format!("/me/wrap/channels/{ch}/invitations"), Some(json!({ "invitation": h(&fx.issue_invitation(t).signed.encode()) }))),
+            ("POST", format!("/me/wrap/channels/{ch}/invitations/{}/withdraw", h(&open_commit)), None),
+            ("GET", format!("/me/wrap/channels/{ch}/redemptions"), None),
+            ("POST", format!("/me/wrap/channels/{ch}/redemptions/{id}/grant"), Some(json!({ "grant": h(&fx.expose_issue(&waiting, t).encode()) }))),
+            ("POST", format!("/me/wrap/channels/{ch}/redemptions/{id}/reject"), Some(json!({ "reason": "no" }))),
+            ("POST", format!("/me/wrap/channels/{ch}/revocations"), Some(json!({ "revocations": h(&fx.revocations(&[[7; 32]], t)) }))),
+            ("POST", format!("/me/wrap/channels/{ch}/portal-pass"), None),
+        ];
+        // The attacker's logins: a token the verifier accepts, a session, both, and both for
+        // the owner's very subject. None of them is a signature by the operator key.
+        let logins: Vec<Vec<(String, String)>> =
+            vec![vec![bearer("alice")], vec![session("alice")], vec![bearer("alice"), session("alice")], vec![]];
+        for (method, path, body) in &routes {
+            for login in &logins {
+                let (status, v) = raw(&app, method, path, login, body.as_ref().map(Value::to_string)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path} with {} login header(s): {v}", login.len());
+                assert!(v.as_str().unwrap_or("").contains("a login alone is not accepted"), "{v}");
+            }
+            // With the classical half of a signature forged too (model: Ed25519 broken): the
+            // header is complete and well-formed, the Ed25519 half is the operator's own, and
+            // the ML-DSA half is whatever the attacker can write.
+            let text = body.as_ref().map(Value::to_string).unwrap_or_default();
+            let honest = signature(&fx.operator, method, path, &text).1;
+            let cut = honest.len() - 64;
+            let forged = format!("{}{}", &honest[..cut], "5a".repeat(32));
+            let headers = vec![bearer("alice"), session("alice"), (AUTH_HEADER.to_string(), forged)];
+            let (status, v) = raw(&app, method, path, &headers, body.as_ref().map(Value::to_string)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path} with a forged classical half: {v}");
+        }
+        assert_eq!(snapshot(&fx), before, "nothing was stored, answered, revoked or withdrawn");
+        assert!(fx.channels.is_member(&fx.channel(), &bob_pk).unwrap() && fx.channels.is_member(&fx.channel(), &provider).unwrap());
+
+        // The same requests signed by the operator key work without any login at all.
+        for (method, path, body) in &routes[1..] {
+            let text = body.as_ref().map(Value::to_string);
+            let headers = vec![signature(&fx.operator, method, path, text.as_deref().unwrap_or(""))];
+            let (status, v) = raw(&app, method, path, &headers, text).await;
+            // (the reject after the grant finds the request answered)
+            assert!(status == StatusCode::OK || (path.ends_with("/reject") && status == StatusCode::CONFLICT), "{method} {path}: {status} {v}");
+        }
+        assert_ne!(snapshot(&fx), before);
+    }
+
+    #[tokio::test]
+    async fn a_signed_request_is_accepted_once_and_fits_no_other_request() {
+        let fx = Fixture::new(0x64, "alice");
+        let app = app(&fx);
+        let ch = h(&fx.channel().0);
+        let t = now();
+        let path = format!("/me/wrap/channels/{ch}/invitations");
+        let first = json!({ "invitation": h(&fx.issue_invitation(t).signed.encode()) }).to_string();
+        let second = json!({ "invitation": h(&fx.issue_invitation(t).signed.encode()) }).to_string();
+
+        let header = signature(&fx.operator, "POST", &path, &first);
+        let (status, v) = raw(&app, "POST", &path, std::slice::from_ref(&header), Some(first.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        // Replay: the same bytes again, within the window.
+        let (status, v) = raw(&app, "POST", &path, std::slice::from_ref(&header), Some(first.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(v.as_str().unwrap().contains("replay"), "{v}");
+        // The recorded header on another body, another path, another method.
+        let (status, _) = raw(&app, "POST", &path, std::slice::from_ref(&header), Some(second.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "another body");
+        let other = format!("/me/wrap/channels/{ch}/revocations");
+        assert_eq!(raw(&app, "POST", &other, std::slice::from_ref(&header), Some(first.clone())).await.0, StatusCode::UNAUTHORIZED, "another path");
+        assert_eq!(raw(&app, "GET", &format!("/me/wrap/channels/{ch}/redemptions"), std::slice::from_ref(&header), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(raw(&app, "POST", &format!("{path}?x=1"), &[header], Some(first.clone())).await.0, StatusCode::UNAUTHORIZED, "a query added");
+        assert_eq!(fx.channels.wrap_open_invitations(&fx.channel(), "alice", t).unwrap().unwrap().len(), 1, "one invitation stored, once");
+
+        // Outside the window, either way.
+        for at in [t - MAX_SKEW_SECS - 5, t + MAX_SKEW_SECS + 5] {
+            let old = (AUTH_HEADER.to_string(), auth_header(&fx.operator, Purpose::Request, "POST", &path, second.as_bytes(), at));
+            let (status, v) = raw(&app, "POST", &path, &[old], Some(second.clone())).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+            assert!(v.as_str().unwrap().contains("timestamp"), "{v}");
+        }
+        // An endorsement is not a request signature.
+        let endorse = (AUTH_HEADER.to_string(), auth_header(&fx.operator, Purpose::Endorsement, "POST", &path, second.as_bytes(), t));
+        assert_eq!(raw(&app, "POST", &path, &[endorse], Some(second.clone())).await.0, StatusCode::UNAUTHORIZED);
+        // Garbage in the header.
+        for junk in ["", "v1", "Bearer abc", "v1.1.00.00.00"] {
+            let (status, _) = raw(&app, "POST", &path, &[(AUTH_HEADER.to_string(), junk.to_string())], Some(second.clone())).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{junk:?}");
+        }
+        // A fresh signature over the second body is fine: nothing above burnt anything.
+        let (status, _) = raw(&app, "POST", &path, &[signature(&fx.operator, "POST", &path, &second)], Some(second)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The nonce store forgets what can no longer be replayed, and only that.
+        let fp = fx.operator.public().fingerprint();
+        assert!(fx.channels.wrap_request_seen(&fp, &[1; 16], 1_000).unwrap());
+        assert!(!fx.channels.wrap_request_seen(&fp, &[1; 16], 1_000 + 2 * MAX_SKEW_SECS).unwrap(), "still in reach of a timestamp");
+        assert!(fx.channels.wrap_request_seen(&fp, &[2; 16], 1_000 + NONCE_RETAIN_SECS + 1).unwrap());
+        assert!(fx.channels.wrap_request_seen(&fp, &[1; 16], 1_000 + NONCE_RETAIN_SECS + 1).unwrap(), "pruned after the window");
+    }
+
+    #[tokio::test]
+    async fn the_first_registration_takes_login_and_operator_signature_and_later_ones_an_endorsement() {
+        let fx = Fixture::unregistered(0x65, "alice");
+        let app = app(&fx);
+        let path = "/me/wrap/channels";
+        let body = json!({ "manifest": h(&fx.manifest.encode()) }).to_string();
+        let sign = |key: &HybridSigningKey, body: &str| signature(key, "POST", path, body);
+        let stranger = HybridSigningKey::from_secret_bytes(&[0xE1; 64]);
+
+        // The operator's signature without a login: nobody to count the channel against.
+        let (status, v) = raw(&app, "POST", path, &[sign(&fx.operator, &body)], Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(v.as_str().unwrap().contains("needs the account's login as well"), "{v}");
+        // A login with a signature by a key the manifest does not name.
+        let (status, _) = raw(&app, "POST", path, &[bearer("alice"), sign(&stranger, &body)], Some(body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(fx.channels.wrap_channel(&fx.channel()).unwrap().is_none());
+        // Both: registered, and the token works as a login here (so the refusals in the
+        // other tests are not a token that would not verify anyway).
+        let (status, v) = raw(&app, "POST", path, &[bearer("alice"), sign(&fx.operator, &body)], Some(body.clone())).await;
+        assert_eq!((status, v["outcome"].as_str()), (StatusCode::OK, Some("registered")), "{v}");
+        assert_eq!(fx.channels.wrap_owner_of(&fx.channel()).unwrap().as_deref(), Some("alice"));
+
+        // From here on the login is neither needed nor looked at: a newer manifest with the
+        // signature alone, and with somebody else's login next to it.
+        let v2 = json!({ "manifest": h(&fx.manifest_with(Fixture::body(2, 2200)).encode()) }).to_string();
+        let (status, v) = raw(&app, "POST", path, &[sign(&fx.operator, &v2)], Some(v2.clone())).await;
+        assert_eq!((status, v["outcome"].as_str()), (StatusCode::OK, Some("updated")), "{v}");
+        let v3 = json!({ "manifest": h(&fx.manifest_with(Fixture::body(3, 2300)).encode()) }).to_string();
+        let (status, _) = raw(&app, "POST", path, &[bearer("mallory"), sign(&fx.operator, &v3)], Some(v3)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fx.channels.wrap_owner_of(&fx.channel()).unwrap().as_deref(), Some("alice"), "the channel stays alice's");
+
+        // A second service for alice's account with a NEW operator key: the forged login plus
+        // the forger's own key is exactly what must not be enough.
+        let second = Fixture::unregistered_in(fx.channels.clone(), 0x66, "alice");
+        let body2 = json!({ "manifest": h(&second.manifest.encode()) }).to_string();
+        let (status, v) = raw(&app, "POST", path, &[bearer("alice"), sign(&second.operator, &body2)], Some(body2.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(v.as_str().unwrap().contains("endorsement"), "{v}");
+        let endorsed_by = |key: &HybridSigningKey, purpose: Purpose| {
+            (ENDORSE_HEADER.to_string(), auth_header(key, purpose, "POST", path, body2.as_bytes(), unix_now()))
+        };
+        // Endorsed by a key that is no service of this account, by the new key itself, and
+        // by the right key under the request domain instead of the endorsement domain.
+        for (what, endorsement) in [
+            ("a stranger's key", endorsed_by(&stranger, Purpose::Endorsement)),
+            ("the new key itself", endorsed_by(&second.operator, Purpose::Endorsement)),
+        ] {
+            let headers = [bearer("alice"), sign(&second.operator, &body2), endorsement];
+            assert_eq!(raw(&app, "POST", path, &headers, Some(body2.clone())).await.0, StatusCode::FORBIDDEN, "{what}");
+        }
+        let headers = [bearer("alice"), sign(&second.operator, &body2), endorsed_by(&fx.operator, Purpose::Request)];
+        assert_eq!(raw(&app, "POST", path, &headers, Some(body2.clone())).await.0, StatusCode::UNAUTHORIZED, "wrong domain");
+        assert!(fx.channels.wrap_channel(&second.channel()).unwrap().is_none());
+        // Endorsed by the operator key of alice's existing service.
+        let headers = [bearer("alice"), sign(&second.operator, &body2), endorsed_by(&fx.operator, Purpose::Endorsement)];
+        let (status, v) = raw(&app, "POST", path, &headers, Some(body2.clone())).await;
+        assert_eq!((status, v["outcome"].as_str()), (StatusCode::OK, Some("registered")), "{v}");
+
+        // Another channel under a key the account already has (a rotated service) needs no
+        // endorsement: the key is its own word.
+        let mut rotated = Fixture::unregistered_in(fx.channels.clone(), 0x65, "alice");
+        rotated.descriptor.salt = [0x99; 32];
+        rotated.manifest = rotated.manifest_with(Fixture::body(1, 2222));
+        assert_ne!(rotated.channel(), fx.channel());
+        let body3 = json!({ "manifest": h(&rotated.manifest.encode()) }).to_string();
+        let (status, v) = raw(&app, "POST", path, &[bearer("alice"), sign(&rotated.operator, &body3)], Some(body3)).await;
+        assert_eq!((status, v["outcome"].as_str()), (StatusCode::OK, Some("registered")), "{v}");
+
+        // The list is per operator key, and a key with no channel learns nothing.
+        let list = |key: &HybridSigningKey| {
+            let app = app.clone();
+            let header = signature(key, "GET", path, "");
+            async move { raw(&app, "GET", path, &[header], None).await.1["channels"].as_array().map(|a| a.len()) }
+        };
+        assert_eq!(list(&fx.operator).await, Some(2), "the service and its rotation");
+        assert_eq!(list(&second.operator).await, Some(1));
+        assert_eq!(list(&stranger).await, Some(0));
+    }
+
+    #[test]
+    fn the_operator_index_is_filled_for_channels_registered_before_it_existed() {
+        let fx = Fixture::new(0x67, "alice");
+        let fp = fx.operator.public().fingerprint();
+        assert_eq!(fx.channels.wrap_channels_of_operator(&fp).unwrap().len(), 1);
+        {
+            let conn = fx.channels.wrap_writer();
+            conn.execute("DELETE FROM wrap_operator_keys", []).unwrap();
+        }
+        assert_eq!(fx.channels.wrap_channels_of_operator(&fp).unwrap().len(), 0, "a database from before the index");
+        {
+            let conn = fx.channels.wrap_writer();
+            ensure_schema(&conn).unwrap();
+        }
+        assert_eq!(fx.channels.wrap_channels_of_operator(&fp).unwrap().len(), 1);
     }
 }

@@ -13,6 +13,7 @@
 //! | [`invite`] | invitation v2, the invite code and the one-time-seed redemption protocol (MAC) |
 //! | [`join`] | join request v2: how a member presents a grant v2 to the edge |
 //! | [`report`] | the self-reported status an end sends for the provider's portal page |
+//! | [`request`] | hybrid signed requests to the control plane: Ed25519 and ML-DSA-65 over method, path, body hash, time and nonce |
 //! | [`revocation`] | the operator-signed list of a channel's revoked grants |
 //! | [`mesh`] | profile `mesh-pq`: `ct-e2e/1` for mesh channel sessions and `ct-client` tunnels, chosen per mesh or channel |
 //! | [`drain`] | how long a session past its key bound may finish its streams: time and bytes, never unbounded, and where the two values come from |
@@ -45,6 +46,7 @@ pub mod join;
 pub mod mesh;
 pub mod mlkem;
 pub mod report;
+pub mod request;
 pub mod revocation;
 mod wire;
 
