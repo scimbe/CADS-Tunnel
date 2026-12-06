@@ -6,9 +6,11 @@ handshake is hybrid.
 
 > **State.** The commands of steps 2 to 6 are the ones of the branch
 > `ct-wrap/integration` of `ct-agent` and were replayed there on Linux (gates
-> G13 and G18). They are not in a `ct-agent` release: the install commands of
-> step 1 install v0.8.1, which has neither `expose` nor `wrap`. macOS and
-> Windows were not replayed. See [State of the delivery](README.md#state-of-the-delivery).
+> G13 and G18). They are in the candidate `v0.9.0-ctwrap.rc.1`, a pre-release that is
+> not for production: step 1 installs it by name. Without `--version` the
+> installers install v0.8.1, which has neither `expose` nor `wrap`. The install
+> command and one command per side were replayed on Linux, macOS and Windows
+> (gate G13). See [State of the delivery](README.md#state-of-the-delivery).
 
 ## Before you start
 
@@ -24,9 +26,14 @@ handshake is hybrid.
 ### Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/main/scripts/setup.sh -o setup.sh
-bash setup.sh --client-only
+curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.1/scripts/setup.sh -o setup.sh
+bash setup.sh --client-only --version 0.9.0-ctwrap.rc.1
 ```
+
+The script checks the checksum and the release signature (Ed25519 and
+ML-DSA-65) and puts `ct-agent` into the current directory. An installed agent
+of this line moves to another release with `ct-agent update --version <V>` and
+back with `ct-agent update --rollback`.
 
 ### macOS
 
@@ -34,13 +41,14 @@ The same two commands in Terminal.
 
 ### Windows
 
-In PowerShell. `setup.ps1` has no binary-only mode at ct-agent v0.8.1, so take
-the release asset directly (`x86_64`, `i686` or `aarch64`):
+In PowerShell (replayed on `x86_64`):
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\ct-agent"
 New-Item -ItemType Directory -Force $dir | Out-Null
-Invoke-WebRequest https://github.com/scimbe/ct-agent/releases/latest/download/ct-agent-windows-x86_64.exe -OutFile "$dir\ct-agent.exe"
+Set-Location $dir
+Invoke-WebRequest https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.1/scripts/setup.ps1 -OutFile setup.ps1
+.\setup.ps1 -ClientOnly -Version 0.9.0-ctwrap.rc.1
 $env:Path += ";$dir"
 ```
 

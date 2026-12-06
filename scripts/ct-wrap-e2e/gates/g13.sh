@@ -7,8 +7,11 @@
 #
 # Measured on this Linux node with an empty HOME per side and an environment of HOME and PATH
 # only, and again in fresh userlands (containers of stock images that hold nothing but the
-# binary). Not measured: a VM of its own, macOS, Windows, the install command itself (no
-# release carries ct-wrap yet; the binary under test is copied into place).
+# binary). With GATES_RELEASE_TAG (the release that carries ct-wrap) also: the installation
+# command itself in fresh userlands, the installation through the agent (`ct-agent update
+# --version`, `--rollback`), and the release workflow's install jobs on fresh runners of
+# their own for Linux x86_64/aarch64, macOS and Windows (read with gh). Without it those
+# findings are RED: nothing is assumed.
 # Also: mutations of an invite code never crash `wrap join`, and labels with shell
 # metacharacters are stored and shown verbatim and execute nothing (regression to #620).
 GATE=G13; . "$(dirname "$0")/lib.sh"
@@ -97,8 +100,118 @@ if command -v docker >/dev/null && timeout 20 docker info >/dev/null 2>&1; then
 else
   note "fresh userlands: no docker on this node, not measured"
 fi
-bad "platforms: measured on Linux only: this node${FRESH:+ and fresh userlands of$FRESH (containers on the kernel of this node)}; not on a VM of its own; macOS and Windows not measured (no builds of this branch for them)"
-bad "installation command: not measured -- no release carries ct-wrap, scripts/setup.sh installs v0.8.1"
+# The installation command, and the platforms. GATES_RELEASE_TAG names the release that
+# carries ct-wrap (a candidate such as v0.9.0-ctwrap.rc.1: a pre-release that is never
+# "latest", so it is installed only where it is named).
+#  a) In fresh userlands on this node: a container of a stock image plus curl and
+#     ca-certificates (a stock image has neither), an empty HOME, an unprivileged user. The
+#     documented installation command, then the one command of the side, typed as two commands.
+#  b) Through the installed agent itself: `ct-agent update --version` fetches the release,
+#     verifies the hybrid manifest (Ed25519 and ML-DSA-65), swaps, and `--rollback` returns.
+#  c) On machines of their own: the release workflow's install jobs on fresh GitHub runners
+#     (Linux x86_64 and aarch64, macOS aarch64 and x86_64 under Rosetta, Windows x86_64) run
+#     the same installation command and the same two commands; their conclusions are read
+#     with gh.
+REL=${GATES_RELEASE_TAG:-}
+REL_REPO=${GATES_RELEASE_REPO:-scimbe/ct-agent}
+if [ -z "$REL" ]; then
+  bad "installation command: not measured -- set GATES_RELEASE_TAG to the release that carries ct-wrap (without it scripts/setup.sh installs the latest release, which has neither expose nor wrap)"
+  bad "platforms: measured on Linux only: this node${FRESH:+ and fresh userlands of$FRESH (containers on the kernel of this node)}; set GATES_RELEASE_TAG to read the install jobs of the release workflow (Linux, macOS, Windows on fresh runners)"
+elif ! command -v docker >/dev/null || ! timeout 20 docker info >/dev/null 2>&1; then
+  bad "installation command: not measured -- no docker on this node for a fresh userland"
+else
+  INSTALL_CMD="curl -fsSL https://raw.githubusercontent.com/$REL_REPO/$REL/scripts/setup.sh | bash -s -- --client-only --version ${REL#v}"
+  note "installation command (Linux, macOS): $INSTALL_CMD"
+  note "installation command (Windows, PowerShell): irm https://raw.githubusercontent.com/$REL_REPO/$REL/scripts/setup.ps1 -OutFile setup.ps1; .\\setup.ps1 -ClientOnly -Version ${REL#v}  (the install job runs the script of the tag from its checkout)"
+  LATEST_BEFORE=$(timeout 30 gh api "repos/$REL_REPO/releases/latest" -q .tag_name 2>/dev/null || echo "?")
+  k=20; INSTALLED=""
+  for image in ${GATES_FRESH_IMAGES:-ubuntu:24.04 debian:trixie}; do
+    if ! docker image inspect "$image" >/dev/null 2>&1; then note "installation in $image: the image is not on this node, not measured"; continue; fi
+    tag=$(printf '%s' "$image" | tr -c 'a-zA-Z0-9' '-'); IL=$(port $N $k); IM=$(port $N $((k + 1))); k=$((k + 2))
+    prepared="ctw-g13-curl:$tag"
+    # The prerequisite of the installation command, and nothing else, on top of the image.
+    if ! printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$image" | timeout 300 docker build -q -t "$prepared" - >"$OUT/prepare-$tag.log" 2>&1; then
+      bad "installation in $image: curl could not be added to the image ($(tail -1 "$OUT/prepare-$tag.log" | cut -c1-120))"; continue
+    fi
+    for side in p u; do
+      CLEANUP_HOOKS+=("docker rm -f ctw-g13i-$tag-$side >/dev/null 2>&1")
+      docker rm -f "ctw-g13i-$tag-$side" >/dev/null 2>&1 || true
+      docker run -d --rm --name "ctw-g13i-$tag-$side" --network host --read-only --user "$(id -u):$(id -g)" \
+        --tmpfs "/home/u:rw,exec,uid=$(id -u),gid=$(id -g)" --tmpfs /tmp:rw -e HOME=/home/u -e PATH=/home/u:/usr/bin:/bin -w /home/u \
+        "$prepared" sleep "$PROC_TIMEOUT" >/dev/null
+    done
+    inside() { local side=$1; shift; docker exec "ctw-g13i-$tag-$side" "$@"; }
+    I0=$(date +%s.%N)
+    set +e
+    inside p bash -c "$INSTALL_CMD" >"$OUT/install-$tag-p.log" 2>&1; rcp=$?
+    I1=$(date +%s.%N)
+    inside u bash -c "$INSTALL_CMD" >"$OUT/install-$tag-u.log" 2>&1; rcu=$?
+    set -e
+    I2=$(date +%s.%N)
+    IVER=$(inside p ct-agent --version 2>/dev/null || true)
+    check "fresh userland $image: the installation command installs $REL on both sides (exit $rcp/$rcu, $(python3 -c 'import sys; print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f} s and {float(sys.argv[3])-float(sys.argv[2]):.1f} s")' "$I0" "$I1" "$I2"); \`ct-agent --version\`: $IVER)" [ "$rcp$rcu$IVER" = "00ct-agent ${REL#v}" ]
+    check "fresh userland $image: the installer verified the checksum and the hybrid release signature ($(grep -c -E 'checksum verified|hybrid release signature verified' "$OUT/install-$tag-p.log") of 2 lines)" bash -c "grep -q 'checksum verified' '$OUT/install-$tag-p.log' && grep -q 'hybrid release signature verified (Ed25519 and ML-DSA-65' '$OUT/install-$tag-p.log'"
+    [ "$rcp$rcu" = 00 ] || { tail -3 "$OUT/install-$tag-p.log" | sed 's/^/     /'; continue; }
+    # One command per side, with the installed binary.
+    J0=$(date +%s.%N)
+    spawn "installed-$tag-p" docker exec "ctw-g13i-$tag-p" ct-agent expose "127.0.0.1:$SVC" --name shop --listen "127.0.0.1:$IL" --advertise "127.0.0.1:$IL"
+    ICODE=$(invite_code "$OUT/installed-$tag-p.log" || true)
+    J1=$(date +%s.%N)
+    REPLY=""
+    if [ -n "$ICODE" ]; then
+      spawn "installed-$tag-u" docker exec "ctw-g13i-$tag-u" ct-agent wrap "$ICODE" --map "shop=$IM"
+      for _ in $(seq 1 100); do
+        REPLY=$(printf 'canary installed\n' | timeout 3 python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1]))); s.sendall(sys.stdin.buffer.read()); print(s.makefile().readline().strip())' "$IM" 2>/dev/null || true)
+        [ "$REPLY" = "ack installed" ] && break; sleep 0.1
+      done
+    fi
+    J2=$(date +%s.%N)
+    check "fresh userland $image after the installation command: one command per side, provider $(python3 -c 'import sys; print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f}")' "$J0" "$J1") s to the invite code, user $(python3 -c 'import sys; print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f}")' "$J1" "$J2") s to the first byte ($REPLY)" [ "$REPLY" = "ack installed" ]
+    [ "$REPLY" = "ack installed" ] && INSTALLED="$INSTALLED $image"
+    # Through the agent itself: fetch the release again, verify, swap, and the way back.
+    set +e
+    inside u ct-agent update --version "$REL" --reinstall >"$OUT/update-$tag.log" 2>&1; rcr=$?
+    inside u sh -c 'ls ~ | sort | tr "\n" " "' >"$OUT/update-$tag.ls" 2>&1
+    inside u ct-agent update --rollback >>"$OUT/update-$tag.log" 2>&1; rcb=$?
+    inside u ct-agent update --check >"$OUT/update-$tag.check" 2>&1; rcc=$?
+    set -e
+    check "fresh userland $image: \`ct-agent update --version $REL\` verifies both signatures of the hybrid manifest and swaps (exit $rcr), the replaced binary stays ($(cat "$OUT/update-$tag.ls")), \`update --rollback\` returns to it (exit $rcb)" bash -c "[ $rcr = 0 ] && [ $rcb = 0 ] && grep -q 'Ed25519 and ML-DSA-65' '$OUT/update-$tag.log' && grep -q 'ct-agent.previous' '$OUT/update-$tag.ls' && grep -q 'rolled back' '$OUT/update-$tag.log'"
+    check "fresh userland $image: a bare \`ct-agent update\` offers nothing, the candidate is not replaced by the latest release (exit $rcc: $(head -1 "$OUT/update-$tag.check" | cut -c1-110))" bash -c "[ $rcc = 0 ] && grep -q 'nothing to install' '$OUT/update-$tag.check'"
+    docker rm -f "ctw-g13i-$tag-p" "ctw-g13i-$tag-u" >/dev/null 2>&1 || true
+  done
+  check "installation command: measured in fresh userlands of$INSTALLED" [ -n "$INSTALLED" ]
+
+  # The release is a candidate and has not moved "latest": what installs without --version
+  # stays what it was.
+  REL_JSON=$(timeout 30 gh api "repos/$REL_REPO/releases/tags/$REL" 2>/dev/null || echo '{}')
+  LATEST=$(timeout 30 gh api "repos/$REL_REPO/releases/latest" -q .tag_name 2>/dev/null || echo "?")
+  check "the release $REL is a pre-release and not a draft; the latest release is $LATEST (before this gate: $LATEST_BEFORE)" python3 -c 'import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r.get("prerelease") is True and r.get("draft") is False and sys.argv[2] not in ("?", sys.argv[3]) and sys.argv[2]==sys.argv[4] else 1)' "$REL_JSON" "$LATEST" "$REL" "$LATEST_BEFORE"
+  WANT_ASSETS="ct-agent-linux-x86_64 ct-agent-linux-aarch64 ct-agent-darwin-x86_64 ct-agent-darwin-aarch64 ct-agent-windows-x86_64.exe release-manifest.hybrid release-manifest.hybrid.sig release-manifest.json release-manifest.sig"
+  MISSING=$(python3 -c 'import json,sys; have={a["name"] for a in json.loads(sys.argv[1]).get("assets",[])}; print(" ".join(n for n in sys.argv[2].split() if n not in have))' "$REL_JSON" "$WANT_ASSETS")
+  check "the release carries the binaries of linux x86_64/aarch64, darwin x86_64/aarch64, windows x86_64 and both signed manifests${MISSING:+ -- missing: $MISSING}" [ -z "$MISSING" ]
+
+  # Machines of their own: the install jobs of the release workflow's run for this tag.
+  RUN_ID=$(timeout 30 gh run list -R "$REL_REPO" --workflow release.yml --json databaseId,headBranch,event,conclusion -L 40 2>/dev/null \
+    | python3 -c 'import json,sys; rel=sys.argv[1]; runs=[r for r in json.load(sys.stdin) if r["headBranch"]==rel]; print(runs[0]["databaseId"] if runs else "")' "$REL" 2>/dev/null || true)
+  if [ -z "$RUN_ID" ]; then
+    bad "platforms: no run of the release workflow for $REL found with gh -- macOS and Windows not measured"
+  else
+    timeout 60 gh run view "$RUN_ID" -R "$REL_REPO" --json jobs,url >"$OUT/release-run.json" 2>/dev/null || echo '{}' >"$OUT/release-run.json"
+    note "release workflow run for $REL: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("url","?"))' "$OUT/release-run.json")"
+    for plat in linux-x86_64 linux-aarch64 darwin-aarch64 darwin-x86_64 windows-x86_64; do
+      line=$(python3 -c '
+import json,sys
+jobs=[j for j in json.load(open(sys.argv[1])).get("jobs",[]) if j["name"]=="install "+sys.argv[2]]
+if not jobs: print("missing"); sys.exit()
+j=jobs[0]; steps={s["name"]: s["conclusion"] for s in j.get("steps",[])}
+g13=steps.get("One command per side until the first byte (G13)")
+inst=[c for n,c in steps.items() if n.startswith("Install with the documented command") and c!="skipped"]
+upd=steps.get("The installed binary and `update`")
+print(j["conclusion"], "install="+(inst[0] if inst else "?"), "two-commands="+str(g13), "update-and-rollback="+str(upd))' "$OUT/release-run.json" "$plat")
+      check "platform $plat, a fresh runner of its own: installation command, one command per side, update and rollback ($line)" [ "$line" = "success install=success two-commands=success update-and-rollback=success" ]
+    done
+  fi
+fi
 
 # Invite parser: mutations of a valid code. A wrong --fingerprint stops `join` after parsing
 # and before any network access, so a mutated store address is never contacted.
