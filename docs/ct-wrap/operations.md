@@ -209,6 +209,30 @@ green before, change, green after, otherwise back. Rollout to the core edge and
 control plane happens only after a testbed run on labor-de and with the CTO's
 release, outside Praktikum hours.
 
+### What changes for existing channels at the rollout
+
+The agent of this delivery pins a newer `ct-common` than v0.8.1 did. Two things
+change for a classical channel, with or without ct-wrap in use; both belong in
+the release note of the agent release that carries ct-wrap.
+
+- **The channel socket is bound dual-stack.** The channel dialer, and with it
+  the shared socket of the relay-to-direct upgrade, binds `[::]:0` and falls
+  back to `0.0.0.0:0` only on a host without IPv6 (CADS-Tunnel#1114). v0.8.1
+  bound `0.0.0.0:0`. A local firewall rule that names the socket by address
+  family has to allow both.
+- **`CT_CHANNEL_REFLEXIVE_EDGE` as a host name is asked on every address, IPv4
+  first.** v0.8.1 took the first answer of the socket's own family, which was
+  always IPv4. On the dual-stack socket the same rule picked the AAAA answer; an
+  edge whose `'W'` echo answers on IPv4 only then gave no reflexive address and
+  the channel stayed on the relay. The agent now asks at most four addresses of
+  the name in turn inside the same three seconds, IPv4 before IPv6
+  (`reflexive_candidates`, ct-agent `native/src/channel_run/dialing.rs`). An
+  `ip:port` value and the unset default behave as before.
+
+Check after the rollout, on one upgraded pair per site: the agent log has no
+line `no 'W' answer from`, and `ct-agent status` shows the pair on the direct
+path where it was before.
+
 ## Monitoring
 
 ### Events
