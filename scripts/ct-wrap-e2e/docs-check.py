@@ -41,6 +41,7 @@ INVITE = "crates/common/src/ctwrap/invite.rs"
 CHID = "crates/common/src/ctwrap/channel_id.rs"
 HSIG = "crates/common/src/ctwrap/hybrid_sig.rs"
 MLKEM = "crates/common/src/ctwrap/mlkem.rs"
+DRAIN = "crates/common/src/ctwrap/drain.rs"
 FORMAL_SH = "scripts/ct-wrap-e2e/formal.sh"
 
 BEGIN = "<!-- ct-wrap-non-commitments:begin -->"
@@ -98,6 +99,22 @@ FACTS = [
      r'"invitation was already redeemed by another member"'),
     (OPS, "`RedemptionJournal::record_revoked`", INVITE, r"fn record_revoked\("),
     (OPS, "1 GiB or 1 hour", E2E, r"max_bytes: 1 << 30"),
+    (OPS, "10 minutes (600 s)", DRAIN, r"DRAIN_DEFAULT_SECS: u64 = 600;"),
+    (OPS, "256 MiB (268435456)", DRAIN, r"DRAIN_DEFAULT_BYTES: u64 = 256 << 20;"),
+    (OPS, "30 s to 2 h (30 to 7200)", DRAIN, r"DRAIN_MIN_SECS: u64 = 30;[\s\S]*DRAIN_MAX_SECS: u64 = 2 \* 3600;"),
+    (OPS, "1 MiB to 2 GiB (1048576 to 2147483648)", DRAIN,
+     r"DRAIN_MIN_BYTES: u64 = 1 << 20;[\s\S]*DRAIN_MAX_BYTES: u64 = 2 << 30;"),
+    (OPS, "At 80 % of either limit", DRAIN, r"DRAIN_WARN_PERCENT: u64 = 80;"),
+    (OPS, "`CT_REKEY_DRAIN_MAX_SECS` and `CT_REKEY_DRAIN_MAX_BYTES`", DRAIN,
+     r'ENV_DRAIN_MAX_SECS: &str = "CT_REKEY_DRAIN_MAX_SECS";[\s\S]*ENV_DRAIN_MAX_BYTES: &str = "CT_REKEY_DRAIN_MAX_BYTES";'),
+    (OPS, "`--rekey-drain-max-secs N`, `--rekey-drain-max-bytes N`", DRAIN,
+     r'CLI_DRAIN_MAX_SECS: &str = "rekey-drain-max-secs";[\s\S]*CLI_DRAIN_MAX_BYTES: &str = "rekey-drain-max-bytes";'),
+    (OPS, "drain_max_secs = 1800\ndrain_max_bytes = 536870912", DRAIN,
+     r'FILE_TABLE: &str = "rekey";[\s\S]*FILE_DRAIN_MAX_SECS: &str = "drain_max_secs";[\s\S]*FILE_DRAIN_MAX_BYTES: &str = "drain_max_bytes";'),
+    (OPS, "a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 600)", DRAIN,
+     r"a rekey drain is never unbounded"),
+    (ADR27, "10 minutes or 256 MiB by default, configurable within 30 s to 2 h and 1 MiB to\n2 GiB", DRAIN,
+     r"DRAIN_DEFAULT_SECS: u64 = 600;[\s\S]*DRAIN_DEFAULT_BYTES: u64 = 256 << 20;"),
     (QS_USER, "starts with `ctw1-`", INVITE, r'INVITE_CODE_PREFIX: &str = "ctw1-"'),
     (QS_USER, "peer closed the stream; it does not speak ct-e2e/1", E2E,
      r'"peer closed the stream; it does not speak \{SUITE_NAME\}"'),
