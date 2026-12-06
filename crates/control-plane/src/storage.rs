@@ -142,6 +142,22 @@ pub(crate) fn tune_connection(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The transaction every write method of this file runs in (#1180): it takes SQLite's
+/// write lock at `BEGIN` (`BEGIN IMMEDIATE`) and waits up to `busy_timeout` for it.
+///
+/// The stores share one database file, each through its own connection. A deferred
+/// transaction that READS first (an owner check, an idempotency lookup, a balance) holds
+/// a read snapshot; when another store's connection commits before the first write,
+/// SQLite cannot upgrade that snapshot and answers "database is locked" at once, without
+/// waiting for `busy_timeout` (e416f540 found it on first login). Most write methods here
+/// read before they write, so all of them go through this helper; for the few that write
+/// first it only takes the lock one statement earlier. Read-only paths take no
+/// transaction and are unchanged. `tests::no_write_method_opens_a_deferred_transaction`
+/// keeps a bare deferred transaction from coming back.
+pub(crate) fn write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+}
+
 /// A connection for a READ-only [`SqliteTunnelStore`] method (#344; see that
 /// struct's doc): either one checked out of its `readers` pool, or —
 /// in-memory store / pool exhausted — its single `writer` connection locked
@@ -335,7 +351,7 @@ impl SqliteEnrollment {
     ) -> rusqlite::Result<Vec<JoinToken>> {
         let expires_at = now.saturating_add(JOIN_TOKEN_TTL_SECS) as i64;
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let mut tokens = Vec::with_capacity(count);
         for _ in 0..count {
             let mut bytes = [0u8; 32];
@@ -377,7 +393,7 @@ impl SqliteEnrollment {
         now: u64,
     ) -> Result<Vec<JoinToken>, IssueBatchError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         // Replay: return the previously-minted set for this key — but only if the retry
         // names the same operation. We fetch the stored `tenant` alongside the tokens so
         // a key reused with mismatched params fails loudly rather than mis-provisioning.
@@ -445,7 +461,7 @@ impl SqliteEnrollment {
         now: u64,
     ) -> Result<TenantId, RedeemError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let row: Option<(String, i64, i64)> = tx
             .query_row(
                 "SELECT tenant, redeemed, expires_at FROM join_tokens WHERE token = ?1",
@@ -1602,7 +1618,7 @@ impl SqliteLedger {
     /// account (kept as a tombstone so the block survives a re-login).
     pub fn delete_account_for_subject(&self, subject: &str) -> rusqlite::Result<()> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let account: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT account FROM account_subjects WHERE subject = ?1",
@@ -1873,7 +1889,7 @@ impl SqliteLedger {
     /// never subject to this cap, and its counter is never incremented.
     pub fn debit_ai_chat(&self, account: &AccountId, credits_cost: u64, free_cap_requests: Option<u32>) -> Result<(), LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let (balance, blocked, plan, requests_used) = Self::ai_row(&tx, account)?;
         if blocked {
             return Err(LedgerOpError::Ledger(LedgerError::AccountBlocked));
@@ -1911,7 +1927,7 @@ impl SqliteLedger {
         free_cap_seconds: Option<u32>,
     ) -> Result<(), LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let (balance, blocked, plan, _requests_used) = Self::ai_row(&tx, account)?;
         let seconds_used: u32 = tx
             .query_row("SELECT free_ai_seconds_used FROM accounts WHERE account = ?1", params![&account.0[..]], |r| r.get::<_, i64>(0))?
@@ -2044,7 +2060,7 @@ impl SqliteLedger {
             return Err(LedgerOpError::Ledger(LedgerError::CreditAmountTooLarge { amount }));
         }
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let bal = Self::balance_of(&tx, id)?.ok_or(LedgerOpError::Ledger(LedgerError::UnknownAccount))?;
         let new = bal.saturating_add(amount as i64);
         tx.execute("UPDATE accounts SET balance = ?1 WHERE account = ?2", params![new, &id.0[..]])?;
@@ -2057,7 +2073,7 @@ impl SqliteLedger {
     /// transactional shape as [`Self::credit`] -- see its doc for why.
     pub fn debit(&self, id: &AccountId, amount: u64) -> Result<u64, LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let (bal, blocked) =
             Self::balance_and_blocked_of(&tx, id)?.ok_or(LedgerOpError::Ledger(LedgerError::UnknownAccount))?;
         // ADR-0025: an admin-blocked account is refused here regardless of
@@ -2131,7 +2147,7 @@ impl SqliteLedger {
         now: u64,
     ) -> Result<u64, LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let new = Self::debit_and_record_issuance_in_tx(&tx, id, amount, idempotency_key, token, now)?;
         tx.commit()?;
         Ok(new)
@@ -2162,7 +2178,7 @@ impl SqliteLedger {
         now: u64,
     ) -> Result<[u8; 32], LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let existing: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT token FROM token_issuances WHERE idempotency_key = ?1 AND account = ?2",
@@ -2278,7 +2294,7 @@ impl SqliteLedger {
     /// not credit again. Returns the new balance.
     pub fn confirm_payment(&self, payment: &PaymentId) -> Result<u64, PaymentOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let row: Option<(Vec<u8>, i64, i64)> = tx
             .query_row(
                 "SELECT account, credits, confirmed FROM payments WHERE payment = ?1",
@@ -3218,7 +3234,7 @@ impl SqliteTunnelStore {
     /// [`Self::list_revoked_tokens`]); the Edge's boot-time fetch is the other.
     pub fn revoke(&self, subject: &str, id: &str, now: u64) -> rusqlite::Result<Option<String>> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let row: Option<(String, Option<String>)> = tx
             .query_row(
                 "SELECT routing_token, hostname FROM subject_tunnels WHERE id = ?1 AND subject = ?2",
@@ -3660,7 +3676,7 @@ impl SqliteTunnelStore {
             return Err(format!("mode must be \"off\", \"ephemeral\", or \"permanent\", got {mode:?}"));
         }
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction().map_err(|e| e.to_string())?;
+        let tx = write_tx(&mut guard).map_err(|e| e.to_string())?;
         let n = tx
             .execute(
                 "UPDATE subject_tunnels SET rest_bridge_mode = ?1 WHERE id = ?2 AND subject = ?3",
@@ -3784,7 +3800,7 @@ impl SqliteTunnelStore {
             return Ok(false);
         };
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let owned: i64 = tx.query_row(
             "SELECT COUNT(*) FROM subject_tunnels WHERE id = ?1 AND subject = ?2",
             params![tunnel_id, subject],
@@ -3850,7 +3866,7 @@ impl SqliteTunnelStore {
     /// lookup and insert run in one transaction under the writer lock.
     pub fn enable_badge(&self, subject: &str, tunnel_id: &str) -> rusqlite::Result<Option<String>> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let owns: bool = tx
             .query_row(
                 "SELECT 1 FROM subject_tunnels WHERE id = ?1 AND subject = ?2",
@@ -3955,7 +3971,7 @@ impl SqliteTunnelStore {
     ) -> rusqlite::Result<ShareLinkMint> {
         use base64::Engine;
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         tx.execute(
             "DELETE FROM share_links WHERE expires_at < ?1 OR revoked_at < ?1",
             params![now.saturating_sub(SHARE_LINK_PRUNE_AFTER_SECS) as i64],
@@ -4056,7 +4072,7 @@ impl SqliteTunnelStore {
     /// (#393).
     pub fn redeem_share_link(&self, hostname: &str, token: &str, now: u64) -> rusqlite::Result<Option<RedeemedLink>> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let row: Option<(String, String, i64, Option<i64>, i64, Option<i64>)> = tx
             .query_row(
                 "SELECT s.id, s.tunnel_id, s.single_use, s.used_at, s.expires_at, s.revoked_at
@@ -5193,7 +5209,7 @@ impl SqliteTunnelStore {
         now: i64,
     ) -> rusqlite::Result<Option<String>> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let ca: Option<String> = tx
             .query_row(
                 "SELECT assigned_ca FROM subject_tunnels WHERE hostname = ?1",
@@ -5522,7 +5538,7 @@ impl SqliteTunnelStore {
         now: i64,
     ) -> rusqlite::Result<Option<AlertUpsert>> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let owned: bool = tx
             .query_row(
                 "SELECT 1 FROM subject_tunnels WHERE id = ?1 AND subject = ?2",
@@ -5572,7 +5588,7 @@ impl SqliteTunnelStore {
     /// there is no alert, the id is unknown, or the tunnel is someone else's.
     pub fn delete_alert(&self, subject: &str, tunnel_id: &str) -> rusqlite::Result<bool> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let n = tx.execute(
             "DELETE FROM tunnel_alerts WHERE tunnel_id = ?1 AND subject = ?2",
             params![tunnel_id, subject],
@@ -5686,7 +5702,7 @@ impl SqliteTunnelStore {
         detail: Option<&str>,
     ) -> rusqlite::Result<()> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         tx.execute(
             "INSERT INTO tunnel_alert_deliveries (tunnel_id, ts, event, status, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![tunnel_id, ts, event, status, detail],
@@ -6269,7 +6285,7 @@ impl SqliteChannelStore {
         // member rows would make a later re-registrant of the same id inherit them as
         // authorized holders.
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let n = tx.execute(
             "DELETE FROM channels WHERE channel = ?1 AND owner = ?2",
             params![&channel.0[..], owner],
@@ -6675,7 +6691,7 @@ impl SqliteChannelStore {
         now: u64,
     ) -> rusqlite::Result<Option<bool>> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let known: bool = tx
             .query_row(
                 "SELECT 1 FROM channels WHERE channel = ?1",
@@ -6728,7 +6744,7 @@ impl SqliteChannelStore {
         holder: &[u8; 32],
     ) -> rusqlite::Result<bool> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let is_owner: bool = tx
             .query_row(
                 "SELECT 1 FROM channels WHERE channel = ?1 AND owner = ?2",
@@ -7678,7 +7694,7 @@ impl SqliteTopologyStore {
     /// A non-owner's delete is a no-op (`false`), so one subject can't drop another's.
     pub fn delete_topology(&self, owner: &str, id: &str) -> rusqlite::Result<bool> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let removed = Self::delete_topology_tx(&tx, owner, id)?;
         tx.commit()?;
         Ok(removed)
@@ -7727,7 +7743,7 @@ impl SqliteTopologyStore {
     /// half-deleted state.
     pub fn delete_all_owned_by(&self, owner: &str) -> rusqlite::Result<usize> {
         let mut guard = self.writer.lock_safe();
-        let tx = guard.transaction()?;
+        let tx = write_tx(&mut guard)?;
         let ids: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id FROM topologies WHERE owner = ?1")?;
             let rows = stmt
@@ -9597,6 +9613,104 @@ mod tests {
         }
         assert_eq!(commits, 6, "the other store committed during every login");
         assert!(failed.is_empty(), "{} of 6 first logins failed: {:?}", failed.len(), failed);
+    }
+
+    /// Runs `op` while another connection to the same file holds the write lock and
+    /// commits 300 ms later (#1180) -- the order of events that made a deferred
+    /// read-then-write transaction fail at once with "database is locked". Returns what
+    /// `op` returned and checks that the other store really committed in between.
+    fn while_another_store_commits<T>(path: &str, op: impl FnOnce() -> T) -> T {
+        let other = open_tuned(path).unwrap();
+        other.execute_batch("CREATE TABLE IF NOT EXISTS another_store (n INTEGER)").unwrap();
+        let before: i64 = other.query_row("SELECT count(*) FROM another_store", [], |r| r.get(0)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; INSERT INTO another_store (n) VALUES (1);").unwrap();
+        let committer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+            other
+        });
+        let out = op();
+        let other = committer.join().unwrap();
+        let after: i64 = other.query_row("SELECT count(*) FROM another_store", [], |r| r.get(0)).unwrap();
+        assert_eq!(after, before + 1, "the other store committed while the operation ran");
+        out
+    }
+
+    fn remove_db(path: &str) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
+
+    #[test]
+    fn read_then_write_transactions_wait_for_another_store_instead_of_failing() {
+        // #1180, class "read-then-write": the method reads (balance, idempotency key,
+        // owned ids) and then writes in one transaction. One representative per store
+        // kind: the ledger, the enrollment store, a pooled-reader store (topologies).
+        let path = temp_db_path();
+        let ledger = SqliteLedger::open(&path).unwrap();
+        let account = ledger.open_account().unwrap();
+        let funded = ledger.open_account().unwrap();
+        ledger.credit(&funded, 5).unwrap();
+        let enrollment = SqliteEnrollment::open(&path).unwrap();
+        let topologies = SqliteTopologyStore::open(&path).unwrap();
+
+        // Every call is checked, not just the first that fails, so a regression names
+        // all methods it hits.
+        let mut failed = Vec::new();
+        let mut check = |what: &str, got: Result<String, String>, want: &str| {
+            if got.as_deref() != Ok(want) {
+                failed.push(format!("{what}: {got:?}"));
+            }
+        };
+        let r = while_another_store_commits(&path, || ledger.credit(&account, 7));
+        check("ledger credit (balance read, then update)", r.map(|v| v.to_string()).map_err(|e| e.to_string()), "7");
+        let r = while_another_store_commits(&path, || ledger.debit(&funded, 2));
+        check("ledger debit (balance read, then update)", r.map(|v| v.to_string()).map_err(|e| e.to_string()), "3");
+        let r = while_another_store_commits(&path, || {
+            enrollment.issue_join_tokens_idempotent(&TenantId("t-1180".into()), 2, "req-1180", 1_000)
+        });
+        check("join tokens idempotent (key lookup, then insert)", r.map(|t| t.len().to_string()).map_err(|e| format!("{e:?}")), "2");
+        let r = while_another_store_commits(&path, || topologies.delete_all_owned_by("nobody-1180"));
+        check("topologies delete_all_owned_by (id scan, then deletes)", r.map(|v| v.to_string()).map_err(|e| e.to_string()), "0");
+        assert!(failed.is_empty(), "{} of 4 read-then-write calls failed: {:?}", failed.len(), failed);
+
+        drop((ledger, enrollment, topologies));
+        remove_db(&path);
+    }
+
+    #[test]
+    fn write_first_transactions_wait_for_another_store_too() {
+        // #1180, class "write-first": the first statement writes, so even a deferred
+        // transaction asked for the lock with `busy_timeout`. They go through
+        // `write_tx` as well, so a read added in front later cannot bring the race back.
+        let path = temp_db_path();
+        let enrollment = SqliteEnrollment::open(&path).unwrap();
+        let topologies = SqliteTopologyStore::open(&path).unwrap();
+
+        let issued = while_another_store_commits(&path, || enrollment.issue_join_tokens(&TenantId("t-1180".into()), 2, 1_000));
+        assert_eq!(issued.map(|t| t.len()).map_err(|e| e.to_string()), Ok(2));
+        let deleted = while_another_store_commits(&path, || topologies.delete_topology("nobody-1180", "no-such-id"));
+        assert_eq!(deleted.map_err(|e| e.to_string()), Ok(false));
+
+        drop((enrollment, topologies));
+        remove_db(&path);
+    }
+
+    #[test]
+    fn no_write_method_opens_a_deferred_transaction() {
+        // #1180: the deterministic lock behind the two tests above. Every transaction in
+        // this file is opened IMMEDIATE (through `write_tx`, or explicitly); a plain
+        // deferred `transaction()` call -- the shape that raced -- must not come back.
+        let source = include_str!("storage.rs");
+        let needle = [".transaction", "()"].concat();
+        let offending: Vec<(usize, &str)> = source
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(&needle))
+            .map(|(i, l)| (i + 1, l.trim()))
+            .collect();
+        assert!(offending.is_empty(), "deferred transactions in storage.rs, use write_tx: {offending:?}");
     }
 
     /// A unique temp DB path (no wall-clock / process helpers needed).
