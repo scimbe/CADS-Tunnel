@@ -32,19 +32,28 @@ run_tests "ct-common join and invitation" 5 -p ct-common --features ct-wrap --li
 
 stub svc "$OUT/svc" "$SVC"
 channel_up g20 "$LISTEN" "legacy=127.0.0.1:$SVC@$LOCAL"
-ID=$(agent_p expose show g20 | awk '$1=="channel" {print $2; exit}')
-STORE=$(agent_p expose show g20 | awk '$1=="byte" {print $3; exit}')
+ID=$(agent_p expose show g20 | awk '$1=="channel" && !n++ {print $2}')
+STORE=$(agent_p expose show g20 | awk '$1=="byte" && !n++ {print $3}')
 agent_p expose members g20 >"$OUT/members-before.txt" 2>&1
 KEY=$(python3 -c 'import os; print(os.urandom(32).hex())')
+COMMIT=$(python3 -c 'import os; print(os.urandom(32).hex())')
 head -c 4000 /dev/urandom >"$OUT/forged.bin"
-for path in "grants/$KEY" "redemptions" "invitations/$KEY" "manifest"; do
+python3 -c 'import json,sys; print(json.dumps({"request": open(sys.argv[1],"rb").read().hex()}))' "$OUT/forged.bin" >"$OUT/forged.json"
+# The store's contract is the control plane's: /wrap/v1, JSON with hex fields. Forged bytes
+# in both shapes, on every path of the contract and with the methods that could write.
+for path in "redemptions" "channels/$ID/redemptions/$COMMIT/$KEY" "channels/$ID/invitations/$COMMIT" "channels/$ID/manifest" "channels/$ID/revocations"; do
   for method in POST PUT; do
-    code=$(curl -s -o "$OUT/forge-answer.txt" -w '%{http_code}' -X "$method" --data-binary "@$OUT/forged.bin" "$STORE/ct-wrap/v1/channels/$ID/$path" || true)
-    note "$method /ct-wrap/v1/channels/<id>/${path%%/*} with forged bytes -> HTTP $code $(head -c 80 "$OUT/forge-answer.txt" | tr -d '\n')"
+    for body in forged.bin forged.json; do
+      code=$(curl -s -o "$OUT/forge-answer.txt" -w '%{http_code}' -X "$method" -H "content-type: application/$([ $body = forged.json ] && echo json || echo octet-stream)" --data-binary "@$OUT/$body" "$STORE/wrap/v1/$path" || true)
+      note "$method /wrap/v1/$(echo "$path" | sed -E 's/[0-9a-f]{64}/<id>/g') with forged ${body#forged.} -> HTTP $code $(head -c 80 "$OUT/forge-answer.txt" | tr -d '\n')"
+      check "the forged write is refused (HTTP $code is 4xx)" [ "${code:0:1}" = 4 ]
+    done
   done
 done
-code=$(curl -s -o "$OUT/forged-grant.bin" -w '%{http_code}' "$STORE/ct-wrap/v1/channels/$ID/grants/$KEY" || true)
+code=$(curl -s -o "$OUT/forged-grant.bin" -w '%{http_code}' "$STORE/wrap/v1/channels/$ID/redemptions/$COMMIT/$KEY" || true)
 check "no grant is served for the injected key (HTTP $code)" [ "$code" = 404 ]
+code=$(curl -s -o /dev/null -w '%{http_code}' "$STORE/wrap/v1/channels/$ID/manifest" || true)
+check "control: the same store serves the channel's manifest on that contract (HTTP $code)" [ "$code" = 200 ]
 sleep 1
 agent_p expose members g20 >"$OUT/members-after.txt" 2>&1
 sed 's/^/     /' "$OUT/members-after.txt"

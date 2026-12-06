@@ -31,17 +31,17 @@ stub svc "$OUT/svc" "$SVC"
 echo pass >"$OUT/mode"; : >"$OUT/proxy-requests.log"; : >"$OUT/control"
 # The other channel whose manifest the portal substitutes.
 CT_AGENT_STATE_DIR=$OUT/other "$CT_AGENT_BIN" expose init other --listen "127.0.0.1:$OLISTEN" --advertise "127.0.0.1:$OLISTEN" --plane-listen "127.0.0.1:$OSTORE" --plane-url "http://127.0.0.1:$OSTORE" --service "legacy=127.0.0.1:$SVC@$((LOCAL + 1))" >"$OUT/other-init.log" 2>&1
-OTHER_ID=$(CT_AGENT_STATE_DIR=$OUT/other "$CT_AGENT_BIN" expose show other | awk '$1=="channel" {print $2; exit}')
+OTHER_ID=$(CT_AGENT_STATE_DIR=$OUT/other "$CT_AGENT_BIN" expose show other | awk '$1=="channel" && !n++ {print $2}')
 spawn expose-other env CT_AGENT_STATE_DIR="$OUT/other" "$CT_AGENT_BIN" expose run other
 wait_log "$OUT/expose-other.log" 'session listener'
 
 agent_p expose init g19 --listen "127.0.0.1:$LISTEN" --advertise "127.0.0.1:$RELAY" --plane-listen "127.0.0.1:$STORE" --plane-url "http://127.0.0.1:$PROXY" --service "legacy=127.0.0.1:$SVC@$LOCAL" >"$OUT/expose-init.log" 2>&1
 FINGERPRINT=$(awk '$1=="fingerprint" {print $2}' "$OUT/expose-init.log")
-ID=$(agent_p expose show g19 | awk '$1=="channel" {print $2; exit}')
+ID=$(agent_p expose show g19 | awk '$1=="channel" && !n++ {print $2}')
 spawn expose-g19 env CT_AGENT_STATE_DIR="$P_STATE" "$CT_AGENT_BIN" expose run g19
 wait_log "$OUT/expose-g19.log" 'session listener'
 spawn relay python3 "$GATES_DIR/tools/udprelay.py" --listen "127.0.0.1:$RELAY" --to "127.0.0.1:$LISTEN" --pcap "$OUT/relay.pcap" --control "$OUT/control"
-spawn portal python3 "$GATES_DIR/tools/planeproxy.py" --listen "$PROXY" --to "http://127.0.0.1:$STORE" --control "$OUT/mode" --log "$OUT/proxy-requests.log" --swap "http://127.0.0.1:$OSTORE/ct-wrap/v1/channels/$OTHER_ID/manifest"
+spawn portal python3 "$GATES_DIR/tools/planeproxy.py" --listen "$PROXY" --to "http://127.0.0.1:$STORE" --control "$OUT/mode" --log "$OUT/proxy-requests.log" --swap "http://127.0.0.1:$OSTORE/wrap/v1/channels/$OTHER_ID/manifest"
 wait_tcp 127.0.0.1 "$PROXY"
 note "channel $ID, the substituted manifest belongs to channel $OTHER_ID"
 CODE=$(agent_p expose invite g19 --label member 2>>"$OUT/invite.log" | grep -E '^ctw1-' | tail -1)

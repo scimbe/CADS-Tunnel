@@ -10,8 +10,20 @@ forwarded to --to. What happens to a GET .../manifest depends on the word in --c
   flip   one bit in the middle of the manifest is inverted
   tail   one bit in the last byte (the signature) is inverted
   swap   the manifest served by --swap (another channel, another operator key) is delivered
+
+The store answers `{"manifest": "<hex>", "serial": n}`; the bit is inverted in the manifest's
+bytes and the answer is well-formed JSON again, so what the member refuses is the signature
+and not the framing.
 """
-import argparse, http.server, urllib.request, urllib.error
+import argparse, http.server, json, urllib.request, urllib.error
+
+
+def tamper(data, at):
+    doc = json.loads(data)
+    raw = bytearray(bytes.fromhex(doc["manifest"]))
+    raw[at(len(raw))] ^= 1
+    doc["manifest"] = raw.hex()
+    return json.dumps(doc).encode()
 
 
 def main():
@@ -54,10 +66,9 @@ def main():
                 status, ctype, data = fetch(a.to.rstrip("/") + self.path, self.command, body, self.headers)
             if manifest and status == 200 and data:
                 if m == "flip":
-                    i = len(data) // 2
-                    data = data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
+                    data = tamper(data, lambda n: n // 2)
                 elif m == "tail":
-                    data = data[:-1] + bytes([data[-1] ^ 1])
+                    data = tamper(data, lambda n: n - 1)
             with open(a.log, "a") as f:
                 f.write(f"{self.command} {self.path} mode={m if manifest else '-'} status={status} bytes={len(data)}\n")
             self.send_response(status)

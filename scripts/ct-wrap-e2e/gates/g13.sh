@@ -2,6 +2,8 @@
 # G13 effort per side, measured: the commands a provider and a user type until the first
 # useful byte, the hand-set variables (target 0) and the time. Targets: provider one install
 # command and one `expose`; user one install command and one `wrap`.
+# Provider: `ct-agent expose <service> --listen .. --advertise ..` (creates the channel,
+# serves it, prints the invite code). User: `ct-agent wrap <code>` (joins and runs).
 #
 # Measured on this Linux node with an empty HOME per side and an environment of HOME and PATH
 # only. Not measured: a fresh VM, macOS, Windows, the install command itself (no release
@@ -18,20 +20,15 @@ as_p() { env -i HOME="$OUT/home-p" PATH="$OUT/home-p/bin:/usr/bin:/bin" "$@"; }
 as_u() { env -i HOME="$OUT/home-u" PATH="$OUT/home-u/bin:/usr/bin:/bin" "$@"; }
 
 T0=$(date +%s.%N)
-PROVIDER_CMDS=("ct-agent expose init shop --listen 127.0.0.1:$LISTEN --advertise 127.0.0.1:$LISTEN --service legacy=127.0.0.1:$SVC@$LOCAL"
-               "ct-agent expose run shop"
-               "ct-agent expose invite shop")
-as_p ct-agent expose init shop --listen "127.0.0.1:$LISTEN" --advertise "127.0.0.1:$LISTEN" --service "legacy=127.0.0.1:$SVC@$LOCAL" >"$OUT/p1.log" 2>&1
-spawn expose env -i HOME="$OUT/home-p" PATH="$OUT/home-p/bin:/usr/bin:/bin" ct-agent expose run shop
-wait_log "$OUT/expose.log" 'session listener'
-CODE=$(as_p ct-agent expose invite shop 2>/dev/null | grep -E '^ctw1-' | tail -1)
-T1=$(date +%s.%N)
-as_u ct-agent wrap join "$CODE" >"$OUT/u1.log" 2>&1
-# The user types what `join` printed: "start with: ct-agent wrap run <name>".
-START=$(sed -n 's/^start with: //p' "$OUT/u1.log")
-USER_CMDS=("ct-agent wrap join <code>" "$START")
+PROVIDER_CMDS=("ct-agent expose 127.0.0.1:$SVC --name shop --listen 127.0.0.1:$LISTEN --advertise 127.0.0.1:$LISTEN")
 # shellcheck disable=SC2086
-spawn wrap env -i HOME="$OUT/home-u" PATH="$OUT/home-u/bin:/usr/bin:/bin" $START
+spawn expose env -i HOME="$OUT/home-p" PATH="$OUT/home-p/bin:/usr/bin:/bin" ${PROVIDER_CMDS[0]}
+CODE=$(invite_code "$OUT/expose.log")
+T1=$(date +%s.%N)
+# --map is here because both sides share this host and the service's own port is taken; on
+# a host of its own the member types `ct-agent wrap <code>` and gets the provider's port.
+USER_CMDS=("ct-agent wrap <code> --map shop=$LOCAL")
+spawn wrap env -i HOME="$OUT/home-u" PATH="$OUT/home-u/bin:/usr/bin:/bin" ct-agent wrap "$CODE" --map "shop=$LOCAL"
 REPLY=""
 for _ in $(seq 1 100); do
   REPLY=$(printf 'canary first\n' | timeout 3 python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1]))); s.sendall(sys.stdin.buffer.read()); print(s.makefile().readline().strip())' "$LOCAL" 2>/dev/null || true)
@@ -42,8 +39,25 @@ check "first useful byte through the channel ($REPLY)" [ "$REPLY" = "ack first" 
 note "provider: ${#PROVIDER_CMDS[@]} commands, $(python3 -c "print(f'{$T1-$T0:.1f}')") s: ${PROVIDER_CMDS[*]/#/| }"
 note "user: ${#USER_CMDS[@]} commands, $(python3 -c "print(f'{$T2-$T1:.1f}')") s from the invite code to the first byte: ${USER_CMDS[*]/#/| }"
 ok "hand-set variables: 0 (environment of both sides: HOME and PATH)"
-check "provider: at most 1 command after the installation (measured ${#PROVIDER_CMDS[@]}: init, run, invite)" [ "${#PROVIDER_CMDS[@]}" -le 1 ]
-check "user: at most 1 command after the installation (measured ${#USER_CMDS[@]}: join, run)" [ "${#USER_CMDS[@]}" -le 1 ]
+check "provider: at most 1 command after the installation (measured ${#PROVIDER_CMDS[@]})" [ "${#PROVIDER_CMDS[@]}" -le 1 ]
+check "user: at most 1 command after the installation (measured ${#USER_CMDS[@]})" [ "${#USER_CMDS[@]}" -le 1 ]
+for _ in $(seq 1 40); do   # the running process writes its status every two seconds
+  as_u ct-agent wrap status --json >"$OUT/status.json" 2>/dev/null || true
+  grep -q '"connected"' "$OUT/status.json" && break; sleep 0.2
+done
+check "the member's one command left one joined channel that \`wrap status\` shows connected ($(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d), "channel(s),", (d[0]["running"] or {}).get("link", {}).get("path"))' "$OUT/status.json" 2>/dev/null))" python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if len(d)==1 and d[0]["joined"] and d[0]["running"]["link"]["state"]=="connected" else 1)' "$OUT/status.json"
+note "through a control plane and its edge relay the provider's command is \`ct-agent expose <service> --control-plane URL --edge HOST:PORT --edge-ca FILE\` after one \`ct-agent login\` (measured in G18 with a token file in place of the login)"
+# --help is help on every subcommand, never "unknown option" (the round-1 finding).
+HELP_BAD=""
+for sub in "expose" "expose init" "expose run" "expose invite" "expose revoke" "wrap" "wrap join" "wrap run" "wrap status" "wrap doctor" "wrap install"; do
+  for flag in --help -h; do
+    # shellcheck disable=SC2086
+    if ! as_u ct-agent $sub $flag >"$OUT/help.txt" 2>&1 || ! grep -q '^USAGE:' "$OUT/help.txt" || grep -q -i 'unknown option' "$OUT/help.txt"; then HELP_BAD="$HELP_BAD [$sub $flag]"; fi
+  done
+done
+check "--help and -h print the usage and exit 0 on 11 subcommands of expose and wrap${HELP_BAD:+ -- not on:$HELP_BAD}" [ -z "$HELP_BAD" ]
+set +e; as_u ct-agent expose "127.0.0.1:$SVC" --name nowhere >"$OUT/nowhere.log" 2>&1; rc=$?; set -e
+check "a bare \`expose <service>\` with no place to be found says what to add and exits 64 (rc=$rc): $(head -1 "$OUT/nowhere.log" | cut -c1-90)" bash -c "[ $rc = 64 ] && grep -q -- '--control-plane URL --edge HOST:PORT --edge-ca FILE' '$OUT/nowhere.log'"
 bad "platforms: measured on Linux only, not on a fresh VM; macOS and Windows not measured (no builds of this branch for them)"
 bad "installation command: not measured -- no release carries ct-wrap, scripts/setup.sh installs v0.8.1"
 

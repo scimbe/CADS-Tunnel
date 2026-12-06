@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # G17 browser path: Playwright (Chromium) drives the unchanged reference web apps through the
 # shell of ct-agent (wasm/tests/browser.mjs): login with cookies, POST, upload/download,
-# redirects, SSE, restart of the service worker, a manipulated asset and a wrong manifest
-# signature (no start), the emergency stop (service worker deregistered), and the recorded
-# WebSocket stream (G3 on the browser path).
+# redirects, SSE, restart of the service worker, a manipulated asset (no start in the
+# browser), a wrong manifest signature (no start of the provider), the emergency stop
+# (service worker deregistered), and a recording in the middle of the WebSocket stream
+# (G3 on the browser path).
 # The suite runs against the reference provider of the web strand (wasm/shell example
 # reference_provider). The product's own provider side, `ct-agent expose --web`, is checked
 # for existence here; without it the browser path does not reach a channel of the product.
@@ -29,8 +30,11 @@ covers "server-sent events" 'server-sent|SSE'
 covers "restart of the service worker" 'worker is stopped'
 covers "a manipulated asset prevents the start" 'changed .* starts nothing'
 covers "emergency stop removes the service worker" 'kill switch'
-covers "a wrong manifest signature prevents the start" 'signature'
-covers "G3 on the WebSocket path: recorded stream, oracle without the ML-KEM keys fails" 'record|oracle|canary|ciphertext'
+covers "a wrong manifest signature prevents the start (provider with a pinned key: exit 65, no port bound)" 'wrong (manifest )?signature'
+# The key-schedule oracle of G3 (1) needs both sides' ephemeral secrets; a browser exports
+# none (as the native binaries, G3 (2)). On this path the recording is searched for what the
+# user typed and what the application answered, with the application's leg as the control.
+covers "G3 on the WebSocket path: a recording in the middle of the tunnel socket holds no plaintext of a login" 'recording in the middle'
 if agent_p expose init --help 2>&1 | grep -q -- '--web'; then
   ok "ct-agent expose knows --web"
 else

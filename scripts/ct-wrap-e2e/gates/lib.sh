@@ -170,6 +170,50 @@ wrap_up() {
   wait_log "$OUT/wrap-$name.log" 'pq_e2e_established' 20 || { cat "$OUT/wrap-$name.log" >&2; return 1; }
 }
 
+# ---- a control plane and an edge of this checkout (release, feature ct-wrap) -----------
+
+BED_BIN=$REPO/target/release
+BED_ISSUER=https://oidc.ct-wrap-gates.invalid/realms/gates
+# bed_build: the three binaries with the feature the profile needs. cargo decides whether
+# there is anything to do, so a binary built without the feature is never taken for one with.
+bed_build() {
+  (cd "$REPO" && cargo build -q --locked --release -p ct-control-plane -p ct-edge -p ct-client --features ct-wrap) >&2
+}
+# bed_keys: the testbed's own secrets, random per run and never printed -- the admin token
+# edge and control plane share (hex, $BED/admin), and the RSA key of the testbed's realm
+# ($BED/oidc.key; the control plane gets the public half, CT_OIDC_PUBKEY_PATH).
+bed_keys() {
+  BED=$OUT/bed; mkdir -p "$BED"
+  (umask 077; python3 -c 'import os; print(os.urandom(32).hex())' >"$BED/admin"
+   openssl genrsa -out "$BED/oidc.key" 2048 2>/dev/null)
+  openssl rsa -in "$BED/oidc.key" -pubout -out "$BED/oidc.pub.pem" 2>/dev/null
+}
+# bed_token <subject> <file>: an access token of the testbed's realm for that account.
+bed_token() { (umask 077; python3 "$GATES_DIR/tools/testjwt.py" "$BED/oidc.key" "$BED_ISSUER" "$1" >"$2"); }
+# bed_up <cp-port> <edge-port> <channel-port>: control plane and edge on loopback ports of
+# the gate. The edge's channel relay listens on <channel-port>+1; its CA is $BED_CA.
+# Leaves $BED_CP (URL), $BED_RELAY (host:port), $BED_CA (DER file) and a provider token in
+# $BED/provider.jwt.
+bed_up() {
+  local cp=$1 edge=$2 chan=$3
+  bed_build; bed_keys
+  spawn cp env CT_CP_EDGE_ADMIN_TOKEN="$(cat "$BED/admin")" CT_CONTROL_PLANE_LISTEN="127.0.0.1:$cp" CT_CONTROL_PLANE_DB="$BED/cp.db" \
+    CT_ADMIN_SUPER_EMAIL=gates@ct-wrap.invalid CT_OIDC_ISSUER="$BED_ISSUER" CT_OIDC_PUBKEY_PATH="$BED/oidc.pub.pem" "$BED_BIN/ct-control-plane"
+  wait_tcp 127.0.0.1 "$cp" 20 || { cat "$OUT/cp.log" >&2; exit 2; }
+  spawn edge env CT_EDGE_ADMIN_TOKEN="$(cat "$BED/admin")" CT_EDGE_LISTEN="127.0.0.1:$edge" CT_EDGE_CHANNEL_LISTEN="127.0.0.1:$chan" \
+    CT_EDGE_CERT_OUT="$BED/edge-cert.der" CT_EDGE_CP_URL="http://127.0.0.1:$cp" CT_CONTROL_PLANE_URL="http://127.0.0.1:$cp" "$BED_BIN/ct-edge"
+  wait_log "$OUT/edge.log" 'listening on' 20 || { cat "$OUT/edge.log" >&2; exit 2; }
+  for _ in $(seq 1 100); do [ -s "$BED/edge-cert.der" ] && break; sleep 0.1; done
+  bed_token provider "$BED/provider.jwt"
+  BED_CP=http://127.0.0.1:$cp; BED_RELAY=127.0.0.1:$((chan + 1)); BED_CA=$BED/edge-cert.der
+}
+# invite_code <log>: the invite code `ct-agent expose <service>` printed (waits for it).
+invite_code() {
+  local i
+  for i in $(seq 1 ${2:-400}); do grep -m1 -E '^ctw1-' "$1" 2>/dev/null && return 0; sleep 0.1; done
+  return 1
+}
+
 # quic_peer <args of ctwrap_quic_peer>: a foreign QUIC client (crates/common/examples).
 quic_peer() {
   local bin=$REPO/target/release/examples/ctwrap_quic_peer
