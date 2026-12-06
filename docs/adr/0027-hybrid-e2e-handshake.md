@@ -290,6 +290,7 @@ open, missing, or if the prover warns.
 | `handshake.spthy` | 9 | hybrid confidentiality and authenticity of both ends; no downgrade; injective agreement of a confirmed responder session with one initiator run. The classical suite runs alongside with the same static X25519 keys, as an oracle for the adversary. |
 | `handshake_pq.spthy` | 9 | the same with every X25519 shared secret public from the start: confidentiality, forward secrecy against a later leak of a static ML-KEM key, authenticity of both ends, no downgrade, on ML-KEM alone |
 | `redeem.spthy` | 6 | the redemption protocol with the control plane as the adversary (ADR-0028) |
+| `hardening.spthy` | 7 | the signed owner request and the operator's statement about the browser shell, with the login and the web entrance as the adversary's (ADR-0028, order 30) |
 
 `authenticity_initiator` holds without a disjunct that assumes X25519 alone, and
 `issue_only_for_the_code_holder` holds without any assumption on a signature

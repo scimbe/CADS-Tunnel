@@ -1,0 +1,139 @@
+/*
+ * Hardening against broken classic cryptography (order 30b, 30c): the two statements an
+ * operator makes with its hybrid key outside the handshake.
+ *
+ *   - The signed owner request to the control plane (crates/common/src/ctwrap/request.rs,
+ *     crates/control-plane/src/wrap.rs). The login (an RS256 token) is classic and counts as
+ *     forged: the adversary holds it from the start, so it appears in no rule -- a request is
+ *     accepted on the operator's signature alone. The signature covers method, path, body
+ *     hash and a nonce; the control plane accepts a nonce once per key.
+ *   - The statement about the browser shell (crates/common/src/ctwrap/shell.rs). A browser
+ *     holds the channel id from its invite code, takes the operator's keys from the network
+ *     (the web entrance, whose certificate counts as forged: the adversary IS that network),
+ *     checks them against the id, and accepts a manifest only under both signatures.
+ *
+ * The channel id is a hash over the operator's two public keys (self-certifying), as in
+ * redeem.spthy. Both signatures must verify (Ed25519 AND ML-DSA-65). "Ed25519 is broken":
+ * Break_Ed hands out any Ed25519 secret. "ML-DSA is broken": Break_PQ.
+ *
+ * Not modelled: the clock window of a request (the nonce store outlives it), the first
+ * registration and the endorsement of a second key, the code of the shell that performs
+ * the check -- it is delivered by the adversary's network; what the lemma says holds for a
+ * browser that runs the published check (ADR-0028, "Browser path").
+ */
+theory ct_wrap_hardening
+begin
+
+builtins: signing, hashing
+
+functions: pqpk/1, pqsign/2, pqverify/3
+equations: pqverify(pqsign(m, sk), m, pqpk(sk)) = true
+
+restriction Eq:
+  "All x y #i. Eq(x, y) @ i ==> x = y"
+
+restriction NonceOnce:
+  "All k n #i #j. Seen(k, n) @ i & Seen(k, n) @ j ==> #i = #j"
+
+rule Operator_Setup:
+    let opkE = pk(~e)
+        opkP = pqpk(~q)
+        c    = h(<'ct-wrap-channel-v1', opkE, opkP, ~salt>)
+    in
+    [ Fr(~e), Fr(~q), Fr(~salt) ]
+  --[ Channel(c, opkE, opkP) ]->
+    [ !Op(c, ~e, ~q)
+    , !EdSecret(opkE, ~e)
+    , !PqSecret(opkP, ~q)
+    , !Code(c)
+    , Out(<c, opkE, opkP, ~salt>) ]
+
+rule Break_Ed:
+    [ !EdSecret(P, x) ] --[ BrokenEd(P) ]-> [ Out(x) ]
+
+rule Break_PQ:
+    [ !PqSecret(P, x) ] --[ BrokenPQ(P) ]-> [ Out(x) ]
+
+/* The operator's agent signs a request: method, path, body hash chosen by the adversary
+ * (they are public), the nonce fresh. */
+rule Agent_Request:
+    let m = <'ct-wrap-request-v1', c, method, path, bodyhash, ~n>
+    in
+    [ !Op(c, e, q), In(<method, path, bodyhash>), Fr(~n) ]
+  --[ Sent(c, method, path, bodyhash, ~n) ]->
+    [ Out(<m, sign(m, e), pqsign(m, q)>) ]
+
+/* The control plane: keys from the request's own channel record (network), checked against
+ * the channel id; both signatures; the nonce once. No login is asked for. */
+rule Plane_Accept:
+    let c = h(<'ct-wrap-channel-v1', opkE, opkP, salt>)
+        m = <'ct-wrap-request-v1', c, method, path, bodyhash, n>
+    in
+    [ In(<opkE, opkP, salt>), In(<m, sigE, sigP>) ]
+  --[ Eq(verify(sigE, m, opkE), true)
+    , Eq(pqverify(sigP, m, opkP), true)
+    , Seen(<opkE, opkP>, n)
+    , Accepted(c, method, path, bodyhash, n)
+    , KeysOf(c, opkE, opkP) ]->
+    [ ]
+
+/* The operator's agent signs the manifest of the shell it delivers. */
+rule Agent_Shell:
+    let m = <'ct-wrap-shell-v1', c, manifest>
+    in
+    [ !Op(c, e, q), In(manifest) ]
+  --[ ShellSigned(c, manifest) ]->
+    [ Out(<m, sign(m, e), pqsign(m, q)>) ]
+
+/* A browser with an invite code: the channel id is its own, everything else comes from the
+ * network. */
+rule Browser_Shell:
+    let c = h(<'ct-wrap-channel-v1', opkE, opkP, salt>)
+        m = <'ct-wrap-shell-v1', c, manifest>
+    in
+    [ !Code(c), In(<opkE, opkP, salt>), In(<m, sigE, sigP>) ]
+  --[ Eq(verify(sigE, m, opkE), true)
+    , Eq(pqverify(sigP, m, opkP), true)
+    , ShellAccepted(c, manifest)
+    , KeysOf(c, opkE, opkP) ]->
+    [ ]
+
+lemma request_executable: exists-trace
+  "Ex c me p b n #i. Accepted(c, me, p, b, n) @ i
+     & not (Ex P #k. BrokenEd(P) @ k) & not (Ex P #k. BrokenPQ(P) @ k)"
+
+lemma shell_executable: exists-trace
+  "Ex c m #i. ShellAccepted(c, m) @ i
+     & not (Ex P #k. BrokenEd(P) @ k) & not (Ex P #k. BrokenPQ(P) @ k)"
+
+/* A forged login and broken Ed25519 are not enough: every accepted request of a channel was
+ * made by its operator, for exactly this method, path, body and nonce -- unless ML-DSA of
+ * that operator is broken as well. */
+lemma request_authentic_with_ed25519_broken:
+  "All c me p b n E P #i #s.
+      Accepted(c, me, p, b, n) @ i & Channel(c, E, P) @ s
+    ==> (Ex #j. Sent(c, me, p, b, n) @ j & j < i) | (Ex #k. BrokenPQ(P) @ k)"
+
+/* The same with ML-DSA broken and Ed25519 intact: either half alone holds the statement. */
+lemma request_authentic_with_mldsa_broken:
+  "All c me p b n E P #i #s.
+      Accepted(c, me, p, b, n) @ i & Channel(c, E, P) @ s
+    ==> (Ex #j. Sent(c, me, p, b, n) @ j & j < i) | (Ex #k. BrokenEd(E) @ k)"
+
+/* A recorded request is accepted once. */
+lemma request_not_replayed:
+  "All c me p b n #i #j.
+      Accepted(c, me, p, b, n) @ i & Accepted(c, me, p, b, n) @ j ==> #i = #j"
+
+/* A browser that checks accepts only a manifest the operator of its invite code's channel
+ * signed, whoever answers at the web entrance -- unless ML-DSA of that operator is broken. */
+lemma shell_authentic_with_ed25519_broken:
+  "All c m E P #i #s.
+      ShellAccepted(c, m) @ i & Channel(c, E, P) @ s
+    ==> (Ex #j. ShellSigned(c, m) @ j & j < i) | (Ex #k. BrokenPQ(P) @ k)"
+
+/* The keys anyone accepts for a channel id are the operator's (the id is a hash of them). */
+lemma channel_id_fixes_the_keys:
+  "All c E P E2 P2 #i #s. KeysOf(c, E2, P2) @ i & Channel(c, E, P) @ s ==> E2 = E & P2 = P"
+
+end
