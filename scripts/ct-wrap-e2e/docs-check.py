@@ -14,7 +14,9 @@ Exit 0 only if all of the following hold:
    document, or the other way round, fails here.
 3. Every relative link in the ct-wrap documents points to an existing file, and a
    `#fragment` into a Markdown file names an existing heading.
-4. The commercial licence text is still marked as a draft that is not in force.
+4. The licence files are valid files: `LICENSE-COMMERCIAL.md` exists, carries no draft
+   mark and no open value, names the contact, and the README has a "Licensing" section that
+   links both licences. The working paper on standard terms says that it is not a licence.
 
 No network, no third-party modules.
 """
@@ -25,7 +27,8 @@ from pathlib import Path
 ADR27 = "docs/adr/0027-hybrid-e2e-handshake.md"
 ADR28 = "docs/adr/0028-ct-wrap-pq-commitment.md"
 THREAT = "docs/security/threat-model.md"
-LICENCE = "docs/licensing/ct-wrap-commercial-DRAFT.md"
+LICENCE = "docs/licensing/ct-wrap-commercial-terms.md"
+COMMERCIAL = "LICENSE-COMMERCIAL.md"
 OPS = "docs/ct-wrap/operations.md"
 QS_PROVIDER = "docs/ct-wrap/quickstart-provider.md"
 QS_USER = "docs/ct-wrap/quickstart-user.md"
@@ -202,13 +205,36 @@ def main():
                 if fragment not in heading_slugs(dest.read_text(encoding="utf-8")):
                     errors.append(f"{doc}: no heading for fragment #{fragment} in {dest.relative_to(root)}")
 
-    # 4. the licence text is a draft
+    # 4. the licence files
+    commercial = root / COMMERCIAL
+    if not commercial.exists():
+        errors.append(f"{COMMERCIAL} is missing: the commercial licence is shipped as a file, not as a draft")
+    else:
+        text = " ".join(commercial.read_text(encoding="utf-8").split())
+        for mark in ("DRAFT", "NOT IN FORCE", "[open", "[Open"):
+            if mark in text:
+                errors.append(f"{COMMERCIAL}: carries the mark {mark!r}")
+        if re.search(r"\[\d+\]", text):
+            errors.append(f"{COMMERCIAL}: carries an open value in square brackets")
+        for needed in ("PolyForm Noncommercial License 1.0.0", "(LICENSE)", "scimbe@gmail.com", "## Who needs which licence"):
+            if needed not in text:
+                errors.append(f"{COMMERCIAL}: does not say {needed!r}")
+    if (root / "LICENSE").exists() and "PolyForm Noncommercial License 1.0.0" not in (root / "LICENSE").read_text(encoding="utf-8"):
+        errors.append("LICENSE is no longer the PolyForm Noncommercial License 1.0.0")
+    readme = (root / "README.md").read_text(encoding="utf-8") if (root / "README.md").exists() else ""
+    section = readme.split("\n## Licensing\n", 1)
+    if len(section) != 2:
+        errors.append('README.md: no section "Licensing"')
+    else:
+        body = section[1].split("\n## ", 1)[0]
+        for needed in ("(LICENSE)", "(LICENSE-COMMERCIAL.md)", "scimbe@gmail.com"):
+            if needed not in body:
+                errors.append(f'README.md, section "Licensing": does not name {needed}')
+    for stale in sorted((root / "docs" / "licensing").glob("*DRAFT*")):
+        errors.append(f"{stale.relative_to(root)}: a licence draft is shipped next to the licence files")
     lic = read(LICENCE)
-    if lic is not None:
-        if "DRAFT FOR LEGAL REVIEW. NOT IN FORCE." not in lic.split("\n## ", 1)[0]:
-            errors.append(f"{LICENCE}: the draft banner is missing from the head of the file")
-        if (root / "LICENSE-COMMERCIAL.md").exists() and "NOT IN FORCE" in lic:
-            errors.append("LICENSE-COMMERCIAL.md exists while the draft still says it is not in force: decide one")
+    if lic is not None and "This paper is not a licence." not in lic.split("\n## ", 1)[0]:
+        errors.append(f"{LICENCE}: the head does not say that the paper is not a licence")
 
     if errors:
         for e in errors:

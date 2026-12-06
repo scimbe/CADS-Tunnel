@@ -1,22 +1,25 @@
-# ct-wrap Commercial Licence for Service Providers
+# ct-wrap commercial licence for service providers: standard terms, working paper
 
-> **DRAFT FOR LEGAL REVIEW. NOT IN FORCE.**
->
-> This text was not written or reviewed by a lawyer. It grants no rights and
-> binds nobody. It exists so that a lawyer has a concrete proposal to correct.
-> Until the licensor publishes a reviewed text, the only licence for this
-> software is the PolyForm Noncommercial License 1.0.0 in `LICENSE`, and a
-> commercial licence exists only as an individually signed agreement
-> (contact: scimbe@gmail.com).
->
-> Draft of 2026-12-05. Square brackets mark values that are still open.
+This paper is not a licence. The licences of this software are the PolyForm
+Noncommercial License 1.0.0 in [`LICENSE`](../../LICENSE) and, for commercial
+use, a commercial licence as described in
+[`LICENSE-COMMERCIAL.md`](../../LICENSE-COMMERCIAL.md), whose terms are agreed
+individually and in writing (contact: scimbe@gmail.com).
+
+What follows is the licensor's proposal for the standard terms of such an
+agreement. It was not written or reviewed by a lawyer, grants no rights and
+binds nobody; square brackets mark values that are open, and the open points
+are listed at the end. An individual agreement may differ from it in every
+point.
+
+Working paper of 2026-12-05.
 
 ## Why two licences
 
 The software stays source-available under the PolyForm Noncommercial License
 1.0.0 (`LICENSE`). That licence permits every noncommercial purpose, including
 research, teaching, evaluation and personal use, and reserves all commercial
-use. This draft does not change it, narrow it, or apply to anything
+use. This paper does not change it, narrow it, or apply to anything
 retroactively.
 
 The commercial licence is for one group: whoever operates ct-wrap as part of a
@@ -30,7 +33,7 @@ their users do not.
 | use, study or modify the software for a noncommercial purpose | PolyForm Noncommercial (`LICENSE`); nothing else needed |
 | are a noncommercial organisation as PolyForm defines it (school, university, charity, public research, government institution) | PolyForm Noncommercial; nothing else needed |
 | evaluate the software in a business, without productive use, for up to [60] days | Evaluation (section 3) |
-| run `ct-agent expose`, or otherwise offer a service through a ct-wrap channel, as part of a commercial activity | **Commercial licence, this document** |
+| run `ct-agent expose`, or otherwise offer a service through a ct-wrap channel, as part of a commercial activity | **Commercial licence** |
 | run `ct-agent wrap` only to reach a service whose provider holds a commercial licence | covered by the provider's licence (section 2.2); nothing else needed |
 | embed the software or parts of it in a product you distribute or host for third parties | individual agreement; not covered by this document |
 

@@ -29,10 +29,9 @@ end-to-end handshake is hybrid, without touching the service.
    needs outbound connections only: HTTPS to the control plane and UDP to the
    relay. No inbound port. Without them (`--listen`, `--advertise`) members
    dial this host directly and the port must be reachable.
-4. **Licence.** Operating `expose` commercially needs a commercial licence; the
-   text is a [draft](../licensing/ct-wrap-commercial-DRAFT.md) and not in force.
-   Noncommercial use is covered by the PolyForm Noncommercial licence in
-   `LICENSE`.
+4. **Licence.** Operating `expose` commercially needs a commercial licence, see
+   [`LICENSE-COMMERCIAL.md`](../../LICENSE-COMMERCIAL.md). Noncommercial use is
+   covered by the PolyForm Noncommercial licence in `LICENSE`.
 
 ## 1. Install
 
@@ -167,11 +166,48 @@ the key-exchange group of the hop, `X25519MLKEM768`.
 
 ## A web application without installation on the user's side
 
-Not in this build. The browser shell, its wasm SDK and a reference provider
-exist and are tested in `ct-agent` (`wasm/`, gate G17); `ct-agent expose` has no
-`--web` option yet. Read N6 and N14 in
-[ADR-0028](../adr/0028-ct-wrap-pq-commitment.md) before planning with it: the
+Read N6 and N14 in [ADR-0028](../adr/0028-ct-wrap-pq-commitment.md) first: the
 browser path is not the one for a high need for protection.
+
+`expose --web` makes a browser a member of the channel. The agent delivers a
+page, a service worker and a wasm module (the shell bundle); the browser runs
+the hybrid handshake itself and reaches the application through the tunnel
+only. The channel then has exactly one service, the web application.
+
+```bash
+ct-agent expose --web 127.0.0.1:8080 --web-listen 0.0.0.0:8443 \
+    --web-tls-cert fullchain.pem --web-tls-key privkey.pem \
+    --web-origin https://app.example
+```
+
+creates the channel on the first start, serves it, prints one invite code on
+standard output and, on standard error, the link the member opens once:
+`https://app.example/#<code>`. Further codes: `ct-agent expose invite <name>`
+(the name is `web<port>` unless `--name` is given).
+
+- With `--web-tls-cert` and `--web-tls-key` the entrance speaks TLS 1.3 with
+  the key-exchange group X25519MLKEM768 and no other; a browser without it
+  gets no connection. Without them it speaks plain HTTP, which is meant for a
+  loopback entrance behind a TLS terminator on the same host (then
+  `--web-forwarded-for`). Browsers run a service worker on `https://` and on
+  localhost only. The certificate is classical (N6).
+- The shell bundle is read from `--web-bundle DIR`, else from
+  `CT_WRAP_WEB_BUNDLE`, else from `ct-wrap-web` next to the binary. It is built
+  with `wasm/web/build.sh DIR` in the `ct-agent` repository; no release carries
+  it yet. Every file is checked against the bundle's manifest before a port is
+  bound, and with `--web-signed-by FILE` the manifest's hybrid signature too; a
+  bundle that fails is not served (exit 65).
+- A browser holds a short grant (`--web-grant-valid`, default 1h) that is
+  renewed over the session; membership lasts as `invite --grant-valid` says.
+  `ct-agent expose revoke <name> <id>` ends the member's session within two
+  seconds and every grant the member ever got is refused from then on.
+- `ct-agent expose web <name> off` is the emergency stop: running browser
+  sessions end and every browser that comes back deletes its keys and
+  unregisters the worker. `on` takes it back; members then need a new
+  invitation.
+
+This was replayed on Linux with Chromium (gate G17) from a build of the branch,
+not from a release.
 
 ## What next
 

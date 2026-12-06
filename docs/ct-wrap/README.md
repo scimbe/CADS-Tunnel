@@ -14,7 +14,7 @@ rebuilt or reconfigured; their own protocol travels as payload.
 | [ADR-0027](../adr/0027-hybrid-e2e-handshake.md) | the handshake |
 | [ADR-0028](../adr/0028-ct-wrap-pq-commitment.md) | what is promised, against whom, and what is not |
 | [Threat model](../security/threat-model.md#ct-wrap-legacy-forward-profile) | the non-commitments N1 to N17 |
-| [Commercial licence, draft](../licensing/ct-wrap-commercial-DRAFT.md) | service providers; **draft, not in force** |
+| [Commercial licence](../../LICENSE-COMMERCIAL.md) | who needs one; [working paper on standard terms](../licensing/ct-wrap-commercial-terms.md) (not a licence) |
 
 ## What you get, in one paragraph
 
@@ -32,7 +32,7 @@ Everything else is in ADR-0028; read N7 and N8 before exposing a service.
 | handshake, hybrid signatures, channel id, grant v2, invitation and redemption, revocation list, formal models | `crates/common/src/ctwrap/`, `formal/ct-wrap/` | built and tested on branch `ct-wrap/integration`, behind the cargo feature `ct-wrap` |
 | `expose`, `wrap`, `status`, `doctor`, SOCKS5, hostname redirection, UDP forward, `wrap install` (systemd user unit) | `ct-agent`, branch `ct-wrap/integration` | built and tested on Linux; not in a release |
 | channel store of the control plane (manifest, invitations, redemptions, grants, revocation list), admission of grant v2 at the edge, sessions through the edge's channel relay | control plane, edge | built behind the feature `ct-wrap`; host test with release binaries (gate G18), two nodes (gate G9); rolled out nowhere |
-| wasm SDK, browser shell, reference provider | `ct-agent` `wasm/` | built and tested (gate G17); `ct-agent expose --web` does not exist |
+| browser path: wasm SDK, browser shell, and `ct-agent expose --web` as the provider side (delivers the shell, terminates the session in the agent) | `ct-agent` `wasm/`, `native/src/wrap/web.rs` | built and tested on Linux with Chromium against the reference provider and against `ct-agent expose --web` (gate G17); not in a release |
 | mesh plane and `ct-client` tunnels with the hybrid suite | | not part of this profile |
 
 The quickstarts were corrected against `ct-agent expose --help` and
