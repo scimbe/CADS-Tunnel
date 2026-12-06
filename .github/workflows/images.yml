@@ -4,6 +4,16 @@ name: images
 # ct-control-plane u.a. Binaries, non-root uid 65532) und pusht es nach
 # ghcr.io/scimbe/cads-tunnel/ct. Package bleibt privat (Sichtbarkeit nur im
 # GitHub-UI einstellbar); Pull im Cluster ueber das Secret `ghcr-pull`.
+#
+# Zwei Varianten je Commit, beide aus demselben Dockerfile:
+#   ct:<tag>          ohne Cargo-Feature (CT_FEATURES leer) -- der Bau wie vor ct-wrap,
+#                     unveraenderte Tags, das ist, was bisher ausgerollt wurde.
+#   ct:<tag>-ctwrap   mit CT_FEATURES=ct-wrap -- Edge und Control-Plane bedienen das Profil
+#                     legacy-forward (Beitritt v2, /wrap/v1, /me/wrap).
+# Beide Konfigurationen laufen in CI durch die ganze Suite (ci.yml: gate, gate-ct-wrap).
+# Welche Variante auf einen Host geht, steht im Rollout-Plan (docs/ct-wrap/operations.md,
+# "Which build is rolled out"); gegen genau das gebaute Image laeuft vorher
+# scripts/ct-wrap-e2e/gates/image.sh.
 
 on:
   push:
@@ -22,6 +32,16 @@ concurrency:
 jobs:
   ct:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: default
+            features: ""
+            suffix: ""
+          - variant: ctwrap
+            features: "ct-wrap"
+            suffix: "-ctwrap"
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -34,6 +54,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/scimbe/cads-tunnel/ct
+          # The default variant keeps its tags exactly (also `latest` on a version tag);
+          # the ct-wrap variant never takes `latest`, which carries no suffix.
+          flavor: |
+            latest=${{ matrix.variant == 'default' && 'auto' || 'false' }}
+            suffix=${{ matrix.suffix }}
           tags: |
             type=ref,event=branch
             type=ref,event=tag
@@ -43,8 +68,10 @@ jobs:
           context: .
           file: docker/Dockerfile
           target: production
+          build-args: |
+            CT_FEATURES=${{ matrix.features }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=ct-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=ct-${{ matrix.variant }}

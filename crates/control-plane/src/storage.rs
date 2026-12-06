@@ -148,7 +148,7 @@ pub(crate) fn tune_connection(conn: &Connection) -> rusqlite::Result<()> {
 /// directly, same as before this migration. `Deref`s to [`Connection`] so
 /// every read method's existing `conn.prepare(...)` / `conn.query_row(...)`
 /// call sites work completely unchanged regardless of which variant it holds.
-enum ReadConn<'a> {
+pub(crate) enum ReadConn<'a> {
     Pooled(r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>),
     Direct(std::sync::MutexGuard<'a, Connection>),
 }
@@ -1686,6 +1686,37 @@ impl SqliteLedger {
             .transpose()
     }
 
+    /// The account `subject` is bound to, if it has one. One read, no transaction.
+    fn account_of(conn: &Connection, subject: &str) -> Result<Option<AccountId>, LedgerOpError> {
+        let existing: Option<Vec<u8>> = conn
+            .query_row("SELECT account FROM account_subjects WHERE subject = ?1", params![subject], |r| r.get(0))
+            .optional()?;
+        match existing {
+            None => Ok(None),
+            // #466: was `a.copy_from_slice(&bytes)`, which panics on anything but
+            // exactly 32 bytes -- see the identical fix + reasoning on `binding` above.
+            Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).map(|a| Some(AccountId(a))).map_err(|_| {
+                LedgerOpError::Db(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Blob,
+                    "account_subjects.account is not 32 bytes".into(),
+                ))
+            }),
+        }
+    }
+
+    /// The transaction that creates an account: it looks the subject up once more and then
+    /// writes, so it takes the write lock at once (`BEGIN IMMEDIATE`) and waits for
+    /// `busy_timeout` like every other writer. As a deferred transaction the lookup took a
+    /// read snapshot, and when another store's connection committed before the INSERT,
+    /// SQLite could not upgrade it and answered "database is locked" immediately -- a first
+    /// login then failed with 500 whenever the control plane wrote anything else in that
+    /// moment. A subject that has its account never gets here ([`Self::account_of`] first),
+    /// so the write lock is taken once per account, not once per request.
+    fn creation_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    }
+
     /// Return the account bound to an OIDC `subject` (e.g. a Keycloak `sub`
     /// claim), creating it with a zero balance on first use (M19.1). Idempotent:
     /// the same subject always maps to the same account, so conventional
@@ -1693,25 +1724,12 @@ impl SqliteLedger {
     /// a transaction so a subject can never end up with two accounts.
     pub fn account_for_subject(&self, subject: &str) -> Result<AccountId, LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
-        let existing: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT account FROM account_subjects WHERE subject = ?1",
-                params![subject],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let account = if let Some(bytes) = existing {
-            // #466: was `a.copy_from_slice(&bytes)`, which panics on anything but
-            // exactly 32 bytes -- see the identical fix + reasoning on `binding` above.
-            let a = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-                LedgerOpError::Db(rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Blob,
-                    "account_subjects.account is not 32 bytes".into(),
-                ))
-            })?;
-            AccountId(a)
+        if let Some(account) = Self::account_of(&guard, subject)? {
+            return Ok(account);
+        }
+        let tx = Self::creation_tx(&mut guard)?;
+        let account = if let Some(account) = Self::account_of(&tx, subject)? {
+            account
         } else {
             let mut bytes = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -1747,23 +1765,12 @@ impl SqliteLedger {
         cap: u32,
     ) -> Result<AccountId, LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
-        let existing: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT account FROM account_subjects WHERE subject = ?1",
-                params![subject],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let account = if let Some(bytes) = existing {
-            let a = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-                LedgerOpError::Db(rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Blob,
-                    "account_subjects.account is not 32 bytes".into(),
-                ))
-            })?;
-            AccountId(a)
+        if let Some(account) = Self::account_of(&guard, subject)? {
+            return Ok(account);
+        }
+        let tx = Self::creation_tx(&mut guard)?;
+        let account = if let Some(account) = Self::account_of(&tx, subject)? {
+            account
         } else {
             if let Some(fp) = device_fingerprint.filter(|_| cap > 0) {
                 let count: i64 = tx.query_row(
@@ -5948,7 +5955,26 @@ impl SqliteChannelStore {
         }
     }
 
+    /// The writer connection, for the methods of the `legacy-forward` profile that live in
+    /// `src/wrap.rs` (an `impl` block of this type in its own module). Every method there
+    /// that writes also reads through it: it decides on what it just read, in one transaction.
+    #[cfg(feature = "ct-wrap")]
+    pub(crate) fn wrap_writer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.writer.lock_safe()
+    }
+
+    /// A reader connection for the read-only methods in `src/wrap.rs`: [`Self::read`], so a
+    /// burst of manifest or status lookups does not queue behind the writer.
+    #[cfg(feature = "ct-wrap")]
+    pub(crate) fn wrap_reader(&self) -> ReadConn<'_> {
+        self.read()
+    }
+
     fn from_connection(conn: Connection) -> rusqlite::Result<Self> {
+        // ct-wrap: the tables of the `legacy-forward` profile (additive). A build without
+        // the feature creates none and never reads one.
+        #[cfg(feature = "ct-wrap")]
+        crate::wrap::ensure_schema(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS channels (
                  channel   BLOB PRIMARY KEY,
@@ -6145,6 +6171,19 @@ impl SqliteChannelStore {
                 if !allow_rekey {
                     return Ok(RegisterChannelOutcome::OperatorMismatch);
                 }
+                // ct-wrap: the id of a `legacy-forward` channel is a hash over its operator
+                // key. Another key under the same id is not a rotation, it is a channel
+                // nobody can join; the owner registers a new channel instead.
+                #[cfg(feature = "ct-wrap")]
+                {
+                    let legacy_forward = conn
+                        .query_row("SELECT 1 FROM wrap_channels WHERE channel = ?1", params![&channel.0[..]], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+                    if legacy_forward {
+                        return Ok(RegisterChannelOutcome::OperatorMismatch);
+                    }
+                }
                 // Same lenient decode as `operator_pubkey()`: the column is always
                 // 32 bytes as written by this method, so the fallback never fires
                 // in practice but keeps a corrupt row from panicking the handler.
@@ -6236,7 +6275,12 @@ impl SqliteChannelStore {
             params![&channel.0[..], owner],
         )?;
         if n > 0 {
+            // The classic tables and those of the `legacy-forward` profile (src/wrap.rs).
             for table in CHANNEL_DEPENDENT_TABLES {
+                tx.execute(&format!("DELETE FROM {table} WHERE channel = ?1"), params![&channel.0[..]])?;
+            }
+            #[cfg(feature = "ct-wrap")]
+            for table in crate::wrap::WRAP_CHANNEL_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE channel = ?1"), params![&channel.0[..]])?;
             }
         }
@@ -8459,6 +8503,39 @@ pub struct ManagedDomainHostnameRow {
 mod tests {
     use super::*;
 
+    /// The build without the feature `ct-wrap` creates none of the profile's tables: its
+    /// schema is the one of a control plane before ct-wrap. Runs in that build only.
+    #[cfg(not(feature = "ct-wrap"))]
+    #[test]
+    fn without_the_feature_the_channel_store_has_no_wrap_table() {
+        let s = SqliteChannelStore::open_in_memory().unwrap();
+        let conn = s.read();
+        let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE name LIKE 'wrap%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "a build without ct-wrap created a table of the profile");
+        let tables: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'channels'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 1, "the classic schema is there");
+    }
+
+    /// The counterpart in the build with the feature: the tables of the profile carry the
+    /// prefix the test above looks for, so it cannot pass for a wrong pattern. The six
+    /// tables of the channel store are named; a later table of the profile has to carry the
+    /// prefix too, which docs/ct-wrap/operations.md promises for the rollout.
+    #[cfg(feature = "ct-wrap")]
+    #[test]
+    fn with_the_feature_the_profile_tables_carry_the_prefix_the_feature_off_test_looks_for() {
+        let s = SqliteChannelStore::open_in_memory().unwrap();
+        let conn = s.read();
+        for table in ["wrap_channels", "wrap_invitations", "wrap_redemptions", "wrap_grants", "wrap_status_reports", "wrap_revocations"] {
+            let n: i64 =
+                conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
+        let n: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'wrap%'", [], |r| r.get(0)).unwrap();
+        assert!(n >= 6, "the pattern of the feature-off test finds the tables of the profile ({n})");
+    }
+
     #[test]
     fn grant_revocation_is_per_digest_idempotent_and_purged_after_expiry() {
         let s = SqliteChannelStore::open_in_memory().unwrap();
@@ -9469,6 +9546,57 @@ mod tests {
         let live = store.mint("still-good", ttl, now).unwrap();
         assert!(store.prune(now + 1).unwrap() >= 1, "consumed/expired rows pruned");
         assert_eq!(store.redeem(&live, now + 2).unwrap(), "still-good", "live token survives prune");
+    }
+
+    #[test]
+    fn a_first_login_never_fails_because_another_store_commits_in_between() {
+        // The stores of the control plane share one database file, each through its own
+        // connection. `account_for_subject` reads and, for a subject it has not seen,
+        // writes. As a deferred transaction that read took a snapshot, and when another
+        // connection committed before the INSERT, SQLite could not upgrade it and failed
+        // at once with "database is locked", without waiting for `busy_timeout`. Found on
+        // the ct-wrap testbed: the first `ct-agent expose` of an account sends two requests
+        // at the same time, one of them wrote its nonce while the other created the account,
+        // and the provider read "500 storage error: database is locked".
+        //
+        // The order of events is forced, not left to chance: another store holds the write
+        // lock when the login starts and commits 300 ms later. A login that has read before
+        // it asks for the lock is refused at that commit; one that asks for the lock first
+        // waits for it.
+        let path = temp_db_path();
+        let ledger = SqliteLedger::open(&path).unwrap();
+        let mut other = open_tuned(&path).unwrap();
+        other.execute_batch("CREATE TABLE another_store (n INTEGER)").unwrap();
+        let mut failed = Vec::new();
+        for i in 0..6u32 {
+            let subject = format!("first-login-{i}");
+            let fingerprint = format!("device-{i}");
+            other.execute_batch("BEGIN IMMEDIATE; INSERT INTO another_store (n) VALUES (1);").unwrap();
+            let committer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                other.execute_batch("COMMIT").unwrap();
+                other
+            });
+            // Both entrances that create an account: the plain one and the signup one.
+            let created = if i % 2 == 0 {
+                ledger.account_for_subject(&subject)
+            } else {
+                ledger.account_for_subject_with_device_cap(&subject, Some(&fingerprint), 3)
+            };
+            other = committer.join().unwrap();
+            match created {
+                Ok(account) => assert_eq!(ledger.account_for_subject(&subject).unwrap(), account, "the second login finds the account of the first"),
+                Err(e) => failed.push(format!("{subject}: {e}")),
+            }
+        }
+        let commits: i64 = other.query_row("SELECT count(*) FROM another_store", [], |r| r.get(0)).unwrap();
+        drop(other);
+        drop(ledger);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+        assert_eq!(commits, 6, "the other store committed during every login");
+        assert!(failed.is_empty(), "{} of 6 first logins failed: {:?}", failed.len(), failed);
     }
 
     /// A unique temp DB path (no wall-clock / process helpers needed).

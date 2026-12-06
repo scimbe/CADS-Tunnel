@@ -56,6 +56,12 @@ pub fn install_control_plane(cp_base: &str, admin_token: &[u8; 32]) {
     }
 }
 
+/// Whether a revocation source is installed. A classic join is admitted without one (there is
+/// then no list to consult, as before); a `legacy-forward` join is not.
+pub fn source_installed() -> bool {
+    current().is_some()
+}
+
 fn current() -> Option<Arc<dyn RevocationSource>> {
     SOURCE.read().ok().and_then(|g| g.clone())
 }

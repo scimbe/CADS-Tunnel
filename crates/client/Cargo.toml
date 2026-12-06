@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[features]
+# Profile `mesh-pq`: the forward tunnel can run the hybrid suite ct-e2e/1 (X25519 and
+# ML-KEM-768) towards the Origin, selected at run time with CT_CLIENT_E2E (src/pq.rs). Off by
+# default: without it this crate compiles exactly the dependency set it compiled before, and
+# a CT_CLIENT_E2E that asks for ct-e2e/1 is a startup error. No test run switches it on by itself;
+# the ct-wrap tests run with `--features ct-wrap` (see [[test]] below).
+ct-wrap = ["ct-common/ct-wrap"]
+
 [dependencies]
 ct-common = { path = "../common" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
@@ -35,3 +43,14 @@ tokio = { version = "1", features = ["test-util"] }
 # (ct-common / ct-edge deps), dev-only here.
 ed25519-dalek = "2"
 serde_json = "1"
+
+# The ct-wrap targets need the feature and say so: without it cargo skips them in a
+# workspace run and refuses them when they are named (`--test <name>`), instead of building
+# the crate with a feature the production build does not have. A self dev-dependency used
+# to switch the feature on for every test run; then no test ever ran in the configuration
+# docker/Dockerfile builds by default. CI runs the suite twice: `cargo test --workspace` and
+# `cargo test --workspace --features ct-wrap` (scripts/ct-wrap-e2e/feature-matrix.py).
+[[test]]
+name = "pq_forward"
+path = "tests/pq_forward.rs"
+required-features = ["ct-wrap"]

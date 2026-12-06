@@ -29,6 +29,8 @@ pub mod shutdown;
 pub mod sni;
 pub mod state;
 pub mod transport;
+/// ct-wrap: admission of `legacy-forward` members (grant v2), next to the classic path.
+pub mod wrap_admission;
 mod sqlite_util;
 pub mod tunnel_history;
 pub mod ws_channel;

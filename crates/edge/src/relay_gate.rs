@@ -257,6 +257,18 @@ where
         let Some((operator, _noise, _attest)) = resolver.resolve_member(channel, holder).await else {
             return Err(refuse(&mut stream, "not-member", &ctx, "unknown channel or holder not a member".into()).await);
         };
+        // ct-wrap: this gate speaks grant v1 only. A channel the control plane lists as
+        // `legacy-forward` takes grant v2 only (channel_broker.rs), so it is not served here.
+        // For every other channel the lookup answers `false` and nothing changes.
+        if crate::wrap_admission::channel_is_legacy_forward(&channel) {
+            return Err(refuse(
+                &mut stream,
+                "grant-verify",
+                &ctx,
+                "grant rejected: a grant v1 cannot authorize a member of a legacy-forward channel".into(),
+            )
+            .await);
+        }
         if let Err(e) = verify_stateless(&operator, &grant, now) {
             return Err(refuse(&mut stream, "grant-verify", &ctx, format!("grant rejected: {e}").into()).await);
         }
@@ -1109,5 +1121,32 @@ mod tests {
             start.elapsed()
         );
         drop(_silent_peer);
+    }
+
+    /// ct-wrap: the relay gate reads a grant v1 and nothing else. A channel the control plane
+    /// lists as `legacy-forward` admits grant v2 only, so the relay gate does not serve it:
+    /// a grant v1 that verifies under the registered Ed25519 key is refused all the same.
+    #[tokio::test]
+    async fn admit_relay_gate_refuses_a_grant_v1_for_a_legacy_forward_channel() {
+        let op = SigningKey::from_bytes(&[7u8; 32]);
+        let holder_key = SigningKey::from_bytes(&[9u8; 32]);
+        let holder = holder_key.verifying_key().to_bytes();
+        let channel = ChannelId([0x1f; 32]);
+        crate::wrap_admission::note_channel_profile(&channel, true);
+        let grant = grant_for(&op, channel, holder, 10_000);
+        let resolver: RelayGateResolver =
+            std::sync::Arc::new(MockResolver { operator: op.verifying_key().to_bytes(), channel, holder });
+
+        let (client, server) = tokio::io::duplex(4096);
+        let server_task =
+            tokio::spawn(async move { admit_relay_gate(server, &resolver, "relay-peer-test", 1_000).await.map(|_| ()) });
+        let (mut c_r, mut c_w) = tokio::io::split(client);
+        c_w.write_all(&grant.encode()).await.unwrap();
+        let mut refusal = Vec::new();
+        let _ = c_r.read_to_end(&mut refusal).await;
+
+        let err = server_task.await.unwrap().expect_err("refused");
+        assert!(err.to_string().contains("legacy-forward"), "{err}");
+        assert_eq!(refusal, ct_common::channel::encode_channel_refusal("grant-verify"), "refused before the challenge");
     }
 }

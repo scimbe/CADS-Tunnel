@@ -58,11 +58,42 @@ def test_only_files(roots):
     return out
 
 
+# `#[cfg(test)]`, and `#[cfg(all(test, feature = "x"))]` in any argument order: code that
+# exists in a test build only. `any(test, ...)` and `not(test)` are NOT test-only and do not
+# match. Before this knew `all(...)`, a test module gated on a cargo feature read as
+# production code: its test functions were counted as rules (a name with `is_` in it is
+# enough for scripts/policy-predicate-guard.py) and their calls as production callers of
+# the rules they test.
+def is_test_only_cfg(line):
+    m = re.search(r'#\[cfg\((.*)\)\]', line)
+    if not m:
+        return False
+    expr = m.group(1).strip()
+    if expr == 'test':
+        return True
+    if not (expr.startswith('all(') and expr.endswith(')')):
+        return False
+    # Top-level arguments of all(...): split on commas outside nested parentheses.
+    args, depth, cur = [], 0, ''
+    for ch in expr[4:-1]:
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            args.append(cur.strip())
+            cur = ''
+        else:
+            cur += ch
+    args.append(cur.strip())
+    return 'test' in args
+
+
 def test_spans(path):
     lines = open(path, encoding='utf8', errors='replace').read().split('\n')
     spans, i = [], 0
     while i < len(lines):
-        if '#[cfg(test)]' in lines[i]:
+        if is_test_only_cfg(lines[i]):
             j, depth, started = i, 0, False
             while j < len(lines):
                 depth += lines[j].count('{') - lines[j].count('}')

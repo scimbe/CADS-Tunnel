@@ -11,6 +11,17 @@ license-file.workspace = true
 # all. This crate's own tests get it via plain `cfg(test)`; a dependent crate's tests
 # (ct-client's rendezvous.rs) enable this feature on its dev-dependency instead.
 test-support = []
+# `ct-wrap`: the control plane stores and checks the public records of `legacy-forward`
+# channels (manifest, invitations, grants v2, status reports; src/wrap.rs, the portal's
+# "Services" pages). It verifies hybrid signatures; it holds no ct-wrap secret key.
+# Off by default: a control plane built without it links exactly the dependency set of main
+# (no libcrux, no changed feature set of any third-party package;
+# scripts/ct-wrap-e2e/dep-edges.py checks that), creates no `wrap_*` table, mounts no
+# `/wrap/v1` or `/me/wrap` route, shows no "Services" link, and answers
+# `/internal/channel/authorize` without a `profile`, byte for byte as before. A control
+# plane that serves the profile is built with `--features ct-wrap`. No test run switches it
+# on by itself; the ct-wrap tests run with `--features ct-wrap`.
+ct-wrap = ["ct-common/ct-wrap"]
 
 [dependencies]
 ct-common = { path = "../common" }

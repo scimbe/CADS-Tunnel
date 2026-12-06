@@ -561,7 +561,7 @@ async fn run_upgradable_session_initiator_inner<RW, RR, P, DR, DW, DF, DFut, EF,
     local: P,
     own_noise_private: &[u8; 32],
     peer_noise_public: &[u8; 32],
-    mut coord: UpgradeCoordinator,
+    coord: UpgradeCoordinator,
     now: u64,
     discover_direct: DF,
     accept_and_establish: EF,
@@ -579,7 +579,50 @@ where
 {
     let relay_ts =
         crate::a2a::a2a_initiate(&mut relay_send, &mut relay_recv, own_noise_private, peer_noise_public).await?;
-    let expected_peer = *peer_noise_public;
+    run_upgradable_session_initiator_established(
+        relay_ts,
+        relay_send,
+        relay_recv,
+        local,
+        *peer_noise_public,
+        coord,
+        now,
+        discover_direct,
+        accept_and_establish,
+    )
+    .await
+}
+
+/// The part of [`run_upgradable_session_initiator_verified`] after the relay handshake: run the
+/// multiplexed pump on an **already established** relay session `relay_ts` and upgrade it to a
+/// direct link in the background. For a caller that ran the relay handshake itself, with a
+/// suite other than the classic one (`ct_common::ctwrap::mesh`). `accept_and_establish` is called
+/// with `expected_peer` and returns the direct session, which that caller establishes under
+/// the same suite. The classic entry points above call this after their own handshake, so the
+/// pump, the upgrade negotiation and the cutover are one code path for every suite.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_upgradable_session_initiator_established<RW, RR, P, DR, DW, DF, DFut, EF, EFut>(
+    relay_ts: snow::TransportState,
+    relay_send: RW,
+    relay_recv: RR,
+    local: P,
+    expected_peer: [u8; 32],
+    mut coord: UpgradeCoordinator,
+    now: u64,
+    discover_direct: DF,
+    accept_and_establish: EF,
+) -> io::Result<()>
+where
+    RW: AsyncWrite + Unpin,
+    RR: AsyncRead + Unpin,
+    P: AsyncRead + AsyncWrite + Unpin,
+    DR: AsyncRead + Unpin,
+    DW: AsyncWrite + Unpin,
+    DF: FnOnce() -> DFut,
+    DFut: std::future::Future<Output = Option<String>>,
+    EF: FnOnce([u8; 32]) -> EFut,
+    EFut: std::future::Future<Output = Option<(snow::TransportState, DR, DW)>>,
+{
     let (plain_r, plain_w) = tokio::io::split(local);
     let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
     let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(crate::noise::CONTROL_IN_CHANNEL_BOUND);
@@ -719,7 +762,7 @@ async fn run_upgradable_session_responder_inner<RW, RR, P, DR, DW, DF, DFut, EF,
     local: P,
     own_noise_private: &[u8; 32],
     peer_noise_public: Option<&[u8; 32]>,
-    mut coord: UpgradeCoordinator,
+    coord: UpgradeCoordinator,
     now: u64,
     dial_probe: DF,
     dial_and_establish: EF,
@@ -742,6 +785,46 @@ where
         }
         None => crate::a2a::a2a_respond(&mut relay_send, &mut relay_recv, own_noise_private).await?,
     };
+    run_upgradable_session_responder_established(
+        relay_ts,
+        relay_send,
+        relay_recv,
+        local,
+        coord,
+        now,
+        dial_probe,
+        dial_and_establish,
+    )
+    .await
+}
+
+/// The part of [`run_upgradable_session_responder_verified`] after the relay handshake; the
+/// mirror of [`run_upgradable_session_initiator_established`]. The caller has already
+/// established -- and verified the peer of -- the relay session `relay_ts`;
+/// `dial_and_establish` returns the direct session, established under the same suite and
+/// against the same pinned peer.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_upgradable_session_responder_established<RW, RR, P, DR, DW, DF, DFut, EF, EFut>(
+    relay_ts: snow::TransportState,
+    relay_send: RW,
+    relay_recv: RR,
+    local: P,
+    mut coord: UpgradeCoordinator,
+    now: u64,
+    dial_probe: DF,
+    dial_and_establish: EF,
+) -> io::Result<()>
+where
+    RW: AsyncWrite + Unpin,
+    RR: AsyncRead + Unpin,
+    P: AsyncRead + AsyncWrite + Unpin,
+    DR: AsyncRead + Unpin,
+    DW: AsyncWrite + Unpin,
+    DF: FnOnce(String) -> DFut,
+    DFut: std::future::Future<Output = bool>,
+    EF: FnOnce(String) -> EFut,
+    EFut: std::future::Future<Output = Option<(snow::TransportState, DR, DW)>>,
+{
     let (plain_r, plain_w) = tokio::io::split(local);
     let (ctl_tx, ctl_rx) = tokio::sync::mpsc::unbounded_channel();
     let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(crate::noise::CONTROL_IN_CHANNEL_BOUND);

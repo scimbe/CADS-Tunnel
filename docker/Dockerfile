@@ -97,14 +97,27 @@ RUN ref="${CT_AGENT_REF:-$(tr -d '[:space:]' < /pin/CT_AGENT_RELEASE)}" \
        fi
 
 FROM rust:1-slim-bookworm AS builder
+# CT_FEATURES: the cargo features of the workspace build. Empty (the default) is the build
+# every image had before ct-wrap: no libcrux, the dependency graph of main, an edge that
+# answers a join v2 with `len-oob`, a control plane without the routes and tables of the
+# profile `legacy-forward`. `ct-wrap` is the build that serves the profile. Nothing else is
+# accepted, because nothing else is tested: CI runs the whole suite in exactly these two
+# configurations (.github/workflows/ci.yml, jobs `gate` and `gate-ct-wrap`), the image
+# pipeline builds both (.github/workflows/images.yml, tag suffix `-ctwrap`), and
+# scripts/ct-wrap-e2e/gates/image.sh runs the testbed against the binaries of the built
+# images. Which of the two goes onto a host is a step of the rollout plan
+# (docs/ct-wrap/operations.md, "Which build is rolled out").
+ARG CT_FEATURES=
 WORKDIR /build
 COPY . .
 COPY --from=wasm-builder /out/ct_agent_wasm.js crates/control-plane/wasm-pkg/ct_agent_wasm.js
 COPY --from=wasm-builder /out/ct_agent_wasm_bg.wasm crates/control-plane/wasm-pkg/ct_agent_wasm_bg.wasm
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
-    cargo build --release --workspace --bins --locked \
+    case "$CT_FEATURES" in ""|ct-wrap) ;; *) echo "CT_FEATURES must be empty or ct-wrap, got: $CT_FEATURES" >&2; exit 1 ;; esac \
+    && cargo build --release --workspace --bins --locked ${CT_FEATURES:+--features "$CT_FEATURES"} \
     && mkdir -p /build/bin \
+    && printf '%s\n' "${CT_FEATURES:-none}" > /build/bin/ct-build-features \
     && cp target/release/ct-edge target/release/ct-client \
           target/release/ct-control-plane target/release/cp_selftest \
           target/release/metrics_probe target/release/udp_echo \
@@ -124,6 +137,9 @@ COPY --from=builder /build/bin/udp_echo /usr/local/bin/udp_echo
 COPY --from=builder /build/bin/quic_echo /usr/local/bin/quic_echo
 COPY --from=builder /build/bin/direct_bench /usr/local/bin/direct_bench
 COPY --from=builder /build/bin/masque-proxy /usr/local/bin/masque-proxy
+# The cargo features these binaries were built with: `none` or `ct-wrap`. Read by the image
+# gate and by whoever rolls out, so the build on a host is a fact and not a memory.
+COPY --from=builder /build/bin/ct-build-features /usr/local/share/ct/build-features
 
 # #315: the real production/self-host image -- ca-certificates + curl only, no
 # iproute2/iptables. Not the default target (see `runtime` below, which stays the

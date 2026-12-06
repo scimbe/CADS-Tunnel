@@ -1124,7 +1124,7 @@ fn sanitized_next(raw: Option<&str>) -> Option<String> {
 }
 
 /// Read a named cookie from the request `Cookie` header, if present.
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(COOKIE)?.to_str().ok()?;
     raw.split(';').find_map(|part| {
         let part = part.trim();
