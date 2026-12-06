@@ -353,6 +353,13 @@ that holds that service's key. The portal's service pages open with
 minutes. Clocks: a request is accepted within 120 seconds of the control
 plane's time.
 
+The very first service of an account is registered on the account's login and
+the new key's own signature (ADR-0028, known limit L2). If an account that you
+have not used for ct-wrap yet already shows a service you did not create, a
+foreign key was enrolled: `expose init` will then ask for an endorsement you
+cannot give. Have the operator of the control plane remove that registration
+before you register again.
+
 ### Installing
 
 `setup.sh` and `setup.ps1` check the hybrid release signature themselves and
@@ -362,6 +369,10 @@ name a ct-agent that is already installed as the checker
 manifest installs only if it is v0.8.1 (pinned by SHA-256);
 `CT_AGENT_ALLOW_CLASSIC_RELEASE=1` is for a private mirror of an older build
 and says so in the output.
+
+The check proves that a release is signed, not that it is the newest one: an
+older, correctly signed release passes (ADR-0028, known limit L1). Name the
+release with `--version` when it matters which one is installed.
 
 ### Inventory
 

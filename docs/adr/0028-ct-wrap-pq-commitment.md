@@ -320,6 +320,63 @@ Model: `formal/ct-wrap/hardening.spthy`, 7 lemmas (`request_authentic_with_ed255
   `--accept-loopback-trust`; `expose --observe` and `doctor` warn (decision 11).
 - An audit event per stream with the member replaces the lost source address.
 
+### Known limits (accepted, issue #1183)
+
+Two limits are accepted by design for v0.8.1 and the ct-wrap candidates. They
+are written down here so that no statement to the outside claims more.
+
+**L1 No monotonicity of the release manifest.** The hybrid release manifest
+carries `issued`, but no check compares it with anything: neither
+`verify_hybrid_manifest` in `setup.sh` (and its counterpart in `setup.ps1`) nor
+`native/src/self_update.rs` in ct-agent keeps a lowest acceptable `issued` or
+version. What the signature proves is "a release the release key signed", not
+"the newest one". Consequences:
+
+- `setup.sh` / `setup.ps1` without `--version` install whatever the download
+  answers as the latest release. Whoever controls that answer (the release
+  host, or the TLS path to it) can serve an older, correctly signed release.
+- `ct-agent update --version <older>` installs an older release on purpose and
+  says so (`... is OLDER than the running ...`); the manifest check does not
+  object, because the release is genuine.
+- `ct-agent update` by channel never installs a version below the running one,
+  but it relies on the release listing for what "newest" is: it can be held
+  back, not pushed back.
+
+Rationale: rolling back to a known build is the documented recovery path
+("Rolling the product back" in `docs/ct-wrap/operations.md`), and an older
+release is still a release the key holder signed. A downgrade can bring back a
+fixed bug; it cannot bring in foreign code. Possible future mitigations: a
+minimum-`issued` (or minimum-version) pin carried in the installer and in the
+running binary, raised with each security release, so that an older manifest
+is refused unless the operator overrides it explicitly; and a signed
+"latest" statement with a short validity, so that withholding a newer release
+becomes visible.
+
+**L2 Classic first registration of a service.** The first registration of a
+channel id under an account that has no ct-wrap service yet
+(`crates/control-plane/src/wrap.rs`, branch `Ok(None)` of the owner lookup in
+the request check) accepts the account's login, next to the new operator
+key's own signature, as the statement which account the service belongs to.
+The login rests on classic cryptography (OIDC token, TLS). If that is broken,
+a forger can enrol an operator key of their own for an account that has no
+service yet. From then on the account counts as one that has a service: the
+legitimate owner's key is accepted only with an endorsement by an enrolled
+key, which is the forger's. The forger gains a service of their own under the
+foreign account and nothing else: no grant, invitation or channel of the
+legitimate owner, and no plaintext (see "Control plane (c)" above). The
+effect is a lockout of the owner, not a leak.
+
+Rationale: an account that has nothing yet has no hybrid key that could vouch
+for a first one; some statement outside the hybrid keys is needed, and the
+login is the one every account already has. Accounts that already have a
+service are not affected. Recovery is administrative: the operator of the
+control plane removes the foreign registration, after which the owner
+registers again. Possible future mitigations: an out-of-band first enrolment
+(a one-time enrolment code shown in the portal and typed into
+`ct-agent expose init`, or confirmed over a second channel), or an
+administrative confirmation of the first key of an account before it takes
+effect, and an alarm on a first registration so that the owner sees it.
+
 ## Consequences
 
 - The commitment is narrower than the first specification: "against the
