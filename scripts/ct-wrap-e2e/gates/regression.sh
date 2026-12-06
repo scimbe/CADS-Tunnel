@@ -8,6 +8,10 @@
 #  (3) Production dependency edges against origin/main (scripts/ct-wrap-e2e/dep-edges.py).
 #  (4) ct-agent: cargo test --workspace --locked --no-fail-fast.
 #  (5) REGRESSION_FORMAL=1: the Tamarin proofs (scripts/ct-wrap-e2e/formal.sh).
+#  (6) The steps of the CI job `gate` that are no cargo test (secret guard, "no new rule
+#      without an enforcer"), and the check runs GitHub recorded for the two HEAD commits: a
+#      suite that is green on this node and red in CI is red (seen in integration round 2:
+#      the rule guard, and a ct-agent test that depends on how `localhost` resolves).
 GATE=REGRESSION; . "$(dirname "$0")/lib.sh"
 totals() { awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {printf "%d passed, %d failed, %d ignored", p, f, i}' "$1"; }
 cd "$REPO"
@@ -32,6 +36,26 @@ fi
 set +e; (cd "$CT_AGENT_REPO" && timeout 7200 cargo test --workspace --locked --no-fail-fast) >"$OUT/ct-agent.log" 2>&1; rc=$?; set -e
 check "ct-agent workspace: $(totals "$OUT/ct-agent.log"), exit $rc" [ "$rc" = 0 ]
 grep -E '^test .* FAILED$|^error' "$OUT/ct-agent.log" | head -10 | sed 's/^/     /' || true
+
+for guard in "bash scripts/check-no-secrets.sh" "python3 scripts/policy-predicate-guard.py"; do
+  name=$(basename "${guard##* }")
+  set +e; timeout 600 $guard >"$OUT/$name.log" 2>&1; rc=$?; set -e
+  check "CI step $name: $(grep -v '^$' "$OUT/$name.log" | tail -1 | cut -c1-120), exit $rc" [ "$rc" = 0 ]
+  [ "$rc" = 0 ] || grep -E '^  [a-z_0-9]+  \(' "$OUT/$name.log" | head -8 | sed 's/^/     /' || true
+done
+ci_runs() { # repo-dir -> "<failed> <pending> <total>" of the check runs of its HEAD commit
+  (cd "$1" && gh api "repos/{owner}/{repo}/commits/$(git rev-parse HEAD)/check-runs" --paginate \
+     -q '.check_runs[] | [.name, .status, (.conclusion // "none")] | @tsv' 2>/dev/null) >"$OUT/ci-$(basename "$1").tsv" || return 1
+  awk -F'\t' '$3=="failure" || $3=="timed_out" || $3=="cancelled" {f++} $2!="completed" {p++} {t++} END {print f+0, p+0, t+0}' "$OUT/ci-$(basename "$1").tsv"
+}
+for r in "$REPO" "$CT_AGENT_REPO"; do
+  name=$(basename "$r")
+  if ! command -v gh >/dev/null || ! R=$(ci_runs "$r"); then note "$name: CI check runs of HEAD not read (no gh, or no access)"; continue; fi
+  read -r failed pending total <<<"$R"
+  if [ "$total" = 0 ]; then note "$name: HEAD $(git -C "$r" rev-parse --short HEAD) has no CI check runs (not pushed?)"
+  elif [ "$pending" != 0 ]; then note "$name: CI of HEAD $(git -C "$r" rev-parse --short HEAD) still running ($pending of $total check runs)"
+  else check "$name: CI of HEAD $(git -C "$r" rev-parse --short HEAD): $failed of $total check runs failed ($(awk -F'\t' '$3=="failure" {print $1}' "$OUT/ci-$name.tsv" | sort -u | tr '\n' ' '))" [ "$failed" = 0 ]; fi
+done
 
 if [ "${REGRESSION_FORMAL:-0}" = 1 ]; then
   set +e; timeout 7200 bash scripts/ct-wrap-e2e/formal.sh >"$OUT/formal.log" 2>&1; rc=$?; set -e
