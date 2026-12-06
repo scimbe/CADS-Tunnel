@@ -32,6 +32,15 @@
 //! cannot parse the preamble and closes); that is two steps apart and is an operator error,
 //! not a downgrade.
 //!
+//! **`pq-required` is the default, the two modes in between are a transition with a date.**
+//! An end that has the profile configured for a plane (its peers or clients are pinned) and
+//! says nothing else runs `pq-required`. `pq-accept` and `pq-prefer` exist to get a running
+//! mesh from `classic` to `pq-required` without an outage, and for nothing else: they must be
+//! configured with the day the transition ends ([`ModePolicy`], at most
+//! [`MAX_TRANSITION_SECS`] ahead), the end says so when it starts and in its status, and from
+//! that day on it behaves as `pq-required` whatever the configuration still says. `classic`
+//! has to be asked for by name.
+//!
 //! **What each mode promises.** Only `pq-required` on both ends gives the post-quantum
 //! properties unconditionally. A responder in `pq-accept` or `pq-prefer` still answers a
 //! classic handshake, so an attacker who can break X25519 can still talk to it classically
@@ -101,6 +110,7 @@ use super::e2e::{
 use super::mlkem::{MlKemKeypair, MlKemPublicKey, MLKEM768_EK_LEN, MLKEM768_SEED_LEN};
 use super::wire::{base32_decode, base32_encode};
 use crate::channel::ChannelId;
+use crate::day::{format_day, parse_deadline};
 use crate::delivery::SessionCaps;
 use crate::noise::frame;
 
@@ -198,6 +208,154 @@ impl std::fmt::Display for MeshE2eMode {
         f.write_str(self.as_str())
     }
 }
+
+/// The longest a transition (`pq-accept`, `pq-prefer`) may be configured ahead: 90 days.
+pub const MAX_TRANSITION_SECS: u64 = 90 * 86_400;
+
+/// The mode of one plane as configured, together with the end of its transition.
+///
+/// `pq-accept` and `pq-prefer` still answer a classic handshake, so whoever can break X25519
+/// can talk to such an end as the member whose key he broke. They are therefore never a
+/// resting state: they carry a deadline, and [`ModePolicy::effective`] is `pq-required` from
+/// the deadline on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModePolicy {
+    configured: MeshE2eMode,
+    /// Unix time the transition ends (exclusive). `Some` exactly for `pq-accept`/`pq-prefer`.
+    until: Option<u64>,
+    /// True if no mode was configured and this is the default.
+    by_default: bool,
+}
+
+impl ModePolicy {
+    /// The policy of a plane without any configuration of the profile: classic, as ever.
+    pub const CLASSIC: ModePolicy = ModePolicy { configured: MeshE2eMode::Classic, until: None, by_default: true };
+
+    /// A fixed mode without a deadline (`classic` or `pq-required`), for callers that build
+    /// their configuration in code.
+    pub fn fixed(mode: MeshE2eMode) -> Result<Self, MeshConfigError> {
+        match mode {
+            MeshE2eMode::Classic | MeshE2eMode::PqRequired => Ok(Self { configured: mode, until: None, by_default: false }),
+            other => cfg_err(format!("{other} is a transition and needs the day it ends")),
+        }
+    }
+
+    /// A transition mode that ends at `until` (unix seconds), without the check against the
+    /// clock that [`ModePolicy::resolve`] makes.
+    pub fn transition(mode: MeshE2eMode, until: u64) -> Result<Self, MeshConfigError> {
+        match mode {
+            MeshE2eMode::PqAccept | MeshE2eMode::PqPrefer => Ok(Self { configured: mode, until: Some(until), by_default: false }),
+            other => cfg_err(format!("{other} is not a transition and has no end")),
+        }
+    }
+
+    /// Resolve one plane's configuration.
+    ///
+    /// - `mode`: the value of `mode_var` (`None`: unset). Unset means `pq-required` when the
+    ///   profile is configured for this plane (`pq_configured`: its peers or clients are
+    ///   pinned), and `classic` otherwise.
+    /// - `until`: the value of `until_var`, `YYYY-MM-DD` (the transition ends when that day
+    ///   begins, UTC) or unix seconds. Required for `pq-accept` and `pq-prefer`, an error
+    ///   for the other two, and at most [`MAX_TRANSITION_SECS`] after `now`. A deadline that
+    ///   has passed is accepted: the end then runs `pq-required` and says so.
+    pub fn resolve(
+        mode_var: &str,
+        mode: Option<&str>,
+        until_var: &str,
+        until: Option<&str>,
+        pq_configured: bool,
+        now: u64,
+    ) -> Result<Self, MeshConfigError> {
+        let configured = match mode {
+            Some(value) => MeshE2eMode::parse(value).map_err(|e| MeshConfigError(format!("{mode_var}: {e}")))?,
+            None if pq_configured => MeshE2eMode::PqRequired,
+            None => MeshE2eMode::Classic,
+        };
+        let transition = matches!(configured, MeshE2eMode::PqAccept | MeshE2eMode::PqPrefer);
+        let until = match (transition, until) {
+            (false, None) => None,
+            (false, Some(_)) => {
+                return cfg_err(format!(
+                    "{until_var} is set, but {mode_var} is {configured}: only the transitions pq-accept and pq-prefer have an end"
+                ))
+            }
+            (true, None) => {
+                return cfg_err(format!(
+                    "{mode_var}={configured} is a transition that still answers classic handshakes; say when it ends: \
+                     {until_var}=YYYY-MM-DD (at most {} days ahead). From that day on this end runs pq-required",
+                    MAX_TRANSITION_SECS / 86_400
+                ))
+            }
+            (true, Some(raw)) => {
+                let at = parse_deadline(raw)
+                    .ok_or_else(|| MeshConfigError(format!("{until_var}={raw:?}: expected YYYY-MM-DD or unix seconds")))?;
+                if at > now.saturating_add(MAX_TRANSITION_SECS) {
+                    return cfg_err(format!(
+                        "{until_var}={raw}: a transition ends at most {} days from now",
+                        MAX_TRANSITION_SECS / 86_400
+                    ));
+                }
+                Some(at)
+            }
+        };
+        Ok(Self { configured, until, by_default: mode.is_none() })
+    }
+
+    /// The mode the configuration names.
+    pub fn configured(&self) -> MeshE2eMode {
+        self.configured
+    }
+
+    /// Unix time the transition ends, for the two transition modes.
+    pub fn until(&self) -> Option<u64> {
+        self.until
+    }
+
+    /// True if no mode was configured.
+    pub fn is_default(&self) -> bool {
+        self.by_default
+    }
+
+    /// The mode in force at `now`: the configured one, or `pq-required` once a transition's
+    /// deadline has passed.
+    pub fn effective(&self, now: u64) -> MeshE2eMode {
+        match self.until {
+            Some(until) if now >= until => MeshE2eMode::PqRequired,
+            _ => self.configured,
+        }
+    }
+
+    /// Seconds left of a transition at `now`; `None` if this is not a transition.
+    pub fn remaining(&self, now: u64) -> Option<u64> {
+        self.until.map(|until| until.saturating_sub(now))
+    }
+
+    /// One line for the log and the status: the mode, where it comes from and, for a
+    /// transition, when it ends or that it has ended.
+    pub fn describe(&self, now: u64) -> String {
+        match (self.until, self.by_default) {
+            (Some(until), _) if now >= until => format!(
+                "pq-required (configured {}, whose transition ended {}: classic handshakes are no longer answered)",
+                self.configured,
+                format_day(until)
+            ),
+            (Some(until), _) => format!(
+                "{} (TRANSITION until {}, {} days left: classic handshakes are still answered; pq-required from then on)",
+                self.configured,
+                format_day(until),
+                (until - now).div_ceil(86_400)
+            ),
+            (None, true) if self.configured == MeshE2eMode::PqRequired => "pq-required (default)".to_string(),
+            (None, _) => self.configured.to_string(),
+        }
+    }
+
+    /// The warning an end prints while it runs a transition; `None` otherwise.
+    pub fn warning(&self, what: &str, now: u64) -> Option<String> {
+        self.until.map(|_| format!("WARNING: {what}: {}", self.describe(now)))
+    }
+}
+
 
 /// The suite a session runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -984,6 +1142,76 @@ mod tests {
         for bad in ["", "Classic", "pq", "pq_required", "pq-required ", "required", "auto"] {
             assert!(MeshE2eMode::parse(bad).is_err(), "{bad:?} must not parse");
         }
+    }
+
+    #[test]
+    fn pq_required_is_the_default_where_the_profile_is_configured_and_classic_must_be_named() {
+        let resolve = |mode: Option<&str>, until: Option<&str>, configured: bool| {
+            ModePolicy::resolve("CT_MESH_E2E", mode, "CT_MESH_E2E_UNTIL", until, configured, NOW)
+        };
+        const NOW: u64 = 1_800_000_000; // 2027-01-15
+        // Nothing configured: classic, as ever (the existing meshes).
+        let untouched = resolve(None, None, false).unwrap();
+        assert_eq!(untouched, ModePolicy::CLASSIC);
+        assert_eq!(untouched.effective(u64::MAX), MeshE2eMode::Classic);
+        // Peers pinned and no mode said: pq-required.
+        let default = resolve(None, None, true).unwrap();
+        assert_eq!((default.configured(), default.effective(NOW), default.is_default()), (MeshE2eMode::PqRequired, MeshE2eMode::PqRequired, true));
+        assert_eq!(default.describe(NOW), "pq-required (default)");
+        assert_eq!(default.warning("channel sessions", NOW), None);
+        // Classic on a configured plane only by name.
+        assert_eq!(resolve(Some("classic"), None, true).unwrap().effective(NOW), MeshE2eMode::Classic);
+        assert_eq!(resolve(Some("pq-required"), None, false).unwrap().describe(NOW), "pq-required");
+    }
+
+    #[test]
+    fn a_transition_needs_its_end_and_is_pq_required_from_that_day_on() {
+        const NOW: u64 = 1_800_000_000; // 2027-01-15 08:00 UTC
+        let resolve = |mode: &str, until: Option<&str>| {
+            ModePolicy::resolve("CT_MESH_E2E", Some(mode), "CT_MESH_E2E_UNTIL", until, true, NOW)
+        };
+        for mode in ["pq-accept", "pq-prefer"] {
+            // No end: no start.
+            let err = resolve(mode, None).unwrap_err().0;
+            assert!(err.contains("CT_MESH_E2E_UNTIL=YYYY-MM-DD") && err.contains("transition"), "{err}");
+            // An end further away than a transition may last.
+            assert!(resolve(mode, Some("2027-04-16")).unwrap_err().0.contains("at most 90 days"));
+            assert!(resolve(mode, Some("2027-04-15")).is_ok(), "90 days ahead is the limit");
+            for junk in ["", "soon", "2027-02-30", "2027-13-01", "27-02-01", "2027/02/01", "2027-02-01T00:00", "-5", "99999999999999"] {
+                assert!(resolve(mode, Some(junk)).unwrap_err().0.contains("expected YYYY-MM-DD"), "{junk:?}");
+            }
+            let policy = resolve(mode, Some("2027-02-01")).unwrap();
+            let end = 1_801_440_000; // 2027-02-01 00:00 UTC
+            assert_eq!(policy.until(), Some(end));
+            assert_eq!(resolve(mode, Some("1801440000")).unwrap(), policy, "unix seconds mean the same");
+            let configured = MeshE2eMode::parse(mode).unwrap();
+            // Before the end: the configured mode, and it says so loudly.
+            assert_eq!(policy.effective(NOW), configured);
+            assert_eq!(policy.effective(end - 1), configured);
+            assert!(policy.effective(NOW).accepts_classic());
+            let warning = policy.warning("channel sessions", NOW).unwrap();
+            assert!(warning.starts_with("WARNING: channel sessions: ") && warning.contains("TRANSITION until 2027-02-01, 17 days left"), "{warning}");
+            assert_eq!(policy.remaining(NOW), Some(end - NOW));
+            // From the end on: pq-required, whatever the configuration still says.
+            for later in [end, end + 1, end + 365 * 86_400] {
+                assert_eq!(policy.effective(later), MeshE2eMode::PqRequired);
+                assert!(!policy.effective(later).accepts_classic());
+            }
+            assert!(policy.describe(end).starts_with("pq-required (configured "), "{}", policy.describe(end));
+            assert!(policy.describe(end).contains("ended 2027-02-01"));
+            assert_eq!(policy.remaining(end + 5), Some(0));
+            // A deadline that has passed already does not keep the end from starting: it
+            // starts as pq-required.
+            assert_eq!(resolve(mode, Some("2027-01-01")).unwrap().effective(NOW), MeshE2eMode::PqRequired);
+        }
+        // The other two have no end.
+        for mode in ["classic", "pq-required"] {
+            assert!(resolve(mode, Some("2027-02-01")).unwrap_err().0.contains("only the transitions"));
+        }
+        assert!(ModePolicy::fixed(MeshE2eMode::PqPrefer).is_err() && ModePolicy::transition(MeshE2eMode::Classic, 1).is_err());
+        assert_eq!(ModePolicy::transition(MeshE2eMode::PqAccept, 10).unwrap().effective(10), MeshE2eMode::PqRequired);
+        // An unknown mode stays an error, with or without an end.
+        assert!(ModePolicy::resolve("M", Some("pq"), "U", None, true, NOW).unwrap_err().0.starts_with("M: unknown end-to-end mode"));
     }
 
     #[test]

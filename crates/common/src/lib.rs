@@ -49,6 +49,7 @@ pub mod crew;
 /// Noise handshake and the record pump with FIN/FIN_ACK, so a session can tell "the peer
 /// received everything" from "the transport closed cleanly". Negotiated; old peers stay on
 /// the legacy `noise::noise_pump`.
+pub mod day;
 pub mod delivery;
 pub mod fallback_framing;
 pub mod hex;

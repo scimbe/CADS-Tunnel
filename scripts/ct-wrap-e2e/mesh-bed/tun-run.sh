@@ -34,6 +34,7 @@ case "$host/$phase" in
     if [ "$mode" != unset ]; then
       [ -s "$T/agent/pq.key" ] || CT_MESH_PQ_KEY="$T/agent/pq.key" "$bed/bin/ct-agent-new" mesh-pq keygen 2>/dev/null
       aenv+=(CT_TUNNEL_E2E="$mode" CT_MESH_PQ_KEY="$T/agent/pq.key")
+      case "$mode" in pq-accept|pq-prefer) aenv+=(CT_TUNNEL_E2E_UNTIL="$(date -u -d '+7 days' +%F)") ;; esac
     fi
     sleep 2
     ( cd "$T/agent" && "$bed/bed.sh" start "$R" tunnel-agent "$limit" env -i "${aenv[@]}" "$bed/bin/ct-agent-new" )
@@ -51,6 +52,7 @@ case "$host/$phase" in
     mode="${CLIENT_MODE:-pq-required}"
     if [ "$mode" != unset ]; then
       cenv+=(CT_CLIENT_E2E="$mode")
+      case "$mode" in pq-accept|pq-prefer) cenv+=(CT_CLIENT_E2E_UNTIL="$(date -u -d '+7 days' +%F)") ;; esac
       case "$mode" in pq-prefer|pq-required) cenv+=(CT_CLIENT_PQ_ORIGIN="$T/origin.descriptor") ;; esac
     fi
     start tunnel-client "$limit" env -i "${cenv[@]}" "$bed/bin/ct-client"
