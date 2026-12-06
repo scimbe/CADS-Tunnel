@@ -62,6 +62,12 @@
 //! - `POST /wrap/v1/redemptions` `{request}`
 //! - `GET  /wrap/v1/channels/:channel/redemptions/:commit/:holder`
 //! - `POST /wrap/v1/status` `{report}`
+//! - `GET  /wrap/v1/channels/:channel/revocations`
+//!
+//! and one more owner route, `POST /me/wrap/channels/:channel/revocations` `{revocations}`:
+//! the operator-signed revocation list of the channel. The control plane verifies the
+//! operator's signature, stores the bytes for the members to fetch, and takes every digest on
+//! it as a revocation for its edge.
 //!
 //! All byte fields are lowercase hex.
 
@@ -76,6 +82,7 @@ use ct_common::ctwrap::channel_id::{short_fingerprint, ManifestError, ManifestPi
 use ct_common::ctwrap::grant::{verify_grant_for_wrap_channel, GrantAny, SignedChannelGrantV2};
 use ct_common::ctwrap::invite::{RedeemRequest, SignedWrapInvitation};
 use ct_common::ctwrap::report::SignedWrapStatusReport;
+use ct_common::ctwrap::revocation::RevocationList;
 use ct_common::hex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -88,8 +95,14 @@ pub const PROFILE_LEGACY_FORWARD: &str = ct_common::ctwrap::PROFILE_LEGACY_FORWA
 
 /// Tables of this module keyed by `channel`. `SqliteChannelStore::delete_channel` deletes
 /// their rows together with the classic dependent tables.
-pub(crate) const WRAP_CHANNEL_TABLES: [&str; 5] =
-    ["wrap_channels", "wrap_invitations", "wrap_redemptions", "wrap_grants", "wrap_status_reports"];
+pub(crate) const WRAP_CHANNEL_TABLES: [&str; 6] = [
+    "wrap_channels",
+    "wrap_invitations",
+    "wrap_redemptions",
+    "wrap_grants",
+    "wrap_status_reports",
+    "wrap_revocations",
+];
 
 /// Invitations a channel may hold that are neither redeemed nor withdrawn nor expired.
 pub const MAX_OPEN_INVITATIONS: i64 = 1024;
@@ -157,6 +170,12 @@ pub(crate) fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
              reported_at INTEGER NOT NULL,
              received_at INTEGER NOT NULL,
              PRIMARY KEY (channel, holder)
+         );
+         CREATE TABLE IF NOT EXISTS wrap_revocations (
+             channel    BLOB PRIMARY KEY,
+             list       BLOB NOT NULL,
+             issued_at  INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
          );",
     )
 }
@@ -1017,6 +1036,97 @@ impl SqliteChannelStore {
     }
 }
 
+/// A revoked grant whose expiry the control plane does not know (it never stored the grant)
+/// stays on the edge's revocation list this long. Longer than any grant `expose` issues.
+const UNKNOWN_GRANT_REVOCATION_SECS: u64 = 400 * 24 * 3600;
+
+/// Result of storing a revocation list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevocationsOutcome {
+    /// Stored; this many digests were new to the edge's revocation list.
+    Stored(usize),
+    /// A list signed later is already stored; nothing changed.
+    Stale,
+    /// Not the owner, or not a channel of the profile.
+    NotOwner,
+}
+
+impl SqliteChannelStore {
+    /// Store the operator-signed revocation list of a channel and apply it: every digest goes
+    /// on the edge's revocation list (the edge cuts a running relay leg at its next sweep),
+    /// and a member whose current grant is on the list is removed (new joins are refused).
+    ///
+    /// The caller has verified the operator's signature (`RevocationList::verify_signature`);
+    /// `bytes` is the signed wire form that members fetch and verify themselves. A list never
+    /// replaces one signed later, so an old list cannot be played back to this route.
+    pub fn wrap_put_revocations(
+        &self,
+        channel: &ChannelId,
+        owner: &str,
+        list: &RevocationList,
+        bytes: &[u8],
+        now: u64,
+    ) -> rusqlite::Result<RevocationsOutcome> {
+        let known: Vec<(Vec<u8>, Vec<u8>, i64)> = {
+            let conn = self.wrap_reader();
+            if !owns(&conn, channel, owner)? || !is_wrap(&conn, channel)? {
+                return Ok(RevocationsOutcome::NotOwner);
+            }
+            let stored: Option<i64> = conn
+                .query_row(
+                    "SELECT issued_at FROM wrap_revocations WHERE channel = ?1",
+                    params![&channel.0[..]],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if stored.is_some_and(|s| s > db_time(list.issued_at)) {
+                return Ok(RevocationsOutcome::Stale);
+            }
+            let mut stmt =
+                conn.prepare("SELECT holder, grant_digest, expires_at FROM wrap_grants WHERE channel = ?1")?;
+            let rows = stmt.query_map(params![&channel.0[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut fresh = 0usize;
+        for digest in &list.digests {
+            let member = known.iter().find(|(_, d, _)| d[..] == digest[..]);
+            let expires_at = member
+                .map(|(_, _, e)| u64::try_from(*e).unwrap_or(u64::MAX))
+                .unwrap_or_else(|| now.saturating_add(UNKNOWN_GRANT_REVOCATION_SECS));
+            if self.revoke_grant(channel, digest, expires_at, now)? == Some(true) && expires_at > now {
+                fresh += 1;
+            }
+            if let Some(holder) = member.and_then(|(h, _, _)| blob32(h.clone())) {
+                if !self.remove_member(channel, owner, &holder)? {
+                    return Ok(RevocationsOutcome::NotOwner);
+                }
+                self.wrap_writer().execute(
+                    "DELETE FROM wrap_status_reports WHERE channel = ?1 AND holder = ?2",
+                    params![&channel.0[..], &holder[..]],
+                )?;
+            }
+        }
+        self.wrap_writer().execute(
+            "INSERT INTO wrap_revocations (channel, list, issued_at, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(channel) DO UPDATE SET list = excluded.list, issued_at = excluded.issued_at, \
+             updated_at = excluded.updated_at WHERE excluded.issued_at >= wrap_revocations.issued_at",
+            params![&channel.0[..], bytes, db_time(list.issued_at), db_time(now)],
+        )?;
+        Ok(RevocationsOutcome::Stored(fresh))
+    }
+
+    /// The stored revocation list of `channel` and when the operator signed it.
+    pub fn wrap_revocations(&self, channel: &ChannelId) -> rusqlite::Result<Option<(Vec<u8>, u64)>> {
+        self.wrap_reader()
+            .query_row(
+                "SELECT list, issued_at FROM wrap_revocations WHERE channel = ?1",
+                params![&channel.0[..]],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+    }
+}
+
 /// Write a member row and its grant. Same statement as `SqliteChannelStore::add_member` for
 /// the member; the grant replaces an earlier one of the same holder.
 fn write_member(
@@ -1137,6 +1247,7 @@ pub fn wrap_owner_router(
         .route("/me/wrap/channels/:channel/redemptions", get(pending_redemptions))
         .route("/me/wrap/channels/:channel/redemptions/:id/grant", post(answer_grant))
         .route("/me/wrap/channels/:channel/redemptions/:id/reject", post(answer_reject))
+        .route("/me/wrap/channels/:channel/revocations", post(put_revocations))
         .with_state(WrapOwnerState { channels, verifier, session_key, ledger, audit })
 }
 
@@ -1149,6 +1260,7 @@ pub fn wrap_public_router(channels: Arc<SqliteChannelStore>) -> Router {
         .route(PUBLIC_REDEMPTIONS_PATH, post(public_deposit))
         .route("/wrap/v1/channels/:channel/redemptions/:commit/:holder", get(public_redemption_status))
         .route(PUBLIC_STATUS_PATH, post(public_report))
+        .route("/wrap/v1/channels/:channel/revocations", get(public_revocations))
         .with_state(channels)
 }
 
@@ -1618,6 +1730,65 @@ async fn answer_reject(
 }
 
 #[derive(Serialize, Deserialize)]
+struct RevocationsBody {
+    /// The operator-signed list (`ct_common::ctwrap::revocation`), hex.
+    revocations: String,
+    /// When the operator signed it. Informational in a request: the signed bytes decide.
+    #[serde(default)]
+    issued_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RevocationsStored {
+    issued_at: u64,
+    /// Digests that were new to the edge's revocation list.
+    newly_revoked: usize,
+}
+
+async fn put_revocations(
+    State(state): State<WrapOwnerState>,
+    headers: HeaderMap,
+    Path(channel_hex): Path<String>,
+    Json(req): Json<RevocationsBody>,
+) -> Result<Json<RevocationsStored>, ApiError> {
+    let owner = state.owner(&headers)?;
+    let channel = channel_of(&channel_hex)?;
+    let bytes = bytes_of("revocations", &req.revocations)?;
+    let manifest = manifest_of(&state.channels, &channel)?;
+    // The authority for a revocation is the operator's signature, not the account: an owner
+    // session alone (a stolen cookie, the portal) cannot make up a list.
+    let list = RevocationList::verify_signature(&manifest.descriptor, &bytes).map_err(|e| bad(&e.to_string()))?;
+    let now = unix_now();
+    if list.issued_at > now.saturating_add(ct_common::ctwrap::revocation::MAX_FUTURE_SECS) {
+        return Err(bad("revocation list: signed in the future"));
+    }
+    match state.channels.wrap_put_revocations(&channel, &owner, &list, &bytes, now).map_err(internal)? {
+        RevocationsOutcome::Stored(fresh) => {
+            if fresh > 0 {
+                state.audit(&owner, "wrap_revocations_applied", &channel_hex, &format!("newly_revoked={fresh}"));
+            }
+            Ok(Json(RevocationsStored { issued_at: list.issued_at, newly_revoked: fresh }))
+        }
+        RevocationsOutcome::Stale => Err((StatusCode::CONFLICT, "a later revocation list is stored".to_string())),
+        RevocationsOutcome::NotOwner => {
+            Err((StatusCode::FORBIDDEN, "not the owner of a legacy-forward channel with this id".to_string()))
+        }
+    }
+}
+
+async fn public_revocations(
+    State(channels): State<Arc<SqliteChannelStore>>,
+    Path(channel_hex): Path<String>,
+) -> Result<Json<RevocationsBody>, ApiError> {
+    let channel = channel_of(&channel_hex)?;
+    let (list, issued_at) = channels
+        .wrap_revocations(&channel)
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "no revocation list for this channel".to_string()))?;
+    Ok(Json(RevocationsBody { revocations: hex::encode(&list), issued_at }))
+}
+
+#[derive(Serialize, Deserialize)]
 struct ManifestResp {
     manifest: String,
     serial: u64,
@@ -2010,6 +2181,13 @@ pub(crate) mod test_support {
         pub(crate) fn report(&self, holder: &SigningKey, hop: HopKex, at: u64) {
             let report = self.signed_report(holder, hop, at);
             assert_eq!(self.channels.wrap_put_report(&report, at).expect("report"), ReportOutcome::Stored);
+        }
+
+        /// The revocation list `expose` would sign at `at` for `digests`.
+        pub(crate) fn revocations(&self, digests: &[[u8; 32]], at: u64) -> Vec<u8> {
+            ct_common::ctwrap::revocation::RevocationList { channel: self.channel(), issued_at: at, digests: digests.to_vec() }
+                .sign(&self.operator, &mut *self.rng.lock().unwrap())
+                .expect("sign revocations")
         }
 
         pub(crate) fn grant_digest(&self, holder: &[u8; 32]) -> Option<[u8; 32]> {
@@ -2772,6 +2950,80 @@ mod tests {
 
         // Revoking twice is harmless.
         assert_eq!(call(&app, "POST", &path, Some("alice"), None).await.0, StatusCode::OK);
+    }
+
+    /// Gate G18: the provider's `expose` revokes by signing a list; the control plane is how
+    /// that list reaches the members and the edge. Before this route existed a revocation
+    /// made in `expose` never left the provider's host when a control plane served the channel.
+    #[tokio::test]
+    async fn an_operator_signed_revocation_list_is_stored_served_and_applied_for_the_edge() {
+        let fx = Fixture::new(0x2a, "alice");
+        let app = app(&fx);
+        let ch = h(&fx.channel().0);
+        let t = now();
+        let provider = fx.add_provider(t);
+        let (bob, commit) = fx.invite_and_issue(0x3c, Some("Bob"), t);
+        let bob_pk = bob.verifying_key().to_bytes();
+        let digest = fx.grant_digest(&bob_pk).unwrap();
+        let unknown = [0x77u8; 32];
+        let path = format!("/me/wrap/channels/{ch}/revocations");
+        let public = format!("/wrap/v1/channels/{ch}/revocations");
+
+        assert_eq!(call(&app, "GET", &public, None, None).await.0, StatusCode::NOT_FOUND, "nothing published yet");
+
+        // An empty list is what `expose` publishes every few seconds: stored, nothing revoked.
+        let empty = fx.revocations(&[], t);
+        let body = json!({ "revocations": h(&empty) });
+        assert_eq!(call(&app, "POST", &path, None, Some(body.clone())).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "POST", &path, Some("mallory"), Some(body.clone())).await.0, StatusCode::FORBIDDEN);
+        let (status, v) = call(&app, "POST", &path, Some("alice"), Some(body)).await;
+        assert_eq!((status, v["newly_revoked"].as_u64()), (StatusCode::OK, Some(0)), "{v}");
+        let (status, v) = call(&app, "GET", &public, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["revocations"], h(&empty), "members get the operator's bytes, unchanged");
+        assert_eq!(v["issued_at"], t);
+        assert!(fx.channels.is_member(&fx.channel(), &bob_pk).unwrap());
+
+        // The owner's session alone cannot revoke through this route: the bytes must carry
+        // the operator's signature, for this channel.
+        let other = Fixture::new(0x2b, "alice");
+        let foreign = other.revocations(&[digest], t + 1);
+        let (status, _) = call(&app, "POST", &path, Some("alice"), Some(json!({ "revocations": h(&foreign) }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "another operator's list");
+        let mut cut = fx.revocations(&[digest], t + 1);
+        let last = cut.len() - 1;
+        cut[last] ^= 1;
+        let (status, _) = call(&app, "POST", &path, Some("alice"), Some(json!({ "revocations": h(&cut) }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a broken signature");
+        assert!(!fx.channels.is_grant_revoked(&fx.channel(), &digest).unwrap());
+
+        // The real list: bob's grant and one the control plane never stored.
+        let list = fx.revocations(&[digest, unknown], t + 2);
+        let (status, v) = call(&app, "POST", &path, Some("alice"), Some(json!({ "revocations": h(&list) }))).await;
+        assert_eq!((status, v["newly_revoked"].as_u64()), (StatusCode::OK, Some(2)), "{v}");
+        assert!(fx.channels.is_grant_revoked(&fx.channel(), &digest).unwrap(), "the edge's sweep asks for this digest");
+        assert!(fx.channels.is_grant_revoked(&fx.channel(), &unknown).unwrap());
+        assert!(!fx.channels.is_member(&fx.channel(), &bob_pk).unwrap(), "and the edge refuses a new join as not-member");
+        assert!(fx.channels.is_member(&fx.channel(), &provider).unwrap(), "nobody else is touched");
+        let (_, v) =
+            call(&app, "GET", &format!("/wrap/v1/channels/{ch}/redemptions/{}/{}", h(&commit), h(&bob_pk)), None, None).await;
+        assert_eq!(v["status"], "revoked");
+        assert!(v.get("grant").is_none());
+        let (_, v) = call(&app, "GET", &public, None, None).await;
+        assert_eq!(v["revocations"], h(&list));
+
+        // Playing the earlier, empty list back does not replace the later one; the same list
+        // again is harmless.
+        let (status, _) = call(&app, "POST", &path, Some("alice"), Some(json!({ "revocations": h(&empty) }))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, v) = call(&app, "POST", &path, Some("alice"), Some(json!({ "revocations": h(&list) }))).await;
+        assert_eq!((status, v["newly_revoked"].as_u64()), (StatusCode::OK, Some(0)));
+        let (_, v) = call(&app, "GET", &public, None, None).await;
+        assert_eq!(v["revocations"], h(&list));
+
+        // Deleting the channel leaves no list behind.
+        assert!(fx.channels.delete_channel("alice", &fx.channel()).unwrap());
+        assert_eq!(fx.channels.wrap_revocations(&fx.channel()).unwrap(), None);
     }
 
     #[tokio::test]
