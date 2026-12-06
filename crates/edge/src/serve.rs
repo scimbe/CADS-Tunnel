@@ -4040,13 +4040,17 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
         let mode = cfg.mode;
         let enforce_tunnels = cfg.enforce_set.len();
         let issuers = cfg.issuers.len();
+        let enforce_proven = cfg.enforce_proven;
+        // #1187 (1): before the policy and before the first registration.
+        state.set_agent_key_enforce_proven(enforce_proven);
         let evicted =
             state.set_agent_key_policy(mode, cfg.enforce_set, cfg.enforce_file, cfg.issuers);
         for old in evicted {
             old.close(0u32.into(), b"agent key policy");
         }
         eprintln!(
-            "ct-edge: agent_key mode={} enforce_tunnels={enforce_tunnels} issuers={issuers}",
+            "ct-edge: agent_key mode={} enforce_tunnels={enforce_tunnels} issuers={issuers} \
+             enforce_proven={enforce_proven}",
             mode.as_str()
         );
     }

@@ -74,6 +74,41 @@ First load may take a moment while Caddy completes the DNS-01 challenge (deSEC
 propagation). While testing, uncomment the staging CA line in `Caddyfile` to avoid
 Let's Encrypt rate limits, then switch to production once it works.
 
+## Certificate renewal: reload the origin (#1187)
+
+Caddy loads `/certs/fullchain.pem` and `/certs/privkey.pem` once and does **not**
+watch them. A renewed cert on disk is therefore not served until Caddy reloads.
+`run-demo.sh` registers this reload hook with acme.sh, which runs it after every
+renewal:
+
+```bash
+cd /path/to/CADS-Tunnel/examples/help-site && \
+  docker compose -p help-site -f compose.help-site.yml \
+  exec -T help-origin caddy reload --config /etc/caddy/Caddyfile --force
+```
+
+`--force` matters: the Caddyfile itself did not change, and without it Caddy
+skips the reload. Set `HELP_CERT_RELOAD_CMD` before `run-demo.sh` to use your
+own hook. Check an existing install with
+`~/.acme.sh/acme.sh --info -d <host> | grep -i reloadcmd`: a value of `true` is
+the old no-op and needs a re-run of `run-demo.sh` (or `acme.sh --install-cert`
+with `--reloadcmd`).
+
+A daily drift check catches a hook that silently did nothing: compare what the
+origin serves with the file on disk and reload on a mismatch.
+
+```bash
+# cron, once a day (adapt HOST and CERT_DIR):
+served=$(echo | openssl s_client -connect "$HOST:443" -servername "$HOST" 2>/dev/null \
+  | openssl x509 -noout -fingerprint -sha256)
+ondisk=$(openssl x509 -in "$CERT_DIR/fullchain.pem" -noout -fingerprint -sha256)
+[ "$served" = "$ondisk" ] || <the reload hook above>
+```
+
+The same applies to every origin that loads static cert files
+(`examples/ops-docs-site`, pipelines authorized with
+`scripts/authorize-pipeline.sh`): give acme.sh a real reload command for it.
+
 > Tuning note: this demo terminates TLS at the origin (payload-blind). It is the
 > Browser Plane's intended shape; the unified `:443` gateway (#31) additionally
 > multiplexes the operator portal on the same port.

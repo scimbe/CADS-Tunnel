@@ -22,7 +22,8 @@ resources:
 # Die Vorgabe `main` ist veraenderlich; deshalb zieht der Pod sie bei jedem Start neu
 # (imagePullPolicy Always, Patch unten), sonst bliebe ein rollout restart beim alten Image.
 #
-# Nicht Teil dieses Overlays: das Relay-Gate (ohne CT_EDGE_RELAY_UPSTREAM aus) und UDP.
+# Nicht Teil dieses Overlays: das Relay-Gate (ohne CT_EDGE_RELAY_UPSTREAM aus) und UDP
+# nach aussen; UDP gibt es nur clusterintern zum Channel-Broker (4435/4436, #1187).
 # Hinter ssl-passthrough sieht die Edge als Quell-IP den Ingress-Controller, nicht den
 # Agenten; IP-gebundene Regeln (Agent-Key-Policy, Audit, Verbindungsgrenzen) greifen
 # daher nur je Controller-Adresse.

@@ -103,6 +103,9 @@ pub struct AgentKeyConfig {
     pub enforce_file: Option<PathBuf>,
     pub enforce_set: HashSet<[u8; 32]>,
     pub issuers: Vec<[u8; 32]>,
+    /// CADS-Tunnel#1187 (1): `CT_EDGE_AGENT_KEY_ENFORCE_PROVEN` -- a tunnel
+    /// runs on `Enforce` once a proven registration pinned its key. Off unless set.
+    pub enforce_proven: bool,
     pub warnings: Vec<String>,
 }
 
@@ -175,6 +178,28 @@ pub fn agent_key_config_with(
         }
     }
 
+    // #1187 (1): same posture as the mode (#1008) -- a typo fails the start
+    // instead of silently leaving the switch off.
+    let enforce_proven = match get("CT_EDGE_AGENT_KEY_ENFORCE_PROVEN") {
+        None => false,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "off" | "no" => false,
+            "1" | "true" | "on" | "yes" => true,
+            _ => {
+                return Err(format!(
+                    "CT_EDGE_AGENT_KEY_ENFORCE_PROVEN: unbekannter Wert '{raw}' (erwartet 1/0, true/false, on/off)"
+                ));
+            }
+        },
+    };
+    if enforce_proven && issuers.is_empty() {
+        // Without an issuer no binding is ever proven, so no tunnel is ever
+        // pinned: harmless, but certainly not what the operator meant.
+        warnings.push(
+            "CT_EDGE_AGENT_KEY_ENFORCE_PROVEN ohne gueltigen Aussteller bleibt wirkungslos".to_string(),
+        );
+    }
+
     let enforce_applies = matches!(mode, AgentKeyMode::Enforce) || !enforce_set.is_empty();
     if enforce_applies && (issuers.is_empty() || enforce_file_unreadable) {
         return Err(
@@ -188,6 +213,7 @@ pub fn agent_key_config_with(
         enforce_file,
         enforce_set,
         issuers,
+        enforce_proven,
         warnings,
     })
 }
@@ -468,6 +494,35 @@ mod tests {
         )
         .expect("' ENFORCE \\n' is valid once trimmed/lowercased");
         assert!(matches!(cfg.mode, AgentKeyMode::Enforce));
+    }
+
+    #[test]
+    fn agent_key_enforce_proven_is_off_by_default_and_parsed_strictly_1187() {
+        let none = agent_key_config_with(|_| None, |_| Ok(String::new())).unwrap();
+        assert!(!none.enforce_proven, "default unchanged");
+        let on = agent_key_config_with(
+            |k| match k {
+                "CT_EDGE_AGENT_KEY_ENFORCE_PROVEN" => Some(" On\n".to_string()),
+                "CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS" => Some("aa".repeat(32)),
+                _ => None,
+            },
+            |_| Ok(String::new()),
+        )
+        .unwrap();
+        assert!(on.enforce_proven);
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
+        assert!(matches!(on.mode, AgentKeyMode::Log), "the default mode stays Log");
+        let no_issuer = agent_key_config_with(
+            |k| (k == "CT_EDGE_AGENT_KEY_ENFORCE_PROVEN").then(|| "1".to_string()),
+            |_| Ok(String::new()),
+        )
+        .expect("harmless without an issuer, so no start failure");
+        assert!(no_issuer.warnings.iter().any(|w| w.contains("ENFORCE_PROVEN")));
+        assert!(agent_key_config_with(
+            |k| (k == "CT_EDGE_AGENT_KEY_ENFORCE_PROVEN").then(|| "enforce".to_string()),
+            |_| Ok(String::new()),
+        )
+        .is_err());
     }
 
     #[test]

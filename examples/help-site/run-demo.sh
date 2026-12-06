@@ -130,7 +130,14 @@ export DESEC_TOKEN
 ACME_EMAIL="${ACME_EMAIL:-scimbe@gmail.com}"
 # shellcheck source=../../scripts/lib-acme.sh
 . "../../scripts/lib-acme.sh"
-issue_cert "$HOSTNAME_FQDN" "$HELP_CERT_DIR" true "$ACME_EMAIL"
+# #1187 (6): the reload hook acme.sh runs after every RENEWAL. Caddy reads the
+# static fullchain.pem/privkey.pem once at load and never re-reads them, so a
+# no-op hook (`true`) left the renewed cert unused until the origin happened to
+# restart -- and browsers saw the old one expire. Absolute paths: acme.sh runs
+# the hook from its own cron, not from this directory. Override with
+# HELP_CERT_RELOAD_CMD if the origin runs elsewhere.
+HELP_CERT_RELOAD_CMD="${HELP_CERT_RELOAD_CMD:-cd '$(pwd)' && $COMPOSE exec -T help-origin caddy reload --config /etc/caddy/Caddyfile --force}"
+issue_cert "$HOSTNAME_FQDN" "$HELP_CERT_DIR" "$HELP_CERT_RELOAD_CMD" "$ACME_EMAIL"
 
 # --- Bring up origin + browser agent -------------------------------------------
 say "Starting the Caddy origin + Browser-Plane agent"

@@ -16,6 +16,9 @@ spec:
         - {protocol: TCP, port: 4433}
         - {protocol: TCP, port: 4435}
         - {protocol: TCP, port: 4436}
+        # #1187 (5): QUIC zum Channel-Broker, passend zu edge-service.yaml.
+        - {protocol: UDP, port: 4435}
+        - {protocol: UDP, port: 4436}
     - from:
         - podSelector:
             matchLabels: {app.kubernetes.io/name: ct-control-plane}
