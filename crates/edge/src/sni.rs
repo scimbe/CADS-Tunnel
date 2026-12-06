@@ -1091,3 +1091,8 @@ mod tests {
         );
     }
 }
+
+// Gate G11 (ct-wrap): real hybrid ClientHellos, split across segments.
+#[cfg(test)]
+#[path = "sni_g11_tests.rs"]
+mod g11_tests;

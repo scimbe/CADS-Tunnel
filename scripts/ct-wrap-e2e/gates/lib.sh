@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# Shared testbed functions of the ct-wrap gates (sourced by g*.sh, never run on its own).
+#
+# Environment:
+#   CT_AGENT_REPO    checkout of scimbe/ct-agent (required)
+#   CT_AGENT_BIN     the ct-agent binary under test (default: $CT_AGENT_REPO/target/release/ct-agent)
+#   GATES_OUT        where logs and evidence go (default: <repo>/target/ct-wrap-gates)
+#   GATES_PORT_BASE  first port of the block the gates use on 127.0.0.1 (default 48000)
+#   GATES_REMOTE     ssh target of the second node for the two-node gates (G9, G15, G16)
+#   GATES_REMOTE_IP  address of the second node as seen from this one
+#   GATES_REMOTE_SSH_OPTS  extra ssh options for the second node
+#   GATES_NET_IMAGE  image with tcpdump, tshark and openssl 3.5 (built by net/build.sh)
+#
+# Every process a gate starts runs under `timeout` in its own session and is killed when the
+# gate ends. A gate prints its findings as "ok ..." / "RED ..." lines, ends with one line
+# "RESULT <gate> GREEN|RED" and writes <out>/result.tsv.
+set -euo pipefail
+
+GATES_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$GATES_DIR/../../.." && pwd)
+export PATH="$HOME/.cargo/bin:$PATH"
+: "${GATE:?lib.sh: set GATE before sourcing}"
+CT_AGENT_REPO=${CT_AGENT_REPO:-$(cd "$REPO/.." && pwd)/ct-agent}
+CT_AGENT_BIN=${CT_AGENT_BIN:-$CT_AGENT_REPO/target/release/ct-agent}
+GATES_OUT=${GATES_OUT:-$REPO/target/ct-wrap-gates}
+OUT=$GATES_OUT/$GATE
+GATES_PORT_BASE=${GATES_PORT_BASE:-48000}
+GATES_NET_IMAGE=${GATES_NET_IMAGE:-ct-wrap-gates-net:1}
+PROC_TIMEOUT=${PROC_TIMEOUT:-900}
+
+rm -rf "$OUT"
+mkdir -p "$OUT"
+: >"$OUT/pids"
+: >"$OUT/result.tsv"
+RED=0
+
+# port <gate number> <k>: the k-th port of this gate's block of 40.
+port() { echo $((GATES_PORT_BASE + $1 * 40 + $2)); }
+
+LABEL=$GATE
+declare -A RED_BY=()
+RED_BY[$GATE]=0
+# section <label>: findings from here on count for another gate (one script, two gates).
+section() { LABEL=$1; : "${RED_BY[$1]:=0}"; }
+ok() { echo "ok   $*"; printf '%s\tok\t%s\n' "$LABEL" "$*" >>"$OUT/result.tsv"; }
+bad() { echo "RED  $*"; printf '%s\tred\t%s\n' "$LABEL" "$*" >>"$OUT/result.tsv"; RED_BY[$LABEL]=1; RED=1; }
+note() { echo "note $*"; printf '%s\tnote\t%s\n' "$LABEL" "$*" >>"$OUT/result.tsv"; }
+# check "<text>" <command...>: ok if the command succeeds, RED otherwise.
+check() { local text=$1; shift; if "$@"; then ok "$text"; else bad "$text"; fi; }
+
+need_agent() {
+  [ -x "$CT_AGENT_BIN" ] || { echo "no ct-agent binary at $CT_AGENT_BIN (cargo build --release -p ct-agent in $CT_AGENT_REPO)" >&2; exit 2; }
+}
+
+# spawn <name> <command...>: start in the background, log to $OUT/<name>.log.
+spawn() {
+  local name=$1; shift
+  setsid timeout "$PROC_TIMEOUT" "$@" </dev/null >"$OUT/$name.log" 2>&1 &
+  echo "$! $name" >>"$OUT/pids"
+  disown "$!" 2>/dev/null || true
+}
+
+# stop <name> [signal]: signal the process group of a spawned process.
+stop() {
+  local pid
+  pid=$(awk -v n="$1" '$2==n {p=$1} END {print p}' "$OUT/pids")
+  [ -n "$pid" ] && kill "-${2:-TERM}" -- "-$pid" 2>/dev/null || true
+}
+
+CLEANUP_HOOKS=()
+cleanup() {
+  local hook pid
+  for hook in "${CLEANUP_HOOKS[@]:-}"; do [ -n "$hook" ] && eval "$hook" || true; done
+  while read -r pid _; do kill -TERM -- "-$pid" 2>/dev/null || true; done <"$OUT/pids"
+  sleep 0.3
+  while read -r pid _; do kill -KILL -- "-$pid" 2>/dev/null || true; done <"$OUT/pids"
+}
+trap cleanup EXIT
+
+finish() {
+  local label
+  for label in $(printf '%s\n' "${!RED_BY[@]}" | sort -V); do
+    if [ "${RED_BY[$label]}" = 0 ]; then echo "RESULT $label GREEN"; else echo "RESULT $label RED"; fi
+  done
+  exit "$RED"
+}
+
+wait_tcp() { # host port [seconds]
+  local i
+  for i in $(seq 1 $(( ${3:-15} * 10 ))); do
+    (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_log() { # file pattern [seconds]
+  local i
+  for i in $(seq 1 $(( ${3:-15} * 10 ))); do
+    grep -qE -- "$2" "$1" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# The two state directories of a gate: the provider's and the user's.
+P_STATE=$OUT/provider
+U_STATE=$OUT/user
+agent_p() { CT_AGENT_STATE_DIR=$P_STATE "$CT_AGENT_BIN" "$@"; }
+agent_u() { CT_AGENT_STATE_DIR=$U_STATE "$CT_AGENT_BIN" "$@"; }
+
+stub() { # name dir tcp-port [udp-port]
+  spawn "$1" python3 "$GATES_DIR/tools/stub.py" --dir "$2" --tcp "$3" ${4:+--udp "$4"}
+  wait_tcp 127.0.0.1 "$3" || { echo "stub $1 did not start" >&2; exit 2; }
+}
+stub_stat() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+"/stats.json"))[sys.argv[2]])' "$1" "$2"; }
+
+# channel_up <name> <listen-port> <service-spec>...: expose init + run, invite, wrap join.
+# Options before the name: --via PORT (members dial this port instead of the listener, e.g. a
+# relay; the byte store then gets its own port, listen+1), --init "<extra init options>".
+# Leaves the invite fingerprint in $FINGERPRINT. Does not start `wrap run`.
+channel_up() {
+  local via="" extra=""
+  while [ "${1#--}" != "$1" ]; do
+    case $1 in
+      --via) via=$2; shift 2 ;;
+      --init) extra=$2; shift 2 ;;
+      *) echo "channel_up: $1" >&2; exit 2 ;;
+    esac
+  done
+  local name=$1 listen=$2; shift 2
+  local services=() s
+  for s in "$@"; do services+=(--service "$s"); done
+  local plane=()
+  if [ -n "$via" ]; then
+    plane=(--advertise "127.0.0.1:$via" --plane-listen "127.0.0.1:$((listen + 1))" --plane-url "http://127.0.0.1:$((listen + 1))")
+  else
+    plane=(--advertise "127.0.0.1:$listen")
+  fi
+  # shellcheck disable=SC2086
+  agent_p expose init "$name" --listen "127.0.0.1:$listen" "${plane[@]}" "${services[@]}" $extra >"$OUT/expose-init.log" 2>&1 \
+    || { cat "$OUT/expose-init.log" >&2; return 1; }
+  FINGERPRINT=$(awk '$1=="fingerprint" {print $2}' "$OUT/expose-init.log")
+  spawn "expose-$name" env CT_AGENT_STATE_DIR="$P_STATE" ${EXPOSE_ENV:-} "$CT_AGENT_BIN" expose run "$name"
+  wait_log "$OUT/expose-$name.log" 'session listener' || { cat "$OUT/expose-$name.log" >&2; return 1; }
+  member_join "$name" "$name"
+}
+
+# member_join <expose-name> <local-name> [label] [state-dir]: invite + join.
+member_join() {
+  local code
+  code=$(agent_p expose invite "$1" --label "${3:-$2}" 2>>"$OUT/invite.log" | grep -E '^ctw1-' | tail -1)
+  [ -n "$code" ] || { echo "no invite code" >&2; cat "$OUT/invite.log" >&2; return 1; }
+  CT_AGENT_STATE_DIR=${4:-$U_STATE} "$CT_AGENT_BIN" wrap join "$code" --name "$2" --fingerprint "$FINGERPRINT" >>"$OUT/join.log" 2>&1 \
+    || { cat "$OUT/join.log" >&2; return 1; }
+}
+
+# wrap_up <name> <options of wrap run...>: start `wrap run`, wait for the session.
+wrap_up() {
+  local name=$1; shift
+  spawn "wrap-$name" env CT_AGENT_STATE_DIR="$U_STATE" ${WRAP_ENV:-} "$CT_AGENT_BIN" wrap run "$name" "$@"
+  wait_log "$OUT/wrap-$name.log" 'pq_e2e_established' 20 || { cat "$OUT/wrap-$name.log" >&2; return 1; }
+}
+
+# quic_peer <args of ctwrap_quic_peer>: a foreign QUIC client (crates/common/examples).
+quic_peer() {
+  local bin=$REPO/target/release/examples/ctwrap_quic_peer
+  [ -x "$bin" ] || (cd "$REPO" && cargo build -q --locked --release -p ct-common --features ct-wrap --example ctwrap_quic_peer) >&2
+  timeout 30 "$bin" "$@"
+}
+
+# ---- packet capture and analysis (docker: this account has no root) -------------------
+
+net_image() {
+  docker image inspect "$GATES_NET_IMAGE" >/dev/null 2>&1 || bash "$GATES_DIR/net/build.sh"
+}
+
+# capture_start <name> <interface> <filter>: tcpdump into $OUT/<name>.pcap.
+capture_start() {
+  net_image
+  local cid
+  cid=$(docker run -d --rm --network host --cap-add NET_RAW --cap-add NET_ADMIN -u 0 -v "$OUT:/out" \
+    "$GATES_NET_IMAGE" timeout "$PROC_TIMEOUT" tcpdump -i "$2" -U -s 0 -w "/out/$1.pcap" "$3")
+  echo "$cid" >"$OUT/$1.cid"
+  CLEANUP_HOOKS+=("docker kill $cid >/dev/null 2>&1")
+  local i
+  for i in $(seq 1 50); do [ -s "$OUT/$1.pcap" ] && break; sleep 0.1; done
+  sleep 0.5
+}
+capture_stop() {
+  sleep 1
+  docker kill -s INT "$(cat "$OUT/$1.cid")" >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 50); do docker inspect "$(cat "$OUT/$1.cid")" >/dev/null 2>&1 || break; sleep 0.1; done
+  docker run --rm -u 0 -v "$OUT:/out" "$GATES_NET_IMAGE" chown "$(id -u):$(id -g)" "/out/$1.pcap" 2>/dev/null || true
+}
+# net <command...>: run a tool of the net image with $OUT mounted at /out (host network).
+net() { net_image; docker run --rm -i --network host -v "$OUT:/out" "$GATES_NET_IMAGE" "$@"; }
+
+# contains_bytes <file> <ascii token>: whether the token occurs anywhere in the file.
+contains_bytes() { python3 -c 'import sys; sys.exit(0 if sys.argv[2].encode() in open(sys.argv[1],"rb").read() else 1)' "$1" "$2"; }
+
+# ---- second node -----------------------------------------------------------------------
+
+remote_need() {
+  : "${GATES_REMOTE:?this gate needs GATES_REMOTE (ssh target of the second node)}"
+  : "${GATES_REMOTE_IP:?this gate needs GATES_REMOTE_IP}"
+  REMOTE_DIR=ct-wrap-gates-$GATE-$$
+}
+# GATES_REMOTE_SSH_OPTS: extra ssh options (e.g. "-o UserKnownHostsFile=... -o StrictHostKeyChecking=accept-new").
+# shellcheck disable=SC2086
+rsh() { ssh -o BatchMode=yes -o ConnectTimeout=10 ${GATES_REMOTE_SSH_OPTS:-} "$GATES_REMOTE" "$@"; }
+# remote_setup: copy the binary and the tools into a fresh directory in the remote home.
+remote_setup() {
+  rsh "mkdir -p $REMOTE_DIR/tools $REMOTE_DIR/state"
+  # shellcheck disable=SC2086
+  scp -q -o BatchMode=yes ${GATES_REMOTE_SSH_OPTS:-} "$CT_AGENT_BIN" "$GATES_REMOTE:$REMOTE_DIR/ct-agent"
+  # shellcheck disable=SC2086
+  scp -q -o BatchMode=yes ${GATES_REMOTE_SSH_OPTS:-} "$GATES_DIR"/tools/*.py "$GATES_REMOTE:$REMOTE_DIR/tools/"
+  CLEANUP_HOOKS+=("remote_cleanup")
+}
+# remote_spawn <name> <command line>: start under timeout in the remote directory, in its
+# own session, whose id goes to the pids file.
+remote_spawn() {
+  local name=$1; shift
+  rsh "cd $REMOTE_DIR && { CT_AGENT_STATE_DIR=\$PWD/state setsid bash -c 'echo \$\$ >>pids; exec timeout $PROC_TIMEOUT $*' </dev/null >$name.log 2>&1 & }"
+}
+remote_agent() { rsh "cd $REMOTE_DIR && CT_AGENT_STATE_DIR=\$PWD/state ./ct-agent $*"; }
+# remote_cleanup: kill what this gate started there, remove its directory, and list every
+# process of this account that still runs from it (expected: none).
+remote_cleanup() {
+  rsh "bash -s" >"$OUT/remote-leftovers.txt" 2>&1 <<REMOTE || true
+if [ -d $REMOTE_DIR ]; then
+  for p in \$(cat $REMOTE_DIR/pids 2>/dev/null); do kill -TERM -- -\$p 2>/dev/null; done
+  sleep 0.7
+  for p in \$(cat $REMOTE_DIR/pids 2>/dev/null); do kill -KILL -- -\$p 2>/dev/null; done
+  sleep 0.3
+  for p in /proc/[0-9]*; do
+    [ "\$(stat -c %u \$p 2>/dev/null)" = "\$(id -u)" ] || continue
+    case "\$(readlink \$p/cwd 2>/dev/null)" in *$REMOTE_DIR*) echo "left: \${p#/proc/} \$(tr '\\0' ' ' <\$p/cmdline)";; esac
+  done
+  rm -rf $REMOTE_DIR
+fi
+REMOTE
+}
