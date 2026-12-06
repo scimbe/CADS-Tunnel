@@ -344,7 +344,7 @@ values.
 | image tag | `CT_FEATURES` | edge | control plane |
 |---|---|---|---|
 | `ct:sha-<short>` | empty | answers a join v2 with `len-oob`, as an edge before ct-wrap; grant v1 unchanged | no route under `/wrap/v1`, `/me/wrap` or `/portal/services`, no `wrap_*` table |
-| `ct:sha-<short>-ctwrap` | `ct-wrap` | admits a grant v2 on a `legacy-forward` channel; grant v1 unchanged | serves those routes; creates the six additive `wrap_*` tables at start |
+| `ct:sha-<short>-ctwrap` | `ct-wrap` | admits a grant v2 on a `legacy-forward` channel; grant v1 unchanged | serves those routes; creates the additive `wrap_*` tables at start |
 
 Both builds run the complete test suite in CI (jobs `gate` and `gate-ct-wrap`), and
 `scripts/ct-wrap-e2e/feature-matrix.py` fails if a test run could be the other
@@ -376,7 +376,7 @@ The order on the productive hosts, each step framed by `prod-smoke.sh` as above:
    refuses the join v2 as `len-oob`). This step separates "the merge broke something" from "the profile
    broke something".
 3. **`ct:sha-<short>-ctwrap`, control plane, then edge.** The control plane creates
-   the six `wrap_*` tables at start and serves the routes of the profile; an edge
+   the `wrap_*` tables at start and serves the routes of the profile; an edge
    of step 2 in front of it still refuses a join v2 as `len-oob`, so the
    in-between state fails closed. After the edge, `legacy-forward` channels can be
    created.

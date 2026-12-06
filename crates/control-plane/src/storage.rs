@@ -8510,16 +8510,23 @@ mod tests {
         assert_eq!(tables, 1, "the classic schema is there");
     }
 
-    /// The counterpart in the build with the feature: the tables the test above looks for
-    /// carry that prefix, so it cannot pass for a wrong pattern.
+    /// The counterpart in the build with the feature: the tables of the profile carry the
+    /// prefix the test above looks for, so it cannot pass for a wrong pattern. The six
+    /// tables of the channel store are named; a later table of the profile has to carry the
+    /// prefix too, which docs/ct-wrap/operations.md promises for the rollout.
     #[cfg(feature = "ct-wrap")]
     #[test]
     fn with_the_feature_the_profile_tables_carry_the_prefix_the_feature_off_test_looks_for() {
         let s = SqliteChannelStore::open_in_memory().unwrap();
         let conn = s.read();
+        for table in ["wrap_channels", "wrap_invitations", "wrap_redemptions", "wrap_grants", "wrap_status_reports", "wrap_revocations"] {
+            let n: i64 =
+                conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
         let n: i64 =
             conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'wrap%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 6, "wrap_channels, wrap_invitations, wrap_redemptions, wrap_grants, wrap_status_reports, wrap_revocations");
+        assert!(n >= 6, "the pattern of the feature-off test finds the tables of the profile ({n})");
     }
 
     #[test]
