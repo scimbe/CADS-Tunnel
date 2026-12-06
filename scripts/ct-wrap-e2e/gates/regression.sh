@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # REGRESSION "existing services unchanged": the complete existing suites of both repositories
 # and the golden test of the classical wire, on the checkouts as they are.
-#  (1) CADS-Tunnel: cargo test --workspace --locked with -D warnings (own target directory,
-#      so the gates' builds are not invalidated).
+#  (1) CADS-Tunnel: cargo test --workspace --locked with -D warnings, twice (own target
+#      directories, so the gates' builds are not invalidated): without a feature, which is
+#      what docker/Dockerfile builds by default, and with --features ct-wrap. The first run
+#      holds the existing suite in the configuration that is rolled out; the ct-wrap tests
+#      exist only in the second. scripts/ct-wrap-e2e/feature-matrix.py keeps the two apart.
 #  (2) Golden v1: crates/common/tests/golden_classic_wire.rs, and its mutation check
 #      (scripts/ct-wrap-e2e/golden-mutations.sh, on a worktree of HEAD).
 #  (3) Production dependency edges against origin/main (scripts/ct-wrap-e2e/dep-edges.py).
@@ -16,9 +19,14 @@ GATE=REGRESSION; . "$(dirname "$0")/lib.sh"
 totals() { awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {printf "%d passed, %d failed, %d ignored", p, f, i}' "$1"; }
 cd "$REPO"
 note "CADS-Tunnel $(git rev-parse --short HEAD) ($(git status --porcelain | wc -l) uncommitted paths), ct-agent $(git -C "$CT_AGENT_REPO" rev-parse --short HEAD) ($(git -C "$CT_AGENT_REPO" status --porcelain | wc -l) uncommitted paths)"
+set +e; timeout 300 python3 scripts/ct-wrap-e2e/feature-matrix.py >"$OUT/feature-matrix.log" 2>&1; rc=$?; set -e
+check "feature matrix: $(tail -1 "$OUT/feature-matrix.log" | cut -c1-160), exit $rc" [ "$rc" = 0 ]
 set +e; RUSTFLAGS='-D warnings' CARGO_TARGET_DIR="$REPO/target/regression" timeout 7200 cargo test --workspace --locked --no-fail-fast >"$OUT/cads-tunnel.log" 2>&1; rc=$?; set -e
-check "CADS-Tunnel workspace, -D warnings: $(totals "$OUT/cads-tunnel.log"), exit $rc" [ "$rc" = 0 ]
+check "CADS-Tunnel workspace without a feature (the default image build), -D warnings: $(totals "$OUT/cads-tunnel.log"), exit $rc" [ "$rc" = 0 ]
 grep -E '^test .* FAILED$|^error' "$OUT/cads-tunnel.log" | head -10 | sed 's/^/     /' || true
+set +e; RUSTFLAGS='-D warnings' CARGO_TARGET_DIR="$REPO/target/regression-ct-wrap" timeout 7200 cargo test --workspace --locked --no-fail-fast --features ct-wrap >"$OUT/cads-tunnel-ct-wrap.log" 2>&1; rc=$?; set -e
+check "CADS-Tunnel workspace with --features ct-wrap, -D warnings: $(totals "$OUT/cads-tunnel-ct-wrap.log"), exit $rc" [ "$rc" = 0 ]
+grep -E '^test .* FAILED$|^error' "$OUT/cads-tunnel-ct-wrap.log" | head -10 | sed 's/^/     /' || true
 
 set +e; timeout 1800 cargo test --locked -p ct-common --test golden_classic_wire >"$OUT/golden.log" 2>&1; rc=$?; set -e
 check "golden test of the classical wire: $(totals "$OUT/golden.log"), exit $rc" [ "$rc" = 0 ]

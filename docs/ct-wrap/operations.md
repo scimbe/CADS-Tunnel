@@ -418,6 +418,64 @@ green before, change, green after, otherwise back. Rollout to the core edge and
 control plane happens only after a testbed run on labor-de and with the CTO's
 release, outside Praktikum hours.
 
+### Which build is rolled out
+
+Edge and control plane exist in two builds of the same commit. The image pipeline
+(`.github/workflows/images.yml`) makes both from `docker/Dockerfile`; the build
+argument `CT_FEATURES` is the only difference and accepts nothing but these two
+values.
+
+| image tag | `CT_FEATURES` | edge | control plane |
+|---|---|---|---|
+| `ct:sha-<short>` | empty | answers a join v2 with `len-oob`, as an edge before ct-wrap; grant v1 unchanged | no route under `/wrap/v1`, `/me/wrap` or `/portal/services`, no `wrap_*` table |
+| `ct:sha-<short>-ctwrap` | `ct-wrap` | admits a grant v2 on a `legacy-forward` channel; grant v1 unchanged | serves those routes; creates the additive `wrap_*` tables at start |
+
+Both builds run the complete test suite in CI (jobs `gate` and `gate-ct-wrap`), and
+`scripts/ct-wrap-e2e/feature-matrix.py` fails if a test run could be the other
+build. A running container says which build it is:
+`cat /usr/local/share/ct/build-features` prints `none` or `ct-wrap`.
+
+The order on the productive hosts, each step framed by `prod-smoke.sh` as above:
+
+1. **Image gate, before any host is touched.** On a test node, against exactly the
+   two images that are about to be rolled out (pulled, not rebuilt):
+
+   ```bash
+   CT_IMAGE_DEFAULT=ghcr.io/scimbe/cads-tunnel/ct:sha-<short> \
+   CT_IMAGE_CTWRAP=ghcr.io/scimbe/cads-tunnel/ct:sha-<short>-ctwrap \
+   CT_AGENT_OLD_BIN=/path/to/ct-agent-0.8.1 \
+     scripts/ct-wrap-e2e/gates/image.sh
+   ```
+
+   It takes the binaries out of the images and runs them as the testbed: classical
+   tunnel and classical channel on grant v1 with both images (the released agent
+   v0.8.1 as one member), the profile closed on the first image, one command per
+   side and G18 on the second. Every `RESULT IMAGE-...` line must be `GREEN`.
+2. **`ct:sha-<short>`, control plane, then edge.** The build without the feature is
+   what the merge alone changes on a host. Existing channels, the mesh and the
+   Praktikum paths behave as on `main`; ct-wrap is not available yet
+   (`ct-agent expose` against this control plane reports that it cannot publish, the
+   answer being 404, and keeps trying; the code it prints opens nothing: `ct-agent
+   wrap` ends without a session because the invitation is not there, and the edge
+   refuses the join v2 as `len-oob`). This step separates "the merge broke something" from "the profile
+   broke something".
+3. **`ct:sha-<short>-ctwrap`, control plane, then edge.** The control plane creates
+   the `wrap_*` tables at start and serves the routes of the profile; an edge
+   of step 2 in front of it still refuses a join v2 as `len-oob`, so the
+   in-between state fails closed. After the edge, `legacy-forward` channels can be
+   created.
+
+Going back: from step 3 to the image of step 2, edge first, then control plane (the
+tables stay and are not read); from step 2 to the image that ran before. On
+Kubernetes the image is set in `docker/deploy/k8s-icc/kustomization.yaml`
+(`kustomize edit set image ct-testbed=ghcr.io/scimbe/cads-tunnel/ct:sha-<short>` or
+`...:sha-<short>-ctwrap`).
+
+`ct-client` has the feature too (profile `mesh-pq`, tunnels under `ct-e2e/1`). The
+`ct-client` in `ct:sha-<short>` speaks the classic suite only; the one in the
+`-ctwrap` image can be switched per tunnel with `CT_CLIENT_E2E`; without the
+feature a value that asks for the hybrid suite is refused at start, not ignored.
+
 ### What changes for existing channels at the rollout
 
 The agent of this delivery pins a newer `ct-common` than v0.8.1 did. Two things

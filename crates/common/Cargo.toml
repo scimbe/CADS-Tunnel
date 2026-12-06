@@ -19,8 +19,8 @@ test-support = []
 # edges. The edges are a property of Cargo.lock, not of this file: when a dependency is added
 # here, do not let cargo re-resolve the lock freely (it moved quinn, quinn-udp and hyper-util
 # to another socket2 once); scripts/ct-wrap-e2e/dep-edges.py compares the production graph
-# with main and runs in CI for ct-wrap branches. ct-common's own tests switch the feature on
-# through the self dev-dependency below, so `cargo test --workspace` always covers it.
+# with main and runs in CI for ct-wrap branches. No test run switches the feature on
+# by itself; the ct-wrap tests run with `--features ct-wrap` (see [[test]] below).
 ct-wrap = ["dep:libcrux-ml-kem", "dep:libcrux-ml-dsa", "dep:rand_chacha", "dep:hmac"]
 
 [dependencies]
@@ -81,9 +81,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sy
 # ct-edge's own transport tests (crates/edge/Cargo.toml). Never part of a wasm32 or
 # production build.
 rcgen = { version = "0.13", features = ["zeroize"] }
-# Switches the `ct-wrap` feature on for this crate's own tests (unit and integration), and
-# only for them: a dev-dependency never reaches a dependent crate's build.
-ct-common = { path = ".", features = ["ct-wrap"] }
 # Independent ML-KEM-768 and ML-DSA-65 implementations for the cross tests
 # (tests/ctwrap_cross.rs). Test-only; never part of a production or wasm32 build.
 ml-kem = { version = "=0.3.4" }
@@ -93,3 +90,39 @@ ml-dsa = { version = "=0.1.2" }
 # Third implementation for the cross tests: AWS-LC through aws-lc-rs, the version already in
 # the tree for rustls.
 aws-lc-rs = "1"
+
+# The ct-wrap targets need the feature and say so: without it cargo skips them in a
+# workspace run and refuses them when they are named (`--test <name>`), instead of building
+# the crate with a feature the production build does not have. A self dev-dependency used
+# to switch the feature on for every test run; then no test ever ran in the configuration
+# docker/Dockerfile builds by default. CI runs the suite twice: `cargo test --workspace` and
+# `cargo test --workspace --features ct-wrap` (scripts/ct-wrap-e2e/feature-matrix.py).
+[[test]]
+name = "ctwrap_cross"
+path = "tests/ctwrap_cross.rs"
+required-features = ["ct-wrap"]
+
+[[test]]
+name = "ctwrap_gate_g3"
+path = "tests/ctwrap_gate_g3.rs"
+required-features = ["ct-wrap"]
+
+[[test]]
+name = "ctwrap_handshake"
+path = "tests/ctwrap_handshake.rs"
+required-features = ["ct-wrap"]
+
+[[test]]
+name = "ctwrap_kat"
+path = "tests/ctwrap_kat.rs"
+required-features = ["ct-wrap"]
+
+[[test]]
+name = "ctwrap_mesh"
+path = "tests/ctwrap_mesh.rs"
+required-features = ["ct-wrap"]
+
+[[example]]
+name = "ctwrap_quic_peer"
+path = "examples/ctwrap_quic_peer.rs"
+required-features = ["ct-wrap"]

@@ -19,8 +19,8 @@ test-support = []
 # scripts/ct-wrap-e2e/dep-edges.py checks that), creates no `wrap_*` table, mounts no
 # `/wrap/v1` or `/me/wrap` route, shows no "Services" link, and answers
 # `/internal/channel/authorize` without a `profile`, byte for byte as before. A control
-# plane that serves the profile is built with `--features ct-wrap`. This crate's own tests
-# switch it on through the self dev-dependency below.
+# plane that serves the profile is built with `--features ct-wrap`. No test run switches it
+# on by itself; the ct-wrap tests run with `--features ct-wrap`.
 ct-wrap = ["ct-common/ct-wrap"]
 
 [dependencies]
@@ -69,10 +69,6 @@ base64 = "0.22"
 icu_normalizer = "2.2"
 
 [dev-dependencies]
-# Switches the `ct-wrap` feature on for this crate's own tests (unit and integration); a
-# production build of ct-control-plane does not get it this way (resolver 2 keeps
-# dev-dependency features out of normal builds).
-ct-control-plane = { path = ".", features = ["ct-wrap"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 # Test-only: generate a throwaway RSA key at runtime to prove the JWKS -> verifier

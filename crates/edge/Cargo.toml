@@ -12,9 +12,13 @@ license-file.workspace = true
 # dependency set of main (no libcrux, no changed feature set of any third-party package;
 # scripts/ct-wrap-e2e/dep-edges.py checks that) and answers a join v2 the way an edge
 # before ct-wrap does (`NO len-oob`). An edge that serves `legacy-forward` channels is
-# built with `--features ct-wrap`. This crate's own tests switch it on through the self
-# dev-dependency below, so `cargo test --workspace` covers both the code and the tests.
-ct-wrap = ["ct-common/ct-wrap", "dep:hmac"]
+# built with `--features ct-wrap`. No test run switches it on by itself: the tests of this
+# build are the ones without the feature, the ct-wrap tests run with `--features ct-wrap`
+# (see [[test]] below). `ct-control-plane/ct-wrap` names a dev-dependency: this crate's
+# ct-wrap tests drive a control plane that has the profile, so `cargo test -p ct-edge
+# --features ct-wrap` builds it that way; a build without test targets does not build the
+# dev-dependency at all (resolver 2), and without the feature nothing is switched on.
+ct-wrap = ["ct-common/ct-wrap", "dep:hmac", "ct-control-plane/ct-wrap"]
 
 [dependencies]
 ct-common = { path = "../common" }
@@ -82,14 +86,14 @@ serde_json = "1"
 # feature-on-dev-dependency pattern as ct-client's `ct-control-plane` dev-dep; the
 # feature is empty of production code and never enabled by a non-test build.
 ct-common = { path = "../common", features = ["test-support"] }
-# Switches the `ct-wrap` feature on for this crate's own tests (unit and integration); a
-# production build of ct-edge does not get it this way (resolver 2 keeps dev-dependency
-# features out of normal builds).
-ct-edge = { path = ".", features = ["ct-wrap"] }
 # `test-util` (dev-only) enables tokio's paused clock for the #111 Slowloris timeout test
 # (`#[tokio::test(start_paused = true)]`); it stays out of the production build.
 tokio = { version = "1", features = ["test-util"] }
-ct-control-plane = { path = "../control-plane", features = ["ct-wrap"] }
+# No `ct-wrap` here: a feature on a dev-dependency would switch it on for ct-control-plane
+# and ct-common in every test build of the workspace. The ct-wrap tests of this crate need
+# the control plane with the feature and get it through this crate's own feature (see
+# [features]): `cargo test -p ct-edge --features ct-wrap`.
+ct-control-plane = { path = "../control-plane" }
 tower = { version = "0.5", features = ["util"] }
 # #425: real DER parsing to verify issued certs' actual not_before/not_after fields
 # against parsed output, not just that the code compiles. Already in the workspace's
@@ -102,3 +106,14 @@ ed25519-dalek = "2"
 # listener) proving two browser-shaped members actually admit, pair, and relay through
 # the new listener, not just that the server-side plumbing compiles.
 tokio-tungstenite = "0.24"
+
+# The ct-wrap targets need the feature and say so: without it cargo skips them in a
+# workspace run and refuses them when they are named (`--test <name>`), instead of building
+# the crate with a feature the production build does not have. A self dev-dependency used
+# to switch the feature on for every test run; then no test ever ran in the configuration
+# docker/Dockerfile builds by default. CI runs the suite twice: `cargo test --workspace` and
+# `cargo test --workspace --features ct-wrap` (scripts/ct-wrap-e2e/feature-matrix.py).
+[[test]]
+name = "wrap_legacy_forward_e2e"
+path = "tests/wrap_legacy_forward_e2e.rs"
+required-features = ["ct-wrap"]

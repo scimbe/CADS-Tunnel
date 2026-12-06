@@ -10145,6 +10145,38 @@ mod tests {
         assert_eq!(channel_presence_holders(&ch, now), vec![(h, 0)]);
     }
 
+    /// The build without the feature `ct-wrap` -- what docker/Dockerfile makes by default --
+    /// answers a join v2 as an edge before ct-wrap does: its length is out of range. Runs in
+    /// that build only; the build with the feature holds the window against the constants
+    /// (`wrap_join_v2::the_v2_window_is_the_one_the_feature_off_build_tests`).
+    #[cfg(not(feature = "ct-wrap"))]
+    #[tokio::test]
+    async fn without_the_feature_a_join_v2_is_refused_as_len_oob() {
+        use std::time::Duration;
+        use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
+
+        for len in [7979usize, 8100, 8233] {
+            let (mut client, server_end) = tokio::io::duplex(16 * 1024);
+            let (srv_r, srv_w) = split(server_end);
+            let observed: std::net::SocketAddr = "203.0.113.50:40001".parse().unwrap();
+            // A member of everything: the refusal must come from the length alone.
+            let authorize = |_c: ChannelId, _h: [u8; 32]| async move { Some(([1u8; 32], None, None)) };
+            let server = tokio::spawn(async move {
+                read_channel_join_on_stream(srv_w, srv_r, observed, 500, Duration::from_secs(5), &authorize).await
+            });
+            let mut framed = (len as u16).to_be_bytes().to_vec();
+            framed.extend(std::iter::repeat(0u8).take(len));
+            // The edge answers after the two length bytes and reads no body.
+            let _ = client.write_all(&framed).await;
+            let err = server.await.expect("server task").expect_err("refused").to_string();
+            assert_eq!(err, "channel join request length out of range", "len {len}");
+            let mut ack = Vec::new();
+            let _ = client.read_to_end(&mut ack).await;
+            let text = String::from_utf8_lossy(&ack);
+            assert!(text.starts_with("NO") && text.contains("len-oob"), "len {len}: wire answer {text:?}");
+        }
+    }
+
     /// ct-wrap: admission of a join v2 (`legacy-forward` profile) next to the unchanged v1
     /// path. Gate G20 on the edge side lives here: a member row someone wrote into the
     /// control plane's database gets nobody admitted, because the edge asks for a grant v2
@@ -10417,6 +10449,14 @@ mod tests {
             let (decided, _) = admit(frame(&join), &h, now, Some(ch.operator_ed25519())).await;
             let err = decided.expect_err("revoked");
             assert!(err.contains("revoked"), "{err}");
+        }
+
+        /// The build without the feature tests its refusal of a join v2 with the window
+        /// spelled out (7979..=8233): it has no `ct_common::ctwrap`. This holds the numbers.
+        #[test]
+        fn the_v2_window_is_the_one_the_feature_off_build_tests() {
+            assert_eq!(ct_common::ctwrap::join::WRAP_JOIN_MIN_LEN, 7979);
+            assert_eq!(ct_common::ctwrap::join::WRAP_JOIN_MAX_LEN, 8233);
         }
 
         #[tokio::test]

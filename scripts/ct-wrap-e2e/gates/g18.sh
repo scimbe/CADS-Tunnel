@@ -15,7 +15,7 @@
 GATE=G18; . "$(dirname "$0")/lib.sh"
 need_agent
 N=18; CP=$(port $N 0); EDGE=$(port $N 1); CHAN=$(port $N 2); ORIGIN=$(port $N 3); LISTEN=$(port $N 5); SVC=$(port $N 6); LOCAL=$(port $N 7)
-BIN=$REPO/target/release
+BIN=$BED_BIN
 bed_up "$CP" "$EDGE" "$CHAN"; cd "$BED"
 ADMIN=$(cat "$BED/admin")
 check "control plane answers /healthz ($(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CP/healthz"))" [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$CP/healthz")" = 200 ]
@@ -104,7 +104,7 @@ fi
 
 # (4) the edge's admission on grant v2.
 cd "$REPO"
-if timeout 2400 cargo test --locked -p ct-edge --test wrap_legacy_forward_e2e >"$OUT/edge-e2e.log" 2>&1; then
+if timeout 2400 cargo test --locked -p ct-edge --features ct-wrap --test wrap_legacy_forward_e2e >"$OUT/edge-e2e.log" 2>&1; then
   ok "ct-edge wrap_legacy_forward_e2e: $(grep -E '^test result' "$OUT/edge-e2e.log" | head -1)"
 else
   bad "ct-edge wrap_legacy_forward_e2e failed: $(grep -E 'FAILED|panicked' "$OUT/edge-e2e.log" | head -3 | tr '\n' ' ')"

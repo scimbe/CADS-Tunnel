@@ -8496,6 +8496,39 @@ pub struct ManagedDomainHostnameRow {
 mod tests {
     use super::*;
 
+    /// The build without the feature `ct-wrap` creates none of the profile's tables: its
+    /// schema is the one of a control plane before ct-wrap. Runs in that build only.
+    #[cfg(not(feature = "ct-wrap"))]
+    #[test]
+    fn without_the_feature_the_channel_store_has_no_wrap_table() {
+        let s = SqliteChannelStore::open_in_memory().unwrap();
+        let conn = s.read();
+        let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE name LIKE 'wrap%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "a build without ct-wrap created a table of the profile");
+        let tables: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'channels'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 1, "the classic schema is there");
+    }
+
+    /// The counterpart in the build with the feature: the tables of the profile carry the
+    /// prefix the test above looks for, so it cannot pass for a wrong pattern. The six
+    /// tables of the channel store are named; a later table of the profile has to carry the
+    /// prefix too, which docs/ct-wrap/operations.md promises for the rollout.
+    #[cfg(feature = "ct-wrap")]
+    #[test]
+    fn with_the_feature_the_profile_tables_carry_the_prefix_the_feature_off_test_looks_for() {
+        let s = SqliteChannelStore::open_in_memory().unwrap();
+        let conn = s.read();
+        for table in ["wrap_channels", "wrap_invitations", "wrap_redemptions", "wrap_grants", "wrap_status_reports", "wrap_revocations"] {
+            let n: i64 =
+                conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
+        let n: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'wrap%'", [], |r| r.get(0)).unwrap();
+        assert!(n >= 6, "the pattern of the feature-off test finds the tables of the profile ({n})");
+    }
+
     #[test]
     fn grant_revocation_is_per_digest_idempotent_and_purged_after_expiry() {
         let s = SqliteChannelStore::open_in_memory().unwrap();

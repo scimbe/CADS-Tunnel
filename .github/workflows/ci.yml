@@ -25,6 +25,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # This job is the workspace WITHOUT a cargo feature: the configuration docker/Dockerfile
+      # builds by default and every production image had so far. The ct-wrap code is not in
+      # it, and neither are the ct-wrap tests; the job `gate-ct-wrap` below runs the same
+      # suite with the feature. Until the acceptance review of ce00e9c a self dev-dependency
+      # switched the feature on in every test run, so this configuration was built for
+      # production and never tested; the guard keeps the two runs apart.
+      - name: ct-wrap feature matrix (no test run is quietly the other configuration)
+        run: python3 scripts/ct-wrap-e2e/feature-matrix.py
+
       - name: Build (workspace, -D warnings)
         run: cargo build --workspace --locked
 
@@ -87,6 +96,24 @@ jobs:
         run: |
           cargo install cargo-audit --locked || true
           cargo audit
+
+  # The same suite with the cargo feature `ct-wrap`: the build of an edge and a control
+  # plane that serve the profile `legacy-forward` (image tag suffix `-ctwrap`), and the only
+  # run that contains the ct-wrap tests. Required next to `gate`: a change has to be green in
+  # the configuration that is rolled out by default AND in the one that carries the product.
+  gate-ct-wrap:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (workspace, --features ct-wrap, -D warnings)
+        run: cargo build --workspace --locked --features ct-wrap
+
+      - name: Test (workspace, --features ct-wrap, -D warnings)
+        run: cargo test --workspace --locked --features ct-wrap
 
   # ct-common is deliberately wasm32-portable: it is compiled for the browser
   # channel-claim page (ct-agent-wasm) and the WASM video-conferencing spike. Until now

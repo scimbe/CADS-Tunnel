@@ -14,6 +14,10 @@
 #   GATES_REMOTE_IP  address of the second node as seen from this one
 #   GATES_REMOTE_SSH_OPTS  extra ssh options for the second node
 #   GATES_NET_IMAGE  image with tcpdump, tshark and openssl 3.5 (built by net/build.sh)
+#   CT_BED_BIN       directory with ct-control-plane, ct-edge and ct-client to run the bed
+#                    with, instead of a cargo build of this checkout -- the binaries taken
+#                    out of a built image (image.sh), so that what a gate tests is what the
+#                    image pipeline produced
 #
 # Every process a gate starts runs under `timeout` in its own session and is killed when the
 # gate ends. A gate prints its findings as "ok ..." / "RED ..." lines, ends with one line
@@ -199,11 +203,18 @@ wrap_up() {
 
 # ---- a control plane and an edge of this checkout (release, feature ct-wrap) -----------
 
-BED_BIN=$REPO/target/release
+BED_BIN=${CT_BED_BIN:-$REPO/target/release}
 BED_ISSUER=https://oidc.ct-wrap-gates.invalid/realms/gates
 # bed_build: the three binaries with the feature the profile needs. cargo decides whether
 # there is anything to do, so a binary built without the feature is never taken for one with.
 bed_build() {
+  if [ -n "${CT_BED_BIN:-}" ]; then
+    local b
+    for b in ct-control-plane ct-edge ct-client; do
+      [ -x "$CT_BED_BIN/$b" ] || { echo "testbed: CT_BED_BIN=$CT_BED_BIN has no executable $b" >&2; exit 2; }
+    done
+    return 0
+  fi
   (cd "$REPO" && cargo build -q --locked --release -p ct-control-plane -p ct-edge -p ct-client --features ct-wrap) >&2
 }
 # bed_keys: the testbed's own secrets, random per run and never printed -- the admin token

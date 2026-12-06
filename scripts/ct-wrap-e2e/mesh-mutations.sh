@@ -24,8 +24,8 @@ limit="${CT_MESH_MUTATION_TIMEOUT:-900}"
 golden() { timeout "$limit" cargo test -p ct-common --locked --test golden_classic_mesh 2>&1; }
 profile() {
   timeout "$limit" cargo test -p ct-common --locked --features ct-wrap --lib ctwrap::mesh 2>&1 &&
-  timeout "$limit" cargo test -p ct-common --locked --test ctwrap_mesh 2>&1 &&
-  timeout "$limit" cargo test -p ct-client --locked 2>&1
+  timeout "$limit" cargo test -p ct-common --locked --features ct-wrap --test ctwrap_mesh 2>&1 &&
+  timeout "$limit" cargo test -p ct-client --locked --features ct-wrap 2>&1
 }
 
 for suite in golden profile; do

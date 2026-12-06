@@ -9,8 +9,8 @@ license-file.workspace = true
 # Profile `mesh-pq`: the forward tunnel can run the hybrid suite ct-e2e/1 (X25519 and
 # ML-KEM-768) towards the Origin, selected at run time with CT_CLIENT_E2E (src/pq.rs). Off by
 # default: without it this crate compiles exactly the dependency set it compiled before, and
-# a CT_CLIENT_E2E that asks for ct-e2e/1 is a startup error. This crate's own tests switch it
-# on through the self dev-dependency below, so `cargo test --workspace` always covers it.
+# a CT_CLIENT_E2E that asks for ct-e2e/1 is a startup error. No test run switches it on by itself;
+# the ct-wrap tests run with `--features ct-wrap` (see [[test]] below).
 ct-wrap = ["ct-common/ct-wrap"]
 
 [dependencies]
@@ -25,9 +25,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 futures-util = "0.3"
 
 [dev-dependencies]
-# Switches the `ct-wrap` feature on for this crate's own tests, and only for them: a
-# dev-dependency never reaches a production build or a dependent crate.
-ct-client = { path = ".", features = ["ct-wrap"] }
 ct-edge = { path = "../edge" }
 # ct-agent moved to its own repo (scimbe/ct-agent) -- these integration tests
 # (bench.rs, rendezvous.rs) still exercise it end-to-end, now via a pinned git dep.
@@ -46,3 +43,14 @@ tokio = { version = "1", features = ["test-util"] }
 # (ct-common / ct-edge deps), dev-only here.
 ed25519-dalek = "2"
 serde_json = "1"
+
+# The ct-wrap targets need the feature and say so: without it cargo skips them in a
+# workspace run and refuses them when they are named (`--test <name>`), instead of building
+# the crate with a feature the production build does not have. A self dev-dependency used
+# to switch the feature on for every test run; then no test ever ran in the configuration
+# docker/Dockerfile builds by default. CI runs the suite twice: `cargo test --workspace` and
+# `cargo test --workspace --features ct-wrap` (scripts/ct-wrap-e2e/feature-matrix.py).
+[[test]]
+name = "pq_forward"
+path = "tests/pq_forward.rs"
+required-features = ["ct-wrap"]

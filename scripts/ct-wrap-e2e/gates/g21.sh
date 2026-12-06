@@ -31,8 +31,8 @@ cargo_check() { # text log command...
 cd "$REPO"
 cargo_check "golden test of the classic tunnel and mesh plane" golden-mesh.log cargo test --locked -p ct-common --test golden_classic_mesh
 cargo_check "ct-common, profile mesh-pq (unit tests)" common-mesh-unit.log cargo test --locked -p ct-common --features ct-wrap --lib ctwrap::mesh
-cargo_check "ct-common, profile mesh-pq (tests/ctwrap_mesh.rs)" common-mesh.log cargo test --locked -p ct-common --test ctwrap_mesh
-cargo_check "ct-client (forward tunnel under ct-e2e/1 among its tests)" client.log cargo test --locked -p ct-client
+cargo_check "ct-common, profile mesh-pq (tests/ctwrap_mesh.rs)" common-mesh.log cargo test --locked -p ct-common --features ct-wrap --test ctwrap_mesh
+cargo_check "ct-client (forward tunnel under ct-e2e/1 among its tests)" client.log cargo test --locked -p ct-client --features ct-wrap
 cargo_check "ct-agent, mesh_pq" agent-mesh.log bash -c "cd '$CT_AGENT_REPO' && cargo test --locked -p ct-agent --lib mesh_pq"
 
 bed_build
