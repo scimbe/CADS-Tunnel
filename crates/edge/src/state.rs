@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use ct_common::metrics::Counter;
@@ -554,13 +554,21 @@ pub enum AgentKeyReason {
     /// at, so [`EdgeState::register_with_candidate_checked`] keeps a single
     /// `Result` return instead of a second error type.
     Revoked,
+    /// CADS-Tunnel#1187 (1): a registration arrived while the tunnel was
+    /// already held by a live registration from a DIFFERENT source address --
+    /// two hosts hold the same Routing Token. Informational like
+    /// `second_unproven` (redundant Agents on two hosts are allowed, #8), but
+    /// the edge routes to the newest registration, so a stale host that
+    /// reconnects last silently takes the hostname over. Counted next to the
+    /// registration's own reason; alert on it.
+    DuplicateHolder,
 }
 
 impl AgentKeyReason {
     /// Every reason, in render order. A reason added here can no longer be
     /// silently missing from `/metrics` (same pattern as
     /// [`TcpDeliverWaitOutcome::ALL`]).
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Unproven,
         Self::UnprovenBesideProven,
         Self::SecondUnproven,
@@ -575,6 +583,7 @@ impl AgentKeyReason {
         Self::Oversize,
         Self::EvictedOnEnforce,
         Self::Revoked,
+        Self::DuplicateHolder,
     ];
 
     /// Stable snake_case wire name for the log line and the snapshot.
@@ -594,6 +603,7 @@ impl AgentKeyReason {
             Self::Oversize => "oversize",
             Self::EvictedOnEnforce => "evicted_on_enforce",
             Self::Revoked => "revoked",
+            Self::DuplicateHolder => "duplicate_holder",
         }
     }
 }
@@ -659,11 +669,16 @@ fn agent_key_violation_line(
 }
 
 /// B2: every reason but `second_unproven` is at zero on this tunnel.
+/// `duplicate_holder` (#1187) is an alert signal, not a key observation: it is
+/// always counted next to the registration's own reason, which decides.
 fn agent_key_only_tolerated(entry: &AgentKeyTunnelCounts) -> bool {
-    entry
-        .reasons
-        .iter()
-        .all(|(reason, count)| *count == 0 || *reason == AgentKeyReason::SecondUnproven)
+    entry.reasons.iter().all(|(reason, count)| {
+        *count == 0
+            || matches!(
+                reason,
+                AgentKeyReason::SecondUnproven | AgentKeyReason::DuplicateHolder
+            )
+    })
 }
 
 /// Upper bound on tracked tunnels, mirroring `WindowLogThrottle`'s
@@ -1170,6 +1185,12 @@ pub struct EdgeState<H> {
     /// mode lookup never serializes against a registration; taken before
     /// `agents` where both are needed, never after.
     agent_key_policy: Mutex<AgentKeyPolicy>,
+    /// CADS-Tunnel#1187 (1): `CT_EDGE_AGENT_KEY_ENFORCE_PROVEN`. When set, a
+    /// tunnel whose key is pinned by a proven registration runs on `Enforce`
+    /// from that moment on, whatever the default mode says -- the move "from
+    /// log to enforce once tunnels have proven keys" without listing them in
+    /// the enforce file. Off by default (nothing changes).
+    agent_key_enforce_proven: AtomicBool,
 }
 
 impl<H: Clone> EdgeState<H> {
@@ -1235,6 +1256,7 @@ impl<H: Clone> EdgeState<H> {
             agent_key_untracked: Counter::default(),
             agent_pins: Mutex::new(HashMap::new()),
             agent_key_policy: Mutex::new(AgentKeyPolicy::default()),
+            agent_key_enforce_proven: AtomicBool::new(false),
             active_tunnels_gauge: AtomicU64::new(0),
             total_registrations_gauge: AtomicU64::new(0),
         }
@@ -2803,6 +2825,24 @@ impl<H: Clone> EdgeState<H> {
                 }
             }
         }
+        // #1187 (1): this proof just made the tunnel `Enforce` under
+        // `CT_EDGE_AGENT_KEY_ENFORCE_PROVEN` -- the unproven holders admitted
+        // while it was on `Log` go now, exactly like a switch by policy.
+        if proves_pin
+            && mode == AgentKeyMode::Log
+            && self.agent_key_mode_for(&token) == AgentKeyMode::Enforce
+        {
+            removed.extend(self.enforce_tunnel_locked(&token));
+        }
+        if self.duplicate_holder_locked(&token, candidate) {
+            self.note_agent_key_violation(
+                &token,
+                AgentKeyReason::DuplicateHolder,
+                AgentKeyAction::Admitted,
+                mode,
+                remote,
+            );
+        }
         let id = self.register_locked(token.clone(), handle);
         self.candidates
             .write_safe()
@@ -2847,6 +2887,26 @@ impl<H: Clone> EdgeState<H> {
         } else {
             PinOutcome::Rejected(AgentKeyReason::ForeignKey)
         }
+    }
+
+    /// CADS-Tunnel#1187 (1): is `token` still held by a live registration
+    /// whose source address differs from `candidate`'s? The last stored
+    /// candidate is the newest live holder's address. Same IP, other port is
+    /// the tolerated reconnect overlap (#8), not a second host.
+    /// `registration_lock` is assumed held.
+    fn duplicate_holder_locked(&self, token: &RoutingToken, candidate: SocketAddr) -> bool {
+        let live = self
+            .agents
+            .read_safe()
+            .get(token)
+            .is_some_and(|v| !v.is_empty());
+        if !live {
+            return false;
+        }
+        self.candidates
+            .read_safe()
+            .get(token)
+            .is_some_and(|prev| prev.ip().to_canonical() != candidate.ip().to_canonical())
     }
 
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (B2) --
@@ -2979,7 +3039,28 @@ impl<H: Clone> EdgeState<H> {
     /// [`set_agent_key_policy`](Self::set_agent_key_policy) says otherwise.
     pub fn agent_key_mode_for(&self, token: &RoutingToken) -> AgentKeyMode {
         let hash = agent_key_token_hash(token);
-        self.agent_key_policy.lock_safe().mode_for(&hash)
+        let by_policy = self.agent_key_policy.lock_safe().mode_for(&hash);
+        if by_policy == AgentKeyMode::Enforce {
+            return AgentKeyMode::Enforce;
+        }
+        // #1187 (1): the policy guard is released before the pin map is taken
+        // -- never both at once.
+        if self.agent_key_enforce_proven.load(Ordering::Relaxed)
+            && self
+                .agent_pins
+                .lock_safe()
+                .get(token)
+                .is_some_and(|pin| pin.pin.is_some())
+        {
+            return AgentKeyMode::Enforce;
+        }
+        AgentKeyMode::Log
+    }
+
+    /// CADS-Tunnel#1187 (1): put `CT_EDGE_AGENT_KEY_ENFORCE_PROVEN` in force.
+    /// Set once at startup, before the first registration.
+    pub fn set_agent_key_enforce_proven(&self, on: bool) {
+        self.agent_key_enforce_proven.store(on, Ordering::Relaxed);
     }
 
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N8) --
@@ -3868,6 +3949,96 @@ mod tests {
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049
     fn count(state: &EdgeState<u32>, t: &RoutingToken, reason: AgentKeyReason) -> u64 {
         state.agent_key_violations_for(&agent_key_token_hash(t), reason)
+    }
+
+    fn cand_ip(last: u8, port: u16) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, last], port))
+    }
+
+    /// #1187 (1): a second live holder from another host is counted as
+    /// `duplicate_holder`; a reconnect from the same host (other port) is not.
+    #[test]
+    fn duplicate_holder_from_a_second_host_is_counted_1187() {
+        let state = EdgeState::<u32>::new();
+        let t = token(71);
+        let reg = |h: u32, c: SocketAddr| {
+            state
+                .register_with_candidate_checked(t.clone(), h, c, AgentKeyMode::Log, None, None)
+                .expect("Log admits")
+        };
+        reg(1, cand_ip(1, 4000));
+        reg(2, cand_ip(1, 4001));
+        assert_eq!(
+            count(&state, &t, AgentKeyReason::DuplicateHolder),
+            0,
+            "same host, new port: the reconnect overlap of #8"
+        );
+        reg(3, cand_ip(2, 4000));
+        assert_eq!(count(&state, &t, AgentKeyReason::DuplicateHolder), 1);
+        assert_eq!(
+            state.agent_key_violations_by_reason(AgentKeyReason::DuplicateHolder),
+            1
+        );
+        assert_eq!(state.route(&t), Some(3), "Log still admits: newest wins");
+
+        let fresh = token(72);
+        let (id, _) = state
+            .register_with_candidate_checked(fresh.clone(), 9, cand_ip(1, 1), AgentKeyMode::Log, None, None)
+            .unwrap();
+        state.remove_registration(&fresh, id);
+        state
+            .register_with_candidate_checked(fresh.clone(), 10, cand_ip(2, 1), AgentKeyMode::Log, None, None)
+            .unwrap();
+        assert_eq!(
+            count(&state, &fresh, AgentKeyReason::DuplicateHolder),
+            0,
+            "a new host after the old one is gone is a move, not a duplicate"
+        );
+    }
+
+    /// #1187 (1): `duplicate_holder` alone never keeps a proven tunnel out of
+    /// the enforce readiness verdict -- it is an alert, not a key observation.
+    #[test]
+    fn duplicate_holder_is_tolerated_by_enforce_readiness_1187() {
+        let state = EdgeState::<u32>::new();
+        let t = token(73);
+        state.note_agent_key_proven(&t);
+        note_violation(&state, &t, AgentKeyReason::DuplicateHolder);
+        assert!(state.agent_key_ready_for_enforce(&agent_key_token_hash(&t)));
+    }
+
+    /// #1187 (1): with enforce-proven off (the default) a pinned tunnel stays
+    /// on `Log`; switched on, the first proof moves it to `Enforce`, evicts the
+    /// unproven holder that was there and refuses the next unproven one.
+    #[test]
+    fn enforce_proven_moves_a_pinned_tunnel_to_enforce_1187() {
+        let off = EdgeState::<u32>::new();
+        let t = token(74);
+        off.register_with_candidate_checked(t.clone(), 1, cand(1), AgentKeyMode::Log, Some(proof(1, 100)), None)
+            .unwrap();
+        assert_eq!(off.agent_key_mode_for(&t), AgentKeyMode::Log, "default unchanged");
+        assert!(off
+            .register_with_candidate_checked(t.clone(), 2, cand(2), AgentKeyMode::Log, None, None)
+            .is_ok());
+
+        let on = EdgeState::<u32>::new();
+        on.set_agent_key_enforce_proven(true);
+        let t = token(75);
+        on.register_with_candidate_checked(t.clone(), 1, cand(1), AgentKeyMode::Log, None, None)
+            .expect("no pin yet: Log admits the old, unproven Agent");
+        assert_eq!(on.agent_key_mode_for(&t), AgentKeyMode::Log);
+        let (_id, removed) = on
+            .register_with_candidate_checked(t.clone(), 2, cand(2), AgentKeyMode::Log, Some(proof(1, 100)), None)
+            .expect("the proof pins the tunnel");
+        assert_eq!(removed, vec![1], "the unproven holder is evicted for the caller to close");
+        assert_eq!(on.agent_key_mode_for(&t), AgentKeyMode::Enforce);
+        assert_eq!(on.route(&t), Some(2));
+        assert!(
+            on.register_with_candidate_checked(t.clone(), 3, cand(3), AgentKeyMode::Log, None, None)
+                .is_err(),
+            "a stale caller-read Log does not let an unproven holder back in"
+        );
+        assert_eq!(on.route(&t), Some(2), "the proven Agent keeps the hostname");
     }
 
     #[test]

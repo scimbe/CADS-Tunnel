@@ -1,5 +1,10 @@
-# ICC: kein LoadBalancer/NodePort, kein UDP. Nur TCP, nur ClusterIP.
+# ICC: kein LoadBalancer/NodePort, nur ClusterIP.
 # Der Ingress (ssl-passthrough) adressiert den Front-Door-Port 8443.
+# #1187 (5): der Channel-Broker (4435 Rendezvous, 4436 Relay) spricht QUIC, also
+# UDP und TCP auf denselben Ports -- wie docker/deploy/k8s/edge-service.yaml. Ohne
+# die UDP-Eintraege erreichten Pods im Cluster den Broker nur per TCP-Fallback
+# (gefunden im G18-K8s-Lauf). Zahl statt Name als targetPort: der Pod nennt seine
+# UDP-Ports nicht, ein Service-Port per Nummer braucht keinen benannten containerPort.
 apiVersion: v1
 kind: Service
 metadata:
@@ -16,3 +21,5 @@ spec:
     - {name: tls-tcp, port: 4433, targetPort: tls-tcp, protocol: TCP}
     - {name: chan-rndzv-tcp, port: 4435, targetPort: chan-rndzv-tcp, protocol: TCP}
     - {name: chan-relay-tcp, port: 4436, targetPort: chan-relay-tcp, protocol: TCP}
+    - {name: chan-rndzv-udp, port: 4435, targetPort: 4435, protocol: UDP}
+    - {name: chan-relay-udp, port: 4436, targetPort: 4436, protocol: UDP}
