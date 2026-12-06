@@ -15,7 +15,7 @@ Zeilen, die das Skript selbst schreibt, beginnen mit `#` (Szenentitel, Messwert)
 |---|---|
 | Sprecher | „Thomas“ |
 | Sprache | Deutsch, kurze Sätze, keine Dehnung |
-| Länge | Terminal etwa 2 Minuten, Browser etwa 40 Sekunden |
+| Länge | Terminal etwa 2,5 Minuten, Browser etwa 45 Sekunden; die Pausen im Skript geben dem Sprechtext je Szene seine Zeit |
 | Bild | `ct-wrap-demo.cast` (118 × 34 Zeichen), `ct-wrap-demo-browser.webm` (1280 × 720) |
 | Rollen im Bild | `anbieter$` betreibt den Dienst, `nutzer$` ist die eingeladene Person |
 
@@ -217,7 +217,7 @@ b856ad91e5cb  member     92c83e42e205d565  89d         alice
 grant of b856ad91e5cb revoked; a running expose ends the session within two seconds
 ct-agent expose: session of member 92c83e42e205d565 ended (revoked)
 ct-agent wrap: this member's grant was revoked
-# gemessen: wrap endete 1.66 s nach dem Widerruf, Exit-Status 77
+# gemessen: wrap endete 3.13 s nach dem Widerruf, Exit-Status 77
 
 psql: error: connection to server at "127.0.0.1", port 23906 failed: Connection refused
 
@@ -226,12 +226,12 @@ Exit-Status 77
 ```
 
 Die Zeile `# gemessen: …` schreibt das Skript; die Zahl misst es bei jeder Aufnahme
-neu. Die Prüfung der Aufnahme verlangt höchstens 10 Sekunden und den Status 77.
+neu (auf dem Testbed zwischen 1,5 und 3,2 Sekunden). Die Prüfung der Aufnahme verlangt höchstens 10 Sekunden und den Status 77.
 
 **Thomas.**
 „Alice verlässt das Projekt. Der Anbieter sieht seine Mitglieder. Ein Befehl:
-`revoke`. Die laufende Sitzung endet. Hier gemessen: nach weniger als zwei
-Sekunden. Alices Agent beendet sich selbst. Die Anwendung erreicht nichts mehr.
+`revoke`. Die laufende Sitzung endet nach wenigen Sekunden. Die gemessene Zeit
+steht im Bild. Alices Agent beendet sich selbst. Die Anwendung erreicht nichts mehr.
 Ein neuer Versuch scheitert sofort. Die Berechtigung ist widerrufen. Der Dienst
 selbst lief die ganze Zeit weiter. Unverändert.“
 

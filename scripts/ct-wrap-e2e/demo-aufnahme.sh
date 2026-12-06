@@ -41,6 +41,7 @@ if [ "${1:-}" = "--play" ]; then
   nap() { [ "$pace" = 0 ] || sleep "$(python3 -c "print($1*$pace)")"; }
   facts=$DEMO_WORK/facts.env; : >"$facts"
   fact() { printf '%s=%q\n' "$1" "$2" >>"$facts"; }
+  # The pauses give the narration of each scene its time (docs/ct-wrap/demo-drehbuch.md).
   title() { nap 1.2; printf '\n\033[1;36m# %s\033[0m\n' "$*"; nap 1.5; }
   # show <role> <command line>: print the prompt, type the line, then run exactly that line
   # in the role's environment (its own HOME; the provider also has the testbed's addresses).
@@ -78,33 +79,35 @@ if [ "${1:-}" = "--play" ]; then
 
   title "Szene 1: der Altdienst. PostgreSQL ohne TLS, nur auf Loopback des Anbieters."
   run anbieter "psql \"$PG\" -c 'select artikel, bestand from lager order by 1' -c 'show ssl'" || true
+  nap 9
 
   title "Szene 2: expose. Ein Befehl auf dem Host des Dienstes."
   start anbieter expose "ct-agent expose 127.0.0.1:$DEMO_PG --name lager"
   await "$DEMO_WORK/expose.log" '^ctw1-' 60 || true
-  nap 3
+  nap 16
 
   title "Szene 3: Einladung. Ein Code für genau eine Person."
   run anbieter "ct-agent expose invite lager --label alice --valid 1h | tee code.txt" || true
   CODE=$(grep -m1 -E '^ctw1-' "$DEMO_WORK/code.txt" || true)
-  nap 2
+  nap 14
 
   title "Szene 4: wrap. Ein Befehl auf dem Rechner der Nutzerin."
   start nutzer wrap "ct-agent wrap '$CODE' --name lager --map lager=$DEMO_LOCAL"
   await "$DEMO_WORK/wrap.log" 'pq_e2e_established' 60 || true
   # shellcheck disable=SC2046
   for _ in $(seq 1 50); do $(as nutzer) ct-agent wrap status lager --json 2>/dev/null | grep -q '"connected"' && break; sleep 0.2; done
-  nap 3
+  nap 12
   run nutzer "ct-agent wrap status" || true
-  nap 2
+  nap 8
 
   title "Szene 5: die Altanwendung. psql, unverändert, spricht über den Kanal."
   run nutzer "psql \"$VIA\" -c 'select artikel, bestand from lager order by 1'" && fact through_channel yes || fact through_channel no
   run nutzer "psql \"$VIA\" -c \"update lager set bestand = bestand - 1 where artikel = 'Schraube M4' returning artikel, bestand\"" || true
-  nap 2
+  nap 12
 
   title "Szene 6: Widerruf. Der Anbieter entzieht den Zugang."
   run anbieter "ct-agent expose members lager" || true
+  nap 5
   # shellcheck disable=SC2046
   MID=$($(as anbieter) ct-agent expose members lager --json 2>/dev/null | python3 -c 'import json,sys; print(next((m["id"] for m in json.load(sys.stdin) if m.get("label")=="alice" and m["state"]=="member"), ""))' || true)
   WPID=$(cat "$DEMO_WORK/wrap.pid")
@@ -117,10 +120,11 @@ if [ "${1:-}" = "--play" ]; then
   fact revoke_seconds "$(python3 -c "print(f'{$T1-$T0:.2f}')")"
   fact wrap_exit "$rc"
   printf '\033[1;36m# gemessen: wrap endete %s s nach dem Widerruf, Exit-Status %s\033[0m\n' "$(python3 -c "print(f'{$T1-$T0:.2f}')")" "$rc"
-  nap 2
+  nap 6
   run nutzer "psql \"$VIA\" -c 'select count(*) from lager'" && fact after_revoke_query yes || fact after_revoke_query no
+  nap 4
   rc=0; run nutzer "ct-agent wrap run lager --map lager=$DEMO_LOCAL; echo \"Exit-Status \$?\"" || rc=$?
-  nap 3
+  nap 8
   exit 0
 fi
 

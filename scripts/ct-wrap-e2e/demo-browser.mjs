@@ -77,7 +77,7 @@ try {
   // The member opens the link once; the shell enrols and the application's login appears.
   await page.goto(origin + '/#' + code);
   await page.waitForURL(origin + '/login');
-  await sleep(2500);
+  await sleep(8000);
   await page.locator('input[name=user]').pressSequentially('alice', { delay: 90 * pace });
   await page.locator('input[name=password]').pressSequentially('correct horse', { delay: 60 * pace });
   await sleep(800);
@@ -86,7 +86,7 @@ try {
   await page.waitForFunction(() => document.getElementById('who').textContent === 'alice');
   await page.waitForFunction(() => /^([3-9]|\d\d)/.test(document.getElementById('ticks').textContent), null, { timeout: 20000 });
   check('the unchanged application works in the browser through the tunnel: cookie login, API call, server-sent events', true);
-  await sleep(4000);
+  await sleep(10000);
 
   const events = err.split('\n').filter((l) => l.includes('pq_e2e_established'));
   console.log('event: ' + (events[0] || '(none)'));
@@ -107,9 +107,9 @@ try {
     return a === b;
   }, 15000).catch(() => {});
   check('after `expose revoke` the page gets no further event (' + (stalled ? ((stalled - t0) / 1000).toFixed(1) + ' s' : 'still running') + '; last before: ' + ticksBefore + ')', stalled !== null && stalled - t0 <= 10000);
-  await sleep(2500);
+  await sleep(7000);
   await page.reload().catch(() => {});
-  await sleep(3500);
+  await sleep(8000);
   const shellState = await page.getAttribute('html', 'data-ct-wrap').catch(() => null);
   const title = await page.title().catch(() => '');
   const who = await page.evaluate(() => fetch('/api/whoami').then((r) => r.status).catch(() => 0)).catch(() => 0);
