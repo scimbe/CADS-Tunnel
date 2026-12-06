@@ -14,7 +14,8 @@
 #      curve25519-sha256, and the queries of postgres, mariadb and redis in clear text. The
 #      same strings do not occur in the session between wrap and expose.
 #
-# Not in the matrix: xrdp, tigervnc, telnetd (no pinned images on the test node).
+# Not in the matrix: tigervnc, telnetd (no pinned images on the test node). An RDP session
+# against the pinned xrdp image runs in G16.
 GATE=G6; . "$(dirname "$0")/lib.sh"; . "$GATES_DIR/legacy.sh"
 need_agent
 N=6; LISTEN=$(port $N 1)
@@ -52,7 +53,7 @@ for app in "${APPS[@]}"; do
   if cmp -s "$OUT/before-$app.txt" "$OUT/after-$app.txt"; then ok "$app: image, configuration and file system unchanged ($(cut -c1-40 "$OUT/after-$app.txt")...)"; else bad "$app: server changed: $(cat "$OUT/before-$app.txt") -> $(cat "$OUT/after-$app.txt")"; fi
   check "$app: image is the pinned digest" bash -c "docker image inspect --format '{{index .RepoDigests 0}}' \$(docker inspect --format '{{.Image}}' $(legacy_name "$app")) | grep -q '$(legacy_image "$app" | cut -d@ -f2)'"
 done
-note "not in the matrix: xrdp, tigervnc, telnetd"
+note "not in the matrix: tigervnc, telnetd (xrdp: one session in G16)"
 
 section G6b
 leg() { net tshark -r /out/legs.pcap -Y "tcp.port == ${SRV[$1]} && tcp.len > 0" -w "/out/leg-$1.pcap" 2>/dev/null; }

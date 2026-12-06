@@ -3,15 +3,17 @@
 # each server with a read-only root file system and published on one loopback port. Sourced
 # after lib.sh. Clients are the same images (or the host's ssh), run with --network host.
 #
-#   legacy_start <app> <port>      apps: postgres mariadb redis nginx ssh
+#   legacy_start <app> <port>      apps: postgres mariadb redis nginx ssh rdp
 #   legacy_client <app> <port>     run the app's functional test against 127.0.0.1:<port>,
 #                                  print its result (identical for the direct and the wrapped way)
+#   rdp_session <port> <tag> <s>   one RDP session of <s> seconds on a virtual display (gates/rdp)
 #   legacy_fingerprint <app>       image id, container config and "docker diff" of the server
 IMG_postgres=postgres@sha256:1d04b9ba1d4996401f2552b51beda8187f175c0645c091e4781134fc9c9a3eef   # 16.6-alpine
 IMG_mariadb=mariadb@sha256:41d89394db8e777d96058d4cf5cf4daf1ed87f76192154f3d89572676f1e2327     # 10.11.10
 IMG_redis=redis@sha256:c1e88455c85225310bbea54816e9c3f4b5295815e6dbf80c34d40afc6df28275         # 7.4.1-alpine
 IMG_nginx=nginx@sha256:814a8e88df978ade80e584cc5b333144b9372a8e3c98872d07137dbf3b44d0e4         # 1.27.3-alpine
 IMG_ssh=linuxserver/openssh-server@sha256:a40b2dc8d0bc72e49355fbdf695ccf0ad18f268e7543c53f7f5ac83ee2fcc10b  # 9.7_p1-r4-ls172
+IMG_rdp=linuxserver/rdesktop@sha256:cbf4ee807472acdea1c8d8483c7801c2a0e9a6ad155d1c103fa6c39b5768fb7b       # ubuntu-xfce (xrdp), ls190
 IMG_curl=curlimages/curl@sha256:83a505ba2ba62f208ed6e410c268b7b9aa48f0f7b403c8108b9773b44199dbba  # 8.11.0
 LEGACY_PW=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
 LEGACY_HOST=legacy-web.ct-wrap-gates.test
@@ -76,10 +78,31 @@ legacy_start() {
       # first start, so /config is a tmpfs instead of a read-only root.
       docker run -d --name "$name" --tmpfs /config:exec -e PUBLIC_KEY="$(cat "$OUT/ssh/id.pub")" -e USER_NAME=legacy \
         -p "127.0.0.1:$port:2222" "$image" >/dev/null ;;
+    rdp)
+      # A whole desktop (xrdp, sesman, xfce): it writes its home and run directories, so no
+      # read-only root. User and password are the image's own defaults (abc/abc).
+      docker run -d --name "$name" --shm-size 1g -p "127.0.0.1:$port:3389" "$image" >/dev/null
+      local i
+      for i in $(seq 1 120); do
+        if docker logs "$name" 2>&1 | grep -q -F '[ls.io-init] done.' && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then return 0; fi
+        sleep 1
+      done
+      echo "legacy rdp on port $port did not come up" >&2; docker logs "$name" 2>&1 | tail -15 >&2; return 1 ;;
     *) echo "legacy_start: $app" >&2; return 2 ;;
   esac
   legacy_wait "$app" "$port"
 }
+
+GATES_RDP_IMAGE=${GATES_RDP_IMAGE:-ct-wrap-gates-rdp:1}
+# rdp_session <port> <tag> <seconds>: FreeRDP against 127.0.0.1:<port> on a virtual display,
+# held for <seconds>. Prints "connected=<0|1> held=<0|1> colors=<n> size=<WxH>"; the picture
+# of the session and the client's log go to $OUT/rdp-<tag>.png / .log.
+rdp_session() {
+  docker image inspect "$GATES_RDP_IMAGE" >/dev/null 2>&1 || bash "$GATES_DIR/rdp/build.sh" >/dev/null
+  docker run --rm --network host -v "$OUT:/out" "$GATES_RDP_IMAGE" rdp-session 127.0.0.1 "$1" abc abc "$3" "$2"
+}
+# rdp_desktops: the desktop sessions running in the server (xfce4-session processes of abc).
+rdp_desktops() { docker exec "$(legacy_name rdp)" sh -c 'pgrep -c -u abc -x xfce4-session || true'; }
 
 legacy_wait() {
   local i
