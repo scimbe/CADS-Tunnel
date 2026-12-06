@@ -216,8 +216,8 @@ is not needed against a recording adversary.
 The rebuild is make-before-break: streams that are open when the bound is
 reached finish on the old session, which takes no new stream (*drain*). A
 drain is bounded by time and by bytes, whichever is used up first
-(`DrainPolicy`, `crates/common/src/ctwrap/drain.rs`; CTO decision 28):
-10 minutes or 256 MiB by default, configurable within 30 s to 2 h and 1 MiB to
+(`DrainPolicy`, `crates/common/src/ctwrap/drain.rs`; CTO decisions 28 and 29):
+2 hours or 2 GiB by default, configurable within 30 s to 2 h and 1 MiB to
 2 GiB, and never unbounded: zero and "unlimited" are refused at the start. At
 the limit the remaining streams are reset with a code of their own and the
 session is closed; the agent implements that order.
@@ -227,28 +227,29 @@ Why these defaults:
 - **A drain must be bounded at all.** Without a bound one stream that never
   ends keeps a set of keys alive for the life of the process, and the key
   bound above would be a statement about new streams only. With the bound, a
-  correct initiator uses no key for more than 1 h 10 min or 1.25 GiB, and the
+  correct initiator uses no key for more than 3 h or 3 GiB, and the
   responder, which starts its own drain at twice the key bound, lets no peer
-  exceed 2 h 10 min or 2.25 GiB.
-- **10 minutes** is one sixth of the key age bound: the time a key may be in
-  use grows by about 17 %, not by a multiple. It is longer than the idle and
-  request timeouts that the services behind a legacy forward commonly have
-  (database statements, HTTP requests, an interactive command), so traffic of
-  that kind ends by itself inside the drain and sees no reset.
-- **256 MiB** is one quarter of the key volume bound, by the same reasoning,
-  and it keeps the old key far inside the limits of the cipher: the 64-bit
-  nonce of the transport and the bounds for ChaCha20-Poly1305 are not what
-  limits 1.25 GiB. The volume bound exists so that a fast bulk stream cannot
-  turn "10 minutes" into many GiB under old keys (at 1 Gbit/s ten minutes are
-  about 70 GiB).
+  exceed 4 h or 4 GiB.
+- **2 hours and 2 GiB, the largest values of the range** (decision 29,
+  replacing the 10 minutes and 256 MiB of decision 28). A stable connection
+  comes first: a key renewal must not reset a connection that is doing
+  ordinary work. With 256 MiB a transfer of 1 GiB in one stream was reset
+  256 MiB after the renewal (gate G7 was red for it). With 2 GiB a single
+  stream carries 3 GiB before a renewal can reset it, and an interactive
+  session lives three hours.
+- **What that costs.** A key is in use for up to three times its bound. That
+  is still far inside the limits of the cipher: the 64-bit nonce of the
+  transport and the bounds for ChaCha20-Poly1305 are not what limits 3 GiB.
+  What grows is the time in which a key that leaked from the memory of one
+  end still decrypts live traffic. The protection against a recording
+  adversary is unchanged: every session has its own hybrid handshake.
 - **Both bounds, not one.** Time alone does not bound the volume of a fast
   stream; bytes alone never end a silent one.
 - **The range.** Below 30 s or 1 MiB a renewal resets ordinary requests that
   were in flight. Above 2 h or 2 GiB the drain would be longer than twice the
   key bound itself and the key bound would no longer describe how keys are
   used.
-- **No "off".** An operator who needs long streams sets 2 h and 2 GiB and
-  knows the bound; a setting without a bound could not be told from a mistake.
+- **No "off".** A setting without a bound could not be told from a mistake.
 
 The limit is local policy of each end. It is not part of the channel id, the
 grant or the handshake, and it changes no byte on the wire of a session that
