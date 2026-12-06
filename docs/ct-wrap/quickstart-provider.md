@@ -6,7 +6,7 @@ end-to-end handshake is hybrid, without touching the service.
 
 > **State.** The commands of steps 2, 3 and 5 are the ones of the branch
 > `ct-wrap/integration` of `ct-agent` and were replayed there on Linux (gates
-> G13 and G18). They are in the candidate `v0.9.0-ctwrap.rc.2`, a pre-release that is
+> G13 and G18). They are in the candidate `v0.9.0-ctwrap.rc.3`, a pre-release that is
 > not for production: step 1 installs it by name. Without `--version` the
 > installers install v0.8.1, which has neither `expose` nor `wrap`. The install
 > command and one command per side were replayed on Linux, macOS and Windows
@@ -40,8 +40,8 @@ end-to-end handshake is hybrid, without touching the service.
 ### Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.sh -o setup.sh
-bash setup.sh --client-only --version 0.9.0-ctwrap.rc.2
+curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.3/scripts/setup.sh -o setup.sh
+bash setup.sh --client-only --version 0.9.0-ctwrap.rc.3
 ```
 
 The script checks the checksum and the release signature (Ed25519 and
@@ -49,12 +49,23 @@ ML-DSA-65) and puts `ct-agent` into the current directory. An installed agent
 of this line moves to another release with `ct-agent update --version <V>` and
 back with `ct-agent update --rollback`.
 
+#### Before you install: Python 3
+
 The script needs `curl` and Python 3. It checks both halves of the release
 signature itself, with a verifier it carries, and not through the file it has
-just downloaded. Where there is no Python 3 it installs nothing and says so;
-install Python 3 (macOS: `xcode-select --install`), or name a `ct-agent` that
-is already on the machine as the checker: `CT_AGENT_VERIFIER=/path/to/ct-agent`.
-The same holds for `setup.ps1` on Windows.
+just downloaded. It looks for Python 3 first: where there is none it stops
+before it downloads anything, says what is missing and why, and installs
+nothing. The same holds for `setup.ps1` on Windows.
+
+| System | Command |
+|--------|---------|
+| Debian, Ubuntu | `sudo apt install python3` |
+| macOS | `brew install python` |
+| Windows | `winget install Python.Python.3` |
+
+Any other system: <https://www.python.org/downloads/>. Instead of Python you
+can name a `ct-agent` that is already on the machine as the checker:
+`CT_AGENT_VERIFIER=/path/to/ct-agent`.
 
 `--client-only` installs the binary and nothing else; `expose` does the rest.
 Download first, read, then run. Piping the script into a shell is shorter and
@@ -72,8 +83,8 @@ In PowerShell (replayed on `x86_64`):
 $dir = "$env:LOCALAPPDATA\ct-agent"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Set-Location $dir
-Invoke-WebRequest https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.ps1 -OutFile setup.ps1
-.\setup.ps1 -ClientOnly -Version 0.9.0-ctwrap.rc.2
+Invoke-WebRequest https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.3/scripts/setup.ps1 -OutFile setup.ps1
+.\setup.ps1 -ClientOnly -Version 0.9.0-ctwrap.rc.3
 $env:Path += ";$dir"
 ```
 

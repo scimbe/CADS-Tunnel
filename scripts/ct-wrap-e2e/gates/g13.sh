@@ -134,7 +134,8 @@ else
     # through the binary it has just downloaded; its verifier is Python (ct-agent
     # scripts/setup.sh, verify_hybrid_manifest). A userland without Python 3 and without an
     # installed ct-agent has nothing that could check ML-DSA-65: there the installer must
-    # refuse, which the image with curl alone shows first.
+    # refuse before it downloads anything, and say what is missing, why, and where to get
+    # it, which the image with curl alone shows first.
     if ! printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$image" | timeout 300 docker build -q -t "$bare" - >"$OUT/prepare-$tag.log" 2>&1 \
       || ! printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$bare" | timeout 300 docker build -q -t "$prepared" - >>"$OUT/prepare-$tag.log" 2>&1; then
       bad "installation in $image: curl and python3 could not be added to the image ($(tail -1 "$OUT/prepare-$tag.log" | cut -c1-120))"; continue
@@ -149,8 +150,12 @@ else
     LEFT=$(docker exec "ctw-g13n-$tag" sh -c 'ls -A /home/u | tr "\n" " "' 2>/dev/null)
     set -e
     docker rm -f "ctw-g13n-$tag" >/dev/null 2>&1 || true
-    check "fresh userland $image without Python 3: the installer has nothing to check the hybrid signature with and installs nothing (exit $rcn; left in HOME: '${LEFT}'; $(grep -m1 -E 'refusing to install' "$OUT/install-$tag-nopython.log" | cut -c1-80))" \
-      bash -c "[ $rcn != 0 ] && [ -z '${LEFT}' ] && grep -q 'no Python 3 found' '$OUT/install-$tag-nopython.log' && grep -q 'refusing to install' '$OUT/install-$tag-nopython.log' && ! grep -q 'installed at' '$OUT/install-$tag-nopython.log'"
+    check "fresh userland $image without Python 3: the installer has nothing to check the hybrid signature with and installs nothing (exit $rcn; left in HOME: '${LEFT}'; $(grep -m1 -E 'Python 3 is missing' "$OUT/install-$tag-nopython.log" | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-80))" \
+      bash -c "[ $rcn != 0 ] && [ -z '${LEFT}' ] && grep -q 'Python 3 is missing' '$OUT/install-$tag-nopython.log' && ! grep -q 'installed at' '$OUT/install-$tag-nopython.log'"
+    # The refusal is a check made before anything is downloaded, and it has to help: what is
+    # missing, why it is needed, and where to get it.
+    check "fresh userland $image without Python 3: the refusal comes before any download and says why (the hybrid release signature) and where to get Python 3 ($(grep -m1 -o -E 'https://[^ ]*python[^ ]*' "$OUT/install-$tag-nopython.log" || echo 'no link'))" \
+      bash -c "grep -q 'hybrid release signature' '$OUT/install-$tag-nopython.log' && grep -q -F 'https://www.python.org/downloads/' '$OUT/install-$tag-nopython.log' && grep -q 'apt install python3' '$OUT/install-$tag-nopython.log' && grep -q 'nothing was downloaded, nothing was installed' '$OUT/install-$tag-nopython.log' && ! grep -q -E 'downloading|checksum verified' '$OUT/install-$tag-nopython.log'"
     for side in p u; do
       CLEANUP_HOOKS+=("docker rm -f ctw-g13i-$tag-$side >/dev/null 2>&1")
       docker rm -f "ctw-g13i-$tag-$side" >/dev/null 2>&1 || true
