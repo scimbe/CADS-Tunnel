@@ -1,0 +1,10 @@
+# Interoperability harness native <-> wasm32 for suite ct-e2e/1. A workspace of its own, on
+# purpose: wasmtime is a test tool and must not appear in the product's dependency graph
+# (Cargo.lock of the repository, scripts/ct-wrap-e2e/dep-edges.py). Run by
+# scripts/ct-wrap-e2e/wasm-interop.sh.
+[workspace]
+resolver = "2"
+members = ["guest", "host"]
+
+[profile.release]
+opt-level = 3

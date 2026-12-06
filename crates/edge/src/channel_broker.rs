@@ -93,8 +93,19 @@ pub fn authorize_channel_pair(
     b: &SignedChannelGrant,
     now: UnixSeconds,
 ) -> Result<ChannelPairing, BrokerError> {
-    verify_stateless(operator_pubkey, a, now).map_err(BrokerError::GrantInvalid)?;
-    verify_stateless(operator_pubkey, b, now).map_err(BrokerError::GrantInvalid)?;
+    // ct-wrap: two members admitted with a grant v2 carry admission tickets, and the key
+    // that goes with a ticket is `ticket_operator()` (wrap_admission.rs). A ticket is checked
+    // as a ticket, everything else exactly as before. A v1 member and a v2 member never pair:
+    // whichever of the two checks runs, one of the grants fails it.
+    let verify = |g: &SignedChannelGrant| {
+        if *operator_pubkey == crate::wrap_admission::ticket_operator() {
+            crate::wrap_admission::verify_ticket(g, now)
+        } else {
+            verify_stateless(operator_pubkey, g, now)
+        }
+    };
+    verify(a).map_err(BrokerError::GrantInvalid)?;
+    verify(b).map_err(BrokerError::GrantInvalid)?;
 
     if a.grant.channel != b.grant.channel {
         return Err(BrokerError::ChannelMismatch);
@@ -806,7 +817,12 @@ where
         .await
         .map_err(|e| { eprintln!("ct-edge: channel-join NO [io-len]: {e}"); e })?;
     let len = u16::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > 1024 {
+    // ct-wrap: a join v2 (grant v2 + channel descriptor, `legacy-forward` profile) has a
+    // length no classic join can have (7979..=8233, see `ct_common::ctwrap::join`). Every
+    // other length is judged exactly as before -- and in a build without the feature
+    // `ct-wrap` every length is: `is_wrap_join_len` is then `false`.
+    let wrap_len = crate::wrap_admission::is_wrap_join_len(len);
+    if !wrap_len && (len == 0 || len > 1024) {
         return Err(refuse(&mut send, "len-oob", "", "channel join request length out of range".into(), observed).await);
     }
     let mut bytes = vec![0u8; len];
@@ -814,10 +830,25 @@ where
         .await
         .map_err(|e| { eprintln!("ct-edge: channel-join NO [io-body]: {e}"); e })?;
 
-    let req = match ChannelJoinRequest::decode(&bytes) {
-        Ok(r) => r,
-        Err(_) => {
-            return Err(refuse(&mut send, "malformed", "", "malformed channel join request".into(), observed).await);
+    // `wrap` is `Some` for a join v2. `req` is then the request in the classic shape with an
+    // all-zero signature, for the checks both formats share (endpoint, membership, log
+    // context, possession); the request that leaves admission is the ticket built at the end.
+    let (req, wrap) = if wrap_len {
+        match crate::wrap_admission::WrapJoin::decode(&bytes) {
+            Ok(w) => (w.unverified_view(), Some(w)),
+            Err(crate::wrap_admission::WrapJoinRefusal::Malformed) => {
+                return Err(refuse(&mut send, "malformed", "", "malformed channel join request (v2)".into(), observed).await);
+            }
+            Err(crate::wrap_admission::WrapJoinRefusal::Rejected(e)) => {
+                return Err(refuse(&mut send, "grant-verify", "", format!("channel join v2 rejected: {e}").into(), observed).await);
+            }
+        }
+    } else {
+        match ChannelJoinRequest::decode(&bytes) {
+            Ok(r) => (r, None),
+            Err(_) => {
+                return Err(refuse(&mut send, "malformed", "", "malformed channel join request".into(), observed).await);
+            }
         }
     };
     // The public grant fields that identify a live refusal to the operator: the channel
@@ -874,12 +905,47 @@ where
     // #415: `verify_stateless` here is deliberate, not an oversight -- the fresh
     // challenge + `verify_holder_possession` immediately below independently
     // defeats replay, stronger than a seen-nonce cache.
-    if let Err(e) = verify_stateless(&operator, &req.grant, now) {
-        return Err(refuse(&mut send, "grant-verify", &grant_ctx, format!("channel grant rejected: {e}").into(), observed).await);
-    }
+    let grant_digest = match &wrap {
+        None => {
+            // ct-wrap: a channel the control plane lists as `legacy-forward` admits grant v2
+            // only. For every other channel this lookup answers `false` and nothing changes.
+            if crate::wrap_admission::channel_is_legacy_forward(&req.grant.grant.channel) {
+                return Err(refuse(
+                    &mut send,
+                    "grant-verify",
+                    &grant_ctx,
+                    "channel grant rejected: a grant v1 cannot authorize a member of a legacy-forward channel".into(),
+                    observed,
+                )
+                .await);
+            }
+            if let Err(e) = verify_stateless(&operator, &req.grant, now) {
+                return Err(refuse(&mut send, "grant-verify", &grant_ctx, format!("channel grant rejected: {e}").into(), observed).await);
+            }
+            req.grant.digest()
+        }
+        Some(w) => {
+            if let Err(e) = w.verify(&operator, now) {
+                return Err(refuse(&mut send, "grant-verify", &grant_ctx, format!("channel grant v2 rejected: {e}").into(), observed).await);
+            }
+            // The profile sets revocation to `require`: without a revocation source this
+            // edge cannot say whether the grant was withdrawn, so it does not admit it.
+            if !crate::grant_revocation::source_installed() {
+                return Err(refuse(
+                    &mut send,
+                    "grant-status",
+                    &grant_ctx,
+                    "no revocation source: a legacy-forward member is not admitted without one".into(),
+                    observed,
+                )
+                .await);
+            }
+            w.digest()
+        }
+    };
     // Per-grant revocation list. Fail-closed: an unreadable list refuses the join (the
     // agent retries), a revoked digest is a definitive refusal.
-    match crate::grant_revocation::admission_verdict(&req.grant.grant.channel, req.grant.digest()).await {
+    match crate::grant_revocation::admission_verdict(&req.grant.grant.channel, grant_digest).await {
         crate::grant_revocation::AdmissionVerdict::Allowed => {}
         crate::grant_revocation::AdmissionVerdict::Revoked => {
             return Err(DefinitiveJoinRefusal::boxed(
@@ -915,6 +981,12 @@ where
             refuse(&mut send, "possession", &grant_ctx, "holder possession proof failed".into(), observed).await,
         ));
     }
+    // ct-wrap: a verified join v2 leaves admission as a ticket (wrap_admission.rs), with the
+    // key that tells pairing to check it as one.
+    let (req, operator) = match wrap {
+        None => (req, operator),
+        Some(w) => (w.into_ticket(), crate::wrap_admission::ticket_operator()),
+    };
     Ok((send, recv, req, operator, member_noise, member_attest, observed))
     };
     match tokio::time::timeout(join_timeout, read).await {
@@ -1614,7 +1686,10 @@ pub(crate) fn register_live_splice_with_digest(
 /// clock, the one both grants were just authorized at (see [`SpliceExpiry`]).
 pub(crate) fn register_live_splice_for_grant(grant: &SignedChannelGrant, now: UnixSeconds) -> SpliceGuard {
     let expiry = SpliceExpiry::of(grant.grant.expires_at, now, presence_unix_now());
-    register_live_splice_inner(&grant.grant.channel, &grant.grant.holder, Some(grant.digest()), expiry)
+    // ct-wrap: for a member admitted with a grant v2 this is the digest of that grant, which
+    // is what the revocation list names; for a grant v1 it is `grant.digest()`, as before.
+    let digest = crate::wrap_admission::revocation_digest(grant);
+    register_live_splice_inner(&grant.grant.channel, &grant.grant.holder, Some(digest), expiry)
 }
 
 fn register_live_splice_inner(
@@ -10068,5 +10143,340 @@ mod tests {
         note_channel_presence(ch, h, now);
         assert_eq!(channel_presence_last_seen(&ch, &h, now), Some(0));
         assert_eq!(channel_presence_holders(&ch, now), vec![(h, 0)]);
+    }
+
+    /// The build without the feature `ct-wrap` -- what docker/Dockerfile makes by default --
+    /// answers a join v2 as an edge before ct-wrap does: its length is out of range. Runs in
+    /// that build only; the build with the feature holds the window against the constants
+    /// (`wrap_join_v2::the_v2_window_is_the_one_the_feature_off_build_tests`).
+    #[cfg(not(feature = "ct-wrap"))]
+    #[tokio::test]
+    async fn without_the_feature_a_join_v2_is_refused_as_len_oob() {
+        use std::time::Duration;
+        use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
+
+        for len in [7979usize, 8100, 8233] {
+            let (mut client, server_end) = tokio::io::duplex(16 * 1024);
+            let (srv_r, srv_w) = split(server_end);
+            let observed: std::net::SocketAddr = "203.0.113.50:40001".parse().unwrap();
+            // A member of everything: the refusal must come from the length alone.
+            let authorize = |_c: ChannelId, _h: [u8; 32]| async move { Some(([1u8; 32], None, None)) };
+            let server = tokio::spawn(async move {
+                read_channel_join_on_stream(srv_w, srv_r, observed, 500, Duration::from_secs(5), &authorize).await
+            });
+            let mut framed = (len as u16).to_be_bytes().to_vec();
+            framed.extend(std::iter::repeat(0u8).take(len));
+            // The edge answers after the two length bytes and reads no body.
+            let _ = client.write_all(&framed).await;
+            let err = server.await.expect("server task").expect_err("refused").to_string();
+            assert_eq!(err, "channel join request length out of range", "len {len}");
+            let mut ack = Vec::new();
+            let _ = client.read_to_end(&mut ack).await;
+            let text = String::from_utf8_lossy(&ack);
+            assert!(text.starts_with("NO") && text.contains("len-oob"), "len {len}: wire answer {text:?}");
+        }
+    }
+
+    /// ct-wrap: admission of a join v2 (`legacy-forward` profile) next to the unchanged v1
+    /// path. Gate G20 on the edge side lives here: a member row someone wrote into the
+    /// control plane's database gets nobody admitted, because the edge asks for a grant v2
+    /// signed by the operator key the channel id commits to.
+    #[cfg(feature = "ct-wrap")]
+    mod wrap_join_v2 {
+        use super::*;
+        use crate::wrap_admission::test_support::WrapChannel;
+        use crate::wrap_admission::{note_channel_profile, revocation_digest, ticket_operator};
+        use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+        use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
+
+        type Admitted = Result<(ChannelJoinRequest, [u8; 32]), String>;
+
+        /// Present `frame` (length prefix included) to the admission, answer the possession
+        /// challenge with `holder`, and return what the edge decided plus what the client
+        /// read after the challenge (`None` if the edge refused before sending one).
+        async fn admit(
+            frame: Vec<u8>,
+            holder: &SigningKey,
+            now: UnixSeconds,
+            cp_answer: Option<[u8; 32]>,
+        ) -> (Admitted, Option<String>) {
+            // The revocation source is process-wide; a `legacy-forward` join needs one.
+            crate::grant_revocation::install(std::sync::Arc::new(TestRevocations));
+            let (client_end, server_end) = tokio::io::duplex(32 * 1024);
+            let (srv_r, srv_w) = split(server_end);
+            let server = tokio::spawn(async move {
+                let observed: std::net::SocketAddr = "203.0.113.50:40001".parse().unwrap();
+                match read_channel_join_on_stream(
+                    srv_w,
+                    srv_r,
+                    observed,
+                    now,
+                    std::time::Duration::from_secs(5),
+                    &move |_c, _h| async move { cp_answer.map(|op| (op, None, None)) },
+                )
+                .await
+                {
+                    Ok((mut send, _recv, req, op, _n, _a, _o)) => {
+                        send.write_all(b"OK").await.expect("ack");
+                        send.shutdown().await.expect("shutdown");
+                        Ok((req, op))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            });
+            let (mut cli_r, mut cli_w) = split(client_end);
+            cli_w.write_all(&frame).await.expect("write join");
+            let mut first = [0u8; 32];
+            let mut seen = Vec::new();
+            match cli_r.read_exact(&mut first).await {
+                Ok(_) => {
+                    // 32 bytes: the possession challenge (a refusal frame is shorter).
+                    let sig = holder.sign(&first).to_bytes();
+                    let _ = cli_w.write_all(&sig).await;
+                    let _ = cli_r.read_to_end(&mut seen).await;
+                }
+                // Refused before the challenge: the refusal frame is shorter than 32 bytes.
+                Err(_) => {}
+            }
+            let decided = server.await.expect("server task");
+            // After the challenge the client sees `OK` or a refusal frame (`NO` + category).
+            let after_challenge = (!seen.is_empty()).then(|| String::from_utf8_lossy(&seen).into_owned());
+            (decided, after_challenge)
+        }
+
+        fn frame(join: &ct_common::ctwrap::join::WrapJoinRequest) -> Vec<u8> {
+            join.frame().expect("frame")
+        }
+
+        fn holder(n: u8) -> SigningKey {
+            SigningKey::from_bytes(&[n; 32])
+        }
+
+        #[tokio::test]
+        async fn a_join_v2_is_admitted_and_leaves_as_a_ticket_with_the_v2_digest() {
+            let ch = WrapChannel::new(0x21);
+            note_channel_profile(&ch.id(), true);
+            let h = holder(0x31);
+            let join = ch.join(&h, Direction::Initiate, 1_000);
+            let (decided, _) = admit(frame(&join), &h, 500, Some(ch.operator_ed25519())).await;
+            let (req, op) = decided.expect("a valid join v2 is admitted");
+            assert_eq!(op, ticket_operator(), "pairing is told to check a ticket");
+            assert_eq!(req.grant.grant, *join.claims(), "the claims are the grant v2's own");
+            assert_eq!(req.endpoint, join.endpoint);
+            assert_eq!(revocation_digest(&req.grant), join.grant.digest(), "revocation names the grant v2");
+            assert!(
+                verify_stateless(&ch.operator_ed25519(), &req.grant, 500).is_err(),
+                "a ticket is not a grant v1 under the operator key"
+            );
+        }
+
+        #[tokio::test]
+        async fn two_v2_members_pair_and_a_v1_member_never_pairs_with_a_v2_member() {
+            let ch = WrapChannel::new(0x22);
+            note_channel_profile(&ch.id(), true);
+            let (a, b) = (holder(0x32), holder(0x33));
+            let ja = ch.join(&a, Direction::Initiate, 1_000);
+            let jb = ch.join(&b, Direction::Accept, 1_000);
+            let (ra, _) = admit(frame(&ja), &a, 500, Some(ch.operator_ed25519())).await;
+            let (rb, _) = admit(frame(&jb), &b, 500, Some(ch.operator_ed25519())).await;
+            let (ta, op_a) = ra.expect("a admitted");
+            let (tb, op_b) = rb.expect("b admitted");
+            assert_eq!(op_a, op_b);
+            authorize_channel_pair(&op_a, &ta.grant, &tb.grant, 500).expect("two tickets of one channel pair");
+            assert!(
+                matches!(authorize_channel_pair(&op_a, &ta.grant, &tb.grant, 1_000), Err(BrokerError::GrantInvalid(_))),
+                "a ticket expires with its grant"
+            );
+
+            // A grant v1 for the same channel id, signed by whatever Ed25519 key the control
+            // plane names (here: the test operator of the classic tests). Whichever key
+            // pairing is handed, one of the two fails its check.
+            let v1 = grant_h(ch.id().0, &holder(0x34), Direction::Accept, 1_000);
+            assert!(matches!(
+                authorize_channel_pair(&ticket_operator(), &ta.grant, &v1, 500),
+                Err(BrokerError::GrantInvalid(_))
+            ));
+            assert!(matches!(
+                authorize_channel_pair(&operator_pubkey(), &ta.grant, &v1, 500),
+                Err(BrokerError::GrantInvalid(_))
+            ));
+            assert!(matches!(
+                authorize_channel_pair(&operator_pubkey(), &v1, &ta.grant, 500),
+                Err(BrokerError::GrantInvalid(_))
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_join_v2_is_refused_unless_the_control_plane_lists_the_channel_as_legacy_forward() {
+            let ch = WrapChannel::new(0x23);
+            // Not noted as legacy-forward: for the control plane this is a classic channel.
+            let h = holder(0x35);
+            let join = ch.join(&h, Direction::Initiate, 1_000);
+            let (decided, after_challenge) = admit(frame(&join), &h, 500, Some(ch.operator_ed25519())).await;
+            let err = decided.expect_err("no profile, no grant v2");
+            assert!(err.contains("legacy-forward"), "{err}");
+            assert_eq!(after_challenge, None, "refused before the possession challenge");
+        }
+
+        #[tokio::test]
+        async fn a_grant_v1_is_refused_on_a_legacy_forward_channel() {
+            // G20, first variant: the control-plane database is in the attacker's hands. It
+            // lists the attacker as a member and names an Ed25519 operator key the attacker
+            // holds. A grant v1 under that key verifies as a grant v1 -- and is refused,
+            // because the channel is of the profile that takes grant v2 only.
+            let ch = WrapChannel::new(0x24);
+            note_channel_profile(&ch.id(), true);
+            let attacker = holder(0x36);
+            let v1 = ChannelJoinRequest {
+                grant: grant_h(ch.id().0, &attacker, Direction::Initiate, 1_000),
+                endpoint: "203.0.113.9:6021".to_string(),
+            };
+            let body = v1.encode();
+            let mut framed = (body.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&body);
+            let (decided, _) = admit(framed, &attacker, 500, Some(operator_pubkey())).await;
+            let err = decided.expect_err("grant v1 on a legacy-forward channel");
+            assert!(err.contains("grant v1 cannot authorize"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn a_holder_injected_into_the_control_plane_is_not_admitted_without_the_operators_grant_g20() {
+            // G20, second variant: the injected holder presents a grant v2 it signed itself.
+            let ch = WrapChannel::new(0x25);
+            note_channel_profile(&ch.id(), true);
+            let attacker = holder(0x37);
+            let attacker_key = HybridSigningKey::from_secret_bytes(&[0x99; 64]);
+
+            // (a) the channel's real descriptor, grant signed by the attacker's key.
+            let forged = ch.join_signed_by(&attacker_key, &attacker, Direction::Initiate, 1_000);
+            let (decided, _) = admit(frame(&forged), &attacker, 500, Some(ch.operator_ed25519())).await;
+            let err = decided.expect_err("a grant the operator did not sign");
+            assert!(err.contains("grant v2 rejected"), "{err}");
+
+            // (b) the same, and the control plane now also names the attacker's Ed25519 key
+            // as the channel's operator: the descriptor (which hashes to the channel id)
+            // still names the real one.
+            let (decided, _) =
+                admit(frame(&forged), &attacker, 500, Some(*attacker_key.public().ed25519())).await;
+            let err = decided.expect_err("the control plane cannot name another operator");
+            assert!(err.contains("grant v2 rejected"), "{err}");
+
+            // (c) a descriptor of the attacker's own, presented for the real channel id:
+            // it does not hash to that id.
+            let mut other = WrapChannel::new(0x26);
+            other.operator = HybridSigningKey::from_secret_bytes(&[0x99; 64]);
+            other.descriptor.operator = other.operator.public().clone();
+            let mut swapped = ch.join_signed_by(&attacker_key, &attacker, Direction::Initiate, 1_000);
+            swapped.descriptor = other.descriptor.clone();
+            let body = {
+                // `encode` does not check the binding; the edge does.
+                swapped.encode().expect("encode")
+            };
+            let mut framed = (body.len() as u16).to_be_bytes().to_vec();
+            framed.extend_from_slice(&body);
+            let (decided, _) = admit(framed, &attacker, 500, Some(*attacker_key.public().ed25519())).await;
+            let err = decided.expect_err("a descriptor that does not hash to the channel id");
+            assert!(err.contains("rejected"), "{err}");
+
+            // (d) no grant at all is not a join: the member row alone admits nobody. (The
+            // honest member with the operator's grant is admitted, on the same answers.)
+            let honest = holder(0x38);
+            let ok = ch.join(&honest, Direction::Initiate, 1_000);
+            let (decided, _) = admit(frame(&ok), &honest, 500, Some(ch.operator_ed25519())).await;
+            decided.expect("the operator's grant is admitted");
+        }
+
+        #[tokio::test]
+        async fn a_join_v2_needs_membership_possession_and_an_unexpired_grant() {
+            let ch = WrapChannel::new(0x27);
+            note_channel_profile(&ch.id(), true);
+            let h = holder(0x39);
+            let join = ch.join(&h, Direction::Initiate, 1_000);
+
+            let (decided, _) = admit(frame(&join), &h, 500, None).await;
+            assert!(decided.is_err(), "not a member for the control plane: refused");
+
+            let (decided, after_challenge) =
+                admit(frame(&join), &holder(0x3a), 500, Some(ch.operator_ed25519())).await;
+            let err = decided.expect_err("the holder key must answer the challenge");
+            assert!(err.contains("possession"), "{err}");
+            let wire = after_challenge.expect("the challenge was sent");
+            assert!(wire.starts_with("NO") && wire.contains("possession"), "refusal frame: {wire:?}");
+
+            let (decided, _) = admit(frame(&join), &h, 1_000, Some(ch.operator_ed25519())).await;
+            let err = decided.expect_err("expired");
+            assert!(err.contains("grant v2 rejected"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn a_revoked_grant_v2_is_refused_at_admission_and_its_running_leg_is_cut() {
+            let ch = WrapChannel::new(0x28);
+            note_channel_profile(&ch.id(), true);
+            let h = holder(0x3b);
+            let join = ch.join(&h, Direction::Initiate, u64::MAX / 4);
+            let now = presence_unix_now();
+            let (decided, _) = admit(frame(&join), &h, now, Some(ch.operator_ed25519())).await;
+            let (ticket, _) = decided.expect("admitted before the revocation");
+            let leg = register_live_splice_for_grant(&ticket.grant, now);
+
+            struct StillMember;
+            impl crate::serve::ChannelMemberResolver for StillMember {
+                fn resolve_member<'a>(
+                    &'a self,
+                    _c: ChannelId,
+                    _h: [u8; 32],
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<([u8; 32], Option<[u8; 32]>, Option<[u8; 64]>)>> + Send + 'a>,
+                > {
+                    Box::pin(async { Some(([0u8; 32], None, None)) })
+                }
+            }
+            let resolver: std::sync::Arc<dyn crate::serve::ChannelMemberResolver> = std::sync::Arc::new(StillMember);
+            sweep_live_splice_memberships(&resolver).await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), leg.cut()).await.is_err(),
+                "not revoked: the leg keeps running"
+            );
+
+            // The owner revokes the grant v2: its digest, not the ticket's.
+            revoke_in_tests(join.grant.digest());
+            sweep_live_splice_memberships(&resolver).await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), leg.cut()).await.is_ok(),
+                "the sweep cuts the leg admitted with the revoked grant v2"
+            );
+
+            let (decided, _) = admit(frame(&join), &h, now, Some(ch.operator_ed25519())).await;
+            let err = decided.expect_err("revoked");
+            assert!(err.contains("revoked"), "{err}");
+        }
+
+        /// The build without the feature tests its refusal of a join v2 with the window
+        /// spelled out (7979..=8233): it has no `ct_common::ctwrap`. This holds the numbers.
+        #[test]
+        fn the_v2_window_is_the_one_the_feature_off_build_tests() {
+            assert_eq!(ct_common::ctwrap::join::WRAP_JOIN_MIN_LEN, 7979);
+            assert_eq!(ct_common::ctwrap::join::WRAP_JOIN_MAX_LEN, 8233);
+        }
+
+        #[tokio::test]
+        async fn lengths_outside_the_v2_window_are_judged_as_before() {
+            // 1025..7978 and 8234.. stay `len-oob`; a v2-length body of garbage is
+            // `malformed`. Nothing a classic member can send changes meaning.
+            let h = holder(0x3c);
+            for len in [1025usize, 4096, ct_common::ctwrap::join::WRAP_JOIN_MIN_LEN - 1, ct_common::ctwrap::join::WRAP_JOIN_MAX_LEN + 1] {
+                let mut framed = (len as u16).to_be_bytes().to_vec();
+                framed.extend(std::iter::repeat(0u8).take(len));
+                let (decided, _) = admit(framed, &h, 500, Some([1u8; 32])).await;
+                let err = decided.expect_err("out of range");
+                assert!(err.contains("length out of range"), "len {len}: {err}");
+            }
+            let len = ct_common::ctwrap::join::WRAP_JOIN_MIN_LEN;
+            let mut framed = (len as u16).to_be_bytes().to_vec();
+            framed.extend(std::iter::repeat(0u8).take(len));
+            let (decided, _) = admit(framed, &h, 500, Some([1u8; 32])).await;
+            let err = decided.expect_err("garbage");
+            assert!(err.contains("malformed"), "{err}");
+        }
     }
 }

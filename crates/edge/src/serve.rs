@@ -1362,6 +1362,51 @@ async fn front_door_upstream_connect(addr: std::net::SocketAddr) -> Result<tokio
 static MEMBERSHIP_RECHECK_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// The control-plane link the channel brokers and the re-check loop share: both values set
+/// and well-formed, or nothing. Arguments are the raw `CT_EDGE_CP_URL` and
+/// `CT_EDGE_ADMIN_TOKEN`.
+fn edge_cp_link(cp_url: Option<String>, admin_token: Option<String>) -> Option<(String, [u8; 32])> {
+    let cp_url = cp_url.filter(|s| !s.is_empty())?;
+    let admin_tok = admin_token.and_then(|s| parse_admin_token_hex(&s))?;
+    Some((cp_url, admin_tok))
+}
+
+/// #555: start the membership re-check exactly once (`started` guards a second spawn). A
+/// splice is authorized at admission and then never again, so removing a member or revoking
+/// a grant had no effect on a live connection. This loop is the only thing that asks. It
+/// has its own authorizer, so it is not entangled with any listener's lifetime, and it
+/// idles for free while no splice is registered. Returns whether this call spawned it.
+fn start_membership_recheck_once(
+    started: &std::sync::atomic::AtomicBool,
+    cp_url: &str,
+    admin_tok: &[u8; 32],
+) -> bool {
+    if started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let recheck: std::sync::Arc<dyn ChannelMemberResolver> =
+        std::sync::Arc::new(crate::channel_authorize::ChannelAuthorizer::new(cp_url, admin_tok));
+    eprintln!(
+        "ct-edge: channel membership re-check active -- a member removed from a channel or a \
+         revoked grant loses its LIVE splice, not just future joins (#555)"
+    );
+    tokio::spawn(crate::channel_broker::run_membership_recheck_loop(recheck));
+    true
+}
+
+/// Start the re-check whenever this edge has a control-plane link, whichever listeners it
+/// runs. It used to start only inside the `CT_FRONT_DOOR` arm, so an edge brokering channels
+/// on the QUIC relay or the WebSocket listener alone never re-checked anybody.
+fn start_membership_recheck_from_env() -> bool {
+    match edge_cp_link(std::env::var("CT_EDGE_CP_URL").ok(), std::env::var("CT_EDGE_ADMIN_TOKEN").ok()) {
+        Some((cp_url, admin_tok)) => {
+            crate::grant_revocation::install_control_plane(&cp_url, &admin_tok);
+            start_membership_recheck_once(&MEMBERSHIP_RECHECK_STARTED, &cp_url, &admin_tok)
+        }
+        None => false,
+    }
+}
+
 const MESH_RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MESH_RELAY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -4613,6 +4658,10 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     // `run_channel_broker_loop`'s own doc comments for the full story.
     let mut _relay_pairer_keepalive: Option<crate::channel_broker::SharedQuicChannelPairer> = None;
     let mut _rendezvous_pairer_keepalive: Option<crate::channel_broker::SharedQuicChannelPairer> = None;
+    // The membership and revocation re-check runs whenever this edge has a control-plane
+    // link, with or without a front door: every channel listener below registers its relay
+    // legs in one process-wide registry, and this loop is what cuts them.
+    start_membership_recheck_from_env();
     if let Ok(addr) = std::env::var("CT_FRONT_DOOR") {
         // The severe one. `:443` is the entire public surface of this edge: if this bind
         // fails, every tunnel is dead. Until this line the failure reached only the
@@ -4751,24 +4800,10 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                             let authorizer =
                                 crate::channel_authorize::ChannelAuthorizer::new(&cp_url, &admin_tok);
                             crate::grant_revocation::install_control_plane(&cp_url, &admin_tok);
-                            // #555: start the membership re-check exactly once. A splice is
-                            // authorized at admission and then never again, so removing a
-                            // member had no effect on their live connection (measured). This
-                            // loop is the only thing that asks; without it the registry and
-                            // the cut path are dead weight. Its own authorizer, so it is not
-                            // entangled with the front door's lifetime, and it idles for free
-                            // while no splice is registered.
-                            if !MEMBERSHIP_RECHECK_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                                let recheck: std::sync::Arc<dyn ChannelMemberResolver> =
-                                    std::sync::Arc::new(
-                                        crate::channel_authorize::ChannelAuthorizer::new(&cp_url, &admin_tok),
-                                    );
-                                eprintln!(
-                                    "ct-edge: channel membership re-check active -- a member removed \
-                                     from a channel loses their LIVE splice, not just future joins (#555)"
-                                );
-                                tokio::spawn(crate::channel_broker::run_membership_recheck_loop(recheck));
-                            }
+                            // #555: the membership re-check. Started at the top of
+                            // `run_edge` already (it does not depend on the front door); this
+                            // call is a no-op then and stays as the guard for this arm.
+                            start_membership_recheck_once(&MEMBERSHIP_RECHECK_STARTED, &cp_url, &admin_tok);
                             // #118: dedicated channel acceptor advertising `ct-edge-channel`
                             // (a CA-signed leaf; the same `ca` that issued the shared edge
                             // leaf) so the `:443` channel leg negotiates the ALPN. The shared
@@ -11658,5 +11693,45 @@ mod tests {
             1,
             "one line, carrying remote=203.0.113.42 (test_peer_ip)"
         );
+    }
+
+    /// ct-wrap decision 8 / gate G9 (serve.rs finding): the membership and revocation
+    /// re-check was started only inside the `CT_FRONT_DOOR` arm of `run_edge`. An edge that
+    /// brokers channels on the QUIC relay or the WebSocket listener without a front door
+    /// admitted members and then never asked again: a removed member or a revoked grant kept
+    /// its running relay leg until the grant expired. The start now sits at the top level of
+    /// `run_edge`, before the front-door arm, and depends on the control-plane URL and the
+    /// admin token alone.
+    #[test]
+    fn the_membership_recheck_start_does_not_depend_on_the_front_door() {
+        let src = include_str!("serve.rs");
+        let prod = src.split("\n#[cfg(test)]\n").next().unwrap();
+        let run_edge = &prod[prod.find("pub async fn run_edge(").expect("run_edge")..];
+        let front_door =
+            run_edge.find("    if let Ok(addr) = std::env::var(\"CT_FRONT_DOOR\")").expect("the front-door arm");
+        let start = run_edge
+            .find("\n    start_membership_recheck_from_env();\n")
+            .expect("run_edge starts the membership re-check at its top level (4 spaces: no enclosing condition)");
+        assert!(start < front_door, "and it does so before, not inside, the CT_FRONT_DOOR arm");
+    }
+
+    #[test]
+    fn the_cp_link_needs_a_url_and_a_well_formed_admin_token() {
+        let tok = "ab".repeat(32);
+        assert_eq!(
+            edge_cp_link(Some("http://127.0.0.1:1".into()), Some(tok.clone())),
+            Some(("http://127.0.0.1:1".to_string(), [0xab; 32]))
+        );
+        assert_eq!(edge_cp_link(None, Some(tok.clone())), None);
+        assert_eq!(edge_cp_link(Some(String::new()), Some(tok)), None);
+        assert_eq!(edge_cp_link(Some("http://127.0.0.1:1".into()), None), None);
+        assert_eq!(edge_cp_link(Some("http://127.0.0.1:1".into()), Some("not-hex".into())), None);
+    }
+
+    #[tokio::test]
+    async fn the_membership_recheck_is_spawned_once_per_guard() {
+        let started = std::sync::atomic::AtomicBool::new(false);
+        assert!(start_membership_recheck_once(&started, "http://127.0.0.1:1", &[7u8; 32]), "first call spawns");
+        assert!(!start_membership_recheck_once(&started, "http://127.0.0.1:1", &[7u8; 32]), "second call does not");
     }
 }

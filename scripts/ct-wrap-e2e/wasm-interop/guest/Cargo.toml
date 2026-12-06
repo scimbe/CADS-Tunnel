@@ -1,0 +1,13 @@
+[package]
+name = "ct-e2e1-wasm-guest"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ct-common = { path = "../../../../crates/common", features = ["ct-wrap"] }
+rand_chacha = { version = "0.3", default-features = false }
+rand = "0.8"

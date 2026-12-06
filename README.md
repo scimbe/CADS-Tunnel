@@ -202,6 +202,18 @@ auction demo's real clearing) are intentionally ahead of their live wiring — s
 [docs/architecture.md](docs/architecture.md#known-gaps-between-documented-intent-and-current-behavior)
 for the current, honest list.
 
+## Licensing
+
+Two licences, one code base:
+
+- **Noncommercial use** (research, teaching, evaluation, personal use, noncommercial
+  organisations): [PolyForm Noncommercial License 1.0.0](LICENSE). Nothing else is needed.
+- **Commercial use**, in particular operating `ct-agent expose` / ct-wrap, an edge or a
+  control plane as part of a business: a separate commercial licence, see
+  [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) for who needs it. Contact: scimbe@gmail.com.
+
+The existing [LICENSE](LICENSE) is unchanged; nothing applies retroactively.
+
 ## Support the project
 
 Bunsenbrenner (the live deployment) is free to use and runs on donated time and

@@ -12,6 +12,7 @@ use ct_client::bench::{
     throughput_csv_row,
 };
 use ct_client::config::ClientConfig;
+use ct_client::e2e_mode::{parse_client_e2e, ClientE2e};
 use ct_client::ladder::{
     connect_via_ladder, filtered_ladder, network_signature, LadderCache, Rung,
 };
@@ -40,6 +41,10 @@ enum ClientMode {
     Udp,
     P2p,
     Forward,
+    /// Create a client key file for `ct-e2e/1` (CT_CLIENT_PQ_KEY) and print its descriptor.
+    PqKeygen,
+    /// Print the descriptor of the client key file (CT_CLIENT_PQ_KEY).
+    PqIdentity,
 }
 
 /// #489: `CT_CLIENT_MODE` used to be compared against `"udp"`/`"p2p"`/`"forward"` in
@@ -63,9 +68,11 @@ fn parse_client_mode_value(raw: Option<&str>) -> Result<Option<ClientMode>, Stri
         Some("udp") => Ok(Some(ClientMode::Udp)),
         Some("p2p") => Ok(Some(ClientMode::P2p)),
         Some("forward") => Ok(Some(ClientMode::Forward)),
+        Some("pq-keygen") => Ok(Some(ClientMode::PqKeygen)),
+        Some("pq-identity") => Ok(Some(ClientMode::PqIdentity)),
         Some(other) => Err(format!(
-            "unrecognized CT_CLIENT_MODE={other:?} -- expected one of \"udp\", \"p2p\", \"forward\", or unset \
-             for the default single-tunnel mode"
+            "unrecognized CT_CLIENT_MODE={other:?} -- expected one of \"udp\", \"p2p\", \"forward\", \
+             \"pq-keygen\", \"pq-identity\", or unset for the default single-tunnel mode"
         )),
     }
 }
@@ -175,6 +182,8 @@ mod tests {
         assert_eq!(parse_client_mode_value(Some("udp")), Ok(Some(ClientMode::Udp)));
         assert_eq!(parse_client_mode_value(Some("p2p")), Ok(Some(ClientMode::P2p)));
         assert_eq!(parse_client_mode_value(Some("forward")), Ok(Some(ClientMode::Forward)));
+        assert_eq!(parse_client_mode_value(Some("pq-keygen")), Ok(Some(ClientMode::PqKeygen)));
+        assert_eq!(parse_client_mode_value(Some("pq-identity")), Ok(Some(ClientMode::PqIdentity)));
     }
 
     #[test]
@@ -193,6 +202,23 @@ mod tests {
     }
 }
 
+/// `CT_CLIENT_MODE=pq-keygen` / `pq-identity`: create the client key file named by
+/// CT_CLIENT_PQ_KEY, or read it, and print what an Origin that pins its clients needs.
+#[cfg(feature = "ct-wrap")]
+fn pq_key_mode(generate: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let path = std::env::var("CT_CLIENT_PQ_KEY").map_err(|_| "CT_CLIENT_PQ_KEY is required: the client key file")?;
+    let descriptor =
+        if generate { ct_client::pq::keygen(&path)? } else { ct_client::pq::identity(&path)? };
+    println!("{}", descriptor.encode());
+    eprintln!("ct-client: client key fingerprint {}", descriptor.fingerprint_display());
+    Ok(())
+}
+
+#[cfg(not(feature = "ct-wrap"))]
+fn pq_key_mode(_generate: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    Err("this ct-client was built without the cargo feature \"ct-wrap\"".into())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Post-quantum hybrid TLS key exchange for every rustls/quinn config of this process
@@ -202,6 +228,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // #489: validated once, up front -- an unrecognized value is a real startup error,
     // not a silent fall-through to the default mode.
     let client_mode = parse_client_mode()?;
+    // Which end-to-end suite the tunnel opens with (profile mesh-pq). Validated up front as
+    // well: a mistyped value must never end in a classic tunnel.
+    let e2e = parse_client_e2e()?;
+    if let Some(mode @ (ClientMode::PqKeygen | ClientMode::PqIdentity)) = client_mode {
+        return pq_key_mode(mode == ClientMode::PqKeygen);
+    }
+    if e2e == ClientE2e::CtE2e1 && client_mode != Some(ClientMode::Forward) {
+        return Err("CT_CLIENT_E2E asks for ct-e2e/1, which this client runs in CT_CLIENT_MODE=forward only; \
+                    it will not open a classic tunnel instead"
+            .into());
+    }
     // #977: same hardening for the neighbouring bench knobs -- an unrecognized
     // CT_BENCH_MODE or an unparsable CT_CLIENT_ITERATIONS is now a real startup
     // error instead of silently running a different mode than requested.
@@ -363,6 +400,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "ct-client: forwarding {} -> tunnel -> origin (stop with Ctrl-C)",
             listener.local_addr()?
         );
+        eprintln!("ct-client: end-to-end suite {}", e2e.label());
+        #[cfg(feature = "ct-wrap")]
+        if e2e == ClientE2e::CtE2e1 {
+            let pq = ct_client::pq::ClientPq::from_env(&cap)?;
+            eprintln!(
+                "ct-client: origin key fingerprint {} ({} client keys)",
+                pq.origin.fingerprint_display(),
+                if pq.persistent { "persistent" } else { "fresh" }
+            );
+            return ct_client::pq::client_forward_pq(
+                listener,
+                edge_addr,
+                edge_cert,
+                cap.token.clone(),
+                std::sync::Arc::new(pq),
+                DEFAULT_STREAM_SETUP_DEADLINE,
+            )
+            .await;
+        }
         return client_forward(
             listener,
             edge_addr,
