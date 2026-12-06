@@ -18,7 +18,10 @@
 #  (4) the ct-wrap sources have no path into libp2p/DCUtR;
 #  (5) every QUIC endpoint the ct-wrap sources of ct-agent build goes through
 #      ct_common::tls_provider::quic_{server,client}_config_hybrid_required;
-#  (6) this check is wired into the repository's own CI.
+#  (6) the ct-wrap sources of ct-agent build no rustls server or client configuration of
+#      their own in any form (builder, certificate resolver), and a TLS listener there (the
+#      browser entrance) takes ct_common::tls_provider::tls_server_config_hybrid_required;
+#  (7) this check is wired into the repository's own CI.
 #
 # Prints "ok ..." / "RED ..." lines and exits 1 if any is RED, 2 if it cannot judge.
 set -euo pipefail
@@ -82,6 +85,20 @@ if [ "$NAME" = ct-agent ]; then
   USES=$(wrap_grep 'quic_(server|client)_config_hybrid_required\(' | wc -l | tr -d ' ')
   if [ -z "$OTHER" ] && [ "$USES" -ge 2 ]; then ok "ct-agent: every QUIC endpoint of the ct-wrap sources is built by the hybrid-only constructors ($USES uses)"; else
     bad "ct-agent: a QUIC endpoint of the ct-wrap sources is built past the hybrid-only constructors (uses: $USES): $(echo "$OTHER" | tr '\n' ' ')"
+  fi
+fi
+
+if [ "$NAME" = ct-agent ]; then
+  # A TLS listener over TCP of the profile: the same rule as for QUIC. `with_single_cert` is
+  # caught above; a builder with a certificate resolver or a config assembled field by field
+  # would not be, so no builder at all.
+  OWN=$(wrap_grep 'rustls::(ServerConfig|ClientConfig)::builder|(ServerConfig|ClientConfig)::builder_with_provider|with_cert_resolver\(')
+  ACCEPTORS=$(wrap_grep 'TlsAcceptor::from\(' | wc -l | tr -d ' ')
+  TLS_USES=$(wrap_grep 'tls_server_config_hybrid_required\(' | wc -l | tr -d ' ')
+  if [ -z "$OWN" ] && { [ "$ACCEPTORS" = 0 ] || [ "$TLS_USES" -ge "$ACCEPTORS" ]; }; then
+    ok "ct-agent: the ct-wrap sources build no rustls configuration of their own; every TLS listener takes the hybrid-only constructor ($ACCEPTORS listener(s), $TLS_USES use(s))"
+  else
+    bad "ct-agent: a TLS configuration of the ct-wrap sources is built past the hybrid-only constructor ($ACCEPTORS listener(s), $TLS_USES use(s)): $(echo "$OWN" | tr '\n' ' ')"
   fi
 fi
 
