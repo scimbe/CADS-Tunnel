@@ -33,7 +33,7 @@ Everything else is in ADR-0028; read N7 and N8 before exposing a service.
 | `expose`, `wrap`, `status`, `doctor`, SOCKS5, hostname redirection, UDP forward, `wrap install` (systemd user unit) | `ct-agent`, branch `ct-wrap/integration` | built and tested on Linux; not in a release |
 | channel store of the control plane (manifest, invitations, redemptions, grants, revocation list), admission of grant v2 at the edge, sessions through the edge's channel relay | control plane, edge | built behind the feature `ct-wrap`; host test with release binaries (gate G18), two nodes (gate G9); rolled out nowhere |
 | browser path: wasm SDK, browser shell, and `ct-agent expose --web` as the provider side (delivers the shell, terminates the session in the agent) | `ct-agent` `wasm/`, `native/src/wrap/web.rs` | built and tested on Linux with Chromium against the reference provider and against `ct-agent expose --web` (gate G17); not in a release |
-| mesh plane and `ct-client` tunnels with the hybrid suite | | not part of this profile |
+| profile `mesh-pq`: mesh channel sessions and `ct-client` tunnels under `ct-e2e/1`, chosen per mesh or channel (`CT_MESH_E2E`, `CT_TUNNEL_E2E`, `CT_CLIENT_E2E`) and off unless configured | `crates/common/src/ctwrap/mesh.rs`, `crates/client`, `ct-agent` `native/src/mesh_pq.rs` | built and tested (gate G21: golden test of the classic plane, tunnels with the real binaries through an edge); a mesh or tunnel that is not switched stays classical; rolled out nowhere |
 
 The quickstarts were corrected against `ct-agent expose --help` and
 `ct-agent wrap --help` of that branch and replayed on Linux by the gates G13

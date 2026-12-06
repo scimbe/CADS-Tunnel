@@ -6,8 +6,9 @@
 # serves it, prints the invite code). User: `ct-agent wrap <code>` (joins and runs).
 #
 # Measured on this Linux node with an empty HOME per side and an environment of HOME and PATH
-# only. Not measured: a fresh VM, macOS, Windows, the install command itself (no release
-# carries ct-wrap yet; the binary under test is copied into place).
+# only, and again in fresh userlands (containers of stock images that hold nothing but the
+# binary). Not measured: a VM of its own, macOS, Windows, the install command itself (no
+# release carries ct-wrap yet; the binary under test is copied into place).
 # Also: mutations of an invite code never crash `wrap join`, and labels with shell
 # metacharacters are stored and shown verbatim and execute nothing (regression to #620).
 GATE=G13; . "$(dirname "$0")/lib.sh"
@@ -58,7 +59,45 @@ done
 check "--help and -h print the usage and exit 0 on 11 subcommands of expose and wrap${HELP_BAD:+ -- not on:$HELP_BAD}" [ -z "$HELP_BAD" ]
 set +e; as_u ct-agent expose "127.0.0.1:$SVC" --name nowhere >"$OUT/nowhere.log" 2>&1; rc=$?; set -e
 check "a bare \`expose <service>\` with no place to be found says what to add and exits 64 (rc=$rc): $(head -1 "$OUT/nowhere.log" | cut -c1-90)" bash -c "[ $rc = 64 ] && grep -q -- '--control-plane URL --edge HOST:PORT --edge-ca FILE' '$OUT/nowhere.log'"
-bad "platforms: measured on Linux only, not on a fresh VM; macOS and Windows not measured (no builds of this branch for them)"
+# The same two commands in fresh userlands: one container per side from a stock image, in it
+# nothing of this node but the binary (read-only) and an empty HOME. Same kernel and same
+# loopback as this node (--network host), so this is not a VM. Only images that are on this
+# node already are used; nothing is pulled.
+FRESH=""
+if command -v docker >/dev/null && timeout 20 docker info >/dev/null 2>&1; then
+  k=10
+  for image in ${GATES_FRESH_IMAGES:-ubuntu:24.04 debian:trixie}; do
+    if ! docker image inspect "$image" >/dev/null 2>&1; then note "fresh userland $image: the image is not on this node, not measured"; continue; fi
+    tag=$(printf '%s' "$image" | tr -c 'a-zA-Z0-9' '-'); FL=$(port $N $k); FM=$(port $N $((k + 1))); k=$((k + 2))
+    fresh() { # side command...
+      local side=$1; shift
+      CLEANUP_HOOKS+=("docker rm -f ctw-g13-$tag-$side >/dev/null 2>&1")
+      spawn "fresh-$tag-$side" docker run --rm --name "ctw-g13-$tag-$side" --network host --read-only \
+        --user "$(id -u):$(id -g)" --tmpfs "/home/u:rw,uid=$(id -u),gid=$(id -g)" -e HOME=/home/u -e PATH=/opt/bin:/usr/bin:/bin \
+        -v "$CT_AGENT_BIN:/opt/bin/ct-agent:ro" "$image" "$@"
+    }
+    F0=$(date +%s.%N)
+    fresh p ct-agent expose "127.0.0.1:$SVC" --name shop --listen "127.0.0.1:$FL" --advertise "127.0.0.1:$FL"
+    FCODE=$(invite_code "$OUT/fresh-$tag-p.log" || true)
+    REPLY=""
+    if [ -n "$FCODE" ]; then
+      fresh u ct-agent wrap "$FCODE" --map "shop=$FM"
+      for _ in $(seq 1 100); do
+        REPLY=$(printf 'canary fresh\n' | timeout 3 python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1]))); s.sendall(sys.stdin.buffer.read()); print(s.makefile().readline().strip())' "$FM" 2>/dev/null || true)
+        [ "$REPLY" = "ack fresh" ] && break; sleep 0.1
+      done
+    fi
+    F1=$(date +%s.%N)
+    FSECS=$(python3 -c 'import sys; print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f}")' "$F0" "$F1")
+    FWHY=""; [ -n "$FCODE" ] || FWHY=" -- no invite code: $(tail -1 "$OUT/fresh-$tag-p.log" | cut -c1-160)"
+    check "fresh userland $image (containers: the image, the binary, an empty HOME): one command per side, first useful byte after $FSECS s ($REPLY)$FWHY" [ "$REPLY" = "ack fresh" ]
+    [ "$REPLY" = "ack fresh" ] && FRESH="$FRESH $image"
+    docker rm -f "ctw-g13-$tag-p" "ctw-g13-$tag-u" >/dev/null 2>&1 || true
+  done
+else
+  note "fresh userlands: no docker on this node, not measured"
+fi
+bad "platforms: measured on Linux only: this node${FRESH:+ and fresh userlands of$FRESH (containers on the kernel of this node)}; not on a VM of its own; macOS and Windows not measured (no builds of this branch for them)"
 bad "installation command: not measured -- no release carries ct-wrap, scripts/setup.sh installs v0.8.1"
 
 # Invite parser: mutations of a valid code. A wrong --fingerprint stops `join` after parsing
