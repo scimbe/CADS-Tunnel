@@ -52,6 +52,7 @@ pub mod storage;
 pub mod topology;
 #[cfg(feature = "ct-wrap")]
 pub mod wrap;
+pub mod wrap_demo;
 
 /// Stable crate identifier, used by the P0.1 smoke test.
 pub const CRATE_NAME: &str = "ct-control-plane";

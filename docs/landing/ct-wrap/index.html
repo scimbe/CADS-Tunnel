@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ct-wrap — Altdienste hybrid gesichert teilen — Bunsenbrenner.org</title>
+<meta name="description" content="ct-wrap teilt einen Legacy-Dienst ohne Codeänderung über einen hybrid gesicherten Kanal: expose, Einladung, wrap, Widerruf. Diese Seite selbst kommt über ct-wrap.">
+<style>
+ :root{
+  --bg:#0c111d; --panel:#141b2c; --panel2:#1a2338; --line:#2a3450; --line-soft:#212a41;
+  --text:#eef1f7; --muted:#8a93ad; --muted2:#c3c9db;
+  --accent:#d98a4f; --accent2:#5fb8ab; --warn:#e5c07b;
+  --ok:#3fb27f; --ok-bg:rgba(63,178,127,.12); --bad:#e5484d; --bad-bg:rgba(229,72,77,.14);
+  --mono:ui-monospace,SFMono-Regular,"SF Mono","Cascadia Code",Menlo,Consolas,monospace;
+  --serif:ui-serif,Georgia,"Iowan Old Style","Palatino Linotype",serif;
+ }
+ @media (prefers-color-scheme: light){
+  :root{--bg:#f5f7fb;--panel:#ffffff;--panel2:#eef1f8;--line:#d7deec;--line-soft:#e3e8f3;
+   --text:#131a2c;--muted:#5b6478;--muted2:#333d54;--accent:#b8672f;--accent2:#2f8a7d;--warn:#8a5a00;
+   --ok:#1d7d52;--ok-bg:rgba(29,125,82,.10);--bad:#c62a2f;--bad-bg:rgba(198,42,47,.10)}
+ }
+ *{box-sizing:border-box}
+ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.6;-webkit-font-smoothing:antialiased}
+ a{color:var(--accent2)} code{font-family:var(--mono)}
+ h1,h2,h3{font-family:var(--serif);font-weight:600;letter-spacing:-.01em}
+ .wrap{max-width:52rem;margin:0 auto;padding:0 1rem}
+ header{border-bottom:1px solid var(--line);background-image:linear-gradient(var(--line-soft) 1px,transparent 1px),linear-gradient(90deg,var(--line-soft) 1px,transparent 1px);background-size:34px 34px}
+ .top{display:flex;justify-content:space-between;align-items:center;padding:1.2rem 0}
+ .brand{font-family:var(--serif);font-weight:700;font-size:1.2rem;text-decoration:none;color:var(--text);display:flex;align-items:center;gap:.55rem}
+ .brand .flame{width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px rgba(217,138,79,.22)}
+ .brand .tld{color:var(--muted);font-weight:400}
+ .eyebrow{font-family:var(--mono);font-size:.76rem;letter-spacing:.08em;text-transform:uppercase;color:var(--accent2);margin:1.2rem 0 .8rem}
+ h1{font-size:clamp(2rem,4.3vw,2.8rem);line-height:1.15;margin:0 0 1rem}
+ .lede{font-size:1.08rem;color:var(--muted2);margin:0 0 2.2rem;max-width:40rem}
+ h2{font-size:1.35rem;margin:2.6rem 0 .7rem}
+ .steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.8rem;list-style:none;padding:0;margin:1.2rem 0}
+ .steps li{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.9rem 1rem;font-size:.92rem;color:var(--muted2)}
+ .steps b{display:block;font-family:var(--mono);color:var(--text);margin-bottom:.25rem}
+ video{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:10px;background:#000}
+ .cap{font-size:.85rem;color:var(--muted);margin:.6rem 0 0}
+ pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:.9rem 1rem;overflow-x:auto;font-size:.85rem;line-height:1.5}
+ .pre-release{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:6px;padding:.9rem 1.1rem;margin:1rem 0;font-size:.93rem;color:var(--muted2)}
+ .pre-release strong{color:var(--warn)}
+ ul.lim{color:var(--muted2);padding-left:1.2rem} ul.lim li{margin:.35rem 0}
+ details{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.7rem 1rem;margin-top:1rem}
+ details summary{cursor:pointer;font-weight:600} details h3{font-size:1rem;margin:1.1rem 0 .2rem} details p{margin:.2rem 0;color:var(--muted2);font-size:.93rem}
+ a.btn{display:inline-flex;background:var(--accent);color:#20130a;padding:.6rem 1.2rem;border-radius:6px;font-weight:600;text-decoration:none;margin-top:.6rem}
+ footer{border-top:1px solid var(--line);margin-top:3.5rem;padding:1.4rem 0 2.5rem;font-size:.85rem;color:var(--muted)}
+ footer a{color:var(--muted);margin-right:1rem}
+
+ /* The channel panel: a bar that stays in view, and the facts below it. Green only for a live
+    ct-e2e/1 session; red otherwise. */
+ #ctw-bar{position:sticky;top:0;z-index:10;background:var(--panel);border-bottom:2px solid var(--line);box-shadow:0 2px 10px rgba(0,0,0,.18)}
+ #ctw-bar .wrap{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;padding-top:.55rem;padding-bottom:.55rem}
+ #ctw-bar .dot{width:14px;height:14px;border-radius:50%;background:var(--muted);flex:none}
+ #ctw-state{font-weight:700;font-size:1.05rem}
+ #ctw-bar .sub{font-family:var(--mono);font-size:.78rem;color:var(--muted)}
+ #ctw-bar a{margin-left:auto;font-size:.85rem}
+ #ctw{border-bottom:1px solid var(--line);background:var(--panel)}
+ #ctw .wrap{padding-top:.5rem;padding-bottom:.7rem}
+ #ctw-why{margin:.1rem 0 .3rem;font-size:.9rem}
+ #ctw dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(12.5rem,1fr));gap:.15rem 1.2rem;margin:.3rem 0 0}
+ #ctw dl div{display:flex;flex-direction:column;min-width:0}
+ #ctw dt{font-size:.72rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+ #ctw dd{margin:0;font-family:var(--mono);font-size:.86rem;overflow-wrap:anywhere}
+ #ctw .note{font-size:.76rem;color:var(--muted);margin:.45rem 0 0}
+ html[data-ctw-state="hybrid"] #ctw-bar{border-bottom-color:var(--ok);background:linear-gradient(var(--ok-bg),var(--ok-bg)),var(--panel)}
+ html[data-ctw-state="hybrid"] #ctw-bar .dot{background:var(--ok);box-shadow:0 0 0 4px var(--ok-bg)}
+ html[data-ctw-state="hybrid"] #ctw-state{color:var(--ok)}
+ html[data-ctw-state="red"] #ctw-bar{border-bottom-color:var(--bad);background:linear-gradient(var(--bad-bg),var(--bad-bg)),var(--panel)}
+ html[data-ctw-state="red"] #ctw-bar .dot{background:var(--bad);box-shadow:0 0 0 4px var(--bad-bg)}
+ html[data-ctw-state="red"] #ctw-state{color:var(--bad)}
+ html[data-ctw-state="red"] #ctw{background:linear-gradient(var(--bad-bg),var(--bad-bg)),var(--panel)}
+ html[data-ctw-state="red"] #ctw dl{opacity:.55}
+ /* Handshake animation (SVG + CSS, no script). */
+ .anim{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.6rem .6rem .2rem;margin:1rem 0}
+ .anim svg{width:100%;height:auto;display:block}
+ .anim text{font-family:var(--mono);font-size:13px;fill:var(--text)}
+ .anim .lbl{font-size:11px;fill:var(--muted)}
+ .anim .box{fill:var(--panel2);stroke:var(--line);stroke-width:1.5}
+ .anim .k1{fill:var(--accent)} .anim .k2{fill:var(--accent2)} .anim .sk{fill:var(--ok)}
+ .anim .tun{fill:none;stroke:var(--ok);stroke-width:14;stroke-linecap:round;opacity:0}
+ .anim .pkt{fill:var(--bg);opacity:0}
+ .anim .a-l1{animation:l1 9s infinite} .anim .a-l2{animation:l2 9s infinite}
+ .anim .a-r1{animation:r1 9s infinite} .anim .a-r2{animation:r2 9s infinite}
+ .anim .a-sk{animation:sk 9s infinite;transform-origin:360px 95px;transform-box:view-box}
+ .anim .a-tun{animation:tun 9s infinite} .anim .a-p1{animation:p1 9s infinite} .anim .a-p2{animation:p2 9s infinite .6s}
+ .anim .a-cap{animation:cap 9s infinite}
+ @keyframes l1{0%,5%{transform:translate(0,0);opacity:0}10%{opacity:1}35%{transform:translate(200px,0);opacity:1}42%,100%{transform:translate(200px,0);opacity:0}}
+ @keyframes l2{0%,10%{transform:translate(0,0);opacity:0}15%{opacity:1}38%{transform:translate(200px,0);opacity:1}42%,100%{transform:translate(200px,0);opacity:0}}
+ @keyframes r1{0%,5%{transform:translate(0,0);opacity:0}10%{opacity:1}35%{transform:translate(-200px,0);opacity:1}42%,100%{transform:translate(-200px,0);opacity:0}}
+ @keyframes r2{0%,10%{transform:translate(0,0);opacity:0}15%{opacity:1}38%{transform:translate(-200px,0);opacity:1}42%,100%{transform:translate(-200px,0);opacity:0}}
+ @keyframes sk{0%,40%{opacity:0;transform:scale(.4)}46%{opacity:1;transform:scale(1.15)}52%,60%{opacity:1;transform:scale(1)}66%,100%{opacity:0;transform:scale(1)}}
+ @keyframes tun{0%,58%{opacity:0}66%,94%{opacity:.85}100%{opacity:0}}
+ @keyframes p1{0%,66%{opacity:0;transform:translate(0,0)}68%{opacity:1}90%{opacity:1;transform:translate(440px,0)}92%,100%{opacity:0;transform:translate(440px,0)}}
+ @keyframes p2{0%,66%{opacity:0;transform:translate(0,0)}68%{opacity:1}90%{opacity:1;transform:translate(-440px,0)}92%,100%{opacity:0;transform:translate(-440px,0)}}
+ @keyframes cap{0%,40%{opacity:1}44%,100%{opacity:0}}
+ .anim .a-cap2{animation:cap2 9s infinite} .anim .a-cap3{animation:cap3 9s infinite}
+ @keyframes cap2{0%,42%{opacity:0}46%,60%{opacity:1}64%,100%{opacity:0}}
+ @keyframes cap3{0%,62%{opacity:0}66%,96%{opacity:1}100%{opacity:0}}
+ @media (prefers-reduced-motion: reduce){.anim *{animation:none !important}.anim .tun{opacity:.85}.anim .a-cap,.anim .a-cap2{opacity:0}.anim .a-cap3{opacity:1}}
+ [hidden]{display:none !important}
+</style></head><body>
+
+<div id="ctw-bar" role="status" aria-live="polite">
+<div class="wrap"><span class="dot" aria-hidden="true"></span><span id="ctw-state">Kanal wird geprüft …</span><span class="sub">ct-wrap-Kanal dieser Seite</span><a href="#ctw">Details</a></div>
+</div>
+<section id="ctw" aria-label="Zustand des ct-wrap-Kanals dieser Seite">
+<div class="wrap">
+ <p id="ctw-why" hidden></p>
+ <dl>
+  <div><dt>Suite</dt><dd id="ctw-suite">–</dd></div>
+  <div><dt>Schlüsselaustausch (KEM)</dt><dd id="ctw-kem">–</dd></div>
+  <div><dt>Kanal (Anker: channel_id)</dt><dd id="ctw-anchor">–</dd></div>
+  <div><dt>Sitzung (Handshake-Hash)</dt><dd id="ctw-session">–</dd></div>
+  <div><dt>Schlüsselwechsel</dt><dd id="ctw-rekeys">–</dd></div>
+  <div><dt>Bytes durch den Tunnel</dt><dd id="ctw-bytes">–</dd></div>
+  <div><dt>Rundlauf durch den Tunnel</dt><dd id="ctw-echo">–</dd></div>
+  <div><dt>Offene Streams</dt><dd id="ctw-streams">–</dd></div>
+  <div><dt>Zugang gültig bis</dt><dd id="ctw-grant">–</dd></div>
+  <div><dt>Build des Browser-Clients</dt><dd id="ctw-build">–</dd></div>
+ </dl>
+ <p class="note">Der Browser-Client kennt nur die Suite <code>ct-e2e/1</code>: X25519 und ML-KEM-768 zusammen im Noise-Handshake, ohne klassischen Rückfall; der Eingang des Anbieters nimmt für TLS nur die Gruppe <code>X25519MLKEM768</code> an. Gemessen werden hier Kanal, Sitzung, Schlüsselwechsel, Bytes und Rundlauf.</p>
+</div>
+</section>
+
+<header><div class="wrap">
+ <div class="top"><a class="brand" href="https://bunsenbrenner.org/"><span class="flame"></span>Bunsenbrenner<span class="tld">.org</span></a><a href="https://bunsenbrenner.org/" style="font-size:.88rem;color:var(--muted2);text-decoration:none">&larr; Startseite</a></div>
+ <p class="eyebrow">ct-wrap &middot; Vorabversion</p>
+ <h1>Einen Altdienst teilen, ohne ihn anzufassen</h1>
+ <p class="lede">ct-wrap macht einen bestehenden Dienst über einen hybrid gesicherten Kanal erreichbar: ohne Codeänderung am Dienst, ohne Änderung an der Anwendung, die ihn nutzt. Der Anbieter startet einen Befehl, die Nutzerin löst einen Einladungscode ein, und der Anbieter kann den Zugang in Sekunden wieder entziehen.</p>
+</div></header>
+<main class="wrap">
+
+<section lang="en">
+<h2>ct-wrap in brief</h2>
+<p style="color:var(--muted2)"><strong>Share a legacy service over a hybrid secured channel without touching it.</strong> ct-wrap puts an end-to-end channel in front of a service that only speaks plain text: a database, an old web application, an internal tool. The provider runs one command, the user redeems an invitation code, and the unchanged client talks to a local port as before. Access can be revoked in seconds, and the service keeps running as it is.</p>
+<p style="color:var(--muted2)">Every session starts with a hybrid key exchange: X25519 and ML-KEM-768 together, so the session key stays secret as long as either of the two holds. Permissions are signed with Ed25519 and ML-DSA-65. There is no classical fallback. In the browser, ct-wrap runs as WebAssembly in a service worker, which is how this very page reached you.</p>
+<div class="anim" role="img" aria-label="Animation: browser and provider each contribute an X25519 and an ML-KEM-768 share; both combine into one session key; the data then flows through the tunnel.">
+<svg viewBox="0 0 720 200" xmlns="http://www.w3.org/2000/svg">
+ <rect class="box" x="10" y="45" width="130" height="100" rx="10"/><text x="75" y="90" text-anchor="middle">Browser</text><text class="lbl" x="75" y="110" text-anchor="middle">WASM client</text>
+ <rect class="box" x="580" y="45" width="130" height="100" rx="10"/><text x="645" y="90" text-anchor="middle">Provider</text><text class="lbl" x="645" y="110" text-anchor="middle">ct-agent</text>
+ <path class="tun a-tun" d="M150 95 H570"/>
+ <g class="a-l1"><rect class="k1" x="150" y="60" width="70" height="20" rx="5"/><text x="185" y="74" text-anchor="middle" style="font-size:11px;fill:#111">X25519</text></g>
+ <g class="a-l2"><rect class="k2" x="150" y="110" width="70" height="20" rx="5"/><text x="185" y="124" text-anchor="middle" style="font-size:11px;fill:#111">ML-KEM</text></g>
+ <g class="a-r1"><rect class="k1" x="500" y="60" width="70" height="20" rx="5"/><text x="535" y="74" text-anchor="middle" style="font-size:11px;fill:#111">X25519</text></g>
+ <g class="a-r2"><rect class="k2" x="500" y="110" width="70" height="20" rx="5"/><text x="535" y="124" text-anchor="middle" style="font-size:11px;fill:#111">ML-KEM</text></g>
+ <g class="a-sk"><rect class="sk" x="300" y="80" width="120" height="30" rx="8"/><text x="360" y="100" text-anchor="middle" style="fill:#fff">session key</text></g>
+ <rect class="pkt a-p1" x="150" y="90" width="18" height="10" rx="2"/>
+ <rect class="pkt a-p2" x="552" y="90" width="18" height="10" rx="2"/>
+ <text class="lbl a-cap" x="360" y="180" text-anchor="middle">1. both sides contribute X25519 and ML-KEM-768 (Noise, ct-e2e/1)</text>
+ <text class="lbl a-cap2" x="360" y="180" text-anchor="middle">2. combined into one session key: hybrid secured</text>
+ <text class="lbl a-cap3" x="360" y="180" text-anchor="middle">3. the unchanged application talks through the tunnel</text>
+</svg>
+</div>
+<p style="color:var(--muted2);font-size:.93rem">Pre-release, source-available (PolyForm Noncommercial 1.0.0). Watch the demo below (German, with subtitles) or read the code on <a href="https://github.com/scimbe/ct-agent">GitHub</a>.</p>
+</section>
+
+<h2>Diese Seite selbst kommt über ct-wrap</h2>
+<p style="color:var(--muted2)">Sie lesen gerade eine gewöhnliche Webseite, die von ihrem Server nichts über ct-wrap weiß. Ihr Browser hat beim Öffnen des Links einen Einladungscode eingelöst und ist damit Mitglied eines ct-wrap-Kanals geworden. Seitdem holt ein Service Worker mit dem ct-wrap-Client als WebAssembly jede Datei dieser Seite, auch das Video, durch eine hybrid gesicherte <code>ct-e2e/1</code>-Sitzung zum Agenten des Anbieters und nie auf anderem Weg. Der Streifen oben zeigt den Kanal live; ist er rot, kam die Seite nicht über ct-wrap.</p>
+
+<h2>Vier Schritte</h2>
+<ol class="steps">
+ <li><b>expose</b>Der Anbieter veröffentlicht den Dienst. Der Agent erzeugt die Schlüssel lokal und öffnet keinen Port nach außen.</li>
+ <li><b>Einladung</b>Ein Code für genau eine Person: einmal einlösbar, zeitlich begrenzt, auf eigenem Weg zu übergeben.</li>
+ <li><b>wrap</b>Die Nutzerin löst den Code ein. Ihre unveränderte Anwendung spricht danach mit einem lokalen Port.</li>
+ <li><b>Widerruf</b>Ein Befehl des Anbieters beendet die laufende Sitzung nach wenigen Sekunden. Der Dienst läuft unverändert weiter.</li>
+</ol>
+<p style="color:var(--muted2)">Der Kanal verwendet die Suite <code>ct-e2e/1</code>: X25519 und ML-KEM-768 für den Schlüsselaustausch, Ed25519 und ML-DSA-65 für die Berechtigungen. Klassisches und post-quantisches Verfahren laufen zusammen; wir nennen das <em>hybrid gesichert</em>.</p>
+
+<h2>Demo</h2>
+<video id="demo-video" controls preload="metadata" width="1920" height="1080" playsinline>
+ <source src="ct-wrap-demo-v2.mp4" type="video/mp4">
+ <track kind="subtitles" src="ct-wrap-demo-v2.de.vtt" srclang="de" label="Deutsch" default>
+ Ihr Browser kann das Video nicht abspielen. <a href="ct-wrap-demo-v2.mp4">Video herunterladen</a>.
+</video>
+<p class="cap">Etwa 1,5 Minuten, deutsch, mit Untertiteln. Die Folien erklären; die kurzen Ausschnitte dazwischen sind echte, unveränderte Aufnahmen von einem Testbed (Control-Plane, Edge, PostgreSQL als Altdienst, <code>ct-agent</code> auf beiden Seiten, <code>psql</code> als Altanwendung, Chromium) und belegen die Aussagen. Das Testbed ist kein Produktivsystem. Die Sprecherstimme ist synthetisch.</p>
+<details><summary>Transkript</summary><p>ct-wrap. Ein alter Dienst soll sicher geteilt werden. Ohne den Dienst zu ändern.</p><p>Viele alte Dienste sprechen im Klartext. Moderne Verschlüsselung kennen sie nicht.</p><p>Zwischen Anbieter und Nutzerin liegt ein Kanal. Er ist hybrid gesichert.</p><p>Es sind drei Schritte. expose, Einladung, wrap.</p><p>Der Anbieter startet expose. Heraus kommt ein Einladungscode.</p><p>Die Nutzerin gibt den Code ein. Der Kanal steht.</p><p>Die alte Anwendung läuft unverändert. Sie merkt nichts vom Kanal.</p><p>Hier liest sie ihre Daten, wie vorher.</p><p>Der Anbieter kann den Zugang entziehen. Ein Befehl, und die Verbindung reißt ab.</p><p>Nach wenigen Sekunden endet die Sitzung.</p><p>Im Browser genauso: Der Zähler bleibt stehen.</p><p>Das war ct-wrap. Der Quelltext liegt bei GitHub. Es ist eine Vorabversion.</p></details>
+
+<h2>Installation (Vorabversion)</h2>
+<div class="pre-release"><strong>Vorabversion.</strong> <code>v0.9.0-ctwrap.rc.2</code> ist ein Release-Kandidat und nicht für den Produktivbetrieb gedacht. Ohne <code>--version</code> installiert das Skript die aktuelle stabile Version, die <code>expose</code> und <code>wrap</code> noch nicht enthält. Der Kandidat wird deshalb nur installiert, wenn man ihn ausdrücklich nennt.</div>
+<pre>curl -fsSL https://raw.githubusercontent.com/scimbe/ct-agent/v0.9.0-ctwrap.rc.2/scripts/setup.sh -o setup.sh
+bash setup.sh --client-only --version 0.9.0-ctwrap.rc.2</pre>
+<p style="color:var(--muted2);font-size:.93rem">Voraussetzung sind <code>curl</code> und Python 3. Das Skript prüft die Prüfsumme und beide Hälften der Release-Signatur (Ed25519 und ML-DSA-65), bevor es <code>ct-agent</code> ablegt. Danach: <code>ct-agent expose &lt;host:port&gt; --name &lt;name&gt;</code> beim Anbieter, <code>ct-agent wrap '&lt;Code&gt;'</code> bei der Nutzerin.</p>
+<a class="btn" href="https://github.com/scimbe/ct-agent">ct-agent auf GitHub</a>
+
+<h2>Was die Demo nicht behauptet</h2>
+<ul class="lim">
+ <li>Sie zeigt ein Testbed auf einem Host, kein Produktivsystem.</li>
+ <li>Die Strecke vom Agenten zum Dienst bleibt im alten Protokoll. Deshalb läuft der Agent auf dem Host des Dienstes.</li>
+ <li>Schutz gegen einen Betreiber, der aktiv eingreift, gibt es nur, wenn der Einladungscode auf einem Weg übergeben wird, den dieser Betreiber nicht kontrolliert.</li>
+ <li>Der Browserweg (<code>expose --web</code>), über den auch diese Seite kommt, kommt ohne Installation aus, schützt aber den ersten Seitenaufruf nur klassisch über das Zertifikat der Webseite. Das gilt auch für den Link mit dem Einladungscode, über den Sie hierher kamen. Für hohen Schutzbedarf ist der Agent der richtige Weg.</li>
+ <li>Lizenz: source-available unter der PolyForm Noncommercial License 1.0.0; jede andere Nutzung braucht eine kommerzielle Lizenz.</li>
+</ul>
+</main>
+<div class="wrap"><footer><a href="https://bunsenbrenner.org/legal-notice">Legal Notice</a><a href="https://bunsenbrenner.org/privacy-policy">Privacy Policy</a><a href="https://bunsenbrenner.org/terms-of-use">Terms of Use</a></footer></div>
+<script src="status.js"></script>
+</body></html>
