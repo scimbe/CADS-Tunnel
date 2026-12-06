@@ -202,6 +202,18 @@ jobs:
       - name: Mutations of the classical wire are caught by the golden test
         run: bash scripts/ct-wrap-e2e/golden-mutations.sh
 
+  # Strang ct-wrap/mesh (Entscheidung 23): der Golden-Test der klassischen Tunnel-/Mesh-Ebene
+  # und die Tests des Profils mesh-pq muessen jede der Mutationen fangen, und zwar als
+  # Fehlschlag innerhalb der Frist, nicht als Haenger.
+  ct-wrap-mesh-mutations:
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'ct-wrap/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mutations of the classic tunnel/mesh plane and of profile mesh-pq are caught
+        run: bash scripts/ct-wrap-e2e/mesh-mutations.sh
+
   # Der Realm-Import laeuft bei JEDEM Keycloak-Start; eine schema-ungueltige Datei
   # verhindert ihn (2026-08-16: hinzugefuegte `_comment`-Felder nahmen die
   # Auth-Ebene fuer ~6 Minuten offline). Syntaxpruefung reicht nicht -- die Datei

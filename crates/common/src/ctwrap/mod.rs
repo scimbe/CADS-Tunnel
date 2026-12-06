@@ -14,6 +14,7 @@
 //! | [`join`] | join request v2: how a member presents a grant v2 to the edge |
 //! | [`report`] | the self-reported status an end sends for the provider's portal page |
 //! | [`revocation`] | the operator-signed list of a channel's revoked grants |
+//! | [`mesh`] | profile `mesh-pq`: `ct-e2e/1` for mesh channel sessions and `ct-client` tunnels, chosen per mesh or channel |
 //!
 //! Scope of the post-quantum claim (see `formal/ct-wrap/`): the bytes between `wrap` and
 //! `expose` stay confidential against a recorded transcript and a later quantum computer, as
@@ -39,6 +40,7 @@ pub mod grant;
 pub mod hybrid_sig;
 pub mod invite;
 pub mod join;
+pub mod mesh;
 pub mod mlkem;
 pub mod report;
 pub mod revocation;

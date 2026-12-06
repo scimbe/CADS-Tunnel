@@ -678,6 +678,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "ct-agent",
+ "ct-client",
  "ct-common",
  "ct-control-plane",
  "ct-edge",
