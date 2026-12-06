@@ -133,6 +133,37 @@ fn run(s: &mut State, op: u32) -> Option<Vec<u8>> {
             out.truncate(n);
             Some(out)
         }
+        // In-band key renewal (ADR-0027 section 7.1): the two operations that differ from a
+        // handshake that opens a session. Both take the handshake hash of the keys in use.
+        // initiator: start a renewal
+        21 => {
+            let mut rng = ChaCha20Rng::from_seed(take::<32>(&mut i)?);
+            let channel = ChannelId(take::<32>(&mut i)?);
+            let noise = take::<32>(&mut i)?;
+            let own_mlkem = mlkem_from_seed(&take::<64>(&mut i)?);
+            let peer_noise = take::<32>(&mut i)?;
+            let peer_mlkem = MlKemPublicKey::from_bytes(&take::<MLKEM768_EK_LEN>(&mut i)?).ok()?;
+            let previous = take::<32>(&mut i)?;
+            let (initiator, msg1) =
+                Initiator::start_renewal(&channel, &noise, own_mlkem, &peer_noise, &peer_mlkem, i, &previous, &mut rng).ok()?;
+            s.initiator = Some(initiator);
+            Some(msg1)
+        }
+        // responder: read message 1 of a renewal -> peer static(32) | offer
+        23 => {
+            let mut rng = ChaCha20Rng::from_seed(take::<32>(&mut i)?);
+            let channel = ChannelId(take::<32>(&mut i)?);
+            let noise = take::<32>(&mut i)?;
+            let own_mlkem = MlKemKeypair::from_seed(&take::<64>(&mut i)?);
+            let previous = take::<32>(&mut i)?;
+            let (responder, offer) =
+                Responder::read_message1_renewal(&channel, &noise, &own_mlkem, i, &previous, &mut rng).ok()?;
+            let mut out = responder.peer_static().to_vec();
+            out.extend_from_slice(&offer);
+            s.responder = Some(responder);
+            s.rng = Some(rng);
+            Some(out)
+        }
         // The alternative the ADR weighs: ML-DSA-65 keygen / sign / verify.
         10 => {
             let (pk, sk) = mldsa_raw::keygen(&take::<32>(&mut i)?);

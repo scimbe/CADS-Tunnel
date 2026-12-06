@@ -110,7 +110,7 @@ else had the code first.
 |---|---|
 | a member's grant before it expires | the member redeems a new invitation (`expose invite`, then `wrap '<new code>'`). A grant v2 has an expiry and is not extended in place. |
 | edge addresses, service names, control-plane URL | `expose` publishes a new manifest with a higher serial. `wrap` accepts it only under the operator's hybrid signature and never accepts a lower serial than it has pinned. |
-| session keys | automatic: a session is rebuilt after 1 GiB or 1 hour; connections open at that moment finish on the old keys within the [rekey drain limit](#rekey-drain-limit) |
+| session keys | automatic: renewed after 1 GiB or 1 hour inside the running session, connections keep running ([key renewal](#key-renewal)); with a peer that cannot do that, a new session is built and connections open at that moment finish on the old keys within the [rekey drain limit](#rekey-drain-limit) |
 
 ### What is a new channel
 
@@ -162,11 +162,46 @@ certificate error. That is the pin working. Do not work around it; rotate.
 
 The member's keys do not move. Revoke the old member, invite again.
 
+## Key renewal
+
+Session keys are renewed after 1 GiB or 1 hour, whichever comes first. The
+renewal runs inside the session: both ends make a complete new handshake
+(fresh ML-KEM and X25519 secrets, both grants checked again) and the session
+moves to the new keys while every connection it carries keeps running. No
+connection is reset, nothing is retransmitted, the application notices
+nothing. The member's side (`wrap`) starts it at three quarters of the bound.
+
+Both sides say so in the log (`renewed its keys in-band (renewal N); M open
+stream(s) keep running`) and count it: `rekeys_inband` in `status --json`,
+and `rekey` there shows the bound in effect:
+
+```json
+"rekey": { "max_secs": 3600, "max_bytes": 1073741824, "inband": true, "renewed_inband": 3 }
+```
+
+| setting (environment of `expose run` / `wrap run`) | default | allowed |
+|---|---|---|
+| `CT_REKEY_INBAND` | `on` | `on`, `off` |
+| `CT_REKEY_MAX_SECS` | 3600 | 10 to 3600 |
+| `CT_REKEY_MAX_BYTES` | 1073741824 | 1048576 to 1073741824 |
+
+The bound can be lowered, never raised. Anything else ends the command with
+exit status 64.
+
+In-band renewal needs both sides. A side announces the capability inside the
+session; an older `ct-agent` does not, and is then treated as before: see the
+next section. The same happens with `CT_REKEY_INBAND=off` on either side, and
+on a session whose renewal failed three times in a row (the log says so).
+
 ## Rekey drain limit
 
 ### What it is
 
-Session keys are renewed by building a new session: after 1 GiB or 1 hour the
+This section applies only where keys cannot be renewed inside the session
+(see [Key renewal](#key-renewal)): one of the two sides is an older
+`ct-agent`, or in-band renewal is switched off or failed.
+
+Then session keys are renewed by building a new session: after 1 GiB or 1 hour the
 member's side (`wrap`) opens a session with fresh keys and sends every new
 connection there. Connections that were open at that moment are not cut for
 the renewal. They stay on the old session, under the keys they started with,
@@ -430,7 +465,7 @@ suite (G3), run per release, not something to observe in operation.
 | certificate error to the edge | edge CA changed, or interception on the hop | see "Edge CA change" |
 | every session ends after about 90 s | control plane unreachable from that end | `CT_AGENT_CP_URL`, network, control-plane state |
 | exit status 77 | own grant ended or revoked | `expose members`; renew or invite again |
-| a long connection is reset some time after a key renewal (2 hours or 2 GiB by default); the log says `rekey-drain` | the rekey drain limit was reached | `status --json`, `rekey_drain`; see [Rekey drain limit](#rekey-drain-limit) |
+| a long connection is reset some time after a key renewal (2 hours or 2 GiB by default); the log says `rekey-drain` | one side cannot renew keys in-band (older `ct-agent`, or `CT_REKEY_INBAND=off`) and the rekey drain limit was reached | update both sides; `status --json`, `rekey_drain`; see [Rekey drain limit](#rekey-drain-limit) |
 | exit status 64 at the start, message names `rekey-drain-max-secs`, `CT_REKEY_DRAIN_MAX_BYTES` or `drain_max_secs` | a drain limit outside the allowed range, or an attempt to switch it off | correct the value in the place the message names |
 | application times out after idle | idle limit of forward streams (N16) | keepalive of the profile or of the application |
 | service sees only 127.0.0.1 | by design (N8) | use the audit event per stream for the member |

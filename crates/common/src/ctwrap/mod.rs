@@ -15,6 +15,7 @@
 //! | [`report`] | the self-reported status an end sends for the provider's portal page |
 //! | [`revocation`] | the operator-signed list of a channel's revoked grants |
 //! | [`mesh`] | profile `mesh-pq`: `ct-e2e/1` for mesh channel sessions and `ct-client` tunnels, chosen per mesh or channel |
+//! | [`rekey`] | in-band key renewal: a session moves to the keys of a fresh handshake while its streams keep running |
 //! | [`drain`] | how long a session past its key bound may finish its streams: time and bytes, never unbounded, and where the two values come from |
 //!
 //! Scope of the post-quantum claim (see `formal/ct-wrap/`): the bytes between `wrap` and
@@ -44,6 +45,7 @@ pub mod invite;
 pub mod join;
 pub mod mesh;
 pub mod mlkem;
+pub mod rekey;
 pub mod report;
 pub mod revocation;
 mod wire;

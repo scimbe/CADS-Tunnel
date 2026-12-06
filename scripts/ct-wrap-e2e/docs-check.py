@@ -42,6 +42,7 @@ CHID = "crates/common/src/ctwrap/channel_id.rs"
 HSIG = "crates/common/src/ctwrap/hybrid_sig.rs"
 MLKEM = "crates/common/src/ctwrap/mlkem.rs"
 DRAIN = "crates/common/src/ctwrap/drain.rs"
+REKEY = "crates/common/src/ctwrap/rekey.rs"
 FORMAL_SH = "scripts/ct-wrap-e2e/formal.sh"
 
 BEGIN = "<!-- ct-wrap-non-commitments:begin -->"
@@ -74,6 +75,10 @@ FACTS = [
     (ADR27, "`profile=legacy-forward`", GRANT, r"\|profile=\{\}\|pq=required"),
     (ADR27, "| `handshake.spthy` | 9 |", FORMAL_SH, r'"handshake\.spthy:9"'),
     (ADR27, "| `handshake_pq.spthy` | 9 |", FORMAL_SH, r'"handshake_pq\.spthy:9"'),
+    (ADR27, "| `renewal_pq.spthy` | 10 |", FORMAL_SH, r'"renewal_pq\.spthy:10"'),
+    (ADR27, '`"CTK" ‖ version ‖ suite ‖ channel_id ‖ ct_static ‖ previous_handshake_hash`', E2E,
+     r'RENEWAL_MAGIC: \[u8; 3\] = \*b"CTK"|RENEWAL_MAGIC: &\[u8; 3\] = b"CTK"|RENEWAL_MAGIC: &\[u8\] = b"CTK"'),
+    (ADR27, "(16 bytes, an AEAD tag at the next nonce", REKEY, r"SWITCH_RECORD_LEN: usize = 16;"),
     (ADR27, "| `redeem.spthy` | 6 |", FORMAL_SH, r'"redeem\.spthy:6"'),
     (ADR27, "`authenticity_initiator`", "formal/ct-wrap/handshake.spthy", r"^lemma authenticity_initiator:"),
     (ADR27, "`message1_origin_classical`", "formal/ct-wrap/handshake.spthy", r"^lemma message1_origin_classical:"),
