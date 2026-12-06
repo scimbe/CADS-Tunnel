@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the ct-wrap gates G1..G20 (G6b with G6) and, with --regression, the regression suite.
+# Run the ct-wrap gates G1..G21 (G6b with G6) and, with --regression, the regression suite.
 # One line per gate at the end; exit 0 only if every gate is green.
 #
 #   CT_AGENT_REPO=/path/to/ct-agent scripts/ct-wrap-e2e/gates/run-all.sh [--regression] [g05 g09 ...]
@@ -14,7 +14,7 @@ out=${GATES_OUT:-$repo/target/ct-wrap-gates}/run-all
 mkdir -p "$out"
 regression=0; gates=()
 for a in "$@"; do case $a in --regression) regression=1 ;; *) gates+=("$a") ;; esac; done
-[ "${#gates[@]}" -gt 0 ] || gates=(g01 g02 g03 g04 g05 g06 g07 g08 g09 g10 g11 g12 g13 g14 g15 g16 g17 g18 g19 g20)
+[ "${#gates[@]}" -gt 0 ] || gates=(g01 g02 g03 g04 g05 g06 g07 g08 g09 g10 g11 g12 g13 g14 g15 g16 g17 g18 g19 g20 g21)
 [ "$regression" = 1 ] && gates+=(regression)
 : >"$out/summary.txt"
 for g in "${gates[@]}"; do
