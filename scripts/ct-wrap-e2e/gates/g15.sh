@@ -15,6 +15,7 @@ GATE=G15; . "$(dirname "$0")/lib.sh"
 need_agent; remote_need
 N=15; SVC=$(port $N 0); LISTEN=$(port $N 1); LOCAL=$(port $N 4)
 IFACE=${GATES_IFACE:-$(ip -o route get "$GATES_REMOTE_IP" | sed -n 's/.* dev \([^ ]*\).*/\1/p')}
+remote_ports_free "$SVC" "$LISTEN"
 remote_setup
 remote_spawn stub "python3 tools/stub.py --dir svc --bind 0.0.0.0 --tcp $SVC"
 remote_agent "expose init g15 --listen 0.0.0.0:$LISTEN --advertise $GATES_REMOTE_IP:$LISTEN --service legacy=127.0.0.1:$SVC@$LOCAL" >"$OUT/expose-init.log" 2>&1

@@ -227,6 +227,17 @@ remote_setup() {
   scp -q -o BatchMode=yes ${GATES_REMOTE_SSH_OPTS:-} "$GATES_DIR"/tools/*.py "$GATES_REMOTE:$REMOTE_DIR/tools/"
   CLEANUP_HOOKS+=("remote_cleanup")
 }
+# remote_ports_free <port>...: stop before anything is started if one of this gate's ports is
+# taken on the second node (TCP or UDP, any address). Without this a provider that cannot
+# bind its byte store dies behind the gate's back and the gate ends without a result.
+remote_ports_free() {
+  local busy
+  busy=$(rsh "ss -Hlntu" | awk '{n=split($5,a,":"); print a[n]}' | sort -u | grep -x -F -f <(printf '%s\n' "$@") | tr '\n' ' ' || true)
+  if [ -n "$busy" ]; then
+    bad "port(s) ${busy}of this gate's block are already in use on the second node ($GATES_REMOTE_IP): nothing was started there; choose another GATES_PORT_BASE (now $GATES_PORT_BASE)"
+    finish
+  fi
+}
 # remote_spawn <name> <command line>: start under timeout in the remote directory, in its
 # own session, whose id goes to the pids file.
 remote_spawn() {

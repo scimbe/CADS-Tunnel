@@ -15,6 +15,7 @@ GATE=G9; . "$(dirname "$0")/lib.sh"
 need_agent; remote_need
 N=9; SVC=$(port $N 0); LISTEN=$(port $N 1); LOCAL=$(port $N 4)
 LIMIT=${G9_LIMIT:-10}
+remote_ports_free "$SVC" "$LISTEN"
 remote_setup
 remote_spawn stub "python3 tools/stub.py --dir svc --tcp $SVC"
 remote_agent "expose init g9 --listen 0.0.0.0:$LISTEN --advertise $GATES_REMOTE_IP:$LISTEN --service legacy=127.0.0.1:$SVC@$LOCAL" >"$OUT/expose-init.log" 2>&1
