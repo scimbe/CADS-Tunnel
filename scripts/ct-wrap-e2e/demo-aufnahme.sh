@@ -41,6 +41,10 @@ if [ "${1:-}" = "--play" ]; then
   nap() { [ "$pace" = 0 ] || sleep "$(python3 -c "print($1*$pace)")"; }
   facts=$DEMO_WORK/facts.env; : >"$facts"
   fact() { printf '%s=%q\n' "$1" "$2" >>"$facts"; }
+  # What `start` puts into the background gets a session of its own (setsid), so the end of
+  # the recording terminal does not reach it: it ends here, with the take.
+  rm -f "$DEMO_WORK"/*.pid
+  trap 'for p in "$DEMO_WORK"/*.pid; do [ -f "$p" ] && kill -TERM -- "-$(cat "$p")" 2>/dev/null; done' EXIT
   # The pauses give the narration of each scene its time (docs/ct-wrap/demo-drehbuch.md).
   title() { nap 1.2; printf '\n\033[1;36m# %s\033[0m\n' "$*"; nap 1.5; }
   # show <role> <command line>: print the prompt, type the line, then run exactly that line
@@ -183,6 +187,14 @@ EOF
   rm -f "$cast" "$facts" "$DEMO_OUT"/ct-wrap-demo.failed.*
   TERM=xterm-256color asciinema rec --overwrite --cols 118 --rows 34 --title "ct-wrap: expose, Einladung, wrap, Altanwendung, Widerruf" \
     -c "bash '$self' --play '$OUT/play.env'" "$cast" >/dev/null
+  # Nothing the take started may outlive it (the provider's `expose` ran in a session of its
+  # own). Look first, then make sure.
+  local left="" p
+  sleep 1
+  for p in "$OUT"/*.pid; do
+    [ -f "$p" ] || continue
+    if kill -0 "$(cat "$p")" 2>/dev/null; then left="$left $(basename "$p" .pid)"; kill -KILL -- "-$(cat "$p")" 2>/dev/null || true; fi
+  done
   # What the take has to show, read from the logs of the real processes.
   # shellcheck disable=SC1091
   . "$OUT/facts.env"
@@ -197,6 +209,7 @@ EOF
     chk "the member's wrap ended after the revocation with exit status 77 within 10 s (${revoke_seconds:-?} s, status ${wrap_exit:-?})" "[ '${wrap_ended:-}' = yes ] && [ '${wrap_exit:-}' = 77 ] && python3 -c 'import sys; sys.exit(0 if float(\"${revoke_seconds:-99}\") <= 10 else 1)'"
     chk "after the revocation psql reaches nothing" "[ '${after_revoke_query:-}' = no ]"
     chk "the recording holds neither the database password nor the testbed's admin token" "! grep -q -F -e '$pw' -e '$(cat "$BED/admin")' '$cast'"
+    chk "no process of the take is left running when it has ended (left:${left:- none})" "[ -z '$left' ]"
   } >"$facts"
   verdict terminal "$facts"
   if grep -q '^RED ' "$facts"; then mv "$cast" "$DEMO_OUT/ct-wrap-demo.failed.cast"; mv "$facts" "$DEMO_OUT/ct-wrap-demo.failed.facts.txt"; fi
