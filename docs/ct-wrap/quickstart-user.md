@@ -4,16 +4,18 @@ Someone gave you an invite code that starts with `ctw1-`. With it your
 unchanged application reaches their service through a channel whose end-to-end
 handshake is hybrid.
 
-> **State.** This page describes the command interface fixed in the ct-wrap
-> build order. The commands are delivered by the agent work stream and are not
-> in a `ct-agent` release yet; nothing below has been replayed on a fresh
-> machine. See [State of the delivery](README.md#state-of-the-delivery).
+> **State.** The commands of steps 2 to 6 are the ones of the branch
+> `ct-wrap/integration` of `ct-agent` and were replayed there on Linux (gates
+> G13 and G18). They are not in a `ct-agent` release: the install commands of
+> step 1 install v0.8.1, which has neither `expose` nor `wrap`. macOS and
+> Windows were not replayed. See [State of the delivery](README.md#state-of-the-delivery).
 
 ## Before you start
 
 - The invite code is a secret and works once. If you received it by e-mail or
   through the portal, read "How much the code protects" at the end.
-- Outbound 443 is enough.
+- Outbound connections are enough: HTTPS to the control plane the code names,
+  UDP to the provider or to its edge relay.
 - The leg from your application to `wrap` is on your own machine and carries the
   application's unchanged protocol.
 
@@ -55,7 +57,6 @@ ct-agent wrap 'ctw1-…'
 
 In one run this:
 
-- signs you in (OIDC device code, first time only),
 - fetches the channel's manifest and checks it against the channel id in your
   code; a manifest with another operator key, another edge CA or without the
   PQ requirement makes `wrap` stop before it connects anywhere,
@@ -64,19 +65,27 @@ In one run this:
 - proves possession of the code and waits for the provider's `expose` to issue
   your grant,
 - shows the channel fingerprint and pins it,
-- opens one local port per service and prints a line such as
+- opens one local port per service and prints lines such as
 
 ```text
-pg-prod -> 127.0.0.1:15432 | E2E: X25519+ML-KEM-768 | Hop: X25519MLKEM768
+ct-agent wrap: pg-prod (tcp) on 127.0.0.1:5432
+ct-agent event: pq_e2e_established channel=ec2db3ac495ffc83 hop_key_exchange=X25519MLKEM768 path=relay peer=edge.example.org:4436 side=wrap suite=ct-e2e/1
 ```
+
+You need no account: the code is your proof. The local port is the one the
+provider suggests; `--map pg-prod=15432` chooses another. Started again with the
+same code, the command runs the channel it joined before. `--name` gives the
+channel a name of your own; without it the name is derived from the channel id
+and `ct-agent wrap status` shows it.
 
 Compare the fingerprint with the one the provider has if you can. From the
 second start on, `wrap` refuses a channel whose fingerprint differs from the
 pinned one.
 
-If `wrap` waits at "waiting for the provider", the provider's `expose` is not
-running or the provider has to confirm you (`expose --confirm`). Nothing is lost;
-the redemption completes when it comes back.
+If `wrap` prints "waiting for the provider's confirmation", the provider's
+`expose` is not running or the provider has to confirm you (`expose confirm`).
+Nothing is lost: `wrap` asks again every few seconds and starts when the grant
+is there.
 
 ## 3. Point the application at it
 
@@ -84,63 +93,52 @@ The application stays as it is. Only its target changes. Three ways, from the
 least to the most intrusive:
 
 **Loopback port (default).** Change host and port in the application to the
-printed address, here `127.0.0.1:15432`.
+printed address.
 
 ```bash
-psql "host=127.0.0.1 port=15432 dbname=app user=alice"
+psql "host=127.0.0.1 port=5432 dbname=app user=alice"
 ```
 
 **Hostname redirection.** For applications that check the server name, for
 example TLS clients that verify the certificate:
 
 ```bash
-ct-agent wrap 'ctw1-…' --hostname db.example.org
+sudo ct-agent wrap run <name> --hostname --alias db.example.org=pg-prod
 ```
 
-`wrap` maps the original name to a loopback address of its own and keeps the
-original port, so server name, port and certificate check stay valid.
-
-| system | what it needs |
-|---|---|
-| Linux | `sudo` once, for the entry in `/etc/hosts` and the loopback address |
-| macOS | administrator rights once, for `/etc/hosts` and the alias on `lo0` |
-| Windows | an elevated PowerShell once, for the `hosts` file |
-
-If `wrap` ends hard, the name keeps pointing at loopback and the application
-cannot connect until `wrap` runs again or you run `ct-agent wrap remove`. That
-is deliberate: nothing leaves your machine past the channel.
+`--hostname` writes `<service>.<name>.wrap.internal`, and with `--alias` the
+name the application already uses, into the hosts file for the time `wrap run`
+is up, pointing at loopback. It needs the right to write that file.
 
 **SOCKS5.** For browsers and programs that can use a proxy, without
 administrator rights:
 
 ```bash
-ct-agent wrap 'ctw1-…' --socks 127.0.0.1:1080
+ct-agent wrap run <name> --socks 1080
 ```
 
-The proxy accepts only the service names of your grant as targets. Everything
-else is refused.
+The proxy on 127.0.0.1:1080 accepts `<service>.<name>.wrap.internal` and
+nothing else; a PAC file is written next to the state.
 
 ## 4. Run it as a service
 
 ```bash
-ct-agent wrap 'ctw1-…' --install
+ct-agent wrap install <name>
 ```
 
-| system | what `--install` sets up |
-|---|---|
-| Linux | a systemd user unit |
-| macOS | a launchd agent |
-| Windows | a Windows service; run the command in an elevated PowerShell |
+sets up a systemd user unit that runs `wrap run <name>` (Linux; with the
+options of `run`, except `--hostname`). `ct-agent wrap uninstall <name>` removes
+it. macOS and Windows have no installer in this build.
 
 ## 5. Check, and find faults
 
 ```bash
 ct-agent wrap status
-ct-agent wrap doctor
+ct-agent wrap doctor <name>
 ```
 
-`status` shows each service, the end-to-end suite of the current session and the
-key-exchange group of the hop. `doctor` names the cause when something does not
+`status` shows each channel, whether it is connected, the path of the current
+session (`direct` or `relay`) and the key-exchange group of the hop. `doctor` names the cause when something does not
 work.
 
 | what you see | what it means |
@@ -155,11 +153,11 @@ work.
 ## 6. Remove
 
 ```bash
-ct-agent wrap remove
+ct-agent wrap uninstall <name>     # if you installed the service
+ct-agent wrap remove <name> --yes
 ```
 
-removes the service, the hosts entries, the loopback addresses and the local
-state.
+removes the local state of the channel: your keys, the grant and the pin.
 
 ## How much the code protects
 

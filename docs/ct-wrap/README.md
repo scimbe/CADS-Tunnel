@@ -27,19 +27,20 @@ Everything else is in ADR-0028; read N7 and N8 before exposing a service.
 
 ## State of the delivery
 
-| part | where | state on 2026-12-05 |
+| part | where | state on 2026-12-06 |
 |---|---|---|
-| handshake, hybrid signatures, channel id, grant v2, invitation and redemption, formal models | `crates/common/src/ctwrap/`, `formal/ct-wrap/` | built and tested on branch `ct-wrap/kern`, draft pull request #1168, behind the cargo feature `ct-wrap` |
-| `expose`, `wrap`, service installation, `status`, `doctor`, SOCKS5, hostname redirection, UDP forward | `ct-agent` | work stream agent, not in a release |
-| storing and handing out open redemptions; edge sweep without front door | control plane, edge | work stream edge-cp |
-| `expose --web`, wasm SDK, browser shell | `ct-agent` `wasm/` | work stream web |
-| mesh plane and `ct-client` tunnels with the hybrid suite | | work stream mesh |
+| handshake, hybrid signatures, channel id, grant v2, invitation and redemption, revocation list, formal models | `crates/common/src/ctwrap/`, `formal/ct-wrap/` | built and tested on branch `ct-wrap/integration`, behind the cargo feature `ct-wrap` |
+| `expose`, `wrap`, `status`, `doctor`, SOCKS5, hostname redirection, UDP forward, `wrap install` (systemd user unit) | `ct-agent`, branch `ct-wrap/integration` | built and tested on Linux; not in a release |
+| channel store of the control plane (manifest, invitations, redemptions, grants, revocation list), admission of grant v2 at the edge, sessions through the edge's channel relay | control plane, edge | built behind the feature `ct-wrap`; host test with release binaries (gate G18), two nodes (gate G9); rolled out nowhere |
+| wasm SDK, browser shell, reference provider | `ct-agent` `wasm/` | built and tested (gate G17); `ct-agent expose --web` does not exist |
+| mesh plane and `ct-client` tunnels with the hybrid suite | | not part of this profile |
 
-The quickstarts and the operations guide describe the command interface fixed in
-the build order. They were written before those commands existed in a build and
-have **not** been replayed on a fresh machine. Before this directory is merged,
-every command block must be replayed on Linux, macOS and Windows (gate G13) and
-corrected against `ct-agent expose --help` and `ct-agent wrap --help`.
+The quickstarts were corrected against `ct-agent expose --help` and
+`ct-agent wrap --help` of that branch and replayed on Linux by the gates G13
+(one command per side) and G18 (through a control plane and an edge relay).
+Open before a release: the install commands (no release carries ct-wrap),
+macOS and Windows, a service installer for `expose`, and a run on a Kubernetes
+node.
 
 No productive service runs ct-wrap. Productive agents stay on v0.8.1 until the
 CTO rolls out.

@@ -19,7 +19,8 @@ Revocation, rotation, teardown and monitoring of ct-wrap channels (profile
 | `expose` holder key, X25519 key, static ML-KEM key | provider host only | new channel (the channel id commits to them) |
 | member keys (holder, X25519, static ML-KEM) | the member's machine | revoke the member, invite again |
 | invite code | printed once by `expose invite` | withdraw the invitation |
-| manifest, stored grants, open redemptions | control plane | bytes only; the control plane can drop or delay them, not forge them |
+| manifest, invitations, stored grants, open redemptions, revocation list | control plane (`/wrap/v1/...`, the provider's uploads under `/me/wrap/channels/...`) | bytes only, each signed by the operator key; the control plane can drop or delay them, not forge them |
+| ciphertext of sessions that cannot run directly | the edge's channel relay | the edge admits both legs on their grants and copies ciphertext; it holds no key of the session |
 
 Back up the operator key and the journal together, encrypted, to a place the
 operator of the edge and control plane cannot read. A backup that the operator
