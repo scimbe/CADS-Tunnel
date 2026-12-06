@@ -415,7 +415,7 @@ channels:
 
 Every host change is framed by the production smoke test (`prod-smoke.sh`):
 green before, change, green after, otherwise back. Rollout to the core edge and
-control plane happens only after a testbed run on labor-de and with the CTO's
+control plane happens only after a testbed run and with the CTO's
 release, outside Praktikum hours.
 
 ### Which build is rolled out

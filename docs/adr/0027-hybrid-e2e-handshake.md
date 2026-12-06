@@ -143,7 +143,7 @@ message 2 arrives and may send application records directly behind it.
 
 **Why KEM authentication and not an ML-DSA signature in a third message**
 (decision 20 asked for a measurement). Measured with
-`scripts/ct-wrap-e2e/wasm-interop.sh --bench 300` on labor-de (x86_64, median,
+`scripts/ct-wrap-e2e/wasm-interop.sh --bench 300` on the testbed host (x86_64, median,
 µs; wasm under wasmtime 36), as reported in pull request #1168 for commit
 `24bff7a`:
 
@@ -419,7 +419,7 @@ A symbolic proof is not a computational proof and not an implementation review.
 `libcrux-ml-kem` and `libcrux-ml-dsa`, one code path for native and
 `wasm32-unknown-unknown`.
 
-Measured in the spike (labor-de, Xeon E5-2680 v4, rustc 1.97.1, node v25.1.0;
+Measured in the spike (testbed host, Xeon E5-2680 v4, rustc 1.97.1, node v25.1.0;
 best of 5 runs, µs per operation):
 
 | operation | RustCrypto `ml-kem` 0.3.4 | `libcrux-ml-kem` 0.0.12 (AVX2) | `libcrux-ml-kem` portable | RustCrypto wasm | libcrux wasm |
@@ -513,7 +513,7 @@ feature in the browser).
 
 ## Evidence
 
-Reported in pull request #1168 for commit `24bff7a` (labor-de):
+Reported in pull request #1168 for commit `24bff7a` (testbed host):
 
 - `RUSTFLAGS="-D warnings" cargo test --workspace --locked --no-fail-fast`:
   2098 passed, 0 failed.
