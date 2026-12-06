@@ -88,8 +88,12 @@ class Tcp(socketserver.BaseRequestHandler):
                     self.request.sendall(block)
                 self.request.shutdown(socket.SHUT_WR)
                 digest, n = self.drain()
-                with open(os.path.join(args.dir, "recv-" + cmd[3]), "w") as f:
+                # Written under another name and renamed: the client polls for this file and
+                # reads it the moment it exists; it must never see it empty.
+                final = os.path.join(args.dir, "recv-" + cmd[3])
+                with open(final + ".tmp", "w") as f:
                     f.write(f"{digest} {n}\n")
+                os.replace(final + ".tmp", final)
             elif cmd[:1] == ["canary"] and len(cmd) == 2:
                 self.request.sendall(f"ack {cmd[1]}\n".encode())
             else:
