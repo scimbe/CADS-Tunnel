@@ -3,7 +3,12 @@
 //!
 //! Two pages and two actions, behind the portal session **and a pass for the service**:
 //!
-//! - `GET  /portal/services/unlock?pass=...`: hand in a pass, get the service's pages
+//! - `GET  /portal/services/unlock#pass=...`: a page that hands the pass in by POST; the
+//!   pass rides in the fragment, which the browser never sends, so it reaches no access log
+//! - `POST /portal/services/unlock` (form field `pass`): hand in a pass, get the service's
+//!   pages
+//! - `GET  /portal/services/unlock?pass=...`: the same for agents that still print the pass
+//!   in the query
 //! - `GET  /portal/services`: the owner's unlocked services
 //! - `GET  /portal/services/:channel`: one service: what it offers, its members with their
 //!   last connection and the post-quantum status each end reports, the open invitations
@@ -50,7 +55,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Form, Router};
 use ct_common::channel::ChannelId;
 use ct_common::ctwrap::channel_id::{short_fingerprint, PolicyFlags, ServiceProto, WrapManifest};
 use ct_common::hex;
@@ -84,7 +89,7 @@ pub fn services_portal_router(
 ) -> Router {
     Router::new()
         .route("/portal/services", get(services_page))
-        .route("/portal/services/unlock", get(unlock_route))
+        .route("/portal/services/unlock", get(unlock_route).post(unlock_post_route))
         .route("/portal/services/:channel", get(service_page))
         .route("/portal/services/:channel/members/:holder/revoke", post(revoke_route))
         .route("/portal/services/:channel/invitations/:commit/withdraw", post(withdraw_route))
@@ -128,13 +133,53 @@ struct UnlockQuery {
     pass: String,
 }
 
-/// Exchange a pass for the cookie that opens one service's pages in this browser.
+/// Refusal of a state-changing request that a browser says came from another origin. The
+/// router of the whole control plane refuses these already; this keeps the routes safe on
+/// their own (#1185).
+fn cross_origin() -> Response {
+    (StatusCode::FORBIDDEN, "cross-origin request refused".to_string()).into_response()
+}
+
+/// The page behind a link `/portal/services/unlock#pass=...`: a form that posts the pass, and
+/// a script that takes it from the fragment, clears the fragment and submits. Without
+/// JavaScript the pass can be pasted.
+const UNLOCK_PAGE: &str = r#"<h1>Open a service</h1>
+<form method="post" action="/portal/services/unlock" id="unlock">
+<p class="help">Paste the pass that <code>ct-agent expose portal-pass</code> printed, or open the link it printed in this browser.</p>
+<p><input name="pass" id="pass" autocomplete="off" spellcheck="false" required> <button class="btn" type="submit">Open</button></p>
+</form>
+<script>(function(){var m=/^#pass=([A-Za-z0-9.]+)$/.exec(location.hash);if(!m)return;history.replaceState(null,"",location.pathname);document.getElementById("pass").value=m[1];document.getElementById("unlock").submit();})();</script>"#;
+
+/// `GET /portal/services/unlock`: with `?pass=` the exchange (older agents print that link),
+/// without it the page that posts a pass from the fragment.
 async fn unlock_route(State(st): State<ServicesState>, headers: HeaderMap, Query(q): Query<UnlockQuery>) -> Response {
+    let Some(claims) = crate::portal::session_claims_for(&st.session_key, &headers) else {
+        return Redirect::to("/portal").into_response();
+    };
+    if q.pass.trim().is_empty() {
+        let mut resp = Html(page("Open a service", UNLOCK_PAGE, claims.email.as_deref())).into_response();
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        resp.headers_mut().insert(axum::http::header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
+        return resp;
+    }
+    exchange_pass(&st, &claims.subject, &q.pass)
+}
+
+/// `POST /portal/services/unlock`: the pass in the form body, out of every URL.
+async fn unlock_post_route(State(st): State<ServicesState>, headers: HeaderMap, Form(f): Form<UnlockQuery>) -> Response {
+    if !crate::service::is_same_origin_request(&headers) {
+        return cross_origin();
+    }
     let Some(subject) = crate::portal::session_subject_for(&st.session_key, &headers) else {
         return Redirect::to("/portal").into_response();
     };
+    exchange_pass(&st, &subject, &f.pass)
+}
+
+/// Exchange a pass for the cookie that opens one service's pages in this browser.
+fn exchange_pass(st: &ServicesState, subject: &str, pass: &str) -> Response {
     let now = unix_now();
-    let Some(channel) = crate::wrap::portal_pass_channel(&st.session_key, 'p', q.pass.trim(), &subject, now) else {
+    let Some(channel) = crate::wrap::portal_pass_channel(&st.session_key, 'p', pass.trim(), subject, now) else {
         return (
             StatusCode::FORBIDDEN,
             "this pass is not valid for this account, or it has expired; run `ct-agent expose portal-pass` again".to_string(),
@@ -144,7 +189,7 @@ async fn unlock_route(State(st): State<ServicesState>, headers: HeaderMap, Query
     let cookie = format!(
         "{}={}; Path=/portal/services; Max-Age={UNLOCK_TTL_SECS}; HttpOnly; Secure; SameSite=Lax",
         unlock_cookie_name(&channel),
-        crate::wrap::portal_pass_token(&st.session_key, 'c', &channel, &subject, now + UNLOCK_TTL_SECS),
+        crate::wrap::portal_pass_token(&st.session_key, 'c', &channel, subject, now + UNLOCK_TTL_SECS),
     );
     let mut resp = Redirect::to(&format!("/portal/services/{}", hex::encode(&channel.0))).into_response();
     if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
@@ -528,6 +573,9 @@ async fn revoke_route(
     headers: HeaderMap,
     Path((channel_hex, holder_hex)): Path<(String, String)>,
 ) -> Response {
+    if !crate::service::is_same_origin_request(&headers) {
+        return cross_origin();
+    }
     let Some(subject) = crate::portal::session_subject_for(&st.session_key, &headers) else {
         return Redirect::to("/portal").into_response();
     };
@@ -558,6 +606,9 @@ async fn withdraw_route(
     headers: HeaderMap,
     Path((channel_hex, commit_hex)): Path<(String, String)>,
 ) -> Response {
+    if !crate::service::is_same_origin_request(&headers) {
+        return cross_origin();
+    }
     let Some(subject) = crate::portal::session_subject_for(&st.session_key, &headers) else {
         return Redirect::to("/portal").into_response();
     };
@@ -822,7 +873,6 @@ mod tests {
             ("a cookie token handed in as a pass", crate::wrap::portal_pass_token(KEY, 'c', &channel, "alice", now + 60), "alice"),
             ("a pass under another key", crate::wrap::portal_pass_token(b"other-key", 'p', &channel, "alice", now + 60), "alice"),
             ("a pass with a later expiry written in", pass.replace(&format!(".{}.", now + 60), &format!(".{}.", now + 6000)), "alice"),
-            ("no pass", String::new(), "alice"),
         ] {
             let resp = unlock(&bad_pass, Some(cookie(subject))).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
@@ -851,5 +901,98 @@ mod tests {
             get_page(&app, &format!("/portal/services/{channel_hex}"), Some(&pass_as_cookie)).await.0,
             StatusCode::NOT_FOUND
         );
+    }
+    async fn post_with(app: &Router, path: &str, headers: &[(&str, &str)], body: &str) -> Response {
+        let mut req = Request::post(path).header("content-type", "application/x-www-form-urlencoded");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap()
+    }
+
+    /// #1185: revoke and withdraw refuse a request the browser marks as cross-origin, on
+    /// their own, without the control plane's outer CSRF layer.
+    #[tokio::test]
+    async fn revoke_and_withdraw_refuse_a_cross_origin_request() {
+        let fx = Fixture::new(0x46, "alice");
+        let now = unix_now();
+        let (user, _) = fx.invite_and_issue(0x53, Some("Bob"), now);
+        let open_commit = fx.invite(Some("Carol"), now);
+        let app = services_portal_router(KEY, fx.channels.clone(), None);
+        let path = format!("/portal/services/{}", hex::encode(&fx.channel().0));
+        let user_pk = user.verifying_key().to_bytes();
+        let revoke = format!("{path}/members/{}/revoke", hex::encode(&user_pk));
+        let withdraw = format!("{path}/invitations/{}/withdraw", hex::encode(&open_commit));
+        let cookies = open("alice", &fx);
+
+        for target in [&revoke, &withdraw] {
+            for cross in [
+                vec![("sec-fetch-site", "cross-site")],
+                vec![("sec-fetch-site", "same-site")],
+                vec![("origin", "https://evil.example"), ("host", "cp.example")],
+            ] {
+                let mut headers = vec![("cookie", cookies.as_str())];
+                headers.extend(cross.iter().copied());
+                let resp = post_with(&app, target, &headers, "").await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{target} {cross:?}");
+            }
+        }
+        assert!(fx.channels.is_member(&fx.channel(), &user_pk).unwrap(), "nobody was revoked");
+        assert_eq!(fx.channels.wrap_open_invitations(&fx.channel(), "alice", now).unwrap().unwrap().len(), 1);
+
+        // The same requests from the portal's own page go through.
+        let same = [("cookie", cookies.as_str()), ("sec-fetch-site", "same-origin")];
+        assert_eq!(post_with(&app, &revoke, &same, "").await.status(), StatusCode::SEE_OTHER);
+        assert_eq!(post_with(&app, &withdraw, &same, "").await.status(), StatusCode::SEE_OTHER);
+        assert!(!fx.channels.is_member(&fx.channel(), &user_pk).unwrap());
+    }
+
+    /// #1185: the pass can be handed in without ever standing in a URL the server sees: the
+    /// link carries it in the fragment, the page posts it.
+    #[tokio::test]
+    async fn a_pass_is_handed_in_by_post_and_the_unlock_page_carries_none() {
+        let fx = Fixture::new(0x47, "alice");
+        let app = services_portal_router(KEY, fx.channels.clone(), None);
+        let channel = fx.channel();
+        let channel_hex = hex::encode(&channel.0);
+        let pass = crate::wrap::portal_pass_token(KEY, 'p', &channel, "alice", unix_now() + 60);
+        let session = cookie("alice");
+
+        // What the browser requests for `/portal/services/unlock#pass=...`: no pass at all.
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/portal/services/unlock").header("cookie", &session).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("set-cookie").is_none());
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        let body = String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(body.contains(r#"<form method="post" action="/portal/services/unlock""#), "{body}");
+        assert!(body.contains("location.hash") && body.contains("history.replaceState"), "{body}");
+
+        // A cross-origin post of a pass is refused and sets nothing.
+        let form = format!("pass={pass}");
+        let resp = post_with(&app, "/portal/services/unlock", &[("cookie", &session), ("sec-fetch-site", "cross-site")], &form).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get("set-cookie").is_none());
+        // Without a session: the login first.
+        let resp = post_with(&app, "/portal/services/unlock", &[("sec-fetch-site", "same-origin")], &form).await;
+        assert_eq!(resp.headers().get("location").unwrap(), "/portal");
+        // Another account's session, or a pass that is none.
+        let mallory = cookie("mallory");
+        for (who, body) in [(mallory.as_str(), form.as_str()), (session.as_str(), "pass=p.00.1.00"), (session.as_str(), "pass=")] {
+            let resp = post_with(&app, "/portal/services/unlock", &[("cookie", who), ("sec-fetch-site", "same-origin")], body).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{body}");
+            assert!(resp.headers().get("set-cookie").is_none());
+        }
+
+        // The owner's browser posts it: the service opens.
+        let resp = post_with(&app, "/portal/services/unlock", &[("cookie", &session), ("sec-fetch-site", "same-origin")], &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get("location").unwrap().to_str().unwrap(), format!("/portal/services/{channel_hex}"));
+        let set = resp.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+        let cookies = format!("{session}; {}", set.split(';').next().unwrap());
+        assert_eq!(get_page(&app, &format!("/portal/services/{channel_hex}"), Some(&cookies)).await.0, StatusCode::OK);
     }
 }

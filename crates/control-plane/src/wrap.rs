@@ -608,6 +608,12 @@ impl SqliteChannelStore {
         Ok(fresh)
     }
 
+    /// Rows in the nonce table, for the tests.
+    #[cfg(test)]
+    pub(crate) fn wrap_request_nonce_rows(&self) -> i64 {
+        self.wrap_writer().query_row("SELECT COUNT(*) FROM wrap_request_nonces", [], |r| r.get(0)).expect("count")
+    }
+
     /// Store a member together with the grant v2 that makes it one. The caller has verified
     /// the grant against the channel's descriptor and the attestation against the holder key.
     /// `false` if `owner` does not own a channel of the profile with this id.
@@ -1392,6 +1398,13 @@ fn accept_signature(
     now: u64,
 ) -> Result<(), Box<Response>> {
     auth.verify(key, purpose, method, target, body, now).map_err(|e| Box::new(auth_refusal(e)))?;
+    take_nonce(channels, auth, now)
+}
+
+/// Take the nonce of a request whose signature has been verified: `Err` on a replay. Kept
+/// apart from the verification so the first registration can check the login in between and
+/// a signed but unauthenticated attempt costs no row (#1184).
+fn take_nonce(channels: &SqliteChannelStore, auth: &RequestAuth, now: u64) -> Result<(), Box<Response>> {
     match channels.wrap_request_seen(&auth.key_fingerprint, &auth.nonce, now) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(unauthorized("signed request: this request was already accepted once (replay)"))),
@@ -1476,11 +1489,20 @@ async fn require_signed_request(State(state): State<WrapOwnerState>, request: Re
         };
         let operator = &manifest.descriptor.operator;
         let channel = manifest.descriptor.channel_id();
-        if let Err(refusal) = accept_signature(channels, &auth, operator, Purpose::Request, &method, &target, &body, now) {
-            return *refusal;
+        // Verify now, take the nonce only once the request is known to count: anyone can
+        // sign with a key of their own, and such an attempt must not grow the nonce table
+        // before its login was looked at (#1184). Every accepted request still takes its
+        // nonce before the handler runs, so a replay stays refused.
+        if let Err(e) = auth.verify(operator, Purpose::Request, &method, &target, &body, now) {
+            return auth_refusal(e);
         }
         match channels.wrap_owner_of(&channel) {
-            Ok(Some(owner)) => Signed { owner, key_fp: auth.key_fingerprint },
+            Ok(Some(owner)) => {
+                if let Err(refusal) = take_nonce(channels, &auth, now) {
+                    return *refusal;
+                }
+                Signed { owner, key_fp: auth.key_fingerprint }
+            }
             Err(e) => return internal(e).into_response(),
             Ok(None) => {
                 // The first registration of this channel id: the one place a login counts,
@@ -1527,6 +1549,9 @@ async fn require_signed_request(State(state): State<WrapOwnerState>, request: Re
                     {
                         return *refusal;
                     }
+                }
+                if let Err(refusal) = take_nonce(channels, &auth, now) {
+                    return *refusal;
                 }
                 Signed { owner: subject, key_fp: auth.key_fingerprint }
             }
@@ -1609,7 +1634,7 @@ pub(crate) fn portal_pass_channel(session_key: &[u8], kind: char, token: &str, s
 
 #[derive(Serialize, Deserialize)]
 struct PortalPassResp {
-    /// Hand this to `GET /portal/services/unlock?pass=...` in the owner's signed-in browser.
+    /// Hand this to `/portal/services/unlock#pass=...` (or POST it there) in the owner's signed-in browser.
     pass: String,
     expires_at: u64,
 }
@@ -3814,6 +3839,42 @@ mod tests {
         assert!(!fx.channels.wrap_request_seen(&fp, &[1; 16], 1_000 + 2 * MAX_SKEW_SECS).unwrap(), "still in reach of a timestamp");
         assert!(fx.channels.wrap_request_seen(&fp, &[2; 16], 1_000 + NONCE_RETAIN_SECS + 1).unwrap());
         assert!(fx.channels.wrap_request_seen(&fp, &[1; 16], 1_000 + NONCE_RETAIN_SECS + 1).unwrap(), "pruned after the window");
+    }
+
+    /// #1184: anyone can sign a first registration with a key of their own. Without a login
+    /// such an attempt is refused before it costs a nonce row, however many there are; the
+    /// accepted registration still takes its nonce, so its replay is refused.
+    #[tokio::test]
+    async fn signed_registrations_without_a_login_leave_the_nonce_table_empty() {
+        let fx = Fixture::unregistered(0x67, "alice");
+        let app = app(&fx);
+        let path = "/me/wrap/channels";
+        for seed in 0..32u8 {
+            let attempt = Fixture::unregistered_in(fx.channels.clone(), 0x80 + seed, "nobody");
+            let body = json!({ "manifest": h(&attempt.manifest.encode()) }).to_string();
+            let (status, v) = raw(&app, "POST", path, &[signature(&attempt.operator, "POST", path, &body)], Some(body)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+            assert!(v.as_str().unwrap().contains("needs the account's login as well"), "{v}");
+        }
+        // A forged login next to a key the manifest does not name: refused, no row either.
+        let body = json!({ "manifest": h(&fx.manifest.encode()) }).to_string();
+        let stranger = HybridSigningKey::from_secret_bytes(&[0xE2; 64]);
+        let (status, _) = raw(&app, "POST", path, &[bearer("alice"), signature(&stranger, "POST", path, &body)], Some(body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(fx.channels.wrap_request_nonce_rows(), 0, "no unauthenticated attempt cost a row");
+
+        // With the login it registers, takes exactly one nonce, and cannot be replayed:
+        // neither with the login nor without it.
+        let header = signature(&fx.operator, "POST", path, &body);
+        let (status, v) = raw(&app, "POST", path, &[bearer("alice"), header.clone()], Some(body.clone())).await;
+        assert_eq!((status, v["outcome"].as_str()), (StatusCode::OK, Some("registered")), "{v}");
+        assert_eq!(fx.channels.wrap_request_nonce_rows(), 1);
+        for headers in [vec![bearer("alice"), header.clone()], vec![header.clone()]] {
+            let (status, v) = raw(&app, "POST", path, &headers, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+            assert!(v.as_str().unwrap().contains("replay"), "{v}");
+        }
+        assert_eq!(fx.channels.wrap_request_nonce_rows(), 1);
     }
 
     #[tokio::test]
