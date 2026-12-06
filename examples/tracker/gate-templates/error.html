@@ -1,0 +1,42 @@
+{{define "error.html"}}<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{if eq .StatusCode 403}}Kein Zugang{{else}}Anmeldung fehlgeschlagen{{end}} · Deine Datenspur</title>
+<style>
+:root{--bg:#0e1116;--panel:#161b22;--line:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--warn:#f85149;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body::before{content:"";position:fixed;inset:0 0 auto;height:4px;background:var(--warn)}
+main{width:100%;max-width:560px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:28px 24px}
+.eyebrow{font:600 .78rem var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin-bottom:8px}
+h1{margin:0 0 12px;font-size:1.6rem;line-height:1.2}
+p{margin:0 0 12px;color:var(--fg);overflow-wrap:anywhere}
+.muted{color:var(--muted);font-size:.9rem}
+code{font-family:var(--mono);background:#0d1117;border:1px solid var(--line);border-radius:4px;padding:1px 5px}
+.btn{display:inline-block;margin-top:6px;padding:10px 16px;border-radius:8px;background:var(--accent);color:#0e1116;font-weight:600;text-decoration:none}
+.btn:hover{filter:brightness(1.1)}
+.btn.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
+.ref{margin-top:18px;font:.78rem var(--mono);color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<div class="eyebrow">Rechnernetze · Privacy-Demo</div>
+{{if eq .StatusCode 403}}
+<h1>Kein Zugang</h1>
+<p>Diese Seite ist nur für Angehörige der <b>HAW Hamburg</b> bestimmt. Zugelassen sind bestätigte E-Mail-Adressen der Domain <code>haw-hamburg.de</code> einschließlich ihrer Subdomains, angemeldet über HAW-GitLab.</p>
+<p class="muted">Dein Konto erfüllt diese Bedingung nicht. Melde dich mit deinem HAW-Konto an, falls du ein anderes Konto verwendet hast.</p>
+<a class="btn" href="/oauth2/sign_out?rd=https%3A%2F%2Fauth.bunsenbrenner.org%2Frealms%2Fct-demo%2Fprotocol%2Fopenid-connect%2Flogout%3Fclient_id%3Dtracker-gate%26post_logout_redirect_uri%3Dhttps%253A%252F%252Ftracker.bunsenbrenner.org%252Fsigned-out">Mit anderem Konto anmelden</a>
+{{else}}
+<h1>Anmeldung nicht möglich</h1>
+<p>Die Anmeldung über HAW-GitLab konnte nicht abgeschlossen werden ({{.StatusCode}}). Bitte versuche es erneut.</p>
+<a class="btn" href="/oauth2/start?rd=%2F">Erneut anmelden</a>
+{{end}}
+<div class="ref">Referenz {{.RequestID}}</div>
+</main>
+</body>
+</html>
+{{end}}

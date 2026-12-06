@@ -100,6 +100,59 @@ services:
     volumes:
       - tracker_agent_state:/var/lib/ct-agent
 
+  # Anmelde-Schranke: nur HAW Hamburg (Keycloak ct-demo, Client tracker-gate, kc_idp_hint=
+  # haw-gitlab). Caddy fragt per forward_auth /oauth2/auth; hier laeuft KEIN Upstream.
+  # Image nur per Digest (v7.15.6). Secrets stehen in auth.env (0600, gitignoriert; Vorlage:
+  # auth.env.example) und werden nie geloggt. Domain-Pruefung: --email-domain (exakt + *.),
+  # E-Mail muss laut Token verifiziert sein (Default, kein --insecure-oidc-allow-unverified-email).
+  tracker-auth:
+    image: quay.io/oauth2-proxy/oauth2-proxy@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    env_file:
+      - ./auth.env   # OAUTH2_PROXY_CLIENT_SECRET, OAUTH2_PROXY_COOKIE_SECRET
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=https://auth.bunsenbrenner.org/realms/ct-demo
+      # Discovery aus, damit --login-url den Hinweis kc_idp_hint=haw-gitlab tragen darf
+      # (sonst ersetzt die Discovery die URL): Nutzer landen direkt bei HAW-GitLab.
+      - --skip-oidc-discovery=true
+      - --login-url=https://auth.bunsenbrenner.org/realms/ct-demo/protocol/openid-connect/auth?kc_idp_hint=haw-gitlab
+      - --redeem-url=https://auth.bunsenbrenner.org/realms/ct-demo/protocol/openid-connect/token
+      - --oidc-jwks-url=https://auth.bunsenbrenner.org/realms/ct-demo/protocol/openid-connect/certs
+      - --client-id=tracker-gate
+      - --redirect-url=https://tracker.bunsenbrenner.org/oauth2/callback
+      - --code-challenge-method=S256
+      - --scope=openid email profile
+      - --email-domain=haw-hamburg.de
+      - --email-domain=*.haw-hamburg.de
+      - --whitelist-domain=auth.bunsenbrenner.org
+      - --upstream=static://202
+      - --http-address=0.0.0.0:4180
+      - --reverse-proxy=false
+      - --cookie-name=__Host-tracker_gate
+      - --cookie-secure=true
+      - --cookie-httponly=true
+      - --cookie-samesite=lax
+      - --cookie-expire=12h
+      - --cookie-refresh=0
+      - --custom-templates-dir=/templates
+      - --silence-ping-logging=true
+      - --request-logging=false
+    volumes:
+      - ./gate-templates:/templates:ro
+    expose:
+      - "4180"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "3"}
+    mem_limit: 96m
+    mem_reservation: 24m
+    cpus: 0.3
+
 volumes:
   tracker_caddy_data:
   tracker_agent_state:

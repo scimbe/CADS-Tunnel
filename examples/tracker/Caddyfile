@@ -13,11 +13,41 @@ tracker.bunsenbrenner.org {
 		# Login-Status-Sonden (Dritt-Bilder) weit bleiben.
 		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; img-src * data:; connect-src 'self' https://api.pwnedpasswords.com http: ws:; font-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 	}
-	@api path /api/*
-	reverse_proxy @api spur:8099 {
-		header_up X-TLS-Version {http.request.tls.version}
-		header_up X-TLS-Cipher {http.request.tls.cipher_suite}
+	# --- Anmelde-Schranke (nur HAW Hamburg, Login ueber Keycloak -> HAW-GitLab) -------------
+	# Alles ausser /oauth2/{start,callback,sign_out} und /signed-out laeuft durch
+	# forward_auth gegen oauth2-proxy (tracker-auth). Ohne gueltiges Cookie: HTML -> 302 zum
+	# Login, /api/* -> 401. Die Domain-Pruefung (haw-hamburg.de + *.haw-hamburg.de, E-Mail
+	# verifiziert) macht oauth2-proxy serverseitig auf dem Token-Claim.
+	@gate path /oauth2/start /oauth2/callback /oauth2/sign_out
+	handle @gate {
+		reverse_proxy tracker-auth:4180
 	}
-	root * /srv
-	file_server
+	handle /signed-out {
+		header Cache-Control "no-store"
+		respond <<HTML
+			<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Abgemeldet · Deine Datenspur</title>
+			<style>:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:#0e1116;color:#e6edf3;font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}body::before{content:"";position:fixed;inset:0 0 auto;height:4px;background:#f85149}main{width:100%;max-width:560px;background:#161b22;border:1px solid #30363d;border-radius:12px;padding:28px 24px}.e{font:600 .78rem ui-monospace,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;color:#58a6ff;margin-bottom:8px}h1{margin:0 0 12px;font-size:1.6rem}p{margin:0 0 12px}.m{color:#8b949e;font-size:.9rem}a{display:inline-block;padding:10px 16px;border-radius:8px;background:#58a6ff;color:#0e1116;font-weight:600;text-decoration:none}</style></head>
+			<body><main><div class="e">Rechnernetze · Privacy-Demo</div><h1>Abgemeldet</h1><p>Du bist von dieser Seite abgemeldet.</p><p class="m">Deine Sitzung bei HAW-GitLab bleibt davon unberührt.</p><a href="/oauth2/start?rd=%2F">Erneut anmelden</a></main></body></html>
+			HTML 200
+	}
+	handle /api/* {
+		forward_auth tracker-auth:4180 {
+			uri /oauth2/auth
+		}
+		reverse_proxy spur:8099 {
+			header_up X-TLS-Version {http.request.tls.version}
+			header_up X-TLS-Cipher {http.request.tls.cipher_suite}
+		}
+	}
+	handle {
+		forward_auth tracker-auth:4180 {
+			uri /oauth2/auth
+			@unauth status 401
+			handle_response @unauth {
+				redir * /oauth2/start?rd={http.request.uri.path} 302
+			}
+		}
+		root * /srv
+		file_server
+	}
 }
