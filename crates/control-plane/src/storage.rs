@@ -1686,6 +1686,37 @@ impl SqliteLedger {
             .transpose()
     }
 
+    /// The account `subject` is bound to, if it has one. One read, no transaction.
+    fn account_of(conn: &Connection, subject: &str) -> Result<Option<AccountId>, LedgerOpError> {
+        let existing: Option<Vec<u8>> = conn
+            .query_row("SELECT account FROM account_subjects WHERE subject = ?1", params![subject], |r| r.get(0))
+            .optional()?;
+        match existing {
+            None => Ok(None),
+            // #466: was `a.copy_from_slice(&bytes)`, which panics on anything but
+            // exactly 32 bytes -- see the identical fix + reasoning on `binding` above.
+            Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).map(|a| Some(AccountId(a))).map_err(|_| {
+                LedgerOpError::Db(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Blob,
+                    "account_subjects.account is not 32 bytes".into(),
+                ))
+            }),
+        }
+    }
+
+    /// The transaction that creates an account: it looks the subject up once more and then
+    /// writes, so it takes the write lock at once (`BEGIN IMMEDIATE`) and waits for
+    /// `busy_timeout` like every other writer. As a deferred transaction the lookup took a
+    /// read snapshot, and when another store's connection committed before the INSERT,
+    /// SQLite could not upgrade it and answered "database is locked" immediately -- a first
+    /// login then failed with 500 whenever the control plane wrote anything else in that
+    /// moment. A subject that has its account never gets here ([`Self::account_of`] first),
+    /// so the write lock is taken once per account, not once per request.
+    fn creation_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    }
+
     /// Return the account bound to an OIDC `subject` (e.g. a Keycloak `sub`
     /// claim), creating it with a zero balance on first use (M19.1). Idempotent:
     /// the same subject always maps to the same account, so conventional
@@ -1693,25 +1724,12 @@ impl SqliteLedger {
     /// a transaction so a subject can never end up with two accounts.
     pub fn account_for_subject(&self, subject: &str) -> Result<AccountId, LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
-        let existing: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT account FROM account_subjects WHERE subject = ?1",
-                params![subject],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let account = if let Some(bytes) = existing {
-            // #466: was `a.copy_from_slice(&bytes)`, which panics on anything but
-            // exactly 32 bytes -- see the identical fix + reasoning on `binding` above.
-            let a = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-                LedgerOpError::Db(rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Blob,
-                    "account_subjects.account is not 32 bytes".into(),
-                ))
-            })?;
-            AccountId(a)
+        if let Some(account) = Self::account_of(&guard, subject)? {
+            return Ok(account);
+        }
+        let tx = Self::creation_tx(&mut guard)?;
+        let account = if let Some(account) = Self::account_of(&tx, subject)? {
+            account
         } else {
             let mut bytes = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -1747,23 +1765,12 @@ impl SqliteLedger {
         cap: u32,
     ) -> Result<AccountId, LedgerOpError> {
         let mut guard = self.conn.lock_safe();
-        let tx = guard.transaction()?;
-        let existing: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT account FROM account_subjects WHERE subject = ?1",
-                params![subject],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let account = if let Some(bytes) = existing {
-            let a = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-                LedgerOpError::Db(rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Blob,
-                    "account_subjects.account is not 32 bytes".into(),
-                ))
-            })?;
-            AccountId(a)
+        if let Some(account) = Self::account_of(&guard, subject)? {
+            return Ok(account);
+        }
+        let tx = Self::creation_tx(&mut guard)?;
+        let account = if let Some(account) = Self::account_of(&tx, subject)? {
+            account
         } else {
             if let Some(fp) = device_fingerprint.filter(|_| cap > 0) {
                 let count: i64 = tx.query_row(
@@ -9539,6 +9546,62 @@ mod tests {
         let live = store.mint("still-good", ttl, now).unwrap();
         assert!(store.prune(now + 1).unwrap() >= 1, "consumed/expired rows pruned");
         assert_eq!(store.redeem(&live, now + 2).unwrap(), "still-good", "live token survives prune");
+    }
+
+    #[test]
+    fn a_first_login_never_fails_because_another_store_commits_in_between() {
+        // The stores of the control plane share one database file, each through its own
+        // connection. `account_for_subject` reads and, for a subject it has not seen,
+        // writes. As a deferred transaction that read took a snapshot, and when another
+        // connection committed before the INSERT, SQLite could not upgrade it and failed
+        // at once with "database is locked", without waiting for `busy_timeout`. Found on
+        // the ct-wrap testbed: the first `ct-agent expose` of an account sends two requests
+        // at the same time, one of them wrote its nonce while the other created the account,
+        // and the provider read "500 storage error: database is locked".
+        let path = temp_db_path();
+        let ledger = SqliteLedger::open(&path).unwrap();
+        let other = open_tuned(&path).unwrap();
+        other.execute_batch("CREATE TABLE another_store (n INTEGER)").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut commits = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    other.execute("INSERT INTO another_store (n) VALUES (?1)", params![commits as i64]).unwrap();
+                    commits += 1;
+                    // A busy store, not a spinning one: the ledger gets its turn.
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                commits
+            })
+        };
+        let mut failed = Vec::new();
+        for i in 0..2_000u32 {
+            let subject = format!("first-login-{i}");
+            let fingerprint = format!("device-{i}");
+            // Both entrances that create an account: the plain one and the signup one.
+            let created = if i % 2 == 0 {
+                ledger.account_for_subject(&subject)
+            } else {
+                ledger.account_for_subject_with_device_cap(&subject, Some(&fingerprint), 3)
+            };
+            match created {
+                Ok(account) => assert_eq!(ledger.account_for_subject(&subject).unwrap(), account, "the second login finds the account of the first"),
+                Err(e) => failed.push(format!("{subject}: {e}")),
+            }
+            // Let the other store in between two logins. Without this pause the ledger holds
+            // the write lock back to back and the other store hardly ever commits; the test
+            // would then pass whatever the transaction of the ledger looks like.
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let commits = writer.join().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+        assert!(commits >= 200, "the other store committed between the logins ({commits} commits during 2000 logins)");
+        assert!(failed.is_empty(), "{} of 2000 first logins failed, e.g. {:?}", failed.len(), &failed[..failed.len().min(3)]);
     }
 
     /// A unique temp DB path (no wall-clock / process helpers needed).
