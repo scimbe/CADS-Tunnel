@@ -6640,6 +6640,61 @@ pub(crate) fn is_same_origin_request(headers: &HeaderMap) -> bool {
     }
 }
 
+/// ct-wrap: the public routes of the `legacy-forward` profile (`crate::wrap`). A build
+/// without the feature `ct-wrap` mounts none.
+#[cfg(feature = "ct-wrap")]
+fn wrap_public_routes(channels: &Arc<SqliteChannelStore>) -> Router {
+    crate::wrap::wrap_public_router(channels.clone())
+}
+
+#[cfg(not(feature = "ct-wrap"))]
+fn wrap_public_routes(_channels: &Arc<SqliteChannelStore>) -> Router {
+    Router::new()
+}
+
+/// ct-wrap: the portal's "Services" pages. A build without the feature mounts none.
+#[cfg(feature = "ct-wrap")]
+fn wrap_portal_routes(
+    session_key: &[u8],
+    channels: &Arc<SqliteChannelStore>,
+    edge_admin: &Option<(String, String)>,
+) -> Router {
+    crate::portal_services::services_portal_router(session_key, channels.clone(), edge_admin.clone())
+}
+
+#[cfg(not(feature = "ct-wrap"))]
+fn wrap_portal_routes(
+    _session_key: &[u8],
+    _channels: &Arc<SqliteChannelStore>,
+    _edge_admin: &Option<(String, String)>,
+) -> Router {
+    Router::new()
+}
+
+/// ct-wrap: the owner's routes of the profile (`/me/wrap/...`). A build without the feature
+/// mounts none.
+#[cfg(feature = "ct-wrap")]
+fn wrap_owner_routes(
+    channels: &Arc<SqliteChannelStore>,
+    oidc: &OidcVerifierHandle,
+    session_key: &[u8],
+    ledger: &Arc<SqliteLedger>,
+    audit: &Arc<crate::audit_log::SqliteAuditLog>,
+) -> Router {
+    crate::wrap::wrap_owner_router(channels.clone(), oidc.clone(), Arc::from(session_key), ledger.clone(), Some(audit.clone()))
+}
+
+#[cfg(not(feature = "ct-wrap"))]
+fn wrap_owner_routes(
+    _channels: &Arc<SqliteChannelStore>,
+    _oidc: &OidcVerifierHandle,
+    _session_key: &[u8],
+    _ledger: &Arc<SqliteLedger>,
+    _audit: &Arc<crate::audit_log::SqliteAuditLog>,
+) -> Router {
+    Router::new()
+}
+
 /// Fixed window (seconds) for the unauthenticated-writer rate limit (#87 SEC87b-rl).
 const UNAUTH_WRITE_WINDOW_SECS: u64 = 60;
 
@@ -6668,7 +6723,9 @@ const UNAUTH_WRITE_PATHS: &[&str] = &[
     // ct-wrap: a redemption request and a member's status report are deposited without an
     // account (`crate::wrap`). Both are bounded per channel inside the store; this bounds
     // them per source as well.
+    #[cfg(feature = "ct-wrap")]
     crate::wrap::PUBLIC_REDEMPTIONS_PATH,
+    #[cfg(feature = "ct-wrap")]
     crate::wrap::PUBLIC_STATUS_PATH,
 ];
 
@@ -7084,8 +7141,8 @@ pub fn persistent_control_plane_router(
         // proof-gated (operator-signed invitation + invitee redemption + Noise attest).
         .merge(channel_invite_router(channels.clone()))
         // ct-wrap: the public records of `legacy-forward` channels (manifest, invitation,
-        // redemption deposit and pickup, status reports).
-        .merge(crate::wrap::wrap_public_router(channels.clone()))
+        // redemption deposit and pickup, status reports). Only in a build with the feature.
+        .merge(wrap_public_routes(&channels))
         // #107-subdomain: the public UUID-only topology live-status page (/net/:net_uuid).
         .merge(topology_status_router(topologies.clone()))
         .merge(payment_webhook_router(ledger.clone(), verifier))
@@ -7176,12 +7233,9 @@ pub fn persistent_control_plane_router(
             // session key, so the editor (already dual-auth via subject_of_topology)
             // is reachable and linked from the portal nav, not just a bare URL.
             .merge(crate::portal_api::topology_portal_router(session_key))
-            // ct-wrap: the owner's "Services" pages (`legacy-forward` channels).
-            .merge(crate::portal_services::services_portal_router(
-                session_key,
-                channels.clone(),
-                edge_admin_config.clone(),
-            ))
+            // ct-wrap: the owner's "Services" pages (`legacy-forward` channels). Only in a
+            // build with the feature.
+            .merge(wrap_portal_routes(session_key, &channels, &edge_admin_config))
             // #382-follow: the Browser-Plane login gate's owner-facing settings
             // (toggle + email allow-list) -- the gate itself is `crate::gate`,
             // merged above alongside the portal login.
@@ -7339,14 +7393,9 @@ pub fn persistent_control_plane_router(
                     .expect("installations delegate configuration"),
             ))
             // ct-wrap: the owner's side of the `legacy-forward` profile (`/me/wrap/...`),
-            // same authentication as the channel registry below.
-            .merge(crate::wrap::wrap_owner_router(
-                channels.clone(),
-                oidc.clone(),
-                Arc::from(session_key),
-                ledger.clone(),
-                Some(admin_audit.clone()),
-            ))
+            // same authentication as the channel registry below. Only in a build with the
+            // feature.
+            .merge(wrap_owner_routes(&channels, &oidc, session_key, &ledger, &admin_audit))
             // #81 SEC81c-b: authenticated Agent-Fabric channel registry (owner =
             // verified subject), so it carries no unauthenticated write surface.
             .merge(authed_channel_router(
@@ -7516,7 +7565,11 @@ async fn channel_authorize(
         let attestation = channels.member_noise_attestation(&cid, &holder).ok().flatten();
         // ct-wrap: a read error here fails the lookup (500, the edge retries) instead of
         // answering as if the channel were a classic one.
+        #[cfg(feature = "ct-wrap")]
         let legacy_forward = channels.is_wrap_channel(&cid)?;
+        // A build without the feature has no such channel.
+        #[cfg(not(feature = "ct-wrap"))]
+        let legacy_forward = false;
         if let Some(operator) = channels.authorize_holder(&cid, &holder)? {
             // A registered member is admitted in ANY key state: "no Noise key" is a real
             // legacy-member registration state (enrolled before AF4-keydist) that the
@@ -7551,7 +7604,13 @@ async fn channel_authorize(
             operator_pubkey: hex_encode(&operator),
             noise_pubkey: noise.map(|n| hex_encode(&n)),
             noise_attestation: attestation.map(|a| hex_encode(&a)),
+            #[cfg(feature = "ct-wrap")]
             profile: legacy_forward.then(|| crate::wrap::PROFILE_LEGACY_FORWARD.to_string()),
+            #[cfg(not(feature = "ct-wrap"))]
+            profile: {
+                let _ = legacy_forward;
+                None
+            },
         })),
         AuthorizeLookup::NotMember => Err(StatusCode::NOT_FOUND),
         AuthorizeLookup::TopologyUnkeyed => {

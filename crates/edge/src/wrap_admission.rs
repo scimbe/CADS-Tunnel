@@ -46,18 +46,57 @@
 //!   other's check.
 //! - The revocation sweep asks about the digest of the **grant v2**, which the ticket carries
 //!   ([`revocation_digest`]), so revoking that grant ends the session it admitted.
+//!
+//! ## Without the feature `ct-wrap`
+//!
+//! The grant v2 code (and with it ML-DSA-65, libcrux) is compiled only with the crate feature
+//! `ct-wrap`. An edge built without it has the same items with the behaviour of an edge
+//! before ct-wrap: no length is a join v2 ([`is_wrap_join_len`] is `false`, so the body is
+//! refused as `len-oob` exactly as before), no grant is a ticket, and the digest the
+//! revocation list knows a grant by is its own. One thing stays in both builds: the profile
+//! table. A control plane that lists a channel as `legacy-forward` is believed, and a grant v1
+//! is refused on that channel whether or not this edge could have admitted a grant v2.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use ct_common::channel::{ChannelId, ChannelJoinRequest, GrantError, SignedChannelGrant, UnixSeconds};
+#[cfg(feature = "ct-wrap")]
 use ct_common::ctwrap::join::{WrapJoinError, WrapJoinRequest};
+#[cfg(feature = "ct-wrap")]
 use hmac::{Hmac, Mac};
 use rand::RngCore;
+#[cfg(feature = "ct-wrap")]
 use sha2::Sha256;
 
 /// The value of `profile` in the control plane's authorize answer for a ct-wrap channel.
-pub const PROFILE_LEGACY_FORWARD: &str = ct_common::ctwrap::PROFILE_LEGACY_FORWARD;
+/// Spelled out, so the build without the feature `ct-wrap` knows it too; a test of the build
+/// with the feature holds it equal to `ct_common::ctwrap::PROFILE_LEGACY_FORWARD`.
+pub const PROFILE_LEGACY_FORWARD: &str = "legacy-forward";
+
+/// Whether a join frame's length prefix announces a join v2. Without the feature `ct-wrap`
+/// no length does, and admission judges every length as an edge before ct-wrap did.
+pub fn is_wrap_join_len(len: usize) -> bool {
+    #[cfg(feature = "ct-wrap")]
+    {
+        ct_common::ctwrap::join::is_wrap_join_len(len)
+    }
+    #[cfg(not(feature = "ct-wrap"))]
+    {
+        let _ = len;
+        false
+    }
+}
+
+/// Why a join v2 body was not taken: the refusal category and the text for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapJoinRefusal {
+    /// The bytes are not a join v2.
+    Malformed,
+    /// The descriptor does not bind to the channel the grant names, or is not a valid
+    /// `legacy-forward` descriptor.
+    Rejected(String),
+}
 
 /// Upper bound on remembered profiles. The table is a side channel between the membership
 /// lookup and the admission that asked for it, not a cache anything depends on: when it is
@@ -93,6 +132,7 @@ pub fn channel_is_legacy_forward(channel: &ChannelId) -> bool {
 }
 
 struct TicketSecrets {
+    #[cfg(feature = "ct-wrap")]
     mac_key: [u8; 32],
     operator: [u8; 32],
 }
@@ -100,23 +140,31 @@ struct TicketSecrets {
 fn secrets() -> &'static TicketSecrets {
     static SECRETS: OnceLock<TicketSecrets> = OnceLock::new();
     SECRETS.get_or_init(|| {
-        let mut mac_key = [0u8; 32];
         let mut operator = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut mac_key);
         rand::rngs::OsRng.fill_bytes(&mut operator);
-        TicketSecrets { mac_key, operator }
+        #[cfg(feature = "ct-wrap")]
+        {
+            let mut mac_key = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut mac_key);
+            TicketSecrets { mac_key, operator }
+        }
+        #[cfg(not(feature = "ct-wrap"))]
+        TicketSecrets { operator }
     })
 }
 
 /// The "operator key" admission returns for a member admitted with a grant v2. It is not a
 /// key: it is a random value drawn once per process that tells pairing to verify the member's
 /// grant as a ticket. A classic member's operator key equals it with probability 2^-256.
+/// (Without the feature `ct-wrap` no ticket is ever issued and none verifies.)
 pub fn ticket_operator() -> [u8; 32] {
     secrets().operator
 }
 
+#[cfg(feature = "ct-wrap")]
 const TICKET_DOMAIN: &[u8] = b"ct-edge wrap admission ticket v1";
 
+#[cfg(feature = "ct-wrap")]
 fn ticket_mac(grant: &ct_common::channel::ChannelGrant, wrap_digest: &[u8; 32]) -> Hmac<Sha256> {
     let claims = grant.signing_bytes();
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&secrets().mac_key).expect("HMAC takes a key of any length");
@@ -131,10 +179,19 @@ fn ticket_mac(grant: &ct_common::channel::ChannelGrant, wrap_digest: &[u8; 32]) 
 /// The digest of the grant v2 a ticket was issued for, or `None` if `grant` is not a ticket
 /// of this process (every grant that came in over the classic wire).
 pub fn ticket_wrap_digest(grant: &SignedChannelGrant) -> Option<[u8; 32]> {
-    let (tag, digest) = grant.signature.split_at(32);
-    let digest: [u8; 32] = digest.try_into().expect("32 bytes");
-    // Constant time.
-    ticket_mac(&grant.grant, &digest).verify_slice(tag).ok().map(|()| digest)
+    #[cfg(feature = "ct-wrap")]
+    {
+        let (tag, digest) = grant.signature.split_at(32);
+        let digest: [u8; 32] = digest.try_into().expect("32 bytes");
+        // Constant time.
+        ticket_mac(&grant.grant, &digest).verify_slice(tag).ok().map(|()| digest)
+    }
+    #[cfg(not(feature = "ct-wrap"))]
+    {
+        // No ticket was ever issued by this build.
+        let _ = grant;
+        None
+    }
 }
 
 /// Verify a ticket: issued by this process for exactly these claims, and not expired. The
@@ -156,18 +213,25 @@ pub fn revocation_digest(grant: &SignedChannelGrant) -> [u8; 32] {
 }
 
 /// A join v2 that has been decoded and whose descriptor binds to its channel id.
+#[cfg(feature = "ct-wrap")]
 pub struct WrapJoin {
     request: WrapJoinRequest,
     digest: [u8; 32],
 }
 
+#[cfg(feature = "ct-wrap")]
 impl WrapJoin {
     /// Decode a join v2 body and run the cheap binding check (step 1).
-    pub fn decode(bytes: &[u8]) -> Result<Self, WrapJoinError> {
-        let request = WrapJoinRequest::decode(bytes)?;
-        request.verify_binding()?;
-        let digest = request.grant.digest();
-        Ok(Self { request, digest })
+    pub fn decode(bytes: &[u8]) -> Result<Self, WrapJoinRefusal> {
+        let checked = WrapJoinRequest::decode(bytes).and_then(|request| request.verify_binding().map(|()| request));
+        match checked {
+            Ok(request) => {
+                let digest = request.grant.digest();
+                Ok(Self { request, digest })
+            }
+            Err(WrapJoinError::Malformed) => Err(WrapJoinRefusal::Malformed),
+            Err(e) => Err(WrapJoinRefusal::Rejected(e.to_string())),
+        }
     }
 
     /// The digest of the grant v2: what the revocation list names.
@@ -209,7 +273,41 @@ impl WrapJoin {
     }
 }
 
-#[cfg(test)]
+/// The build without the feature `ct-wrap` has no join v2. The type exists so admission reads
+/// the same in both builds; it has no value ([`is_wrap_join_len`] is `false`, so
+/// [`WrapJoin::decode`] is never reached, and it refuses if it were).
+#[cfg(not(feature = "ct-wrap"))]
+pub enum WrapJoin {}
+
+#[cfg(not(feature = "ct-wrap"))]
+impl WrapJoin {
+    /// Always a refusal: this build does not serve `legacy-forward` channels.
+    pub fn decode(_bytes: &[u8]) -> Result<Self, WrapJoinRefusal> {
+        Err(WrapJoinRefusal::Rejected("this edge is built without ct-wrap and serves no legacy-forward channel".into()))
+    }
+
+    /// Unreachable: the type has no value.
+    pub fn digest(&self) -> [u8; 32] {
+        match *self {}
+    }
+
+    /// Unreachable: the type has no value.
+    pub fn unverified_view(&self) -> ChannelJoinRequest {
+        match *self {}
+    }
+
+    /// Unreachable: the type has no value.
+    pub fn verify(&self, _cp_operator: &[u8; 32], _now: UnixSeconds) -> Result<(), String> {
+        match *self {}
+    }
+
+    /// Unreachable: the type has no value.
+    pub fn into_ticket(self) -> ChannelJoinRequest {
+        match self {}
+    }
+}
+
+#[cfg(all(test, feature = "ct-wrap"))]
 pub(crate) mod test_support {
     //! Fixtures for the ct-wrap admission tests in this crate.
     use ct_common::channel::{ChannelGrant, Direction, Rights};
@@ -289,7 +387,7 @@ pub(crate) mod test_support {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ct-wrap"))]
 mod tests {
     use super::test_support::WrapChannel;
     use super::*;
@@ -298,6 +396,13 @@ mod tests {
 
     fn holder(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
+    }
+
+    #[test]
+    fn the_profile_name_is_the_one_ct_common_and_the_control_plane_use() {
+        // The constant is spelled out here so a build without the feature `ct-wrap` has it.
+        assert_eq!(PROFILE_LEGACY_FORWARD, ct_common::ctwrap::PROFILE_LEGACY_FORWARD);
+        assert_eq!(PROFILE_LEGACY_FORWARD, ct_control_plane::wrap::PROFILE_LEGACY_FORWARD);
     }
 
     #[test]
@@ -408,9 +513,7 @@ mod tests {
         let other = WrapChannel::new(0x14);
         let mut join = ch.join(&holder(4), Direction::Initiate, 2_000);
         join.descriptor = other.descriptor.clone();
-        assert!(matches!(
-            WrapJoin::decode(&join.encode().unwrap()),
-            Err(WrapJoinError::Descriptor(ct_common::ctwrap::channel_id::ManifestError::ChannelIdMismatch))
-        ));
+        let expected = WrapJoinError::Descriptor(ct_common::ctwrap::channel_id::ManifestError::ChannelIdMismatch).to_string();
+        assert_eq!(WrapJoin::decode(&join.encode().unwrap()).err(), Some(WrapJoinRefusal::Rejected(expected)));
     }
 }

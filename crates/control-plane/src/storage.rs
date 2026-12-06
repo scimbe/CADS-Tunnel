@@ -5891,18 +5891,22 @@ impl SqliteChannelStore {
     /// The writer connection, for the methods of the `legacy-forward` profile that live in
     /// `src/wrap.rs` (an `impl` block of this type in its own module). Every method there
     /// that writes also reads through it: it decides on what it just read, in one transaction.
+    #[cfg(feature = "ct-wrap")]
     pub(crate) fn wrap_writer(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.writer.lock_safe()
     }
 
     /// A reader connection for the read-only methods in `src/wrap.rs`: [`Self::read`], so a
     /// burst of manifest or status lookups does not queue behind the writer.
+    #[cfg(feature = "ct-wrap")]
     pub(crate) fn wrap_reader(&self) -> ReadConn<'_> {
         self.read()
     }
 
     fn from_connection(conn: Connection) -> rusqlite::Result<Self> {
-        // ct-wrap: the tables of the `legacy-forward` profile (additive).
+        // ct-wrap: the tables of the `legacy-forward` profile (additive). A build without
+        // the feature creates none and never reads one.
+        #[cfg(feature = "ct-wrap")]
         crate::wrap::ensure_schema(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS channels (
@@ -6103,12 +6107,15 @@ impl SqliteChannelStore {
                 // ct-wrap: the id of a `legacy-forward` channel is a hash over its operator
                 // key. Another key under the same id is not a rotation, it is a channel
                 // nobody can join; the owner registers a new channel instead.
-                let legacy_forward = conn
-                    .query_row("SELECT 1 FROM wrap_channels WHERE channel = ?1", params![&channel.0[..]], |_| Ok(()))
-                    .optional()?
-                    .is_some();
-                if legacy_forward {
-                    return Ok(RegisterChannelOutcome::OperatorMismatch);
+                #[cfg(feature = "ct-wrap")]
+                {
+                    let legacy_forward = conn
+                        .query_row("SELECT 1 FROM wrap_channels WHERE channel = ?1", params![&channel.0[..]], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+                    if legacy_forward {
+                        return Ok(RegisterChannelOutcome::OperatorMismatch);
+                    }
                 }
                 // Same lenient decode as `operator_pubkey()`: the column is always
                 // 32 bytes as written by this method, so the fallback never fires
@@ -6202,7 +6209,11 @@ impl SqliteChannelStore {
         )?;
         if n > 0 {
             // The classic tables and those of the `legacy-forward` profile (src/wrap.rs).
-            for table in CHANNEL_DEPENDENT_TABLES.iter().chain(crate::wrap::WRAP_CHANNEL_TABLES.iter()) {
+            for table in CHANNEL_DEPENDENT_TABLES {
+                tx.execute(&format!("DELETE FROM {table} WHERE channel = ?1"), params![&channel.0[..]])?;
+            }
+            #[cfg(feature = "ct-wrap")]
+            for table in crate::wrap::WRAP_CHANNEL_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE channel = ?1"), params![&channel.0[..]])?;
             }
         }

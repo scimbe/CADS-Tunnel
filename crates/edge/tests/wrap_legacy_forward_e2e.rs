@@ -10,6 +10,10 @@
 //!
 //! An integration test (its own process) on purpose: the edge's revocation source and its
 //! profile table are process-wide.
+//!
+//! Needs the crate feature `ct-wrap`, which this crate's tests always have (the self
+//! dev-dependency in Cargo.toml).
+#![cfg(feature = "ct-wrap")]
 
 use std::sync::Arc;
 use std::time::Duration;

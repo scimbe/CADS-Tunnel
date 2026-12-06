@@ -819,8 +819,9 @@ where
     let len = u16::from_be_bytes(len_buf) as usize;
     // ct-wrap: a join v2 (grant v2 + channel descriptor, `legacy-forward` profile) has a
     // length no classic join can have (7979..=8233, see `ct_common::ctwrap::join`). Every
-    // other length is judged exactly as before.
-    let wrap_len = ct_common::ctwrap::join::is_wrap_join_len(len);
+    // other length is judged exactly as before -- and in a build without the feature
+    // `ct-wrap` every length is: `is_wrap_join_len` is then `false`.
+    let wrap_len = crate::wrap_admission::is_wrap_join_len(len);
     if !wrap_len && (len == 0 || len > 1024) {
         return Err(refuse(&mut send, "len-oob", "", "channel join request length out of range".into(), observed).await);
     }
@@ -835,10 +836,10 @@ where
     let (req, wrap) = if wrap_len {
         match crate::wrap_admission::WrapJoin::decode(&bytes) {
             Ok(w) => (w.unverified_view(), Some(w)),
-            Err(ct_common::ctwrap::join::WrapJoinError::Malformed) => {
+            Err(crate::wrap_admission::WrapJoinRefusal::Malformed) => {
                 return Err(refuse(&mut send, "malformed", "", "malformed channel join request (v2)".into(), observed).await);
             }
-            Err(e) => {
+            Err(crate::wrap_admission::WrapJoinRefusal::Rejected(e)) => {
                 return Err(refuse(&mut send, "grant-verify", "", format!("channel join v2 rejected: {e}").into(), observed).await);
             }
         }
@@ -10148,6 +10149,7 @@ mod tests {
     /// path. Gate G20 on the edge side lives here: a member row someone wrote into the
     /// control plane's database gets nobody admitted, because the edge asks for a grant v2
     /// signed by the operator key the channel id commits to.
+    #[cfg(feature = "ct-wrap")]
     mod wrap_join_v2 {
         use super::*;
         use crate::wrap_admission::test_support::WrapChannel;
