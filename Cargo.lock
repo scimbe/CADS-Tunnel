@@ -678,7 +678,6 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "ct-agent",
- "ct-client",
  "ct-common",
  "ct-control-plane",
  "ct-edge",
@@ -696,7 +695,6 @@ name = "ct-common"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
- "ct-common",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hmac",
@@ -725,7 +723,6 @@ dependencies = [
  "axum",
  "base64",
  "ct-common",
- "ct-control-plane",
  "ct-dns",
  "ed25519-dalek",
  "futures",
@@ -769,7 +766,6 @@ dependencies = [
  "axum",
  "ct-common",
  "ct-control-plane",
- "ct-edge",
  "ed25519-dalek",
  "futures-util",
  "hmac",

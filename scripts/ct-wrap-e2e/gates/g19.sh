@@ -21,7 +21,7 @@ if timeout 2400 cargo test --locked -p ct-common --features ct-wrap --lib -- ctw
 else
   bad "ct-common manifest tests failed: $(grep -E 'FAILED|panicked' "$OUT/common.log" | head -3 | tr '\n' ' ')"
 fi
-if timeout 2400 cargo test --locked -p ct-control-plane --lib -- wrap::tests::g19 >"$OUT/cp.log" 2>&1 && grep -q -E '^test .*g19.* ok$' "$OUT/cp.log"; then
+if timeout 2400 cargo test --locked -p ct-control-plane --features ct-wrap --lib -- wrap::tests::g19 >"$OUT/cp.log" 2>&1 && grep -q -E '^test .*g19.* ok$' "$OUT/cp.log"; then
   ok "ct-control-plane: $(grep -E '^test .*g19.* ok$' "$OUT/cp.log" | tr '\n' ' ')"
 else
   bad "ct-control-plane g19 test failed or missing: $(grep -E 'FAILED|panicked|test result' "$OUT/cp.log" | head -3 | tr '\n' ' ')"

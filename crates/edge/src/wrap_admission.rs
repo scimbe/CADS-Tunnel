@@ -307,6 +307,68 @@ impl WrapJoin {
     }
 }
 
+/// The build the image pipeline makes by default (docker/Dockerfile without
+/// `CT_FEATURES`). These tests run in that build and only there: they hold what the module
+/// header promises for an edge without the feature.
+#[cfg(all(test, not(feature = "ct-wrap")))]
+mod tests_without_the_feature {
+    use super::*;
+    use ct_common::channel::{ChannelGrant, Direction, Rights};
+
+    /// The join v2 window of `ct_common::ctwrap::join` (7979..=8233), spelled out because
+    /// that module does not exist in this build. The build with the feature holds the same
+    /// two numbers against the real constants
+    /// (`channel_broker::tests::wrap_join_v2::the_v2_window_is_the_one_the_feature_off_build_tests`).
+    pub(crate) const V2_WINDOW: std::ops::RangeInclusive<usize> = 7979..=8233;
+
+    #[test]
+    fn no_length_is_a_join_v2() {
+        for len in [0usize, 1, 1024, 1025, *V2_WINDOW.start(), 8100, *V2_WINDOW.end(), u16::MAX as usize] {
+            assert!(!is_wrap_join_len(len), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_join_v2_body_is_refused_and_names_the_build() {
+        match WrapJoin::decode(&vec![0u8; *V2_WINDOW.start()]) {
+            Err(WrapJoinRefusal::Rejected(why)) => assert!(why.contains("built without ct-wrap"), "{why}"),
+            Err(other) => panic!("unexpected refusal {other:?}"),
+            Ok(_) => panic!("a build without ct-wrap decoded a join v2"),
+        }
+    }
+
+    #[test]
+    fn no_grant_is_a_ticket() {
+        let grant = SignedChannelGrant {
+            grant: ChannelGrant {
+                channel: ChannelId([7u8; 32]),
+                holder: [9u8; 32],
+                direction: Direction::Initiate,
+                rights: Rights::ReadWrite,
+                delegable: false,
+                expires_at: 2_000,
+            },
+            signature: [0u8; 64],
+        };
+        assert_eq!(ticket_wrap_digest(&grant), None);
+        assert!(verify_ticket(&grant, 1_000).is_err(), "nothing verifies as a ticket");
+        // The revocation list knows a grant by its own digest, as before ct-wrap.
+        assert_eq!(revocation_digest(&grant), grant.digest());
+    }
+
+    #[test]
+    fn the_profile_table_is_kept_in_this_build_too() {
+        // A control plane that lists a channel as legacy-forward is believed: a grant v1 is
+        // refused on it even by an edge that could not have admitted a grant v2.
+        let channel = ChannelId([0xC7; 32]);
+        assert!(!channel_is_legacy_forward(&channel));
+        note_channel_profile(&channel, true);
+        assert!(channel_is_legacy_forward(&channel));
+        note_channel_profile(&channel, false);
+        assert!(!channel_is_legacy_forward(&channel));
+    }
+}
+
 #[cfg(all(test, feature = "ct-wrap"))]
 pub(crate) mod test_support {
     //! Fixtures for the ct-wrap admission tests in this crate.

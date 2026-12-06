@@ -6628,6 +6628,41 @@ pub(crate) fn is_same_origin_request(headers: &HeaderMap) -> bool {
     }
 }
 
+/// The build without the feature `ct-wrap` (docker/Dockerfile without `CT_FEATURES`): none of
+/// the three route sets of the profile exists. Runs in that build only.
+#[cfg(all(test, not(feature = "ct-wrap")))]
+mod wrap_routes_without_the_feature {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn no_route_of_the_profile_is_mounted() {
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+        let ledger = Arc::new(SqliteLedger::open_in_memory().unwrap());
+        let audit = Arc::new(crate::audit_log::SqliteAuditLog::open_in_memory().unwrap());
+        let app = Router::new()
+            .merge(wrap_public_routes(&channels))
+            .merge(wrap_portal_routes(b"k", &channels, &None))
+            .merge(wrap_owner_routes(&channels, &OidcVerifierHandle::empty(), b"k", &ledger, &audit));
+        let channel = "ab".repeat(32);
+        for (method, path) in [
+            ("GET", format!("/wrap/v1/channels/{channel}/manifest")),
+            ("GET", format!("/wrap/v1/channels/{channel}/revocations")),
+            ("POST", "/wrap/v1/redemptions".to_string()),
+            ("POST", "/wrap/v1/status".to_string()),
+            ("GET", "/me/wrap/channels".to_string()),
+            ("POST", format!("/me/wrap/channels/{channel}/members")),
+            ("GET", "/portal/services".to_string()),
+        ] {
+            let request = Request::builder().method(method).uri(&path).body(Body::empty()).unwrap();
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+}
+
 /// ct-wrap: the public routes of the `legacy-forward` profile (`crate::wrap`). A build
 /// without the feature `ct-wrap` mounts none.
 #[cfg(feature = "ct-wrap")]

@@ -24,10 +24,10 @@ run_tests() { # label minimum cargo-args...
     bad "$label: $(grep -E 'FAILED|panicked|error(\[|:)' "$log" | head -3 | tr '\n' ' ')"
   fi
 }
-run_tests "ct-control-plane g20" 1 -p ct-control-plane --lib -- wrap::tests::g20
-run_tests "ct-control-plane portal view of an injected row" 1 -p ct-control-plane --lib -- portal_services
-run_tests "ct-edge channel broker g20" 1 -p ct-edge --lib -- g20
-run_tests "ct-edge wrap_legacy_forward_e2e" 1 -p ct-edge --test wrap_legacy_forward_e2e
+run_tests "ct-control-plane g20" 1 -p ct-control-plane --features ct-wrap --lib -- wrap::tests::g20
+run_tests "ct-control-plane portal view of an injected row" 1 -p ct-control-plane --features ct-wrap --lib -- portal_services
+run_tests "ct-edge channel broker g20" 1 -p ct-edge --features ct-wrap --lib -- g20
+run_tests "ct-edge wrap_legacy_forward_e2e" 1 -p ct-edge --features ct-wrap --test wrap_legacy_forward_e2e
 run_tests "ct-common join and invitation" 5 -p ct-common --features ct-wrap --lib -- ctwrap::join ctwrap::invite
 
 stub svc "$OUT/svc" "$SVC"
