@@ -23,10 +23,12 @@
 use std::fmt;
 use std::time::Duration;
 
-/// Default time bound of a drain: ten minutes.
-pub const DRAIN_DEFAULT_SECS: u64 = 600;
-/// Default byte bound of a drain: 256 MiB, both directions together.
-pub const DRAIN_DEFAULT_BYTES: u64 = 256 << 20;
+/// Default time bound of a drain: two hours, the largest value that is accepted (CTO
+/// decision 29: no realistic transfer is reset for a key renewal).
+pub const DRAIN_DEFAULT_SECS: u64 = 7200;
+/// Default byte bound of a drain: 2 GiB, both directions together, the largest value that
+/// is accepted.
+pub const DRAIN_DEFAULT_BYTES: u64 = 2 << 30;
 /// Smallest time bound that is accepted: 30 seconds.
 pub const DRAIN_MIN_SECS: u64 = 30;
 /// Largest time bound that is accepted: two hours.
@@ -92,7 +94,7 @@ pub struct DrainPolicy {
 }
 
 impl DrainPolicy {
-    /// The product default: 10 minutes or 256 MiB, whichever comes first.
+    /// The product default: 2 hours or 2 GiB, whichever comes first.
     pub const DEFAULT: DrainPolicy =
         DrainPolicy { max_age: Duration::from_secs(DRAIN_DEFAULT_SECS), max_bytes: DRAIN_DEFAULT_BYTES };
 
@@ -390,10 +392,11 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     #[test]
-    fn the_default_is_ten_minutes_or_256_mib_and_inside_the_range() {
+    fn the_default_is_two_hours_or_2_gib_the_largest_values_of_the_range() {
         let d = DrainPolicy::DEFAULT;
-        assert_eq!(d.max_age(), Duration::from_secs(600));
-        assert_eq!(d.max_bytes(), 256 * MIB);
+        assert_eq!(d.max_age(), Duration::from_secs(7200));
+        assert_eq!(d.max_bytes(), 2048 * MIB);
+        assert_eq!((DRAIN_DEFAULT_SECS, DRAIN_DEFAULT_BYTES), (DRAIN_MAX_SECS, DRAIN_MAX_BYTES));
         assert_eq!(DrainPolicy::new(DRAIN_DEFAULT_SECS, DRAIN_DEFAULT_BYTES), Ok(d));
         assert_eq!(DrainPolicy::default(), d);
         assert_eq!(
@@ -480,7 +483,7 @@ mod tests {
         assert_eq!(got(&no_cli), (32, DrainSource::Env, 1_048_578, DrainSource::Env));
         let file_only = DrainInputs { env_secs: None, env_bytes: None, ..no_cli };
         assert_eq!(got(&file_only), (33, DrainSource::File, 1_048_579, DrainSource::File));
-        assert_eq!(got(&DrainInputs::default()), (600, DrainSource::Default, 256 * MIB, DrainSource::Default));
+        assert_eq!(got(&DrainInputs::default()), (7200, DrainSource::Default, 2048 * MIB, DrainSource::Default));
         // Each value on its own: the time from the command line, the bytes from the file.
         let mixed = DrainInputs { cli_secs: Some("40"), file_bytes: Some(2 * MIB), ..DrainInputs::default() };
         assert_eq!(got(&mixed), (40, DrainSource::Cli, 2 * MIB, DrainSource::File));
@@ -504,27 +507,27 @@ mod tests {
         let text = |i: DrainInputs<'_>| resolve(&i).unwrap_err().to_string();
         assert_eq!(
             text(DrainInputs { env_secs: Some("0"), ..DrainInputs::default() }),
-            "CT_REKEY_DRAIN_MAX_SECS = \"0\": a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 600)"
+            "CT_REKEY_DRAIN_MAX_SECS = \"0\": a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 7200)"
         );
         assert_eq!(
             text(DrainInputs { cli_bytes: Some("unlimited"), ..DrainInputs::default() }),
-            "--rekey-drain-max-bytes = \"unlimited\": a rekey drain is never unbounded; allowed are 1048576 to 2147483648 bytes (default 268435456)"
+            "--rekey-drain-max-bytes = \"unlimited\": a rekey drain is never unbounded; allowed are 1048576 to 2147483648 bytes (default 2147483648)"
         );
         assert_eq!(
             text(DrainInputs { cli_secs: Some("10m"), ..DrainInputs::default() }),
-            "--rekey-drain-max-secs = \"10m\": not a whole number of seconds; allowed are 30 to 7200 seconds (default 600)"
+            "--rekey-drain-max-secs = \"10m\": not a whole number of seconds; allowed are 30 to 7200 seconds (default 7200)"
         );
         assert_eq!(
             text(DrainInputs { file_secs: Some(29), ..DrainInputs::default() }),
-            "wrap.toml [rekey] drain_max_secs = \"29\": below the minimum of 30 seconds; allowed are 30 to 7200 seconds (default 600)"
+            "wrap.toml [rekey] drain_max_secs = \"29\": below the minimum of 30 seconds; allowed are 30 to 7200 seconds (default 7200)"
         );
         assert_eq!(
             text(DrainInputs { file_bytes: Some(2_147_483_649), ..DrainInputs::default() }),
-            "wrap.toml [rekey] drain_max_bytes = \"2147483649\": above the maximum of 2147483648 bytes; allowed are 1048576 to 2147483648 bytes (default 268435456)"
+            "wrap.toml [rekey] drain_max_bytes = \"2147483649\": above the maximum of 2147483648 bytes; allowed are 1048576 to 2147483648 bytes (default 2147483648)"
         );
         assert_eq!(
             text(DrainInputs { env_bytes: Some("12"), ..DrainInputs::default() }),
-            "CT_REKEY_DRAIN_MAX_BYTES = \"12\": below the minimum of 1048576 bytes; allowed are 1048576 to 2147483648 bytes (default 268435456)"
+            "CT_REKEY_DRAIN_MAX_BYTES = \"12\": below the minimum of 1048576 bytes; allowed are 1048576 to 2147483648 bytes (default 2147483648)"
         );
     }
 
@@ -578,7 +581,7 @@ mod tests {
         let s = resolve(&DrainInputs { env_secs: Some("120"), ..DrainInputs::default() }).unwrap();
         assert_eq!(
             s.describe(),
-            "a session past its key bound finishes its streams for at most 120 s (env) or 268435456 bytes (default), whichever comes first; warning at 80 %"
+            "a session past its key bound finishes its streams for at most 120 s (env) or 2147483648 bytes (default), whichever comes first; warning at 80 %"
         );
     }
 }

@@ -47,7 +47,7 @@ port() { echo $((GATES_PORT_BASE + $1 * 40 + $2)); }
 # inside the block of this gate.
 ports_guard() {
   local lo hi first last n busy
-  first=$GATES_PORT_BASE; last=$((GATES_PORT_BASE + 22 * 40 - 1))
+  first=$GATES_PORT_BASE; last=$((GATES_PORT_BASE + 23 * 40 - 1))
   if [ "$first" -lt 1024 ] || [ "$last" -gt 65535 ]; then
     echo "testbed: GATES_PORT_BASE=$GATES_PORT_BASE: the gates need the ports $first..$last" >&2; exit 2
   fi

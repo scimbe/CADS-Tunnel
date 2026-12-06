@@ -167,7 +167,7 @@ called post-quantum secure.
   been switched to the hybrid profile; classical is their default.
 - **N16 Changes in behaviour.** Forward streams end after 300 seconds without
   bytes unless the profile's keepalive is active; 16 concurrent streams per
-  channel are the default; a session is rebuilt after 1 GiB or 1 hour. Long idle
+  channel are the default; session keys are renewed after 1 GiB or 1 hour. Long idle
   database and SSH connections behave differently from a direct connection.
 - **N17 Application classes that do not work or work only in part.**
   - Services that tell the client follow-up addresses: MongoDB replica sets,

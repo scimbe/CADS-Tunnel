@@ -246,6 +246,58 @@ fn main() {
         c.ok("wasm initiator refuses a message 2 for another ML-KEM key", wi.op(2, &[&msg2]).is_none());
     }
 
+    // In-band key renewal across the two builds: a session opened between wasm and native
+    // renews its keys with the other build in each role, and what is not this renewal of
+    // these keys is refused by both.
+    {
+        let previous = [0x3C; 32];
+        let other = [0x3D; 32];
+        // wasm initiator, native responder.
+        let mut wi = Guest::new(&engine, &module);
+        let msg1 = wi
+            .op(21, &[&[0xA1; 32], &CHANNEL, &I_NOISE, &I_MLKEM_SEED, &r_pub, r_kem.public().as_bytes(), &previous, b"grant-i"])
+            .expect("wasm renewal start");
+        let mut rng = ChaCha20Rng::from_seed([0xA2; 32]);
+        c.ok("renewal wasm->native: not accepted as a message that opens a session", Responder::read_message1(&channel, &R_NOISE, &r_kem, &msg1, &mut rng).is_err());
+        c.ok("renewal wasm->native: not accepted for other keys", Responder::read_message1_renewal(&channel, &R_NOISE, &r_kem, &msg1, &other, &mut rng).is_err());
+        let (r, offer) = Responder::read_message1_renewal(&channel, &R_NOISE, &r_kem, &msg1, &previous, &mut rng).expect("native reads the wasm renewal");
+        c.eq("renewal wasm->native offer", &offer, b"grant-i");
+        c.eq("renewal wasm->native peer static", r.peer_static(), &i_pub);
+        let (msg2, pending) = r.write_message2(i_kem.public(), b"grant-r", &mut rng).unwrap();
+        let fin = wi.op(2, &[&msg2]).expect("wasm finishes the renewal against native");
+        c.eq("renewal wasm->native answer", &fin[96..], b"grant-r");
+        let mut est = pending.confirm(&fin[..CONFIRMATION_LEN]).expect("native confirms the wasm renewal");
+        c.eq("renewal wasm->native handshake hash", &fin[32..64], &est.handshake_hash);
+        let rec = wi.op(6, &[b"new keys, from wasm"]).unwrap();
+        let mut buf = [0u8; 64];
+        let n = est.transport.read_message(&rec, &mut buf).expect("native opens a record under the renewed keys");
+        c.eq("renewal wasm->native record", &buf[..n], b"new keys, from wasm");
+        let n = est.transport.write_message(b"new keys, from native", &mut buf).unwrap();
+        c.eq("renewal native->wasm record", &wi.op(7, &[&buf[..n]]).expect("wasm opens"), b"new keys, from native");
+
+        // Native initiator, wasm responder; the next generation is bound to the one above.
+        let previous = est.handshake_hash;
+        let mut rng = ChaCha20Rng::from_seed([0xB1; 32]);
+        let (i, msg1) = Initiator::start_renewal(&channel, &I_NOISE, &i_kem, &r_pub, r_kem.public(), b"grant-i", &previous, &mut rng).unwrap();
+        let mut wr = Guest::new(&engine, &module);
+        c.ok("renewal native->wasm: not accepted as a message that opens a session", wr.op(3, &[&[0xB2; 32], &CHANNEL, &R_NOISE, &R_MLKEM_SEED, &msg1]).is_none());
+        c.ok("renewal native->wasm: not accepted for other keys", wr.op(23, &[&[0xB2; 32], &CHANNEL, &R_NOISE, &R_MLKEM_SEED, &other, &msg1]).is_none());
+        let seen = wr.op(23, &[&[0xB2; 32], &CHANNEL, &R_NOISE, &R_MLKEM_SEED, &previous, &msg1]).expect("wasm reads the native renewal");
+        c.eq("renewal native->wasm peer static and offer", &seen, &[&i_pub[..], b"grant-i"].concat());
+        let msg2 = wr.op(4, &[i_kem.public().as_bytes(), b"grant-r"]).unwrap();
+        let (mut est2, confirmation) = i.finish(&msg2).expect("native finishes the renewal against wasm");
+        let hh = wr.op(5, &[&confirmation]).expect("wasm confirms the native renewal");
+        c.eq("renewal native->wasm handshake hash", &hh, &est2.handshake_hash);
+        c.ok("renewal: every generation has its own handshake hash", est2.handshake_hash != previous);
+        let n = est2.transport.write_message(b"third keys", &mut buf).unwrap();
+        c.eq("renewal native->wasm record", &wr.op(7, &[&buf[..n]]).expect("wasm opens"), b"third keys");
+        // A message that opens a session is not a renewal either.
+        let mut rng = ChaCha20Rng::from_seed([0xB3; 32]);
+        let (_, opening) = Initiator::start(&channel, &I_NOISE, &i_kem, &r_pub, r_kem.public(), b"grant-i", &mut rng).unwrap();
+        let mut wr = Guest::new(&engine, &module);
+        c.ok("renewal: wasm refuses an opening message as a renewal", wr.op(23, &[&[0xB4; 32], &CHANNEL, &R_NOISE, &R_MLKEM_SEED, &previous, &opening]).is_none());
+    }
+
     println!("interop: {} checks passed, {} failed", c.passed, c.failed);
 
     // 4. Measurement.

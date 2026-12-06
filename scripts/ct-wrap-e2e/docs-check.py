@@ -42,6 +42,7 @@ CHID = "crates/common/src/ctwrap/channel_id.rs"
 HSIG = "crates/common/src/ctwrap/hybrid_sig.rs"
 MLKEM = "crates/common/src/ctwrap/mlkem.rs"
 DRAIN = "crates/common/src/ctwrap/drain.rs"
+REKEY = "crates/common/src/ctwrap/rekey.rs"
 FORMAL_SH = "scripts/ct-wrap-e2e/formal.sh"
 
 BEGIN = "<!-- ct-wrap-non-commitments:begin -->"
@@ -74,6 +75,10 @@ FACTS = [
     (ADR27, "`profile=legacy-forward`", GRANT, r"\|profile=\{\}\|pq=required"),
     (ADR27, "| `handshake.spthy` | 9 |", FORMAL_SH, r'"handshake\.spthy:9"'),
     (ADR27, "| `handshake_pq.spthy` | 9 |", FORMAL_SH, r'"handshake_pq\.spthy:9"'),
+    (ADR27, "| `renewal_pq.spthy` | 10 |", FORMAL_SH, r'"renewal_pq\.spthy:10"'),
+    (ADR27, '`"CTK" ‖ version ‖ suite ‖ channel_id ‖ ct_static ‖ previous_handshake_hash`', E2E,
+     r'RENEWAL_MAGIC: \[u8; 3\] = \*b"CTK"|RENEWAL_MAGIC: &\[u8; 3\] = b"CTK"|RENEWAL_MAGIC: &\[u8\] = b"CTK"'),
+    (ADR27, "(16 bytes, an AEAD tag at the next nonce", REKEY, r"SWITCH_RECORD_LEN: usize = 16;"),
     (ADR27, "| `redeem.spthy` | 6 |", FORMAL_SH, r'"redeem\.spthy:6"'),
     (ADR27, "`authenticity_initiator`", "formal/ct-wrap/handshake.spthy", r"^lemma authenticity_initiator:"),
     (ADR27, "`message1_origin_classical`", "formal/ct-wrap/handshake.spthy", r"^lemma message1_origin_classical:"),
@@ -99,8 +104,8 @@ FACTS = [
      r'"invitation was already redeemed by another member"'),
     (OPS, "`RedemptionJournal::record_revoked`", INVITE, r"fn record_revoked\("),
     (OPS, "1 GiB or 1 hour", E2E, r"max_bytes: 1 << 30"),
-    (OPS, "10 minutes (600 s)", DRAIN, r"DRAIN_DEFAULT_SECS: u64 = 600;"),
-    (OPS, "256 MiB (268435456)", DRAIN, r"DRAIN_DEFAULT_BYTES: u64 = 256 << 20;"),
+    (OPS, "2 hours (7200 s)", DRAIN, r"DRAIN_DEFAULT_SECS: u64 = 7200;"),
+    (OPS, "2 GiB (2147483648)", DRAIN, r"DRAIN_DEFAULT_BYTES: u64 = 2 << 30;"),
     (OPS, "30 s to 2 h (30 to 7200)", DRAIN, r"DRAIN_MIN_SECS: u64 = 30;[\s\S]*DRAIN_MAX_SECS: u64 = 2 \* 3600;"),
     (OPS, "1 MiB to 2 GiB (1048576 to 2147483648)", DRAIN,
      r"DRAIN_MIN_BYTES: u64 = 1 << 20;[\s\S]*DRAIN_MAX_BYTES: u64 = 2 << 30;"),
@@ -111,10 +116,10 @@ FACTS = [
      r'CLI_DRAIN_MAX_SECS: &str = "rekey-drain-max-secs";[\s\S]*CLI_DRAIN_MAX_BYTES: &str = "rekey-drain-max-bytes";'),
     (OPS, "drain_max_secs = 1800\ndrain_max_bytes = 536870912", DRAIN,
      r'FILE_TABLE: &str = "rekey";[\s\S]*FILE_DRAIN_MAX_SECS: &str = "drain_max_secs";[\s\S]*FILE_DRAIN_MAX_BYTES: &str = "drain_max_bytes";'),
-    (OPS, "a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 600)", DRAIN,
+    (OPS, "a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 7200)", DRAIN,
      r"a rekey drain is never unbounded"),
-    (ADR27, "10 minutes or 256 MiB by default, configurable within 30 s to 2 h and 1 MiB to\n2 GiB", DRAIN,
-     r"DRAIN_DEFAULT_SECS: u64 = 600;[\s\S]*DRAIN_DEFAULT_BYTES: u64 = 256 << 20;"),
+    (ADR27, "2 hours or 2 GiB by default, configurable within 30 s to 2 h and 1 MiB to\n2 GiB", DRAIN,
+     r"DRAIN_DEFAULT_SECS: u64 = 7200;[\s\S]*DRAIN_DEFAULT_BYTES: u64 = 2 << 30;"),
     (QS_USER, "starts with `ctw1-`", INVITE, r'INVITE_CODE_PREFIX: &str = "ctw1-"'),
     (QS_USER, "peer closed the stream; it does not speak ct-e2e/1", E2E,
      r'"peer closed the stream; it does not speak \{SUITE_NAME\}"'),

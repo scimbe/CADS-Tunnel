@@ -321,6 +321,40 @@ pub fn prologue(channel: &ChannelId, ct_static: &MlKemCiphertext) -> Vec<u8> {
     p
 }
 
+/// First three bytes of the prologue of an in-band key renewal ([`prologue_renewal`]). A
+/// renewal never puts a preamble on the wire: its two messages travel inside the session
+/// they renew.
+pub const RENEWAL_MAGIC: &[u8; 3] = b"CTK";
+
+/// The Noise prologue of both ends of an in-band key renewal:
+/// `"CTK" ‖ version ‖ suite ‖ channel_id ‖ ct_static ‖ previous`, where `previous` is the
+/// handshake hash of the keys the session uses when the renewal starts.
+///
+/// The different magic separates the two uses of the handshake: a message 1 that was made
+/// to open a session never verifies as a renewal and the other way round. `previous` ties
+/// the new keys to this one session and to this point in it: a renewal message recorded in
+/// one session, or in an earlier generation of the same session, does not verify anywhere
+/// else. Each generation's handshake hash therefore commits to the whole chain before it.
+pub fn prologue_renewal(channel: &ChannelId, ct_static: &MlKemCiphertext, previous: &[u8; 32]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(PREAMBLE.len() + 32 + MLKEM768_CT_LEN + 32);
+    p.extend_from_slice(RENEWAL_MAGIC);
+    p.push(PREAMBLE_VERSION);
+    p.push(SUITE_ID_E2E1);
+    p.extend_from_slice(&channel.0);
+    p.extend_from_slice(ct_static);
+    p.extend_from_slice(previous);
+    p
+}
+
+/// The prologue of a handshake that opens a session (`None`) or renews the keys of one
+/// (`Some(previous handshake hash)`).
+fn prologue_for(channel: &ChannelId, ct_static: &MlKemCiphertext, previous: Option<&[u8; 32]>) -> Vec<u8> {
+    match previous {
+        None => prologue(channel, ct_static),
+        Some(previous) => prologue_renewal(channel, ct_static, previous),
+    }
+}
+
 /// One ML-KEM encapsulation as it enters a PSK: the shared secret, the ciphertext and the key
 /// it was made against.
 struct KemInput<'a> {
@@ -455,6 +489,41 @@ impl<'a> Initiator<'a> {
         payload: &[u8],
         rng: &mut R,
     ) -> Result<(Self, Vec<u8>), E2eError> {
+        Self::start_with(channel, own_noise_private, own_mlkem, peer_noise_public, peer_mlkem, payload, None, rng)
+    }
+
+    /// Build message 1 of an **in-band key renewal** of the session whose current keys have
+    /// the handshake hash `previous` ([`Established::handshake_hash`]).
+    ///
+    /// The same handshake as [`Initiator::start`], with the same keys, the same randomness
+    /// order and the same messages; what differs is the prologue ([`prologue_renewal`]), so
+    /// the result is bound to that session. The message is not sent with a preamble: it
+    /// travels inside the session, and [`super::rekey`] moves the session to the new keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_renewal<R: RngCore + CryptoRng>(
+        channel: &ChannelId,
+        own_noise_private: &[u8; 32],
+        own_mlkem: &'a MlKemKeypair,
+        peer_noise_public: &[u8; 32],
+        peer_mlkem: &MlKemPublicKey,
+        payload: &[u8],
+        previous: &[u8; 32],
+        rng: &mut R,
+    ) -> Result<(Self, Vec<u8>), E2eError> {
+        Self::start_with(channel, own_noise_private, own_mlkem, peer_noise_public, peer_mlkem, payload, Some(previous), rng)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with<R: RngCore + CryptoRng>(
+        channel: &ChannelId,
+        own_noise_private: &[u8; 32],
+        own_mlkem: &'a MlKemKeypair,
+        peer_noise_public: &[u8; 32],
+        peer_mlkem: &MlKemPublicKey,
+        payload: &[u8],
+        previous: Option<&[u8; 32]>,
+        rng: &mut R,
+    ) -> Result<(Self, Vec<u8>), E2eError> {
         if payload.len() > MESSAGE1_MAX_PAYLOAD {
             return Err(E2eError::Format("message 1 payload too large"));
         }
@@ -465,7 +534,7 @@ impl<'a> Initiator<'a> {
             &[KemInput { ss: &ss_static, ct: &ct_static, ek: peer_mlkem.as_bytes() }],
             channel,
         );
-        let prologue = prologue(channel, &ct_static);
+        let prologue = prologue_for(channel, &ct_static, previous);
         let mut hs = builder(rng)
             .local_private_key(own_noise_private)
             .remote_public_key(peer_noise_public)
@@ -539,6 +608,32 @@ impl Responder {
         message1: &[u8],
         rng: &mut R,
     ) -> Result<(Self, Vec<u8>), E2eError> {
+        Self::read_message1_with(channel, own_noise_private, own_mlkem, message1, None, rng)
+    }
+
+    /// Process message 1 of an **in-band key renewal** of the session whose current keys
+    /// have the handshake hash `previous`. See [`Initiator::start_renewal`]. A message 1
+    /// that was made for another session, for another generation of this one, or to open a
+    /// session does not verify here.
+    pub fn read_message1_renewal<R: RngCore + CryptoRng>(
+        channel: &ChannelId,
+        own_noise_private: &[u8; 32],
+        own_mlkem: &MlKemKeypair,
+        message1: &[u8],
+        previous: &[u8; 32],
+        rng: &mut R,
+    ) -> Result<(Self, Vec<u8>), E2eError> {
+        Self::read_message1_with(channel, own_noise_private, own_mlkem, message1, Some(previous), rng)
+    }
+
+    fn read_message1_with<R: RngCore + CryptoRng>(
+        channel: &ChannelId,
+        own_noise_private: &[u8; 32],
+        own_mlkem: &MlKemKeypair,
+        message1: &[u8],
+        previous: Option<&[u8; 32]>,
+        rng: &mut R,
+    ) -> Result<(Self, Vec<u8>), E2eError> {
         if message1.len() < MESSAGE1_MIN_LEN {
             return Err(E2eError::Format("message 1 too short"));
         }
@@ -549,7 +644,7 @@ impl Responder {
             &[KemInput { ss: &ss_static, ct: &ct_static, ek: own_mlkem.public().as_bytes() }],
             channel,
         );
-        let prologue = prologue(channel, &ct_static);
+        let prologue = prologue_for(channel, &ct_static, previous);
         let mut hs = builder(rng)
             .local_private_key(own_noise_private)
             .prologue(&prologue)
@@ -635,6 +730,12 @@ impl PendingResponder {
     /// [`Responder::peer_static`].
     pub fn peer_static(&self) -> &[u8; 32] {
         &self.established.peer_static
+    }
+
+    /// The handshake hash of the session this will be once it is confirmed. Public data of
+    /// the transcript; it names the keys, it does not grant their use.
+    pub fn handshake_hash(&self) -> &[u8; 32] {
+        &self.established.handshake_hash
     }
 
     /// Verify the initiator's confirmation, the first transport record it sends, and only
@@ -828,8 +929,9 @@ pub const DEFAULT_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest read deadline [`e2e_respond`] applies, whatever the caller passes.
 pub const MAX_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// When a session must be rebuilt. `ct-e2e/1` has no in-band rekey: after the first limit is
-/// reached the caller closes the session and runs a fresh handshake.
+/// When the keys of a session must be replaced. After the first limit is reached the caller
+/// renews them: in-band, with a fresh handshake inside the session ([`super::rekey`]), or,
+/// with a peer that cannot do that, by building a new session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RekeyPolicy {
     /// Rebuild after this many bytes in either direction combined.

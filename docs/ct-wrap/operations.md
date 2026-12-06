@@ -110,7 +110,7 @@ else had the code first.
 |---|---|
 | a member's grant before it expires | the member redeems a new invitation (`expose invite`, then `wrap '<new code>'`). A grant v2 has an expiry and is not extended in place. |
 | edge addresses, service names, control-plane URL | `expose` publishes a new manifest with a higher serial. `wrap` accepts it only under the operator's hybrid signature and never accepts a lower serial than it has pinned. |
-| session keys | automatic: a session is rebuilt after 1 GiB or 1 hour; connections open at that moment finish on the old keys within the [rekey drain limit](#rekey-drain-limit) |
+| session keys | automatic: renewed after 1 GiB or 1 hour inside the running session, connections keep running ([key renewal](#key-renewal)); with a peer that cannot do that, a new session is built and connections open at that moment finish on the old keys within the [rekey drain limit](#rekey-drain-limit) |
 
 ### What is a new channel
 
@@ -162,11 +162,46 @@ certificate error. That is the pin working. Do not work around it; rotate.
 
 The member's keys do not move. Revoke the old member, invite again.
 
+## Key renewal
+
+Session keys are renewed after 1 GiB or 1 hour, whichever comes first. The
+renewal runs inside the session: both ends make a complete new handshake
+(fresh ML-KEM and X25519 secrets, both grants checked again) and the session
+moves to the new keys while every connection it carries keeps running. No
+connection is reset, nothing is retransmitted, the application notices
+nothing. The member's side (`wrap`) starts it at three quarters of the bound.
+
+Both sides say so in the log (`renewed its keys in-band (renewal N); M open
+stream(s) keep running`) and count it: `rekeys_inband` in `status --json`,
+and `rekey` there shows the bound in effect:
+
+```json
+"rekey": { "max_secs": 3600, "max_bytes": 1073741824, "inband": true, "renewed_inband": 3 }
+```
+
+| setting (environment of `expose run` / `wrap run`) | default | allowed |
+|---|---|---|
+| `CT_REKEY_INBAND` | `on` | `on`, `off` |
+| `CT_REKEY_MAX_SECS` | 3600 | 10 to 3600 |
+| `CT_REKEY_MAX_BYTES` | 1073741824 | 1048576 to 1073741824 |
+
+The bound can be lowered, never raised. Anything else ends the command with
+exit status 64.
+
+In-band renewal needs both sides. A side announces the capability inside the
+session; an older `ct-agent` does not, and is then treated as before: see the
+next section. The same happens with `CT_REKEY_INBAND=off` on either side, and
+on a session whose renewal failed three times in a row (the log says so).
+
 ## Rekey drain limit
 
 ### What it is
 
-Session keys are renewed by building a new session: after 1 GiB or 1 hour the
+This section applies only where keys cannot be renewed inside the session
+(see [Key renewal](#key-renewal)): one of the two sides is an older
+`ct-agent`, or in-band renewal is switched off or failed.
+
+Then session keys are renewed by building a new session: after 1 GiB or 1 hour the
 member's side (`wrap`) opens a session with fresh keys and sends every new
 connection there. Connections that were open at that moment are not cut for
 the renewal. They stay on the old session, under the keys they started with,
@@ -177,8 +212,8 @@ drain began, and whichever is used up first ends it:
 
 | limit | default | allowed |
 |---|---|---|
-| time | 10 minutes (600 s) | 30 s to 2 h (30 to 7200) |
-| bytes carried by the old session, both directions | 256 MiB (268435456) | 1 MiB to 2 GiB (1048576 to 2147483648) |
+| time | 2 hours (7200 s) | 30 s to 2 h (30 to 7200) |
+| bytes carried by the old session, both directions | 2 GiB (2147483648) | 1 MiB to 2 GiB (1048576 to 2147483648) |
 
 `0`, a negative number, `unlimited` and the like are refused: there is no
 setting that switches the limit off.
@@ -187,7 +222,10 @@ setting that switches the limit off.
 
 The limit is how long, and for how much data, a set of keys stays in use
 after it should have been replaced. With the defaults no session key of a
-correct member is used for more than 1 h 10 min or about 1.25 GiB.
+correct member is used for more than 3 hours or about 3 GiB. The defaults are
+the largest values that are accepted (CTO decision 29): a key renewal must not
+reset a connection that is doing ordinary work, and a transfer of 1 GiB in
+one connection is ordinary work.
 
 - A **longer** limit keeps long connections alive across a key renewal, and
   lengthens the time in which a key that leaked from the memory of one end
@@ -205,13 +243,14 @@ whatever the other side does.
 
 ### Recommendation
 
-Keep the defaults unless you know your connections. Then:
+Keep the defaults unless you want keys to be used for a shorter time and know
+that your connections end or reconnect well. Then:
 
 | workload | setting |
 |---|---|
-| request/response, short connections (HTTP APIs, most database clients with a pool) | defaults; the drain ends by itself within seconds |
-| interactive sessions and long transactions (SSH, `psql`, replication) | time up to 3600 or 7200, bytes as default or higher; expect one reset per connection that outlives a renewal by more than the limit |
-| bulk transfer over one connection (backup, dump, large upload) | bytes up to 2147483648 and time to match the transfer; or split the transfer so that it reconnects |
+| request/response, short connections (HTTP APIs, most database clients with a pool) | defaults, or lower (time 600, bytes 268435456); the drain ends by itself within seconds |
+| interactive sessions and long transactions (SSH, `psql`, replication) | defaults; expect one reset per connection that outlives a renewal by more than the limit |
+| bulk transfer over one connection (backup, dump, large upload) | defaults; a transfer of more than 2 GiB after a renewal is reset, split it so that it reconnects |
 | strict key hygiene, clients reconnect well | time 30 to 120, bytes 1048576 to 67108864 |
 
 A connection that must live longer than the key bound plus 2 hours cannot be
@@ -248,7 +287,7 @@ message that names the value, where it came from and the allowed range, for
 example:
 
 ```
-CT_REKEY_DRAIN_MAX_SECS = "0": a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 600)
+CT_REKEY_DRAIN_MAX_SECS = "0": a rekey drain is never unbounded; allowed are 30 to 7200 seconds (default 7200)
 ```
 
 That holds for every place, including one that a higher place overrides: a
@@ -262,8 +301,8 @@ from (`rekey drain limit: ...`). `ct-agent wrap status <name> --json` and
 
 ```json
 "rekey_drain": {
-  "max_secs": 600, "max_secs_source": "default",
-  "max_bytes": 268435456, "max_bytes_source": "default",
+  "max_secs": 7200, "max_secs_source": "default",
+  "max_bytes": 2147483648, "max_bytes_source": "default",
   "warn_percent": 80, "forced_ends": 0, "streams_reset": 0
 }
 ```
@@ -426,7 +465,7 @@ suite (G3), run per release, not something to observe in operation.
 | certificate error to the edge | edge CA changed, or interception on the hop | see "Edge CA change" |
 | every session ends after about 90 s | control plane unreachable from that end | `CT_AGENT_CP_URL`, network, control-plane state |
 | exit status 77 | own grant ended or revoked | `expose members`; renew or invite again |
-| a long connection is reset about 10 minutes after a key renewal; the log says `rekey-drain` | the rekey drain limit was reached | `status --json`, `rekey_drain`; see [Rekey drain limit](#rekey-drain-limit) |
+| a long connection is reset some time after a key renewal (2 hours or 2 GiB by default); the log says `rekey-drain` | one side cannot renew keys in-band (older `ct-agent`, or `CT_REKEY_INBAND=off`) and the rekey drain limit was reached | update both sides; `status --json`, `rekey_drain`; see [Rekey drain limit](#rekey-drain-limit) |
 | exit status 64 at the start, message names `rekey-drain-max-secs`, `CT_REKEY_DRAIN_MAX_BYTES` or `drain_max_secs` | a drain limit outside the allowed range, or an attempt to switch it off | correct the value in the place the message names |
 | application times out after idle | idle limit of forward streams (N16) | keepalive of the profile or of the application |
 | service sees only 127.0.0.1 | by design (N8) | use the audit event per stream for the member |
