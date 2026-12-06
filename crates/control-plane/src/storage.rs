@@ -9558,50 +9558,45 @@ mod tests {
         // the ct-wrap testbed: the first `ct-agent expose` of an account sends two requests
         // at the same time, one of them wrote its nonce while the other created the account,
         // and the provider read "500 storage error: database is locked".
+        //
+        // The order of events is forced, not left to chance: another store holds the write
+        // lock when the login starts and commits 300 ms later. A login that has read before
+        // it asks for the lock is refused at that commit; one that asks for the lock first
+        // waits for it.
         let path = temp_db_path();
         let ledger = SqliteLedger::open(&path).unwrap();
-        let other = open_tuned(&path).unwrap();
+        let mut other = open_tuned(&path).unwrap();
         other.execute_batch("CREATE TABLE another_store (n INTEGER)").unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let mut commits = 0u64;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    other.execute("INSERT INTO another_store (n) VALUES (?1)", params![commits as i64]).unwrap();
-                    commits += 1;
-                    // A busy store, not a spinning one: the ledger gets its turn.
-                    std::thread::sleep(std::time::Duration::from_micros(100));
-                }
-                commits
-            })
-        };
         let mut failed = Vec::new();
-        for i in 0..2_000u32 {
+        for i in 0..6u32 {
             let subject = format!("first-login-{i}");
             let fingerprint = format!("device-{i}");
+            other.execute_batch("BEGIN IMMEDIATE; INSERT INTO another_store (n) VALUES (1);").unwrap();
+            let committer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                other.execute_batch("COMMIT").unwrap();
+                other
+            });
             // Both entrances that create an account: the plain one and the signup one.
             let created = if i % 2 == 0 {
                 ledger.account_for_subject(&subject)
             } else {
                 ledger.account_for_subject_with_device_cap(&subject, Some(&fingerprint), 3)
             };
+            other = committer.join().unwrap();
             match created {
                 Ok(account) => assert_eq!(ledger.account_for_subject(&subject).unwrap(), account, "the second login finds the account of the first"),
                 Err(e) => failed.push(format!("{subject}: {e}")),
             }
-            // Let the other store in between two logins. Without this pause the ledger holds
-            // the write lock back to back and the other store hardly ever commits; the test
-            // would then pass whatever the transaction of the ledger looks like.
-            std::thread::sleep(std::time::Duration::from_micros(200));
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let commits = writer.join().unwrap();
+        let commits: i64 = other.query_row("SELECT count(*) FROM another_store", [], |r| r.get(0)).unwrap();
+        drop(other);
+        drop(ledger);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path}{suffix}"));
         }
-        assert!(commits >= 200, "the other store committed between the logins ({commits} commits during 2000 logins)");
-        assert!(failed.is_empty(), "{} of 2000 first logins failed, e.g. {:?}", failed.len(), &failed[..failed.len().min(3)]);
+        assert_eq!(commits, 6, "the other store committed during every login");
+        assert!(failed.is_empty(), "{} of 6 first logins failed: {:?}", failed.len(), failed);
     }
 
     /// A unique temp DB path (no wall-clock / process helpers needed).
