@@ -15,20 +15,20 @@ case "$host/$phase" in
   de/edge)
     [ -n "$COM" ] || { echo "set COM_ADDR to the address of the second host"; exit 2; }
     mkdir -p "$T/edge"
-    ( cd "$T/edge" && CT_EDGE_LISTEN=127.0.0.1:47450 CT_EDGE_POW_DIFFICULTY=8 CT_EDGE_CERT_OUT="$T/edge/edge-cert.der" \
+    ( cd "$T/edge" && CT_EDGE_LISTEN=127.0.0.1:27450 CT_EDGE_POW_DIFFICULTY=8 CT_EDGE_CERT_OUT="$T/edge/edge-cert.der" \
         "$bed/bed.sh" start "$R" edge "$limit" "$bed/bin/ct-edge" )
     start bridge-edge-de "$limit" python3 "$bed/mesh-bed.py" udp-bridge --name bridge-edge-de --log "$R/logs/bridge-edge-de.jsonl" \
-      --until "$until" --tcp-connect "$COM:47443" --udp-target 127.0.0.1:47450
+      --until "$until" --tcp-connect "$COM:27443" --udp-target 127.0.0.1:27450
     for _ in $(seq 40); do [ -s "$T/edge/edge-cert.der" ] && break; sleep 0.25; done
     [ -s "$T/edge/edge-cert.der" ] && echo "edge certificate written"
     ;;
   com/agent)
     mkdir -p "$T/agent"
     start bridge-edge-com "$limit" python3 "$bed/mesh-bed.py" udp-bridge --name bridge-edge-com --log "$R/logs/bridge-edge-com.jsonl" \
-      --until "$until" --tcp-listen 0.0.0.0:47443 --udp-listen 127.0.0.1:47450
+      --until "$until" --tcp-listen 0.0.0.0:27443 --udp-listen 127.0.0.1:27450
     start origin-echo "$limit" python3 "$bed/mesh-bed.py" tcp-echo --name origin-echo --log "$R/logs/origin-echo.jsonl" \
-      --until "$until" --listen 127.0.0.1:47460
-    aenv=(PATH="$PATH" HOME="$HOME" CT_AGENT_STATE_DIR="$T/agent" CT_AGENT_EDGE=127.0.0.1:47450 CT_AGENT_ORIGIN=127.0.0.1:47460
+      --until "$until" --listen 127.0.0.1:27460
+    aenv=(PATH="$PATH" HOME="$HOME" CT_AGENT_STATE_DIR="$T/agent" CT_AGENT_EDGE=127.0.0.1:27450 CT_AGENT_ORIGIN=127.0.0.1:27460
           CT_AGENT_EDGE_CERT="$T/edge-cert.der" CT_AGENT_CAPABILITY_OUT="$T/agent/capability.bin")
     mode="${TUNNEL_MODE:-pq-required}"
     if [ "$mode" != unset ]; then
@@ -47,7 +47,7 @@ case "$host/$phase" in
     ;;
   de/client)
     cenv=(PATH="$PATH" HOME="$HOME" CT_CLIENT_CAPABILITY="$T/capability.bin" CT_CLIENT_EDGE_CERT="$T/edge/edge-cert.der"
-          CT_CLIENT_MODE=forward CT_CLIENT_LISTEN=127.0.0.1:47461)
+          CT_CLIENT_MODE=forward CT_CLIENT_LISTEN=127.0.0.1:27461)
     mode="${CLIENT_MODE:-pq-required}"
     if [ "$mode" != unset ]; then
       cenv+=(CT_CLIENT_E2E="$mode")
@@ -56,7 +56,7 @@ case "$host/$phase" in
     start tunnel-client "$limit" env -i "${cenv[@]}" "$bed/bin/ct-client"
     sleep 2
     start tunnel-drive "$limit" python3 "$bed/mesh-bed.py" tcp-drive --name tunnel-drive --log "$R/logs/tunnel-drive.jsonl" \
-      --until "$until" --connect 127.0.0.1:47461 --rate "${RATE:-65536}" --suite "client=$mode"
+      --until "$until" --connect 127.0.0.1:27461 --rate "${RATE:-65536}" --suite "client=$mode"
     ;;
   *) echo "usage: tun-run.sh <de|com> <edge|agent|client> <run> <until>"; exit 2 ;;
 esac

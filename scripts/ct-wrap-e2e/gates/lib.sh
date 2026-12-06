@@ -5,7 +5,11 @@
 #   CT_AGENT_REPO    checkout of scimbe/ct-agent (required)
 #   CT_AGENT_BIN     the ct-agent binary under test (default: $CT_AGENT_REPO/target/release/ct-agent)
 #   GATES_OUT        where logs and evidence go (default: <repo>/target/ct-wrap-gates)
-#   GATES_PORT_BASE  first port of the block the gates use on 127.0.0.1 (default 48000)
+#   GATES_PORT_BASE  first port of the block the gates use (default 24000; 40 ports per gate).
+#                    The block must lie outside the kernel range for outgoing connections
+#                    (ip_local_port_range): inside it any other process can hold a port of
+#                    the gate for a moment, and the gate is then red for no fault of the
+#                    product (integration round 4, G13: "Address already in use").
 #   GATES_REMOTE     ssh target of the second node for the two-node gates (G9, G15, G16)
 #   GATES_REMOTE_IP  address of the second node as seen from this one
 #   GATES_REMOTE_SSH_OPTS  extra ssh options for the second node
@@ -24,7 +28,7 @@ CT_AGENT_REPO=${CT_AGENT_REPO:-$(cd "$REPO/.." && pwd)/ct-agent}
 CT_AGENT_BIN=${CT_AGENT_BIN:-$CT_AGENT_REPO/target/release/ct-agent}
 GATES_OUT=${GATES_OUT:-$REPO/target/ct-wrap-gates}
 OUT=$GATES_OUT/$GATE
-GATES_PORT_BASE=${GATES_PORT_BASE:-48000}
+GATES_PORT_BASE=${GATES_PORT_BASE:-24000}
 GATES_NET_IMAGE=${GATES_NET_IMAGE:-ct-wrap-gates-net:1}
 PROC_TIMEOUT=${PROC_TIMEOUT:-900}
 
@@ -36,6 +40,29 @@ RED=0
 
 # port <gate number> <k>: the k-th port of this gate's block of 40.
 port() { echo $((GATES_PORT_BASE + $1 * 40 + $2)); }
+
+# ports_guard: refuse to start on ports the testbed does not own. Exit 2 (testbed), never a
+# finding against the product: (a) the blocks of all gates must lie outside the range the
+# kernel takes ports for outgoing connections from, (b) no socket of this node may listen
+# inside the block of this gate.
+ports_guard() {
+  local lo hi first last n busy
+  first=$GATES_PORT_BASE; last=$((GATES_PORT_BASE + 22 * 40 - 1))
+  if [ "$first" -lt 1024 ] || [ "$last" -gt 65535 ]; then
+    echo "testbed: GATES_PORT_BASE=$GATES_PORT_BASE: the gates need the ports $first..$last" >&2; exit 2
+  fi
+  if read -r lo hi 2>/dev/null </proc/sys/net/ipv4/ip_local_port_range && [ "$first" -le "$hi" ] && [ "$last" -ge "$lo" ]; then
+    echo "testbed: GATES_PORT_BASE=$GATES_PORT_BASE: the ports $first..$last overlap the range for outgoing connections of this node ($lo..$hi); choose a base outside it" >&2; exit 2
+  fi
+  n=${GATE//[^0-9]/}; [ -n "$n" ] || return 0
+  n=$((10#$n)); first=$((GATES_PORT_BASE + n * 40)); last=$((first + 39))
+  command -v ss >/dev/null || return 0
+  busy=$(ss -Hltnu 2>/dev/null | awk '{print $5}' | grep -oE '[0-9]+$' | awk -v a="$first" -v b="$last" '$1 >= a && $1 <= b' | sort -un | tr '\n' ' ')
+  if [ -n "$busy" ]; then
+    echo "testbed: $GATE: port(s) ${busy% } of its block $first..$last are in use on this node (a gate still running, or a foreign service); nothing started" >&2; exit 2
+  fi
+}
+ports_guard
 
 LABEL=$GATE
 declare -A RED_BY=()
@@ -110,8 +137,8 @@ agent_p() { CT_AGENT_STATE_DIR=$P_STATE "$CT_AGENT_BIN" "$@"; }
 agent_u() { CT_AGENT_STATE_DIR=$U_STATE "$CT_AGENT_BIN" "$@"; }
 
 stub() { # name dir tcp-port [udp-port]
-  # The port block lies inside the kernel's ephemeral range: an outgoing connection of some
-  # other process can hold the port for a moment. Try again before giving up.
+  # A stub of the gate before this one can still hold the port for a moment (ports_guard
+  # keeps foreign sockets out of the block). Try again before giving up.
   local try
   for try in 1 2 3 4 5 6; do
     spawn "$1" python3 "$GATES_DIR/tools/stub.py" --dir "$2" --tcp "$3" ${4:+--udp "$4"}

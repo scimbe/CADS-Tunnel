@@ -49,24 +49,24 @@ mkdir -p "$R/logs"
 case "$host/$phase" in
   com/listen)
     mkenv b "${MODE_B:-pq-required}"; mkenv c "${MODE_C:-pq-required}"
-    bridge bridge-ab-com --tcp-listen 0.0.0.0:47441 --udp-target 127.0.0.1:47431
-    bridge bridge-ca-com --tcp-listen 0.0.0.0:47442 --udp-listen 127.0.0.1:47432
-    node echo b-echo-from-a b a --listen 127.0.0.1:47431
-    node echo c-echo-from-b c b --listen 127.0.0.1:47433
+    bridge bridge-ab-com --tcp-listen 0.0.0.0:27441 --udp-target 127.0.0.1:27431
+    bridge bridge-ca-com --tcp-listen 0.0.0.0:27442 --udp-listen 127.0.0.1:27432
+    node echo b-echo-from-a b a --listen 127.0.0.1:27431
+    node echo c-echo-from-b c b --listen 127.0.0.1:27433
     ;;
   de/listen)
     [ -n "$COM" ] || { echo "set COM_ADDR to the address of the second host"; exit 2; }
     mkenv a "${MODE_A:-pq-required}"
-    bridge bridge-ab-de --tcp-connect "$COM:47441" --udp-listen 127.0.0.1:47431
-    bridge bridge-ca-de --tcp-connect "$COM:47442" --udp-target 127.0.0.1:47432
-    node echo a-echo-from-c a c --listen 127.0.0.1:47432 "${AGENT_A:-}"
+    bridge bridge-ab-de --tcp-connect "$COM:27441" --udp-listen 127.0.0.1:27431
+    bridge bridge-ca-de --tcp-connect "$COM:27442" --udp-target 127.0.0.1:27432
+    node echo a-echo-from-c a c --listen 127.0.0.1:27432 "${AGENT_A:-}"
     ;;
   com/drive)
-    node drive b-drive-to-c b c --connect 127.0.0.1:47433
-    node drive c-drive-to-a c a --connect 127.0.0.1:47432
+    node drive b-drive-to-c b c --connect 127.0.0.1:27433
+    node drive c-drive-to-a c a --connect 127.0.0.1:27432
     ;;
   de/drive)
-    node drive a-drive-to-b a b --connect 127.0.0.1:47431 "${AGENT_A:-}"
+    node drive a-drive-to-b a b --connect 127.0.0.1:27431 "${AGENT_A:-}"
     ;;
   *) echo "usage: mesh-run.sh <de|com> <listen|drive> <run> <until>"; exit 2 ;;
 esac
