@@ -7214,6 +7214,9 @@ pub(crate) fn page(title: &str, body: &str, email: Option<&str>) -> String {
     let signed_in_as = email
         .map(|e| format!(r#"<span class="signed-in-as">Signed in as <strong>{}</strong></span>"#, escape(e)))
         .unwrap_or_default();
+    // ct-wrap: the "Services" pages exist only in a build with the feature; without it the
+    // navigation is byte for byte the one from before.
+    let services_link = if cfg!(feature = "ct-wrap") { r#"<a href="/portal/services">Services</a>"# } else { "" };
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -7423,7 +7426,7 @@ pub(crate) fn page(title: &str, body: &str, email: Option<&str>) -> String {
  details[open] summary{{margin-bottom:.4rem}}
 </style></head><body>
 <div class="card">
-<nav><div class="nav-links"><a href="/portal/account">Account</a><a href="/portal/tunnels">Tunnels</a><a href="/portal/usage">Usage</a><a href="/portal/fleet">Fleet</a><a href="/portal/channels">Channels</a><a href="/portal/topologies">Topologies</a><a href="/portal/agent-bridges">Agent bridges</a></div><div class="nav-account">{signed_in_as}<a class="nav-signout" href="/portal/logout">Sign out</a></div></nav>
+<nav><div class="nav-links"><a href="/portal/account">Account</a><a href="/portal/tunnels">Tunnels</a><a href="/portal/usage">Usage</a><a href="/portal/fleet">Fleet</a><a href="/portal/channels">Channels</a>{services_link}<a href="/portal/topologies">Topologies</a><a href="/portal/agent-bridges">Agent bridges</a></div><div class="nav-account">{signed_in_as}<a class="nav-signout" href="/portal/logout">Sign out</a></div></nav>
 {body}
 </div>
 <script>

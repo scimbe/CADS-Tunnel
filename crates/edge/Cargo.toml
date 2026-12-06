@@ -5,8 +5,22 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[features]
+# `ct-wrap`: the edge verifies grant v2 (hybrid Ed25519 + ML-DSA-65) for channels of the
+# `legacy-forward` profile, next to grant v1, which it verifies exactly as before
+# (wrap_admission.rs). Off by default: an edge built without it links exactly the
+# dependency set of main (no libcrux, no changed feature set of any third-party package;
+# scripts/ct-wrap-e2e/dep-edges.py checks that) and answers a join v2 the way an edge
+# before ct-wrap does (`NO len-oob`). An edge that serves `legacy-forward` channels is
+# built with `--features ct-wrap`. This crate's own tests switch it on through the self
+# dev-dependency below, so `cargo test --workspace` covers both the code and the tests.
+ct-wrap = ["ct-common/ct-wrap", "dep:hmac"]
+
 [dependencies]
 ct-common = { path = "../common" }
+# HMAC-SHA-256 for the admission ticket of a member admitted with a grant v2
+# (wrap_admission.rs, feature `ct-wrap` only).
+hmac = { version = "0.12", default-features = false, optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 time = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "time", "signal"] }
@@ -68,10 +82,14 @@ serde_json = "1"
 # feature-on-dev-dependency pattern as ct-client's `ct-control-plane` dev-dep; the
 # feature is empty of production code and never enabled by a non-test build.
 ct-common = { path = "../common", features = ["test-support"] }
+# Switches the `ct-wrap` feature on for this crate's own tests (unit and integration); a
+# production build of ct-edge does not get it this way (resolver 2 keeps dev-dependency
+# features out of normal builds).
+ct-edge = { path = ".", features = ["ct-wrap"] }
 # `test-util` (dev-only) enables tokio's paused clock for the #111 Slowloris timeout test
 # (`#[tokio::test(start_paused = true)]`); it stays out of the production build.
 tokio = { version = "1", features = ["test-util"] }
-ct-control-plane = { path = "../control-plane" }
+ct-control-plane = { path = "../control-plane", features = ["ct-wrap"] }
 tower = { version = "0.5", features = ["util"] }
 # #425: real DER parsing to verify issued certs' actual not_before/not_after fields
 # against parsed output, not just that the code compiles. Already in the workspace's

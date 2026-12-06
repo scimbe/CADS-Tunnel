@@ -4661,7 +4661,7 @@ fn topology_actor_of(
 /// for the same reason `subject_of_topology` isn't: both paths resolve to the
 /// same verified subject, and the session cookie is itself minted only after a
 /// real OIDC login.
-fn subject_of_channel(
+pub(crate) fn subject_of_channel(
     session_key: &[u8],
     verifier: &OidcVerifierHandle,
     headers: &HeaderMap,
@@ -6640,6 +6640,61 @@ pub(crate) fn is_same_origin_request(headers: &HeaderMap) -> bool {
     }
 }
 
+/// ct-wrap: the public routes of the `legacy-forward` profile (`crate::wrap`). A build
+/// without the feature `ct-wrap` mounts none.
+#[cfg(feature = "ct-wrap")]
+fn wrap_public_routes(channels: &Arc<SqliteChannelStore>) -> Router {
+    crate::wrap::wrap_public_router(channels.clone())
+}
+
+#[cfg(not(feature = "ct-wrap"))]
+fn wrap_public_routes(_channels: &Arc<SqliteChannelStore>) -> Router {
+    Router::new()
+}
+
+/// ct-wrap: the portal's "Services" pages. A build without the feature mounts none.
+#[cfg(feature = "ct-wrap")]
+fn wrap_portal_routes(
+    session_key: &[u8],
+    channels: &Arc<SqliteChannelStore>,
+    edge_admin: &Option<(String, String)>,
+) -> Router {
+    crate::portal_services::services_portal_router(session_key, channels.clone(), edge_admin.clone())
+}
+
+#[cfg(not(feature = "ct-wrap"))]
+fn wrap_portal_routes(
+    _session_key: &[u8],
+    _channels: &Arc<SqliteChannelStore>,
+    _edge_admin: &Option<(String, String)>,
+) -> Router {
+    Router::new()
+}
+
+/// ct-wrap: the owner's routes of the profile (`/me/wrap/...`). A build without the feature
+/// mounts none.
+#[cfg(feature = "ct-wrap")]
+fn wrap_owner_routes(
+    channels: &Arc<SqliteChannelStore>,
+    oidc: &OidcVerifierHandle,
+    session_key: &[u8],
+    ledger: &Arc<SqliteLedger>,
+    audit: &Arc<crate::audit_log::SqliteAuditLog>,
+) -> Router {
+    crate::wrap::wrap_owner_router(channels.clone(), oidc.clone(), Arc::from(session_key), ledger.clone(), Some(audit.clone()))
+}
+
+#[cfg(not(feature = "ct-wrap"))]
+fn wrap_owner_routes(
+    _channels: &Arc<SqliteChannelStore>,
+    _oidc: &OidcVerifierHandle,
+    _session_key: &[u8],
+    _ledger: &Arc<SqliteLedger>,
+    _audit: &Arc<crate::audit_log::SqliteAuditLog>,
+) -> Router {
+    Router::new()
+}
+
 /// Fixed window (seconds) for the unauthenticated-writer rate limit (#87 SEC87b-rl).
 const UNAUTH_WRITE_WINDOW_SECS: u64 = 60;
 
@@ -6665,6 +6720,13 @@ const UNAUTH_WRITE_PATHS: &[&str] = &[
     // token issuance at all — one call did the work of a hundred. The test below
     // derives this pairing from the route table instead of trusting the list.
     "/enroll/issue-batch",
+    // ct-wrap: a redemption request and a member's status report are deposited without an
+    // account (`crate::wrap`). Both are bounded per channel inside the store; this bounds
+    // them per source as well.
+    #[cfg(feature = "ct-wrap")]
+    crate::wrap::PUBLIC_REDEMPTIONS_PATH,
+    #[cfg(feature = "ct-wrap")]
+    crate::wrap::PUBLIC_STATUS_PATH,
 ];
 
 /// Per-client-IP fixed-window limiter state for the unauthenticated DB-writers.
@@ -7078,6 +7140,9 @@ pub fn persistent_control_plane_router(
         // #72 AF3-redeem-cp: cross-user channel invitation redemption — public but
         // proof-gated (operator-signed invitation + invitee redemption + Noise attest).
         .merge(channel_invite_router(channels.clone()))
+        // ct-wrap: the public records of `legacy-forward` channels (manifest, invitation,
+        // redemption deposit and pickup, status reports). Only in a build with the feature.
+        .merge(wrap_public_routes(&channels))
         // #107-subdomain: the public UUID-only topology live-status page (/net/:net_uuid).
         .merge(topology_status_router(topologies.clone()))
         .merge(payment_webhook_router(ledger.clone(), verifier))
@@ -7168,6 +7233,9 @@ pub fn persistent_control_plane_router(
             // session key, so the editor (already dual-auth via subject_of_topology)
             // is reachable and linked from the portal nav, not just a bare URL.
             .merge(crate::portal_api::topology_portal_router(session_key))
+            // ct-wrap: the owner's "Services" pages (`legacy-forward` channels). Only in a
+            // build with the feature.
+            .merge(wrap_portal_routes(session_key, &channels, &edge_admin_config))
             // #382-follow: the Browser-Plane login gate's owner-facing settings
             // (toggle + email allow-list) -- the gate itself is `crate::gate`,
             // merged above alongside the portal login.
@@ -7324,6 +7392,10 @@ pub fn persistent_control_plane_router(
                 crate::installations::InstallationsDelegate::from_env()
                     .expect("installations delegate configuration"),
             ))
+            // ct-wrap: the owner's side of the `legacy-forward` profile (`/me/wrap/...`),
+            // same authentication as the channel registry below. Only in a build with the
+            // feature.
+            .merge(wrap_owner_routes(&channels, &oidc, session_key, &ledger, &admin_audit))
             // #81 SEC81c-b: authenticated Agent-Fabric channel registry (owner =
             // verified subject), so it carries no unauthenticated write surface.
             .merge(authed_channel_router(
@@ -7391,7 +7463,7 @@ fn ct_token_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 ///   → `200 {operator_pubkey}` iff member; `401` bad/missing token; `404` non-member --
 ///   and (#697) `404` for a topology-only holder with no registered Noise key, which the
 ///   edge maps to the same definitive `not-member` refusal.
-fn internal_channel_authorize_router(
+pub fn internal_channel_authorize_router(
     channels: Arc<SqliteChannelStore>,
     topologies: Arc<SqliteTopologyStore>,
     admin_token: [u8; 32],
@@ -7426,6 +7498,11 @@ struct AuthorizeResp {
     /// before attestation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     noise_attestation: Option<String>,
+    /// ct-wrap: `"legacy-forward"` for a channel of that profile (`crate::wrap`), which tells
+    /// the edge to admit its members with a grant v2 only. Absent for every other channel,
+    /// so their answer is byte for byte what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
 }
 
 /// What the store lookup behind [`channel_authorize`] resolved to (#697): the three
@@ -7439,6 +7516,8 @@ enum AuthorizeLookup {
         operator: [u8; 32],
         noise: Option<[u8; 32]>,
         attestation: Option<[u8; 64]>,
+        /// ct-wrap: the channel is registered with profile `legacy-forward`.
+        legacy_forward: bool,
     },
     /// Neither a member nor named by any bound topology edge.
     NotMember,
@@ -7484,11 +7563,18 @@ async fn channel_authorize(
         // deliver it to the paired peer (#72 AF4 / #100).
         let noise = channels.member_noise_key(&cid, &holder).ok().flatten();
         let attestation = channels.member_noise_attestation(&cid, &holder).ok().flatten();
+        // ct-wrap: a read error here fails the lookup (500, the edge retries) instead of
+        // answering as if the channel were a classic one.
+        #[cfg(feature = "ct-wrap")]
+        let legacy_forward = channels.is_wrap_channel(&cid)?;
+        // A build without the feature has no such channel.
+        #[cfg(not(feature = "ct-wrap"))]
+        let legacy_forward = false;
         if let Some(operator) = channels.authorize_holder(&cid, &holder)? {
             // A registered member is admitted in ANY key state: "no Noise key" is a real
             // legacy-member registration state (enrolled before AF4-keydist) that the
             // member-ack wire grammar (ADR-0020) expressly allows.
-            return Ok(AuthorizeLookup::Authorized { operator, noise, attestation });
+            return Ok(AuthorizeLookup::Authorized { operator, noise, attestation, legacy_forward });
         }
         // #235/#107-enforce (ii-b): a declared topology edge is an ADDITIVE second path
         // to authorization, consulted only when the channel-membership registry has no
@@ -7508,16 +7594,23 @@ async fn channel_authorize(
         if noise.is_none() {
             return Ok(AuthorizeLookup::TopologyUnkeyed);
         }
-        Ok::<_, rusqlite::Error>(AuthorizeLookup::Authorized { operator, noise, attestation })
+        Ok::<_, rusqlite::Error>(AuthorizeLookup::Authorized { operator, noise, attestation, legacy_forward })
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match lookup {
-        AuthorizeLookup::Authorized { operator, noise, attestation } => Ok(Json(AuthorizeResp {
+        AuthorizeLookup::Authorized { operator, noise, attestation, legacy_forward } => Ok(Json(AuthorizeResp {
             operator_pubkey: hex_encode(&operator),
             noise_pubkey: noise.map(|n| hex_encode(&n)),
             noise_attestation: attestation.map(|a| hex_encode(&a)),
+            #[cfg(feature = "ct-wrap")]
+            profile: legacy_forward.then(|| crate::wrap::PROFILE_LEGACY_FORWARD.to_string()),
+            #[cfg(not(feature = "ct-wrap"))]
+            profile: {
+                let _ = legacy_forward;
+                None
+            },
         })),
         AuthorizeLookup::NotMember => Err(StatusCode::NOT_FOUND),
         AuthorizeLookup::TopologyUnkeyed => {
