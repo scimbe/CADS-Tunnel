@@ -15,6 +15,7 @@
 //! | [`report`] | the self-reported status an end sends for the provider's portal page |
 //! | [`revocation`] | the operator-signed list of a channel's revoked grants |
 //! | [`mesh`] | profile `mesh-pq`: `ct-e2e/1` for mesh channel sessions and `ct-client` tunnels, chosen per mesh or channel |
+//! | [`drain`] | how long a session past its key bound may finish its streams: time and bytes, never unbounded, and where the two values come from |
 //!
 //! Scope of the post-quantum claim (see `formal/ct-wrap/`): the bytes between `wrap` and
 //! `expose` stay confidential against a recorded transcript and a later quantum computer, as
@@ -35,6 +36,7 @@
 //! compares the production graph with `main` in CI.
 
 pub mod channel_id;
+pub mod drain;
 pub mod e2e;
 pub mod grant;
 pub mod hybrid_sig;
