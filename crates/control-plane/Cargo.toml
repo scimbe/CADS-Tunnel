@@ -11,12 +11,20 @@ license-file.workspace = true
 # all. This crate's own tests get it via plain `cfg(test)`; a dependent crate's tests
 # (ct-client's rendezvous.rs) enable this feature on its dev-dependency instead.
 test-support = []
+# `ct-wrap`: the control plane stores and checks the public records of `legacy-forward`
+# channels (manifest, invitations, grants v2, status reports; src/wrap.rs, the portal's
+# "Services" pages). It verifies hybrid signatures; it holds no ct-wrap secret key.
+# Off by default: a control plane built without it links exactly the dependency set of main
+# (no libcrux, no changed feature set of any third-party package;
+# scripts/ct-wrap-e2e/dep-edges.py checks that), creates no `wrap_*` table, mounts no
+# `/wrap/v1` or `/me/wrap` route, shows no "Services" link, and answers
+# `/internal/channel/authorize` without a `profile`, byte for byte as before. A control
+# plane that serves the profile is built with `--features ct-wrap`. This crate's own tests
+# switch it on through the self dev-dependency below.
+ct-wrap = ["ct-common/ct-wrap"]
 
 [dependencies]
-# `ct-wrap`: the control plane stores and checks the public records of `legacy-forward`
-# channels (manifest, invitations, grants v2, status reports; src/wrap.rs). It verifies
-# hybrid signatures; it holds no ct-wrap secret key.
-ct-common = { path = "../common", features = ["ct-wrap"] }
+ct-common = { path = "../common" }
 ct-dns = { path = "../dns" }
 rand = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
@@ -61,6 +69,10 @@ base64 = "0.22"
 icu_normalizer = "2.2"
 
 [dev-dependencies]
+# Switches the `ct-wrap` feature on for this crate's own tests (unit and integration); a
+# production build of ct-control-plane does not get it this way (resolver 2 keeps
+# dev-dependency features out of normal builds).
+ct-control-plane = { path = ".", features = ["ct-wrap"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 # Test-only: generate a throwaway RSA key at runtime to prove the JWKS -> verifier

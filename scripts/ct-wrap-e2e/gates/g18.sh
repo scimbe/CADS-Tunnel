@@ -16,7 +16,7 @@ need_agent
 N=18; CP=$(port $N 0); EDGE=$(port $N 1); CHAN=$(port $N 2); ORIGIN=$(port $N 3); LISTEN=$(port $N 5); SVC=$(port $N 6); LOCAL=$(port $N 7)
 BIN=$REPO/target/release
 for b in ct-control-plane ct-edge ct-client; do
-  [ -x "$BIN/$b" ] || (cd "$REPO" && cargo build -q --locked --release -p "$b") >&2
+  [ -x "$BIN/$b" ] || (cd "$REPO" && cargo build -q --locked --release -p "$b" --features ct-wrap) >&2
 done
 mkdir -p "$OUT/bed"; cd "$OUT/bed"
 # The testbed's own admin token: random per run, never printed.

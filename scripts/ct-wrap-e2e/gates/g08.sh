@@ -14,7 +14,9 @@ DIRECT=$(legacy_tls_fingerprint "$SRV")
 channel_up g8 "$LISTEN" "web=127.0.0.1:$SRV@$LOC"
 printf '127.0.0.1 localhost\n# kept line\n10.9.8.7 some-nas\n' >"$OUT/hosts"
 cp "$OUT/hosts" "$OUT/hosts.before"
-WRAP_ENV="CT_WRAP_HOSTS_FILE=$OUT/hosts" wrap_up g8 --hostname
+# The original name is the member's to give: it is the one in the legacy client's
+# configuration, and the manifest of this profile does not carry host names.
+WRAP_ENV="CT_WRAP_HOSTS_FILE=$OUT/hosts" wrap_up g8 --hostname --alias "$LEGACY_HOST=web"
 sed 's/^/     hosts: /' "$OUT/hosts"
 
 resolve_from_hosts() { awk -v n="$1" '$2==n {print $1; exit}' "$OUT/hosts"; }
@@ -27,7 +29,7 @@ curl_as() { # name -> "code verify size" or the error
 if R=$(curl_as "$LEGACY_HOST"); then
   check "curl --tlsv1.2 with full verification against the original name $LEGACY_HOST: $R" bash -c "echo '$R' | grep -q '^200 0 '"
 else
-  bad "the original name is not redirected: $R (wrap --hostname only writes <service>.<channel>.wrap.internal)"
+  bad "the original name is not redirected: $R"
 fi
 INTERNAL=web.g8.wrap.internal
 R2=$(curl_as "$INTERNAL" || true)

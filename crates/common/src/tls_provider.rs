@@ -77,12 +77,65 @@ pub fn quic_server_config(
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<quinn::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+    quic_server_config_on(provider(), cert_chain, key, u32::MAX)
+}
+
+fn quic_server_config_on(
+    provider: Arc<CryptoProvider>,
+    cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    max_early_data_size: u32,
+) -> Result<quinn::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)?;
-    tls.max_early_data_size = u32::MAX;
+    tls.max_early_data_size = max_early_data_size;
     Ok(quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls)?)))
+}
+
+/// The provider of a hop that **requires** the hybrid key exchange, whatever [`PQ_ONLY_ENV`]
+/// says: X25519MLKEM768 and no other group. A config built on it neither offers nor accepts a
+/// classical key exchange, so a handshake that completes on it used the hybrid group -- there
+/// is no other outcome. Built once.
+///
+/// For a profile whose promise does not depend on how the process was started (ct-wrap's
+/// `legacy-forward`): the environment switch is the operator's transition lever for the
+/// existing listeners, this is a property of the profile.
+pub fn provider_hybrid_required() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER.get_or_init(|| Arc::new(provider_with(true))).clone()
+}
+
+/// The name of the one key-exchange group of [`provider_hybrid_required`], as a status line
+/// or a report names it.
+pub const HYBRID_REQUIRED_KX: &str = "X25519MLKEM768";
+
+/// [`quic_server_config`] on [`provider_hybrid_required`]: a QUIC listener that completes a
+/// handshake only with a peer that offers X25519MLKEM768. No early data is accepted (a
+/// listener of a profile that authenticates above TLS has no use for replayable bytes).
+pub fn quic_server_config_hybrid_required(
+    cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<quinn::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+    quic_server_config_on(provider_hybrid_required(), cert_chain, key, 0)
+}
+
+/// A QUIC client config on [`provider_hybrid_required`] whose only trust anchor is `anchor`:
+/// TLS 1.3, X25519MLKEM768 or no handshake, no early data, no session kept (every dial is a
+/// full handshake with a fresh key exchange). The transport settings are the caller's.
+pub fn quic_client_config_hybrid_required(
+    anchor: rustls::pki_types::CertificateDer<'static>,
+) -> Result<quinn::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(anchor)?;
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider_hybrid_required())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.enable_early_data = false;
+    tls.resumption = rustls::client::Resumption::disabled();
+    Ok(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?)))
 }
 
 /// Policy line for start-up logs.
@@ -173,6 +226,20 @@ mod tests {
     fn pq_only_refuses_a_classical_peer_in_both_ways() {
         assert!(handshake(classical(), provider_with(true)).is_err());
         assert!(handshake(provider_with(true), classical()).is_err());
+    }
+
+    #[test]
+    fn the_hybrid_required_provider_has_one_group_whatever_the_environment_says() {
+        let names: Vec<_> = provider_hybrid_required().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names, vec![NamedGroup::X25519MLKEM768]);
+        assert_eq!(format!("{:?}", names[0]), HYBRID_REQUIRED_KX);
+        // Against the transition default (hybrid preferred, classical allowed) it negotiates
+        // the hybrid group; against a classical-only peer there is no handshake, either way.
+        let required = || (*provider_hybrid_required()).clone();
+        assert_eq!(handshake(required(), provider_with(false)).unwrap(), NamedGroup::X25519MLKEM768);
+        assert_eq!(handshake(provider_with(false), required()).unwrap(), NamedGroup::X25519MLKEM768);
+        assert!(handshake(classical(), required()).is_err());
+        assert!(handshake(required(), classical()).is_err());
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub mod paddle;
 pub mod payment;
 pub mod portal;
 pub mod portal_api;
+#[cfg(feature = "ct-wrap")]
 pub mod portal_services;
 pub mod payment_provider;
 pub mod pricing;
@@ -49,6 +50,7 @@ pub mod retention;
 pub mod service;
 pub mod storage;
 pub mod topology;
+#[cfg(feature = "ct-wrap")]
 pub mod wrap;
 
 /// Stable crate identifier, used by the P0.1 smoke test.
