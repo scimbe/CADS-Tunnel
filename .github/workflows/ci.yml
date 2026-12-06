@@ -45,6 +45,14 @@ jobs:
         # otherwise read exactly like a clean one.
         run: python3 scripts/policy-predicate-guard.py
 
+      - name: ct-wrap provider lock (gate G10, static part)
+        # One TLS provider (aws-lc-rs with X25519MLKEM768) and nothing built past it: fails
+        # when production sources gain a `with_single_cert`, a ring provider or a provider
+        # installation whose result is dropped (counted against the merge base with main),
+        # and when the ct-wrap sources have any of them at all. The script fetches the
+        # history it needs for the merge base itself; it exits 2 when it cannot judge.
+        run: bash scripts/ct-wrap-e2e/gates/g10-static.sh
+
       - name: hello-world-pipeline.zip matches its source files
         # The zip is include_bytes!'d into the served /downloads/hello-world-pipeline.zip
         # (crates/control-plane/src/service.rs) but built by hand from README.md/
