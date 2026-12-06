@@ -128,11 +128,29 @@ else
   for image in ${GATES_FRESH_IMAGES:-ubuntu:24.04 debian:trixie}; do
     if ! docker image inspect "$image" >/dev/null 2>&1; then note "installation in $image: the image is not on this node, not measured"; continue; fi
     tag=$(printf '%s' "$image" | tr -c 'a-zA-Z0-9' '-'); IL=$(port $N $k); IM=$(port $N $((k + 1))); k=$((k + 2))
-    prepared="ctw-g13-curl:$tag"
-    # The prerequisite of the installation command, and nothing else, on top of the image.
-    if ! printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$image" | timeout 300 docker build -q -t "$prepared" - >"$OUT/prepare-$tag.log" 2>&1; then
-      bad "installation in $image: curl could not be added to the image ($(tail -1 "$OUT/prepare-$tag.log" | cut -c1-120))"; continue
+    prepared="ctw-g13-curl:$tag"; bare="ctw-g13-bare:$tag"
+    # The prerequisites of the installation command, and nothing else, on top of the image:
+    # curl, and Python 3. The installer checks the hybrid release signature itself and not
+    # through the binary it has just downloaded; its verifier is Python (ct-agent
+    # scripts/setup.sh, verify_hybrid_manifest). A userland without Python 3 and without an
+    # installed ct-agent has nothing that could check ML-DSA-65: there the installer must
+    # refuse, which the image with curl alone shows first.
+    if ! printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$image" | timeout 300 docker build -q -t "$bare" - >"$OUT/prepare-$tag.log" 2>&1 \
+      || ! printf 'FROM %s\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null && rm -rf /var/lib/apt/lists/*\n' "$bare" | timeout 300 docker build -q -t "$prepared" - >>"$OUT/prepare-$tag.log" 2>&1; then
+      bad "installation in $image: curl and python3 could not be added to the image ($(tail -1 "$OUT/prepare-$tag.log" | cut -c1-120))"; continue
     fi
+    CLEANUP_HOOKS+=("docker rm -f ctw-g13n-$tag >/dev/null 2>&1")
+    docker rm -f "ctw-g13n-$tag" >/dev/null 2>&1 || true
+    docker run -d --rm --name "ctw-g13n-$tag" --network host --read-only --user "$(id -u):$(id -g)" \
+      --tmpfs "/home/u:rw,exec,uid=$(id -u),gid=$(id -g)" --tmpfs /tmp:rw -e HOME=/home/u -e PATH=/home/u:/usr/bin:/bin -w /home/u \
+      "$bare" sleep "$PROC_TIMEOUT" >/dev/null
+    set +e
+    docker exec "ctw-g13n-$tag" bash -c "$INSTALL_CMD" >"$OUT/install-$tag-nopython.log" 2>&1; rcn=$?
+    LEFT=$(docker exec "ctw-g13n-$tag" sh -c 'ls -A /home/u | tr "\n" " "' 2>/dev/null)
+    set -e
+    docker rm -f "ctw-g13n-$tag" >/dev/null 2>&1 || true
+    check "fresh userland $image without Python 3: the installer has nothing to check the hybrid signature with and installs nothing (exit $rcn; left in HOME: '${LEFT}'; $(grep -m1 -E 'refusing to install' "$OUT/install-$tag-nopython.log" | cut -c1-80))" \
+      bash -c "[ $rcn != 0 ] && [ -z '${LEFT}' ] && grep -q 'no Python 3 found' '$OUT/install-$tag-nopython.log' && grep -q 'refusing to install' '$OUT/install-$tag-nopython.log' && ! grep -q 'installed at' '$OUT/install-$tag-nopython.log'"
     for side in p u; do
       CLEANUP_HOOKS+=("docker rm -f ctw-g13i-$tag-$side >/dev/null 2>&1")
       docker rm -f "ctw-g13i-$tag-$side" >/dev/null 2>&1 || true

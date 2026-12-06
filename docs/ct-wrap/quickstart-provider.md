@@ -49,6 +49,13 @@ ML-DSA-65) and puts `ct-agent` into the current directory. An installed agent
 of this line moves to another release with `ct-agent update --version <V>` and
 back with `ct-agent update --rollback`.
 
+The script needs `curl` and Python 3. It checks both halves of the release
+signature itself, with a verifier it carries, and not through the file it has
+just downloaded. Where there is no Python 3 it installs nothing and says so;
+install Python 3 (macOS: `xcode-select --install`), or name a `ct-agent` that
+is already on the machine as the checker: `CT_AGENT_VERIFIER=/path/to/ct-agent`.
+The same holds for `setup.ps1` on Windows.
+
 `--client-only` installs the binary and nothing else; `expose` does the rest.
 Download first, read, then run. Piping the script into a shell is shorter and
 gives up that check ([N12](../adr/0028-ct-wrap-pq-commitment.md)).
