@@ -71,7 +71,13 @@ issue_cert() {
   local server_flag=(--server letsencrypt)
   [ "${STAGING:-0}" = "1" ] && server_flag=(--server letsencrypt_test)
 
+  # Leaf key: P-384 by default (acme.sh's own default is ec-256). Chrome has announced
+  # distrust of P-256 CA keys, so new leaf keys move to P-384 proactively. ec-384 keeps
+  # the same `<host>_ecc` directory as ec-256. Override with CT_ACME_KEYLENGTH
+  # (ec-256, ec-384, 2048, ...). An already-issued cert keeps its key until renewed with
+  # --force; acme.sh persists the chosen Le_Keylength for later renewals.
   "$HOME/.acme.sh/acme.sh" --issue --dns dns_desec -d "$host" "${server_flag[@]}" \
+    --keylength "${CT_ACME_KEYLENGTH:-ec-384}" \
     || die "acme.sh issuance failed for $host"
   # The reloadcmd only matters on RENEWAL (restart whatever's serving the cert so
   # it picks up the new one); on first issuance there's nothing running yet to

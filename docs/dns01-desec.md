@@ -160,3 +160,11 @@ by hand instead, remember to `export DEDYN_TOKEN=<your deSEC token>`.
 
 Related: #31 (universal :443 / FD4), #23 (Browser Plane / BP4c), #30/#33 (domain
 + reachability), ADR-0019.
+
+## Leaf key type
+
+`scripts/lib-acme.sh` issues new certificates with a P-384 key (`acme.sh --keylength ec-384`)
+instead of the acme.sh default ec-256, because Chrome has announced distrust of P-256 CA keys and
+we move leaf keys proactively. Override with `CT_ACME_KEYLENGTH` (e.g. `ec-256`). The key stays in
+the same `<host>_ecc` directory. An existing certificate keeps its key until it is re-issued with
+`acme.sh --issue --force`; acme.sh then persists the new key length for later renewals.
