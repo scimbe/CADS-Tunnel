@@ -6,6 +6,11 @@ runs `ct-agent expose invite <name>` once and answers with the code (text/plain)
 plane's `GET /ct-wrap/live` (crates/control-plane/src/wrap_demo.rs) asks here and redirects
 the visitor to `https://<demo host>/#<code>`; the ct-wrap shell redeems it in the browser.
 
+The control plane passes the logged-in member as `GET /?name=<member>` (letters, digits and
+`._@+-`, at most 128 characters; anything else is answered with 400). The name goes into the
+membership's label (`demo-page:<member>`), so one person's access can be found and revoked.
+Without `name` the label stays `demo-page`. Neither the name nor the code is ever logged.
+
 Every code is a new member of the demo channel, valid for --grant-valid. A global budget
 (--per-minute) bounds how fast members are made; above it the answer is 429.
 
@@ -20,9 +25,11 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CODE = re.compile(r"^ctw1-[A-Za-z0-9]+$")
+NAME = re.compile(r"^[A-Za-z0-9._@+-]{1,128}$")
 
 
 class Budget:
@@ -76,9 +83,18 @@ def main():
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path != "/":
+            url = urlsplit(self.path)
+            if url.path != "/":
                 self.answer(404, "not found\n")
                 return
+            query = parse_qs(url.query, keep_blank_values=True)
+            label = "demo-page"
+            if "name" in query:
+                names = query["name"]
+                if len(names) != 1 or not NAME.match(names[0]):
+                    self.answer(400, "bad name\n")
+                    return
+                label = "demo-page:" + names[0]
             if not budget.take():
                 self.answer(429, "too many invitations, try again later\n")
                 return
@@ -86,7 +102,7 @@ def main():
                 try:
                     out = subprocess.run(
                         [args.agent, "expose", "invite", args.name, "--valid", args.valid,
-                         "--grant-valid", args.grant_valid, "--label", "demo-page"],
+                         "--grant-valid", args.grant_valid, "--label", label],
                         capture_output=True, text=True, timeout=30, check=False,
                     )
                 except (OSError, subprocess.TimeoutExpired) as e:
