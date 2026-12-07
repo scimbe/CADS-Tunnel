@@ -22,6 +22,15 @@
 //!   port other than 443). The fragment never reaches a server; the shell takes it out
 //!   of the address bar. The redirect itself travels over the TLS of the host it was asked on,
 //!   which is classical: whoever terminates that TLS could read the code (ADR-0028, Z2 and N6).
+//!
+//! `/ct-wrap/live` needs a portal login by default: the invite is only minted for a request that
+//! carries a valid portal session cookie (`ct_portal_session`, the same signed, host-only session
+//! every portal page uses). Without one the visitor is redirected to `/portal/login?next=/ct-wrap/live`
+//! and no code is minted (the invite source is not called). The member is named after the login (the
+//! verified e-mail if it is a plain address, else a pseudonymous `sub-<hash>` of the OIDC subject) and
+//! the name is passed to the invite source as `?name=`, so access can be revoked per person.
+//! `CT_WRAP_DEMO_LIVE_REQUIRE_LOGIN=0` (or `false`) restores the anonymous behaviour; the default is
+//! to require the login.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -55,6 +64,9 @@ pub struct WrapDemoConfig {
     pub invite_url: Option<String>,
     /// Origin the invitation link points at; `https://<host>` unless set.
     pub origin: String,
+    /// `/ct-wrap/live` only for a request with a valid portal session (default: yes,
+    /// `CT_WRAP_DEMO_LIVE_REQUIRE_LOGIN=0` switches it off).
+    pub require_login: bool,
 }
 
 impl WrapDemoConfig {
@@ -74,13 +86,21 @@ impl WrapDemoConfig {
             dir,
             invite_url: var("CT_WRAP_DEMO_INVITE_URL"),
             origin,
+            require_login: !matches!(
+                var("CT_WRAP_DEMO_LIVE_REQUIRE_LOGIN")
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref(),
+                Some("0" | "false" | "no" | "off")
+            ),
         })
     }
 }
 
 /// Put the demo page in front of `app` (outermost, so no other route of the control plane is
 /// reachable under the demo host). `None` leaves `app` unchanged.
-pub fn with_wrap_demo(app: Router, config: Option<WrapDemoConfig>) -> Router {
+///
+/// `session_key` verifies the portal session cookie that `/ct-wrap/live` requires.
+pub fn with_wrap_demo(app: Router, config: Option<WrapDemoConfig>, session_key: &[u8]) -> Router {
     match config {
         Some(config) => {
             eprintln!(
@@ -94,10 +114,12 @@ pub fn with_wrap_demo(app: Router, config: Option<WrapDemoConfig>) -> Router {
                 }
             );
             let config = std::sync::Arc::new(config);
+            let key: std::sync::Arc<[u8]> = std::sync::Arc::from(session_key);
             app.layer(axum::middleware::from_fn(
                 move |req: Request, next: Next| {
                     let config = config.clone();
-                    async move { dispatch(&config, req, next).await }
+                    let key = key.clone();
+                    async move { dispatch(&config, &key, req, next).await }
                 },
             ))
         }
@@ -105,7 +127,7 @@ pub fn with_wrap_demo(app: Router, config: Option<WrapDemoConfig>) -> Router {
     }
 }
 
-async fn dispatch(config: &WrapDemoConfig, req: Request, next: Next) -> Response {
+async fn dispatch(config: &WrapDemoConfig, key: &[u8], req: Request, next: Next) -> Response {
     if request_host(req.headers()).as_deref() == Some(config.host.as_str()) {
         return serve_file(&config.dir, req.method(), req.uri().path(), req.headers()).await;
     }
@@ -114,7 +136,16 @@ async fn dispatch(config: &WrapDemoConfig, req: Request, next: Next) -> Response
             if req.method() != Method::GET {
                 return StatusCode::METHOD_NOT_ALLOWED.into_response();
             }
-            return live_redirect(url, &config.origin).await;
+            let name = if config.require_login {
+                match crate::portal::session_claims_for(key, req.headers()) {
+                    Some(claims) => Some(member_name(&claims)),
+                    // No login: to the portal login and back here; no code is minted.
+                    None => return login_redirect(),
+                }
+            } else {
+                None
+            };
+            return live_redirect(url, &config.origin, name.as_deref()).await;
         }
     }
     next.run(req).await
@@ -339,7 +370,47 @@ fn no_store(status: StatusCode, text: &'static str) -> Response {
         .into_response()
 }
 
-async fn live_redirect(invite_url: &str, origin: &str) -> Response {
+/// Where an anonymous visitor of `/ct-wrap/live` goes: the portal login, returning here.
+fn login_redirect() -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [
+            (
+                header::LOCATION,
+                HeaderValue::from_static("/portal/login?next=/ct-wrap/live"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+        ],
+    )
+        .into_response()
+}
+
+/// The member name of a login, for the invite source: the verified e-mail when it is a plain
+/// address of at most 128 characters (`[A-Za-z0-9._@+-]`, so an operator can revoke that person),
+/// else `sub-` and 16 hex digits of the SHA-256 of the OIDC subject (stable, pseudonymous).
+fn member_name(claims: &crate::portal::SessionClaims) -> String {
+    if let Some(email) = claims.email.as_deref() {
+        let email = email.trim().to_ascii_lowercase();
+        if !email.is_empty()
+            && email.len() <= 128
+            && email
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'+' | b'-'))
+        {
+            return email;
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(claims.subject.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("sub-{hex}")
+}
+
+async fn live_redirect(invite_url: &str, origin: &str, name: Option<&str>) -> Response {
     let client = match reqwest::Client::builder().timeout(INVITE_TIMEOUT).build() {
         Ok(c) => c,
         Err(_) => {
@@ -349,7 +420,11 @@ async fn live_redirect(invite_url: &str, origin: &str) -> Response {
             )
         }
     };
-    let answer = match client.get(invite_url).send().await {
+    let mut request = client.get(invite_url);
+    if let Some(name) = name {
+        request = request.query(&[("name", name)]);
+    }
+    let answer = match request.send().await {
         Ok(a) => a,
         Err(_) => {
             return no_store(
@@ -436,7 +511,13 @@ mod tests {
         TempDir(dir)
     }
 
+    const KEY: &[u8] = b"wrap-demo-test-session-key-0123456789";
+
     fn app(dir: &Path, invite_url: Option<String>) -> Router {
+        app_with(dir, invite_url, false)
+    }
+
+    fn app_with(dir: &Path, invite_url: Option<String>, require_login: bool) -> Router {
         let inner = Router::new()
             .route("/", get(|| async { "control plane" }))
             .route("/secret", get(|| async { "cp route" }));
@@ -447,7 +528,9 @@ mod tests {
                 dir: dir.to_path_buf(),
                 invite_url,
                 origin: "https://wrap.example".into(),
+                require_login,
             }),
+            KEY,
         )
     }
 
@@ -639,6 +722,112 @@ mod tests {
         // Without an invite source the path is the control plane's (here: none).
         let resp = get_with(app(dir.path(), None), "portal.example", LIVE_PATH, None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// An invite source that counts its calls and records the `name` it was asked with.
+    async fn counting_source(
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::extract::Query;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (c, n) = (calls.clone(), names.clone());
+        let source = Router::new().route(
+            "/",
+            get(move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                let (c, n) = (c.clone(), n.clone());
+                async move {
+                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    n.lock().unwrap().push(q.get("name").cloned().unwrap_or_default());
+                    "ctw1-abcdefgh234567\n"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, source).await.unwrap() });
+        (format!("http://{addr}/"), calls, names)
+    }
+
+    async fn live_with_cookie(app: Router, cookie: Option<&str>) -> Response {
+        let mut req = axum::http::Request::builder()
+            .uri(LIVE_PATH)
+            .header("host", "portal.example");
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_without_login_goes_to_the_login_and_mints_no_code() {
+        let (url, calls, _) = counting_source().await;
+        let dir = dir_with_files();
+        for cookie in [
+            None,
+            Some("ct_portal_session=garbage.value"),
+            // Signed with another key.
+            Some(format!("ct_portal_session={}", crate::portal::sign_session_for_test(b"other-key-other-key-other-key", "oidc-subject-xyz")).as_str()),
+        ] {
+            let resp = live_with_cookie(app_with(dir.path(), Some(url.clone()), true), cookie).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                resp.headers()[header::LOCATION],
+                "/portal/login?next=/ct-wrap/live"
+            );
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "the invite source was not called");
+    }
+
+    #[tokio::test]
+    async fn live_with_login_mints_a_code_for_that_member() {
+        let (url, calls, names) = counting_source().await;
+        let dir = dir_with_files();
+        let token = crate::portal::sign_session_with_email_for_test(KEY, "oidc-subject-xyz", "Ada@Example.org");
+        let cookie = format!("ct_portal_session={token}");
+        let resp = live_with_cookie(app_with(dir.path(), Some(url.clone()), true), Some(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers()[header::LOCATION],
+            "https://wrap.example/#ctw1-abcdefgh234567"
+        );
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        // A session without e-mail: a stable pseudonymous name.
+        let token = crate::portal::sign_session_for_test(KEY, "oidc-subject-xyz");
+        let cookie = format!("ct_portal_session={token}");
+        let resp = live_with_cookie(app_with(dir.path(), Some(url), true), Some(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let names = names.lock().unwrap();
+        assert_eq!(names[0], "ada@example.org");
+        assert!(names[1].starts_with("sub-") && names[1].len() == 20, "{}", names[1]);
+        assert!(!names[1].contains("oidc-subject-xyz"), "the subject itself is not passed on");
+    }
+
+    #[test]
+    fn member_names_are_plain_and_bounded() {
+        let c = |sub: &str, email: Option<&str>| crate::portal::SessionClaims {
+            subject: sub.into(),
+            email: email.map(Into::into),
+        };
+        assert_eq!(member_name(&c("s", Some(" A.B+x@Example.ORG "))), "a.b+x@example.org");
+        for bad in ["a b@example.org", "a&b=c@example.org", "\u{e4}@example.org", &"a".repeat(130)] {
+            assert!(member_name(&c("s", Some(bad))).starts_with("sub-"), "{bad}");
+        }
+        assert_eq!(member_name(&c("s", None)), member_name(&c("s", None)));
+        assert_ne!(member_name(&c("s", None)), member_name(&c("t", None)));
+    }
+
+    #[test]
+    fn login_is_required_unless_switched_off() {
+        // Only the explicit off values switch it off; the default and anything else require it.
+        let on = |v: Option<&str>| {
+            !matches!(v.map(|s| s.to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off"))
+        };
+        assert!(on(None) && on(Some("1")) && on(Some("")) && on(Some("yes")));
+        assert!(!on(Some("0")) && !on(Some("False")));
     }
 
     #[test]

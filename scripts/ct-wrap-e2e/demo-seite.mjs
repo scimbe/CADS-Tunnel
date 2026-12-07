@@ -77,6 +77,7 @@ start('cp', cpBin, [], {
     CT_WRAP_DEMO_DIR: site,
     CT_WRAP_DEMO_ORIGIN: origin,
     CT_WRAP_DEMO_INVITE_URL: 'http://127.0.0.1:' + invitePort + '/',
+    CT_WRAP_DEMO_LIVE_REQUIRE_LOGIN: '0', // this run has no OIDC login; the anonymous path is under test
   },
 });
 const get = (port, p, hostHeader, headers = {}) =>

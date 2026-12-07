@@ -1110,7 +1110,9 @@ fn redirect_to_canonical_login_host(headers: &HeaderMap, redirect_uri: &str, nex
 /// Location, so the only safe failure mode is falling back to the default home.
 fn sanitized_next(raw: Option<&str>) -> Option<String> {
     let v = raw?.trim();
-    let in_scope = v.starts_with("/portal") || v == "/admin-ui" || v.starts_with("/admin-ui/");
+    // `/ct-wrap/live` (the ct-wrap demo invitation, crate::wrap_demo) is the one non-portal target.
+    let in_scope =
+        v.starts_with("/portal") || v == "/admin-ui" || v.starts_with("/admin-ui/") || v == "/ct-wrap/live";
     if in_scope
         && !v.starts_with("//")
         && v.len() <= 512
@@ -1736,6 +1738,8 @@ mod tests {
         assert_eq!(sanitized_next(Some("//evil.example/portal")), None, "protocol-relative");
         assert_eq!(sanitized_next(Some("/admin-ui")).as_deref(), Some("/admin-ui"), "admin console on the portal host");
         assert_eq!(sanitized_next(Some("/admin-ui/accounts")).as_deref(), Some("/admin-ui/accounts"));
+        assert_eq!(sanitized_next(Some("/ct-wrap/live")).as_deref(), Some("/ct-wrap/live"), "ct-wrap demo invitation");
+        assert_eq!(sanitized_next(Some("/ct-wrap/live/x")), None, "only that exact path");
         assert_eq!(sanitized_next(Some("/admin-uix")), None, "prefix look-alike");
         assert_eq!(sanitized_next(Some("/admin/revoke/x")), None, "outside the portal tree");
         assert_eq!(sanitized_next(Some("/portal\\evil")), None, "backslash trick");
