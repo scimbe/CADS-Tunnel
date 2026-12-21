@@ -43,6 +43,11 @@ jobs:
       - name: Committed-secret guard
         run: bash scripts/check-no-secrets.sh
 
+      - name: Backup publish never overwrites snapshots it did not see (#911, #947)
+        # A failed fetch used to be treated like an empty remote and the force-push then
+        # deleted every retained snapshot. Local bare repos, no docker/gpg/network.
+        run: bash scripts/backup-selfhost.test.sh
+
       - name: No new rule without an enforcer
         # #579: four times on 2026-08-18 the same shape turned up -- something built,
         # tested and documented that nothing live calls (#576 the policy consulted in the

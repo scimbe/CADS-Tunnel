@@ -133,59 +133,12 @@ log "Snapshot fertig: $TAR.gpg ($SIZE)"
 
 [ "$PUSH" -eq 1 ] || { log "--no-push: Ende"; exit 0; }
 
-# --- Publish. Each push replaces history with a single commit: the payload is
-# encrypted, so git cannot delta-compress it -- keeping history would grow the
-# repository by a full snapshot every night. The retained snapshots ARE the
-# history, bounded by $KEEP.
-log "in das private Repository schieben"
+# --- Publish: Logik (inkl. Schutz vor dem Ueberschreiben, #911/#947) in
+# lib-backup-publish.sh, damit sie getestet werden kann.
+# shellcheck source=./lib-backup-publish.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-publish.sh"
 CLONE="$WORK/repo"
-rm -rf "$CLONE"; mkdir -p "$CLONE"
-cd "$CLONE"
-git init -q -b main
-git remote add origin "$REPO_SSH"
-git fetch -q --depth 1 origin main 2>/dev/null && git checkout -q FETCH_HEAD -- . 2>/dev/null || true
-mkdir -p snapshots
-cp "$TAR.gpg" "snapshots/$STAMP.tar.gz.gpg"
-ls -1 snapshots/*.tar.gz.gpg 2>/dev/null | sort | head -n "-$KEEP" | xargs -r rm -f
-cat > README.md <<EOF
-# CADS-Tunnel — verschlüsselte Sicherungen
-
-Automatisch erzeugt von \`scripts/backup-selfhost.sh\` auf $(hostname).
-Letzter Lauf: $STAMP · aufbewahrt: $KEEP Snapshots.
-
-**Der Inhalt ist mit GPG (AES-256) verschlüsselt.** Die Passphrase liegt NICHT in
-diesem Repository — ohne sie sind diese Dateien unbrauchbar, auch für den, der
-Zugriff auf das Repository hat. Das ist beabsichtigt: ein privates Repository ist
-zugriffsbeschränkt, nicht verschlüsselt.
-
-## Wiederherstellen
-
-\`\`\`
-git clone https://github.com/scimbe/CADS-Tunnel.git
-cd CADS-Tunnel
-./scripts/restore-selfhost.sh            # neuester Snapshot
-./scripts/restore-selfhost.sh <STAMP>    # bestimmter Snapshot
-\`\`\`
-
-Das Skript holt die Quellen, entschlüsselt den Snapshot, spielt Datenbanken,
-Volumes, Zertifikate und \`.env\` zurück und startet den Stack neu.
-
-## Was enthalten ist
-
-| Datei | Inhalt |
-|---|---|
-| \`keycloak.pgdump\` | Keycloak-Datenbank (Konten, Realm, Clients) |
-| \`control-plane.db\` | Tunnel, Kanäle, Grants, Allowlists |
-| \`volumes/*.tar.gz\` | Edge-CA und Agent-Identitäten |
-| \`certs.tar.gz\` | BYO-Zertifikate (Portal, Auth) |
-| \`deploy.env\` | Deploy-Secrets |
-| \`MANIFEST.json\` | Quell-Commit, Release-Pin, laufende Images |
-EOF
-git add -A
-git -c user.email=backup@bunsenbrenner.org -c user.name="CADS backup" \
-    commit -q -m "snapshot $STAMP"
-git push -q --force origin HEAD:main || die "push fehlgeschlagen"
-log "gepusht: snapshots/$STAMP.tar.gz.gpg"
+backup_publish "$REPO_SSH" "$CLONE" "$TAR.gpg" "$STAMP" "$KEEP"
 cd /; rm -rf "$CLONE"
 find "$WORK" -maxdepth 1 -name '*.tar.gz.gpg' -mtime +2 -delete 2>/dev/null || true
 log "fertig"
