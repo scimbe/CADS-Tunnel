@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: spur.Dockerfile
+    image: tracker-spur:py3.12-trixie-1   # CVE-Fix 2026-12-21
     environment:
       - IPINFO_TOKEN=${IPINFO_TOKEN:-}
     expose:

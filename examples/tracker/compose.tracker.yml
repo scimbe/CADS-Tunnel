@@ -15,6 +15,7 @@ services:
     build:
       context: .
       dockerfile: Caddy.Dockerfile
+    image: tracker-origin:caddy2.11.9-go1.27.5-1   # CVE-Fix 2026-12-21: getaggt statt ungetaggtem Build
     volumes:
       - ./index.html:/srv/index.html:ro
       - ./i18n.js:/srv/i18n.js:ro
@@ -50,6 +51,7 @@ services:
     build:
       context: .
       dockerfile: Agent.Dockerfile
+    image: tracker-agent:${CT_AGENT_REF:-v0.7.40}-1   # CVE-Fix 2026-12-21: Basen per Digest
       args:
         # #512: the fallback MUST match the repo-root CT_AGENT_RELEASE file (test-pinned).
         - CT_AGENT_REF=${CT_AGENT_REF:-v0.7.40}
@@ -106,7 +108,11 @@ services:
   # auth.env.example) und werden nie geloggt. Domain-Pruefung: --email-domain (exakt + *.),
   # E-Mail muss laut Token verifiziert sein (Default, kein --insecure-oidc-allow-unverified-email).
   tracker-auth:
-    image: quay.io/oauth2-proxy/oauth2-proxy@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    # CVE-Fix 2026-12-21: v7.15.6 mit Go 1.26.12 und x/net 0.64.0 neu gebaut (auth.Dockerfile)
+    build:
+      context: .
+      dockerfile: auth.Dockerfile
+    image: tracker-auth:v7.15.6-go1.26.12-1
     env_file:
       - ./auth.env   # OAUTH2_PROXY_CLIENT_SECRET, OAUTH2_PROXY_COOKIE_SECRET
     command:
