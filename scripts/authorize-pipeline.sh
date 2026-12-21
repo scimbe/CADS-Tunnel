@@ -90,8 +90,11 @@ ADMIN_TOKEN="$(grep -E '^CT_EDGE_ADMIN_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -
 ROUTING_TOKEN="$(openssl rand -hex 32)"
 
 log "authorizing $HOST at the edge (routing token: newly generated)"
-curl -fsS -X POST "https://$PORTAL_PUBLIC_HOST/registry/authorize-host/$ROUTING_TOKEN/$HOST" \
+# #936: the routing token is a bearer credential -- header, never the URL path (a path lands in
+# every proxy/LB/access log between here and the portal host).
+curl -fsS -X POST "https://$PORTAL_PUBLIC_HOST/registry/authorize-host/$HOST" \
   -H "x-ct-admin-token: $ADMIN_TOKEN" \
+  -H "x-ct-routing-token: $ROUTING_TOKEN" \
   || die "authorize-host failed — check the host resolves to this edge and CT_EDGE_ADMIN_TOKEN is current"
 echo
 ok "authorized"

@@ -55,6 +55,8 @@ pub mod day;
 pub mod delivery;
 pub mod fallback_framing;
 pub mod hex;
+/// #936: once-per-caller deprecation notices for the token-in-URL request forms.
+pub mod legacy_token;
 pub mod mcp;
 pub mod metrics;
 pub mod noise;

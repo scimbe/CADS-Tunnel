@@ -54,6 +54,11 @@ jobs:
         # deleted every retained snapshot. Local bare repos, no docker/gpg/network.
         run: bash scripts/backup-selfhost.test.sh
 
+      - name: authorize-pipeline.sh keeps the routing token out of URLs (#936)
+        # The token is a bearer credential: a header on the token-less route, never the URL
+        # path (every proxy/LB/access log would keep it). A curl shim records the call.
+        run: bash scripts/authorize-pipeline.test.sh
+
       - name: No new rule without an enforcer
         # #579: four times on 2026-08-18 the same shape turned up -- something built,
         # tested and documented that nothing live calls (#576 the policy consulted in the

@@ -91,18 +91,28 @@ async fn edge_receipts(st: &ApiState, routing_token_hex: &str, since: Option<u64
     let Some(edge) = st.edge_admin.as_ref() else {
         return Err("receipts unavailable: no edge admin endpoint is configured on this control plane".into());
     };
-    let endpoint = format!("{}/internal/tunnel/receipts/{routing_token_hex}", edge.url.trim_end_matches('/'));
-    let mut req = edge_presence_http_client()
-        .get(&endpoint)
-        .query(&[("limit", EXPORT_LIMIT)])
-        .header("x-ct-admin-token", edge.token.as_ref());
+    // #936: token in the `x-ct-routing-token` header, not the URL. No URL-form fallback: this
+    // route answers 404 itself when receipts are disabled, so a 404 is ambiguous with an old
+    // edge (which the 404 branch below already reports as "does not support them yet").
+    let mut query = vec![("limit", EXPORT_LIMIT.to_string())];
     if let Some(since) = since {
-        req = req.query(&[("since", since)]);
+        query.push(("since", since.to_string()));
     }
-    let resp = match req.send().await {
+    let resp = match crate::edge_admin_route::send_edge_admin(
+        &edge_presence_http_client(),
+        reqwest::Method::GET,
+        &edge.url,
+        "/internal/tunnel/receipts",
+        routing_token_hex,
+        edge.token.as_ref(),
+        &query,
+        false,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("ct-cp portal: receipts fetch from the edge failed: {e}");
+            eprintln!("ct-cp portal: receipts fetch from the edge failed: {}", super::redact_routing_tokens(&e.to_string()));
             return Err("receipts unavailable: the edge could not be reached".into());
         }
     };
@@ -223,11 +233,10 @@ mod tests {
         if serve_receipts {
             let asked = asked.clone();
             mock = mock.route(
-                "/internal/tunnel/receipts/:token_hex",
+                "/internal/tunnel/receipts", // #936: header form only (no `:token_hex` path route)
                 axum::routing::get(
-                    move |headers: HeaderMap,
-                          axum::extract::Path(token_hex): axum::extract::Path<String>,
-                          axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                    move |headers: HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                        let token_hex = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         let asked = asked.clone();
                         async move {
                             assert_eq!(

@@ -372,7 +372,7 @@ checkout with `docker/deploy/.env` present:
 > onboarding path.
 
 It authorizes `<hostname>` at the edge (via the public, admin-gated `POST
-/registry/authorize-host/:token/:host`, #214 — no loopback access needed),
+/registry/authorize-host/:host` with the routing token in `x-ct-routing-token`, #214/#936 — no loopback access needed),
 **issues a real Let's Encrypt cert for that single hostname** (DNS-01 via the
 operator's own `DESEC_TOKEN`, run HERE — the pipeline never sees or holds it,
 #219/#221) into `CERT_DIR` (default `~/ct-pipeline-certs/<hostname>/`), and, if
@@ -404,6 +404,23 @@ non-zero and lists every offending line if their origin/bridge publishes a
 host port instead of using `expose:` (#219), the same invariant the cert
 hand-off above depends on (the browser must reach the origin only through the
 tunnel, never directly).
+
+### Routing tokens in headers, not URLs (#936)
+
+A routing token is a bearer credential, so the admin hops carry it in the `x-ct-routing-token`
+header on a token-less route -- a URL path or query would land in every proxy/LB/access log on the
+way. Header forms: edge `POST /admin/revoke`, `GET /admin/tunnel-status`,
+`GET /internal/tunnel/history`, `GET /internal/tunnel/receipts` (with `/admin/authorize-host/:host`
+since #666); control plane `GET /registry/resolve`, `POST /registry/authorize-host/:host`,
+`GET /internal/edges/lookup`. The old URL forms are still accepted and log a deprecation line once
+per caller (`DEPRECATED token-in-URL request form <route pattern> from <peer ip>` -- never the
+token); once those lines have stopped, the URL forms can be removed.
+
+**Rollout order: edge first, then control plane.** An older control plane keeps working against a new
+edge (it uses the URL forms). A new control plane against an older edge falls back to the URL form for
+`revoke` and `tunnel-status` (logged once: `falling back to the token-in-URL form`); the history and
+receipts cards stay empty (fail open) until the edge is updated, because those routes answer 404 for
+"store disabled" too and a 404 cannot be taken for "old edge".
 
 ### Rotate the edge certificate
 Restart the edge. It mints a fresh CA leaf under its internal CA on startup;

@@ -303,10 +303,16 @@ async fn redeem(
 /// Build the persistent registry router: `POST /registry/register`,
 /// `GET /registry/resolve/:token`, backed by a durable [`SqliteRegistry`].
 pub fn registry_router_sqlite(store: Arc<SqliteRegistry>) -> Router {
-    Router::new()
-        .route("/registry/register", post(register_tunnel))
-        .route("/registry/resolve/:token", get(resolve_tunnel))
-        .with_state(store)
+    crate::legacy_token_layer::warn_legacy_token_forms(
+        Router::new()
+            .route("/registry/register", post(register_tunnel))
+            .route("/registry/resolve/:token", get(resolve_tunnel))
+            // #936: header form of the resolve lookup; the path form above stays for callers
+            // of an older release and logs a once-per-caller deprecation notice.
+            .route("/registry/resolve", get(resolve_tunnel_via_header))
+            .with_state(store),
+        crate::legacy_token_layer::RESOLVE_LEGACY,
+    )
 }
 
 /// Build the **production** registry router with the write route (`POST
@@ -323,9 +329,14 @@ pub fn registry_router_sqlite(store: Arc<SqliteRegistry>) -> Router {
 /// writers — it's gated with the same `CT_CP_EDGE_ADMIN_TOKEN`. When `admin_token`
 /// is `None` it stays open (dev/back-compat).
 pub fn registry_router_sqlite_gated(store: Arc<SqliteRegistry>, admin_token: Option<[u8; 32]>) -> Router {
-    let resolve = Router::new()
-        .route("/registry/resolve/:token", get(resolve_tunnel))
-        .with_state(store.clone());
+    let resolve = crate::legacy_token_layer::warn_legacy_token_forms(
+        Router::new()
+            .route("/registry/resolve/:token", get(resolve_tunnel))
+            // #936: header form (`x-ct-routing-token`); the path form stays for older callers.
+            .route("/registry/resolve", get(resolve_tunnel_via_header))
+            .with_state(store.clone()),
+        crate::legacy_token_layer::RESOLVE_LEGACY,
+    );
     let register = Router::new()
         .route("/registry/register", post(register_tunnel))
         .with_state(store);
@@ -466,7 +477,25 @@ async fn resolve_tunnel(
     State(store): State<Arc<SqliteRegistry>>,
     Path(token_hex): Path<String>,
 ) -> Result<Json<ResolveResp>, StatusCode> {
-    let token = hex_decode_32(&token_hex).ok_or(StatusCode::BAD_REQUEST)?;
+    resolve_tunnel_inner(&store, &token_hex)
+}
+
+/// #936: `GET /registry/resolve` with the routing token in `x-ct-routing-token` instead of
+/// the URL path (the path form lands in every proxy/LB/access log on the way).
+async fn resolve_tunnel_via_header(
+    State(store): State<Arc<SqliteRegistry>>,
+    headers: HeaderMap,
+) -> Result<Json<ResolveResp>, StatusCode> {
+    let token_hex = headers
+        .get("x-ct-routing-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    resolve_tunnel_inner(&store, token_hex)
+}
+
+fn resolve_tunnel_inner(store: &SqliteRegistry, token_hex: &str) -> Result<Json<ResolveResp>, StatusCode> {
+    let token = hex_decode_32(token_hex).ok_or(StatusCode::BAD_REQUEST)?;
     let info = store
         .lookup(&RoutingToken(token))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1637,7 +1666,7 @@ fn edge_authorize_host_router(
     edge_mesh: crate::edge_mesh::EdgeMeshHandle,
     tunnels: Arc<crate::storage::SqliteTunnelStore>,
 ) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/registry/authorize-host/:token/:host", post(authorize_host_proxy))
         // #666: the routing token is a bearer credential -- carrying it in the URL path
         // means it lands in every proxy/LB/access log between the caller and this public
@@ -1662,7 +1691,9 @@ fn edge_authorize_host_router(
             // the builder.
             http: crate::portal_api::edge_admin_http_client(),
             edge_mesh,
-        })
+        });
+    // #936: the `:token/:host` form is the deprecated one -- log it once per caller.
+    crate::legacy_token_layer::warn_legacy_token_forms(router, crate::legacy_token_layer::AUTHORIZE_HOST_LEGACY)
 }
 
 async fn authorize_host_proxy(
@@ -8308,6 +8339,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "register open when no admin token is configured");
+    }
+
+    /// #936: `GET /registry/resolve` takes the routing token in `x-ct-routing-token`; the
+    /// `/registry/resolve/:token` path form keeps working for callers of an older release.
+    #[tokio::test]
+    async fn resolve_accepts_the_token_in_a_header_and_still_the_legacy_path_form_936() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let store = Arc::new(SqliteRegistry::open_in_memory().unwrap());
+        let tok = "9f".repeat(32);
+        store
+            .register(
+                &RoutingToken(hex_decode_32(&tok).unwrap()),
+                &TunnelInfo { tenant: TenantId("t".into()), agent: AgentId("a".into()) },
+            )
+            .unwrap();
+        for app in [registry_router_sqlite(store.clone()), registry_router_sqlite_gated(store.clone(), Some([1u8; 32]))] {
+            let by_header = app
+                .clone()
+                .oneshot(Request::get("/registry/resolve").header("x-ct-routing-token", &tok).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(by_header.status(), StatusCode::OK, "header form");
+            let by_path = app
+                .clone()
+                .oneshot(Request::get(format!("/registry/resolve/{tok}")).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(by_path.status(), StatusCode::OK, "legacy path form");
+            let none = app
+                .clone()
+                .oneshot(Request::get("/registry/resolve").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(none.status(), StatusCode::BAD_REQUEST, "no header, no token");
+            let unknown = app
+                .oneshot(Request::get("/registry/resolve").header("x-ct-routing-token", "55".repeat(32)).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]

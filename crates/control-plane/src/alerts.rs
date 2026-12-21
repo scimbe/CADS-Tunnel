@@ -322,15 +322,27 @@ impl EdgeProbe {
         }
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, usize)]) -> Option<T> {
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .query(query)
-            .header("x-ct-admin-token", &self.token)
-            .send()
-            .await
-            .ok()?;
+    /// #936: the routing token rides in `x-ct-routing-token` on the token-less `prefix` route
+    /// (see `edge_admin_route`), never in the URL.
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        prefix: &str,
+        routing_token_hex: &str,
+        query: &[(&str, String)],
+        fallback_on_404: bool,
+    ) -> Option<T> {
+        let resp = crate::edge_admin_route::send_edge_admin(
+            &self.http,
+            reqwest::Method::GET,
+            &self.base,
+            prefix,
+            routing_token_hex,
+            &self.token,
+            query,
+            fallback_on_404,
+        )
+        .await
+        .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -340,14 +352,16 @@ impl EdgeProbe {
     /// `Some(up)` when the edge answered at least one of the two lookups; `None` when it
     /// could be asked neither way (never treated as "down" by the caller).
     pub(crate) async fn tunnel_up(&self, routing_token_hex: &str) -> Option<bool> {
-        let status = self.get_json::<EdgeStatusResp>(&format!("/admin/tunnel-status/{routing_token_hex}"), &[]).await;
+        // tunnel-status never answers 404 itself, so a 404 means "old edge" -> URL-form fallback.
+        let status = self.get_json::<EdgeStatusResp>("/admin/tunnel-status", routing_token_hex, &[], true).await;
         if status.as_ref().map(|s| s.connected) == Some(true) {
             // Already up per the cheaper check -- the history lookup can only confirm
             // the same answer, so skip it.
             return Some(true);
         }
+        // history answers 404 when its store is disabled: ambiguous, so no fallback (fail open).
         let history = self
-            .get_json::<EdgeHistoryResp>(&format!("/internal/tunnel/history/{routing_token_hex}"), &[("limit", 1)])
+            .get_json::<EdgeHistoryResp>("/internal/tunnel/history", routing_token_hex, &[("limit", "1".to_string())], false)
             .await;
         match (status, history) {
             (None, None) => None,
@@ -1038,7 +1052,7 @@ mod tests {
     /// and which has NO history route (an older edge: 404 -> fail open on that half).
     async fn mock_edge(connected: Arc<AtomicBool>) -> EdgeProbe {
         let app = Router::new().route(
-            "/admin/tunnel-status/:token",
+            "/admin/tunnel-status", // #936: header form only (no `:token` path route)
             get(move |headers: HeaderMap| {
                 let connected = connected.clone();
                 async move {
@@ -1410,5 +1424,25 @@ mod tests {
         let lab = WebhookClient::with_policy(WebhookPolicy::loopback_for_tests()).unwrap();
         assert!(deliver(&lab, &hook_url, &secret, &payload, 1).await.ok);
         assert_eq!(received.lock().unwrap().len(), 1);
+    }
+
+    /// #936: the alert probe runs once a minute per alert; its edge calls must name the tunnel
+    /// in `x-ct-routing-token`, never in the URL path (where the token lands in every
+    /// proxy/LB/access log between the control plane and the edge).
+    #[tokio::test]
+    async fn the_probe_sends_the_routing_token_in_a_header_never_in_the_url_936() {
+        use crate::edge_admin_route::test_support::recording_edge;
+        let (base, seen) = recording_edge(|_| axum::http::StatusCode::OK).await;
+        let probe = EdgeProbe::new(&base, "edge-secret");
+        let tok = "7d".repeat(32);
+        // The mock answers `{"connected":false}` for both lookups, so both are issued.
+        assert_eq!(probe.tunnel_up(&tok).await, Some(false));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "tunnel-status then history: {seen:?}");
+        for (uri, hdr) in seen.iter() {
+            assert!(!uri.contains(&tok), "routing token in the URL: {uri}");
+            assert_eq!(hdr.as_deref(), Some(tok.as_str()), "{uri}");
+        }
+        assert!(seen[0].0.starts_with("/admin/tunnel-status") && seen[1].0.starts_with("/internal/tunnel/history?limit=1"), "{seen:?}");
     }
 }

@@ -21,6 +21,7 @@ pub mod agent_challenges;
 pub mod credential;
 pub mod dns01_challenge;
 pub mod direct_serving;
+pub(crate) mod edge_admin_route;
 pub mod edge_mesh;
 pub mod enrollment;
 pub mod gate;
@@ -33,6 +34,7 @@ pub mod host_info;
 #[cfg(any(test, feature = "test-support"))]
 pub mod http;
 pub mod installations;
+pub(crate) mod legacy_token_layer;
 pub mod installer;
 pub mod issuance;
 pub mod keycloak_admin;

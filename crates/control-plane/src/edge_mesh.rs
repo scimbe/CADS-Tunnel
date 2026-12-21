@@ -593,13 +593,21 @@ async fn rebind(
     }
 }
 
+/// `GET /internal/edges/lookup` -- by `host=`, or by routing token. #936: the token goes in
+/// the `x-ct-routing-token` header; the old `?token=` query form is still accepted (and
+/// logged once per caller, see `legacy_token_layer`) for senders of an older release. The
+/// header wins if both are present. (`host` is not a credential and stays a query parameter.)
 async fn lookup(
     State(st): State<MeshState>,
     headers: HeaderMap,
     Query(q): Query<LookupQuery>,
 ) -> Result<Json<OwnerResp>, (StatusCode, String)> {
     crate::service::require_admin(&headers, &st.admin_token, "mesh lookup requires the admin token")?;
-    let found = if let Some(t) = q.token.as_deref() {
+    let header_token = headers
+        .get("x-ct-routing-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty());
+    let found = if let Some(t) = header_token.or(q.token.as_deref()) {
         st.store.lookup_by_token(t)
     } else if let Some(h) = q.host.as_deref() {
         st.store.lookup_by_host(h)
@@ -647,7 +655,8 @@ async fn rehydrate(
 }
 
 /// Build the edge-mesh router: `POST /internal/edges/heartbeat`,
-/// `GET /internal/edges/lookup?token=|host=`, `GET /internal/edges/rehydrate/:edge_id`.
+/// `GET /internal/edges/lookup?host=` (or the token via `x-ct-routing-token`; `?token=` is the
+/// deprecated form, #936), `GET /internal/edges/rehydrate/:edge_id`.
 /// Gated by the same shared admin token as every other admin-facing writer
 /// here (`#186`'s one extract-and-compare) — `None` disables the gate (dev/test).
 pub fn edge_mesh_router(store: Arc<SqliteEdgeMesh>, admin_token: Option<[u8; 32]>) -> Router {
@@ -662,12 +671,15 @@ pub fn edge_mesh_router_with_policies(
     admin_token: Option<[u8; 32]>,
     tunnels: Option<Arc<crate::storage::SqliteTunnelStore>>,
 ) -> Router {
-    Router::new()
-        .route("/internal/edges/heartbeat", post(heartbeat))
-        .route("/internal/edges/lookup", get(lookup))
-        .route("/internal/edges/rehydrate/:edge_id", get(rehydrate))
-        .route("/internal/edges/:id/rebind", post(rebind))
-        .with_state(MeshState { store, admin_token, tunnels })
+    crate::legacy_token_layer::warn_legacy_token_forms(
+        Router::new()
+            .route("/internal/edges/heartbeat", post(heartbeat))
+            .route("/internal/edges/lookup", get(lookup))
+            .route("/internal/edges/rehydrate/:edge_id", get(rehydrate))
+            .route("/internal/edges/:id/rebind", post(rebind))
+            .with_state(MeshState { store, admin_token, tunnels }),
+        crate::legacy_token_layer::MESH_LOOKUP_LEGACY,
+    )
 }
 
 #[cfg(test)]
@@ -1376,5 +1388,27 @@ mod tests {
         assert!(by_token(&open.routing_token).get("policy").is_none(), "unrestricted -> no key, not null");
         let pairs: Vec<OwnedPair> = serde_json::from_slice(&body).unwrap();
         assert_eq!(pairs.iter().find(|p| p.token == limited.routing_token).unwrap().policy, Some(policy));
+    }
+
+    /// #936: the mesh lookup takes the routing token in `x-ct-routing-token`; the old `?token=`
+    /// query form still works (deprecated, logged once per caller -- see `legacy_token_layer`),
+    /// and `?host=` is unaffected (a hostname is not a credential).
+    #[tokio::test]
+    async fn lookup_accepts_the_token_in_a_header_and_still_the_legacy_query_form_936() {
+        let (app, store) = test_router(None);
+        store.record_ownership("deadbeef", Some("h.example"), "edge-1", now_secs()).unwrap();
+        store.heartbeat("edge-1", "10.0.0.1:4437", None, now_secs()).unwrap();
+        let get = |uri: &'static str, hdr: Option<&'static str>| {
+            let mut req = Request::get(uri);
+            if let Some(h) = hdr {
+                req = req.header("x-ct-routing-token", h);
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(get("/internal/edges/lookup", Some("deadbeef")).await.unwrap().status(), StatusCode::OK, "header form");
+        assert_eq!(get("/internal/edges/lookup", Some("unknown")).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(get("/internal/edges/lookup?token=deadbeef", None).await.unwrap().status(), StatusCode::OK, "legacy query form");
+        assert_eq!(get("/internal/edges/lookup?host=h.example", None).await.unwrap().status(), StatusCode::OK, "host form");
+        assert_eq!(get("/internal/edges/lookup", None).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
 }
