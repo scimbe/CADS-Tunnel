@@ -532,6 +532,14 @@ const PIPELINE_MATCH_DOMAIN: &[u8] = b"ct-pipeline-escrow-match-v1";
 /// safe rather than relying on that staying true. **Breaking change**: this changes the derived
 /// `match_ref` for any already-minted hold, matching #252's own precedent — no in-place migration
 /// exists for durably-stored pre-#454 match refs.
+///
+/// **#928: NOT unique per convene.** Nothing here distinguishes a second convene of the same
+/// pipeline that clears the same winner on the same terms, so the id repeats and a co-signed receipt
+/// from the first run also matches the second run's hold. New holds must use
+/// [`role_match_ref_for_hold`] (what [`holds_for_convened`] does); this function stays only so ids
+/// and receipts minted before #928 remain derivable and verifiable.
+/// [`Escrow`](crate::settlement::Escrow) additionally refuses to re-lock any `match_ref` it already
+/// settled, which closes the replay for a caller that still uses this legacy id.
 pub fn role_match_ref(pipeline_id: &str, assignment: &RoleAssignment) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let preimage = Preimage::new(PIPELINE_MATCH_DOMAIN)
@@ -543,12 +551,46 @@ pub fn role_match_ref(pipeline_id: &str, assignment: &RoleAssignment) -> [u8; 32
     Sha256::digest(preimage).into()
 }
 
+/// Domain separator for the per-hold (#928) escrow match id. A distinct domain from
+/// [`PIPELINE_MATCH_DOMAIN`] so a v2 id can never equal a legacy one.
+const PIPELINE_MATCH_DOMAIN_V2: &[u8] = b"ct-pipeline-escrow-match-v2";
+
+/// #928: the escrow `match_ref` for one convened role **of one specific hold** -- unique per
+/// convene. In addition to what [`role_match_ref`] hashes (pipeline id, provider, units, price) it
+/// binds the `buyer` (the hold's `from`) and the buyer's escrow `nonce` (the hold's `nonce`).
+/// The escrow nonce is strictly increasing per buyer and consumed by every successful
+/// [`Escrow::lock`](crate::settlement::Escrow::lock), so a second convene of the same pipeline with
+/// the same winner and terms necessarily gets a different id, and a co-signed
+/// [`UsageReceipt`](crate::channel::UsageReceipt) from the first run no longer matches the second
+/// run's hold. Two buyers running the same pipeline no longer share an id either.
+///
+/// Pure derivation: the id is carried opaquely in `Hold.match_ref` and `UsageReceipt.match_ref`,
+/// so no wire or stored format changes; receipts are co-signed over whatever `match_ref` the hold
+/// carries.
+pub fn role_match_ref_for_hold(
+    pipeline_id: &str,
+    assignment: &RoleAssignment,
+    buyer: &[u8; 32],
+    nonce: u64,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let preimage = Preimage::new(PIPELINE_MATCH_DOMAIN_V2)
+        .var_bytes(pipeline_id.as_bytes())
+        .fixed(&assignment.provider)
+        .u64(assignment.units)
+        .u64(assignment.price)
+        .fixed(buyer)
+        .u64(nonce)
+        .finish();
+    Sha256::digest(preimage).into()
+}
+
 /// **Settle a convened pipeline for real** (#175 gap 2, maintainer 2026-07-25: settlement is now):
 /// turn the [`RoleAssignment`]s that [`convene`](PipelineSpec::convene) cleared into the signed
 /// escrow [`Hold`]s that actually lock the money — one per role, not a mere display of who won.
 ///
 /// Each hold locks the role's cleared `price` from the buyer (`buyer_key`'s account) to the winning
-/// `provider`, bound to this role's [`role_match_ref`], with sequential nonces from `first_nonce`
+/// `provider`, bound to this role's [`role_match_ref_for_hold`] (#928: unique per convene), with sequential nonces from `first_nonce`
 /// (the buyer's next escrow nonce — 0 for a buyer that has never locked) and a shared `expires_at`.
 /// Feed the results straight to [`Escrow::lock`](crate::settlement::Escrow::lock): on a co-signed
 /// [`UsageReceipt`](crate::channel::UsageReceipt) for the same `match_ref` the provider is paid
@@ -562,16 +604,19 @@ pub fn holds_for_convened(
     first_nonce: u64,
     expires_at: UnixSeconds,
 ) -> Vec<Hold> {
+    let buyer = buyer_key.verifying_key().to_bytes();
     assignments
         .iter()
         .enumerate()
         .map(|(i, a)| {
+            // #928: bound to the buyer's escrow nonce, so every convene gets fresh match ids.
+            let nonce = first_nonce + i as u64;
             Hold::sign_new(
                 buyer_key,
                 a.provider,
                 a.price,
-                role_match_ref(pipeline_id, a),
-                first_nonce + i as u64,
+                role_match_ref_for_hold(pipeline_id, a, &buyer, nonce),
+                nonce,
                 expires_at,
             )
         })
@@ -903,7 +948,11 @@ mod tests {
         assert!(holds.iter().all(|h| h.verify()), "buyer's holds are authentically signed");
         assert_eq!((holds[0].to, holds[0].amount), (holder(1), 50), "role 0 holds its cleared price to its provider");
         assert_eq!((holds[1].to, holds[1].amount), (holder(2), 40));
-        assert_eq!(holds[0].match_ref, role_match_ref("flappy", &assignments[0]), "hold bound to the role's match id");
+        assert_eq!(
+            holds[0].match_ref,
+            role_match_ref_for_hold("flappy", &assignments[0], &buyer, 0),
+            "hold bound to the role's match id"
+        );
         assert_ne!(holds[0].match_ref, holds[1].match_ref, "distinct roles → distinct escrow matches");
         assert_eq!((holds[0].nonce, holds[1].nonce), (0, 1), "sequential buyer nonces");
 
@@ -958,6 +1007,62 @@ mod tests {
             h.finalize().into()
         };
         assert_ne!(a, old_scheme, "the fixed encoding must differ from the old hand-rolled one");
+    }
+
+    #[test]
+    fn role_match_ref_for_hold_is_deterministic_and_bound_to_every_input_928() {
+        let a = RoleAssignment { service: SafetyCheck, provider: [7u8; 32], units: 5, price: 50 };
+        let buyer = [9u8; 32];
+        let base = role_match_ref_for_hold("flappy", &a, &buyer, 0);
+        assert_eq!(base, role_match_ref_for_hold("flappy", &a, &buyer, 0), "deterministic");
+        // Same winner + terms, next convene (next buyer escrow nonce) -> a different id.
+        assert_ne!(base, role_match_ref_for_hold("flappy", &a, &buyer, 1), "nonce is bound");
+        assert_ne!(base, role_match_ref_for_hold("flappy", &a, &[8u8; 32], 0), "buyer is bound");
+        assert_ne!(base, role_match_ref_for_hold("flappy2", &a, &buyer, 0), "pipeline id is bound");
+        let other = |f: fn(&mut RoleAssignment)| {
+            let mut b = a.clone();
+            f(&mut b);
+            role_match_ref_for_hold("flappy", &b, &buyer, 0)
+        };
+        assert_ne!(base, other(|b| b.provider = [6u8; 32]), "provider is bound");
+        assert_ne!(base, other(|b| b.units = 6), "units are bound");
+        assert_ne!(base, other(|b| b.price = 51), "price is bound");
+    }
+
+    #[test]
+    fn role_match_ref_for_hold_is_domain_separated_from_the_legacy_id_and_length_prefixed_928() {
+        let a = RoleAssignment { service: SafetyCheck, provider: [7u8; 32], units: 5, price: 50 };
+        let buyer = [9u8; 32];
+        // Never equal to the legacy (pre-#928) id, for any nonce -- so a legacy receipt can't match a v2 hold.
+        let legacy = role_match_ref("flappy", &a);
+        for n in 0..4 {
+            assert_ne!(legacy, role_match_ref_for_hold("flappy", &a, &buyer, n));
+        }
+        // The legacy derivation itself is untouched (stored ids/receipts stay derivable): pin it.
+        let pre = Preimage::new(PIPELINE_MATCH_DOMAIN)
+            .var_bytes(b"flappy")
+            .fixed(&a.provider)
+            .u64(a.units)
+            .u64(a.price)
+            .finish();
+        use sha2::{Digest, Sha256};
+        let expected: [u8; 32] = Sha256::digest(pre).into();
+        assert_eq!(legacy, expected);
+        // Pipeline-id boundary ambiguity cannot collide (variable field is length-prefixed).
+        assert_ne!(role_match_ref_for_hold("abc", &a, &buyer, 0), role_match_ref_for_hold("ab", &a, &buyer, 0));
+    }
+
+    #[test]
+    fn two_convenes_of_the_same_pipeline_get_distinct_holds_and_match_refs_928() {
+        let spec = physics_spec();
+        let o = offer(1, vec![TextGeneration], 20, 40, 1000);
+        let buyer_key = SigningKey::from_bytes(&[9; 32]);
+        let a1 = spec.convene(std::slice::from_ref(&o), 100).expect("clears");
+        let a2 = spec.convene(std::slice::from_ref(&o), 100).expect("clears again, same winner and terms");
+        assert_eq!(a1, a2, "precondition: the two convenes are identical");
+        let h1 = holds_for_convened("flappy", &a1, &buyer_key, 0, 500);
+        let h2 = holds_for_convened("flappy", &a2, &buyer_key, 1, 500);
+        assert_ne!(h1[0].match_ref, h2[0].match_ref, "second convene must not reuse the first one's match id");
     }
 
     /// A single-role flappy-style `physics` spec — the reference role of #207/#208.

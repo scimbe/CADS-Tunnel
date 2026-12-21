@@ -580,6 +580,12 @@ pub enum EscrowError {
     /// the squatter's funds) forever, and holds whose provider never shows up would never reach
     /// [`refund`](Self::refund)'s reconciliation sweep, growing [`Escrow`]'s held map without bound.
     ExpiryTooFarInFuture { now: u64, max_expires_at: u64, got: u64 },
+    /// #928: this `match_ref` was already settled (released or refunded) by this ledger and can
+    /// never be locked again. Without this, a co-signed receipt from a finished match would also
+    /// authorize payout from a later hold that reuses the id (a repeat convene of the same pipeline
+    /// with the same winner and terms derived the same id), paying the provider without delivery.
+    /// Use [`crate::pipeline::role_match_ref_for_hold`] ids, which are unique per hold.
+    MatchAlreadySettled { match_ref: [u8; 32] },
     /// No held funds for this `match_ref` (never locked, or already released / refunded).
     UnknownHold { match_ref: [u8; 32] },
     /// The consumption proof isn't a valid co-signed receipt, or its `provider`/`consumer` don't
@@ -608,6 +614,7 @@ impl std::fmt::Display for EscrowError {
             EscrowError::ExpiryTooFarInFuture { now, max_expires_at, got } => {
                 write!(f, "hold expires_at {got} is past the max allowed {max_expires_at} ({now} + the hold horizon)")
             }
+            EscrowError::MatchAlreadySettled { .. } => write!(f, "this match was already settled; its id cannot be reused"),
             EscrowError::UnknownHold { .. } => write!(f, "no held funds for this match"),
             EscrowError::ReceiptMismatch => {
                 write!(f, "receipt is not a valid co-signed proof for the held record")
@@ -645,6 +652,10 @@ pub struct Escrow {
     balances: BTreeMap<Account, Amount>,
     nonces: BTreeMap<Account, u64>,
     held: BTreeMap<[u8; 32], HeldRecord>,
+    /// #928: `match_ref`s already released or refunded by this ledger (32 bytes each). A settled id
+    /// is never lockable again, so a receipt that already paid out once cannot be replayed against
+    /// a new hold that reuses the id.
+    settled: BTreeSet<[u8; 32]>,
 }
 
 impl Escrow {
@@ -658,7 +669,7 @@ impl Escrow {
 
     /// A fresh escrow with genesis account balances (the consumers' spendable funds).
     pub fn new(genesis: BTreeMap<Account, Amount>) -> Self {
-        Escrow { balances: genesis, nonces: BTreeMap::new(), held: BTreeMap::new() }
+        Escrow { balances: genesis, nonces: BTreeMap::new(), held: BTreeMap::new(), settled: BTreeSet::new() }
     }
 
     /// The available (spendable, not-escrowed) balance of `account`.
@@ -674,7 +685,7 @@ impl Escrow {
     /// **Lock** consumer funds for a match. Verifies the consumer's signature, that `nonce` is its
     /// next expected value, that `amount` is nonzero and `expires_at` is within
     /// [`MAX_HOLD_HORIZON_SECS`](Self::MAX_HOLD_HORIZON_SECS) of `now`, that no hold already exists
-    /// for this `match_ref`, and that it has the balance — then moves `amount` out of available into
+    /// for this `match_ref` and none was ever settled under it (#928), and that it has the balance — then moves `amount` out of available into
     /// escrow. On any error nothing changes.
     pub fn lock(&mut self, hold: &Hold, now: u64) -> Result<(), EscrowError> {
         if !hold.verify() {
@@ -693,6 +704,9 @@ impl Escrow {
         }
         if self.held.contains_key(&hold.match_ref) {
             return Err(EscrowError::DuplicateHold { match_ref: hold.match_ref });
+        }
+        if self.settled.contains(&hold.match_ref) {
+            return Err(EscrowError::MatchAlreadySettled { match_ref: hold.match_ref });
         }
         let balance = self.balance(&hold.from);
         if balance < hold.amount {
@@ -737,6 +751,7 @@ impl Escrow {
             .checked_add(amount)
             .ok_or(EscrowError::BalanceOverflow { account: to, balance: self.balance(&to), amount })?;
         self.held.remove(&receipt.match_ref);
+        self.settled.insert(receipt.match_ref);
         self.balances.insert(to, credited);
         Ok(())
     }
@@ -760,6 +775,7 @@ impl Escrow {
             .checked_add(amount)
             .ok_or(EscrowError::BalanceOverflow { account: from, balance: self.balance(&from), amount })?;
         self.held.remove(match_ref);
+        self.settled.insert(*match_ref);
         self.balances.insert(from, credited);
         Ok(())
     }
@@ -1346,6 +1362,41 @@ mod tests {
         let wrong_provider = UsageReceipt::co_sign(&stranger, &consumer, CapacityKind::CloudApiQuota, "m".into(), 30, m1, 1);
         assert_eq!(esc3.release(&wrong_provider), Err(EscrowError::ReceiptMismatch), "receipt naming a different provider can't drain the hold");
         assert_eq!(esc3.held_amount(&m1), 30, "the mismatched attempts left the escrow untouched");
+    }
+
+    #[test]
+    fn a_settled_match_ref_can_never_be_locked_again_928() {
+        // #928: a legacy (non-unique) match_ref reused by a later hold must not let the first run's
+        // co-signed receipt pay the second run. Covers both settle paths (release and refund).
+        use crate::channel::{CapacityKind, UsageReceipt};
+        let consumer = key(1);
+        let provider = key(2);
+        let (c, p) = (acct(&consumer), acct(&provider));
+        let m = [0x77u8; 32];
+        let mut esc = Escrow::new(BTreeMap::from([(c, 100)]));
+
+        esc.lock(&Hold::sign_new(&consumer, p, 40, m, 0, 1_000), 0).expect("first hold locks");
+        let receipt = UsageReceipt::co_sign(&provider, &consumer, CapacityKind::CloudApiQuota, "m".into(), 40, m, 500);
+        esc.release(&receipt).expect("released once");
+        assert_eq!(
+            esc.lock(&Hold::sign_new(&consumer, p, 40, m, 1, 1_000), 0),
+            Err(EscrowError::MatchAlreadySettled { match_ref: m }),
+            "the released id cannot back a second hold"
+        );
+        assert_eq!(esc.balance(&c), 60, "the rejected lock moved no funds");
+        assert_eq!(esc.release(&receipt), Err(EscrowError::UnknownHold { match_ref: m }), "replay pays nothing");
+        // A rejected lock must not burn the consumer's nonce: the next hold under a fresh id works.
+        esc.lock(&Hold::sign_new(&consumer, p, 10, [0x78u8; 32], 1, 1_000), 0).expect("fresh id, same nonce, locks");
+
+        // Refund settles too: a refunded id is dead as well.
+        let r = [0x79u8; 32];
+        esc.lock(&Hold::sign_new(&consumer, p, 5, r, 2, 100), 0).expect("locks");
+        esc.refund(&r, 100).expect("refunds at expiry");
+        assert_eq!(
+            esc.lock(&Hold::sign_new(&consumer, p, 5, r, 3, 1_000), 0),
+            Err(EscrowError::MatchAlreadySettled { match_ref: r }),
+            "a refunded id cannot back a new hold either"
+        );
     }
 
     #[test]
