@@ -124,8 +124,23 @@ pub async fn dial_edge_timed(
 }
 
 /// Load an Edge certificate (DER) the Edge published to a shared path.
+///
+/// The file only counts as loaded once it parses as a trust anchor (#906): callers poll this
+/// to ride out the race with the Edge writing its certificate, and a zero-length or
+/// half-written file used to end that wait at once -- the garbage then failed much later in
+/// `RootCertStore::add`, where the ladder reports it as "no edge rung reachable". An
+/// `InvalidData` error here makes the same retry loop that waits for a missing file keep
+/// waiting for a complete one.
 pub fn load_cert(path: impl AsRef<Path>) -> std::io::Result<CertificateDer<'static>> {
-    Ok(CertificateDer::from(std::fs::read(path)?))
+    let bytes = std::fs::read(path.as_ref())?;
+    if bytes.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "certificate file is empty"));
+    }
+    let cert = CertificateDer::from(bytes);
+    rustls::RootCertStore::empty().add(cert.clone()).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("not a usable DER certificate: {e}"))
+    })?;
+    Ok(cert)
 }
 
 /// Tunnel `payload` to the Origin over Noise E2E (M8.4a): open a stream, complete
@@ -215,14 +230,25 @@ pub async fn dial_rung(
             let addr = SocketAddr::new(edge_ip, port);
             match tokio::time::timeout(timeout, dial_edge_with_endpoint(quic_endpoint, addr, edge_cert)).await {
                 Ok(Ok(c)) => Some(EdgeConn::Quic(c)),
-                _ => None,
+                // A rung that merely times out is normal on a restrictive network; an error
+                // that is not a timeout (bad certificate, handshake refused) is not, and
+                // used to vanish into the same `None` (#906).
+                Ok(Err(e)) => {
+                    eprintln!("ct-client: rung quic/{port} failed: {e}");
+                    None
+                }
+                Err(_) => None,
             }
         }
         Rung::TlsTcp(port) => {
             let addr = SocketAddr::new(edge_ip, port);
             match tokio::time::timeout(timeout, tcp_tls_connect(addr, edge_cert)).await {
                 Ok(Ok(c)) => Some(EdgeConn::Tcp(c)),
-                _ => None,
+                Ok(Err(e)) => {
+                    eprintln!("ct-client: rung tls-tcp/{port} failed: {e}");
+                    None
+                }
+                Err(_) => None,
             }
         }
     }
@@ -816,6 +842,35 @@ pub async fn udp_selftest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #906: a zero-length, truncated or non-certificate file is not an Edge certificate;
+    /// `load_cert` must refuse it so the startup wait keeps waiting instead of ending on it.
+    // `#[tokio::test]`: building the Edge endpoint that yields a real certificate needs a runtime.
+    #[tokio::test]
+    async fn load_cert_rejects_empty_and_partial_files_906() {
+        let (_server, cert) = ct_edge::transport::build_server_endpoint_with_cert().expect("cert");
+        let dir = std::env::temp_dir().join(format!("ct-load-cert-906-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty = dir.join("empty.der");
+        std::fs::write(&empty, b"").unwrap();
+        let e = load_cert(&empty).expect_err("empty file");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        let partial = dir.join("partial.der");
+        std::fs::write(&partial, &cert.as_ref()[..cert.as_ref().len() / 2]).unwrap();
+        let e = load_cert(&partial).expect_err("half-written file");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        let missing = load_cert(dir.join("missing.der")).expect_err("missing file");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        let good = dir.join("good.der");
+        std::fs::write(&good, cert.as_ref()).unwrap();
+        assert_eq!(load_cert(&good).expect("complete cert").as_ref(), cert.as_ref());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use ct_common::noise::{generate_static_keypair, origin_handshake};
     use ct_common::OriginIdentity;
     use ct_edge::transport::build_server_endpoint_with_cert;

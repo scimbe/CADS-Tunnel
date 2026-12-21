@@ -14143,6 +14143,13 @@ mod tests {
             guide_html.contains("pipeline-spec.json") && guide_html.contains(".env"),
             "the template guide explains the file structure and the .env identity file"
         );
+        // #916: the guide's handler snippet must be the pattern the shipped handler uses. The
+        // platform delivers the request without a trailing newline, so `read -r request` fails
+        // at EOF under `set -e` and the handler answers with empty output.
+        assert!(
+            guide_html.contains("request=$(cat)") && !guide_html.contains("read -r request"),
+            "the template guide documents `request=$(cat)`, not the `read -r` handler the example warns against"
+        );
         let app2 = persistent_control_plane_router(":memory:", b"whsec", b"test-session-key", OidcVerifierHandle::empty(), test_admin_identity(), None).unwrap();
         let resp2 = app2.oneshot(Request::get("/llms.txt").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp2.status(), StatusCode::OK);

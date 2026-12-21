@@ -14,17 +14,40 @@
 #   SHARED_ENV=/path/to/shared.env CT_AGENT=/path/to/ct-agent \
 #     ./watchdog-serve-roles.sh
 #
+# SHARED_ENV holds, per role, ${SERVE_PREFIX}_<ROLE>_HOLDER_KEY / _NOISE_KEY / _GRANT, and the
+# operator PUBLIC key serve-role.sh requires (ct-agent >= 0.7.40), first match wins:
+#   ${SERVE_PREFIX}_<ROLE>_OPERATOR_PUBKEY, ${SERVE_PREFIX}_OPERATOR_PUBKEY, OPERATOR_PUBKEY
+# (as a last resort OPERATOR_PUBKEY from the watchdog's own environment). A role whose values
+# are incomplete is SKIPPED -- and its running process is left alone, not killed.
+#
 #   ./watchdog-serve-roles.sh --selftest   # verify inputs resolve, no network calls
 set -euo pipefail
 
 die() { printf 'watchdog: %s\n' "$*" >&2; exit 1; }
 log() { printf '[%s] watchdog %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 
+# Value of KEY in SHARED_ENV, "" if absent. A grep without a match must not end the script:
+# under `set -eo pipefail` the failing pipeline used to abort the loop below mid-way -- after
+# it had killed a role, and before the remaining roles were restarted (#946).
+shared_get() { grep "^$1=" "$SHARED_ENV" | tail -1 | cut -d= -f2- || true; }
+
+# The operator public key for ROLE (see the usage header for the lookup order).
+operator_pubkey_for() {
+  local v val
+  for v in "${SERVE_PREFIX}_${1}_OPERATOR_PUBKEY" "${SERVE_PREFIX}_OPERATOR_PUBKEY" OPERATOR_PUBKEY; do
+    val="$(shared_get "$v")"
+    if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
+  done
+  printf '%s' "${OPERATOR_PUBKEY:-}"
+}
+is_hex64() { printf '%s' "$1" | grep -qE '^[0-9a-fA-F]{64}$'; }
+
 : "${ROLES:?set ROLES, e.g. 'SAFETY:safety_check:safety-check-handler.sh PHYSICS:text_generation:physics-handler.sh'}"
 : "${SERVE_PREFIX:?set SERVE_PREFIX, e.g. SERVE_FLAPPY or SERVE_COOKBOOK (matches shared.env var prefix)}"
 : "${HANDLERS_DIR:?set HANDLERS_DIR, the demo repo handlers directory}"
 : "${SHARED_ENV:?set SHARED_ENV, the operator env file with holder/noise/grant material}"
 CT_AGENT="${CT_AGENT:-ct-agent}"
+REQUIRE_PEER_GRANT="${REQUIRE_PEER_GRANT:-1}"
 CT_AGENT_EDGE_BROKER="${CT_AGENT_EDGE_BROKER:-57.131.133.91:4435}"
 CT_AGENT_EDGE_RELAY="${CT_AGENT_EDGE_RELAY:-57.131.133.91:4436}"
 # #988: a shared /tmp default let any other local user pre-create a symlink or
@@ -45,6 +68,8 @@ if [ "${1:-}" = "--selftest" ] || [ "${WATCHDOG_SELFTEST:-0}" = "1" ]; then
   for entry in $ROLES; do
     role="${entry%%:*}"; rest="${entry#*:}"; handler="${rest#*:}"
     [ -x "$HANDLERS_DIR/$handler" ] || die "handler $HANDLERS_DIR/$handler (role $role) not executable"
+    is_hex64 "$(operator_pubkey_for "$role")" \
+      || die "no 64-hex OPERATOR_PUBKEY for role $role (${SERVE_PREFIX}_${role}_OPERATOR_PUBKEY, ${SERVE_PREFIX}_OPERATOR_PUBKEY or OPERATOR_PUBKEY in $SHARED_ENV)"
   done
   echo "watchdog: selftest passed — ct-agent, shared env, and all handlers resolvable"
   exit 0
@@ -84,6 +109,20 @@ for entry in $ROLES; do
   service="${rest%%:*}"
   handler="${rest#*:}"
   pidfile="$PIDFILE_DIR/${SERVE_PREFIX}_${role}.pid"
+
+  # Everything the replacement needs is checked BEFORE the running process is stopped: a role
+  # that cannot be restarted must not be killed first (#938).
+  holder_var="${SERVE_PREFIX}_${role}_HOLDER_KEY"
+  noise_var="${SERVE_PREFIX}_${role}_NOISE_KEY"
+  grant_var="${SERVE_PREFIX}_${role}_GRANT"
+  holder="$(shared_get "$holder_var")"
+  noise="$(shared_get "$noise_var")"
+  grant="$(shared_get "$grant_var")"
+  [ -n "$holder" ] && [ -n "$noise" ] && [ -n "$grant" ] \
+    || { log "role=$role SKIPPED — missing $holder_var/$noise_var/$grant_var in $SHARED_ENV"; continue; }
+  operator_pubkey="$(operator_pubkey_for "$role")"
+  is_hex64 "$operator_pubkey" \
+    || { log "role=$role SKIPPED — no 64-hex OPERATOR_PUBKEY (${SERVE_PREFIX}_${role}_OPERATOR_PUBKEY, ${SERVE_PREFIX}_OPERATOR_PUBKEY or OPERATOR_PUBKEY in $SHARED_ENV)"; continue; }
 
   if [ -f "$pidfile" ]; then
     oldpid="$(cat "$pidfile" 2>/dev/null || true)"
@@ -126,30 +165,30 @@ for entry in $ROLES; do
     fi
   fi
 
-  holder_var="${SERVE_PREFIX}_${role}_HOLDER_KEY"
-  noise_var="${SERVE_PREFIX}_${role}_NOISE_KEY"
-  grant_var="${SERVE_PREFIX}_${role}_GRANT"
-  holder="$(grep "^${holder_var}=" "$SHARED_ENV" | cut -d= -f2-)"
-  noise="$(grep "^${noise_var}=" "$SHARED_ENV" | cut -d= -f2-)"
-  grant="$(grep "^${grant_var}=" "$SHARED_ENV" | cut -d= -f2-)"
-  [ -n "$holder" ] && [ -n "$noise" ] && [ -n "$grant" ] \
-    || { log "role=$role SKIPPED — missing $holder_var/$noise_var/$grant_var in $SHARED_ENV"; continue; }
-
   log "role=$role restarting (service=$service handler=$handler)"
   nohup env \
     CT_AGENT="$CT_AGENT" \
     CT_AGENT_EDGE_BROKER="$CT_AGENT_EDGE_BROKER" \
     CT_AGENT_EDGE_RELAY="$CT_AGENT_EDGE_RELAY" \
     HOLDER_KEY="$holder" NOISE_KEY="$noise" GRANT="$grant" \
+    OPERATOR_PUBKEY="$operator_pubkey" REQUIRE_PEER_GRANT="$REQUIRE_PEER_GRANT" \
     SERVICE="$service" HANDLER_CMD="$HANDLERS_DIR/$handler" \
     "$(dirname "$0")/serve-role.sh" > "$LOG_DIR/serve-${role}.log" 2>&1 &
   newpid=$!
   disown
-  echo "$newpid" > "$pidfile"
-  log "role=$role started pid=$newpid"
+  # A replacement that dies at once (a missing setting, a refused key) must not be recorded as
+  # the role's process: the next run would then treat a dead pid as ours (#938).
+  sleep "${WATCHDOG_START_GRACE:-1}"
+  if kill -0 "$newpid" 2>/dev/null; then
+    echo "$newpid" > "$pidfile"
+    log "role=$role started pid=$newpid"
+  else
+    rm -f "$pidfile"
+    log "role=$role FAILED — the new process exited immediately, see $LOG_DIR/serve-${role}.log"
+  fi
 done
 
-sleep 5
+sleep "${WATCHDOG_RECHECK_DELAY:-5}"
 RECHECK="$(timeout "$HEALTH_TIMEOUT" curl -fsS --max-time "$HEALTH_TIMEOUT" -X POST "$DEMO_URL$BUILD_PATH" \
   -H 'content-type: application/json' -d "$BUILD_BODY" 2>/dev/null || true)"
 if printf '%s' "$RECHECK" | grep -q '"stage":"built"'; then

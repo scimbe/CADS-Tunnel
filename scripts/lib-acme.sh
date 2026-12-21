@@ -38,6 +38,11 @@ ensure_acme_sh() {
   export DEDYN_TOKEN="$DESEC_TOKEN"
 }
 
+# True when the certificate's issuer is one of Let's Encrypt's staging CAs (untrusted by browsers).
+_cert_issued_by_staging() {
+  openssl x509 -in "$1" -noout -issuer 2>/dev/null | grep -qi 'staging'
+}
+
 # issue_cert HOST DIR RELOAD_CMD ACME_EMAIL
 # Issues (or reuses) a Let's Encrypt cert for HOST into DIR/{fullchain,privkey}.pem.
 issue_cert() {
@@ -47,19 +52,36 @@ issue_cert() {
 
   if [ "${SKIP_CERT:-0}" = "1" ]; then
     [ -f "$full" ] && [ -f "$key" ] || die "--skip-cert given but $full / $key missing"
+    if _cert_issued_by_staging "$full" && [ "${STAGING:-0}" != "1" ]; then
+      warn "the existing cert in $dir comes from the Let's Encrypt STAGING CA — browsers will reject it"
+    fi
     ok "using existing cert in $dir (--skip-cert)"
     return 0
   fi
+  # Which CA issued the existing files decides whether they may be reused (#950): a --staging
+  # run followed by a normal one used to keep the untrusted staging cert and call it fine
+  # (and the reverse silently kept a production cert for a staging run). Judged from the
+  # certificate itself -- Let's Encrypt's staging intermediates all carry "(STAGING)" in their
+  # name -- so certs issued before this check need no marker file.
+  local want_staging=0 force_flag=()
+  [ "${STAGING:-0}" = "1" ] && want_staging=1
   if [ -f "$full" ] && [ -f "$key" ] && openssl x509 -in "$full" -checkend 604800 -noout >/dev/null 2>&1; then
-    ok "existing cert in $dir is valid for >7 days — skipping issuance"
-    return 0
+    local have_staging=0
+    _cert_issued_by_staging "$full" && have_staging=1
+    if [ "$have_staging" = "$want_staging" ]; then
+      ok "existing cert in $dir is valid for >7 days — skipping issuance"
+      return 0
+    fi
+    warn "existing cert in $dir was issued by the Let's Encrypt $([ "$have_staging" = "1" ] && echo staging || echo production) CA, this run wants $([ "$want_staging" = "1" ] && echo staging || echo production) — re-issuing"
+    # acme.sh keeps the old CA per domain and answers "not due for renewal" otherwise.
+    force_flag=(--force)
   fi
 
   log "obtaining a Let's Encrypt cert for $host via deSEC DNS-01 (acme.sh)"
   ensure_acme_sh "$acme_email"
 
   local server_flag=(--server letsencrypt)
-  [ "${STAGING:-0}" = "1" ] && server_flag=(--server letsencrypt_test)
+  [ "$want_staging" = "1" ] && server_flag=(--server letsencrypt_test)
 
   # Leaf key: P-384 by default (acme.sh's own default is ec-256). Chrome has announced
   # distrust of P-256 CA keys, so new leaf keys move to P-384 proactively. ec-384 keeps
@@ -67,6 +89,7 @@ issue_cert() {
   # (ec-256, ec-384, 2048, ...). An already-issued cert keeps its key until renewed with
   # --force; acme.sh persists the chosen Le_Keylength for later renewals.
   "$HOME/.acme.sh/acme.sh" --issue --dns dns_desec -d "$host" "${server_flag[@]}" \
+    ${force_flag[@]+"${force_flag[@]}"} \
     --keylength "${CT_ACME_KEYLENGTH:-ec-384}" \
     || die "acme.sh issuance failed for $host"
   # The reloadcmd only matters on RENEWAL (restart whatever's serving the cert so
