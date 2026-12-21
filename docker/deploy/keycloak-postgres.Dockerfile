@@ -9,5 +9,6 @@
 # Bump deliberately: new tag + digest, rebuild, then the isolated restore test from
 # docs/ops/runbook.md before the live switch.
 FROM postgres:16.16-alpine3.25@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
-RUN rm -f /usr/local/bin/gosu
+# Alpine packages newer than the image build (busybox HIGH fixes, 2026-12-21).
+RUN rm -f /usr/local/bin/gosu && apk upgrade --no-cache
 USER postgres
