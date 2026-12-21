@@ -37,11 +37,13 @@ MODE="${1:-send}"
 # already sends from. Read here, at run time, by the operator's own shell.
 [ -r "$ENVFILE" ] || die "kann $ENVFILE nicht lesen"
 # shellcheck disable=SC1090
-SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-SMTP_PORT=$(grep -E '^KC_SMTP_PORT=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-SMTP_USER=$(grep -E '^KC_SMTP_USER=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-SMTP_PASS=$(grep -E '^KC_SMTP_PASSWORD=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-SMTP_FROM=$(grep -E '^KC_SMTP_FROM=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
+# `|| true`: a key absent from .env must reach the fallbacks below (Python's `SMTP_PORT or 465`,
+# the explicit error text), not end the script under `set -eo pipefail` (#946).
+SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+SMTP_PORT=$(grep -E '^KC_SMTP_PORT=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+SMTP_USER=$(grep -E '^KC_SMTP_USER=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+SMTP_PASS=$(grep -E '^KC_SMTP_PASSWORD=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+SMTP_FROM=$(grep -E '^KC_SMTP_FROM=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
 [ -n "${SMTP_HOST:-}" ] && [ -n "${SMTP_PASS:-}" ] || die "SMTP-Daten fehlen in $ENVFILE"
 
 send_mail() { # $1=subject $2=body-file $3=attachment(optional)

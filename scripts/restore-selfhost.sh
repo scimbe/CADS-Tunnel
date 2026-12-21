@@ -10,6 +10,7 @@
 #   restore-selfhost.sh 2026-08-16T173917Z
 #   restore-selfhost.sh --list          # what is available
 #   restore-selfhost.sh --dry-run       # decrypt + verify, change nothing
+#   restore-selfhost.sh --print-compose-files   # read-only: list the compose files it would use
 #   restore-selfhost.sh --keep          # leave $WORK/state decrypted on disk
 set -euo pipefail
 
@@ -21,6 +22,8 @@ umask 077
 
 # shellcheck source=./lib-backup.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
+# shellcheck source=./lib-compose.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-compose.sh"
 
 BACKUP_REPO="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
 SRC_REPO="${CADS_SRC_REPO:-https://github.com/scimbe/CADS-Tunnel.git}"
@@ -32,15 +35,25 @@ WORK="${CADS_RESTORE_WORK:-/var/tmp/cads-restore}"
 log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 die() { log "FEHLER: $*"; exit 1; }
 
-WANT=""; DRY=0; KEEP=0
+WANT=""; DRY=0; KEEP=0; PRINT_FILES=0
 for arg in "$@"; do
   case "$arg" in
     --list) WANT=LIST ;;
     --dry-run) DRY=1 ;;
     --keep) KEEP=1 ;;
+    --print-compose-files) PRINT_FILES=1 ;;
     *) WANT="$arg" ;;
   esac
 done
+
+# Read-only: the compose files a restore would take down / redeploy with, one per line, from the
+# .env on this host (frontdoor and sso forced, as below). Diff against
+#   docker inspect <edge> --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+if [ "$PRINT_FILES" -eq 1 ]; then
+  compose_files "$SRC/docker/deploy/.env" "$SRC/docker/deploy" 1 1 || exit 1
+  printf '%s\n' "${COMPOSE_FILES[@]}"
+  exit 0
+fi
 
 # #985: the decrypted snapshot ($WORK/state -- Keycloak dump, control-plane DB,
 # deploy.env, CA/cert material) must not outlive this run, on success, on
@@ -116,8 +129,14 @@ if [ -z "${CT_RELAY_NODE_TAG:-}" ] && ! grep -q '^CT_RELAY_NODE_TAG=..*' "$SRC/d
 fi
 
 log "Stack stoppen (falls er läuft)"
-docker compose -f "$SRC/docker/deploy/compose.selfhost.yml" \
-  -f "$SRC/docker/deploy/compose.frontdoor.yml" -f "$SRC/docker/deploy/compose.sso.yml" \
+# The same file set deploy-selfhost.sh would use (#1020). frontdoor and sso are forced because
+# the restore redeploys with --frontdoor --sso below; the optional overlays (relay, masque,
+# admin) come from the .env of the stack being replaced -- masque-proxy shares the edge's
+# network namespace, so a `down` that does not know the overlay leaves it orphaned. Without a
+# previous .env there is no such overlay and nothing running to stop.
+compose_files "$SRC/docker/deploy/.env" "$SRC/docker/deploy" 1 1 \
+  || die "Compose-Dateiliste nicht aufloesbar (siehe oben) -- Abbruch, bevor etwas angefasst wird"
+docker compose "${COMPOSE_FILE_ARGS[@]}" \
   --env-file "$SRC/docker/deploy/.env" down 2>/dev/null || true
 
 log "Secrets und Zertifikate zurückspielen"

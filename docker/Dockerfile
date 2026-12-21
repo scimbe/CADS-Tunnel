@@ -18,8 +18,9 @@
 # /build/bin for the runtime stage to COPY --from.
 #
 # The native ct-agent binary itself was extracted to its own repo (scimbe/ct-agent) and is
-# NOT built here -- no self-host compose service ever ran it ("customers run their own
-# agents, outbound-only"). What stayed behind in crates/agent-tools (metrics_probe, udp_echo)
+# NOT built in the workspace stage below -- no self-host compose service ever ran it
+# ("customers run their own agents, outbound-only"). Only the testbed target (`runtime`)
+# carries it, built in its own `agent-builder` stage from the pinned release (#929). What stayed behind in crates/agent-tools (metrics_probe, udp_echo)
 # is still built as part of this workspace, same as before. ct-crew-bridge/
 # ct-cookbook-bridge were removed in #232: both demos migrated to their own thin
 # Node.js bridges weeks before this image's side of the cleanup landed.
@@ -92,6 +93,39 @@ RUN ref="${CT_AGENT_REF:-$(tr -d '[:space:]' < /pin/CT_AGENT_RELEASE)}" \
          else \
            echo "ct-agent $ref: no matching 'ct-agent?tag=$ref#<hash>' entry in Cargo.lock, so the commit this tag currently points to ($actual) cannot be verified against anything -- refusing to ship it unverified. Pass --build-arg ALLOW_UNVERIFIED_CT_AGENT_WASM=1 only for local experiments, never for an image that ships." >&2; exit 1; \
          fi; \
+       elif [ "$actual" != "$locked" ]; then \
+         echo "ct-agent $ref is $actual, Cargo.lock pins $locked -- tag moved?" >&2; exit 1; \
+       fi
+
+# ct-agent build stage (testbed only, #929): docker/docker-compose.yml runs a real `ct-agent`
+# service next to edge and client, but the agent lives in scimbe/ct-agent and is not part of
+# this workspace's bins -- so the testbed image had no such binary and every
+# `docker compose -f docker/docker-compose.yml up` died on the agent's `exec ct-agent`. The
+# binary is built from the pinned release (CT_AGENT_RELEASE, the one pin source) and copied
+# into the `runtime` (testbed) target ONLY: the `production` image still ships no agent, and
+# BuildKit does not build this stage for it.
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS agent-builder
+ARG CT_AGENT_REF=
+COPY CT_AGENT_RELEASE /pin/CT_AGENT_RELEASE
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends git ca-certificates pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+# -c http.version=HTTP/1.1: same bookworm-git/HTTP2 workaround as the wasm-builder stage above.
+RUN ref="${CT_AGENT_REF:-$(tr -d '[:space:]' < /pin/CT_AGENT_RELEASE)}" \
+    && git -c http.version=HTTP/1.1 clone https://github.com/scimbe/ct-agent /agent-src \
+    && git -C /agent-src checkout "$ref"
+WORKDIR /agent-src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/agent-src/target \
+    cargo build --release --locked --bin ct-agent \
+    && mkdir -p /out && cp target/release/ct-agent /out/ct-agent
+# Same tag-moved check as the browser bundle: Cargo.lock records the commit the tag pointed to.
+COPY Cargo.lock /pin/Cargo.lock
+RUN ref="${CT_AGENT_REF:-$(tr -d '[:space:]' < /pin/CT_AGENT_RELEASE)}" \
+    && locked="$(grep -o "ct-agent?tag=${ref}#[0-9a-f]*" /pin/Cargo.lock | head -n1 | cut -d'#' -f2)" \
+    && actual="$(git -C /agent-src rev-parse HEAD)" \
+    && if [ -z "$locked" ]; then \
+         echo "ct-agent $ref: no matching 'ct-agent?tag=$ref#<hash>' entry in Cargo.lock -- refusing to ship an unverified agent ($actual)" >&2; exit 1; \
        elif [ "$actual" != "$locked" ]; then \
          echo "ct-agent $ref is $actual, Cargo.lock pins $locked -- tag moved?" >&2; exit 1; \
        fi
@@ -207,6 +241,8 @@ FROM runtime-base AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends iproute2 iptables ca-certificates curl tini \
     && rm -rf /var/lib/apt/lists/*
+# #929: the testbed's `agent` service (docker-compose.yml) runs this binary.
+COPY --from=agent-builder /out/ct-agent /usr/local/bin/ct-agent
 COPY docker/netem-entrypoint.sh /usr/local/bin/netem-entrypoint.sh
 RUN chmod +x /usr/local/bin/netem-entrypoint.sh
 # #305: run as non-root by default -- matches the k8s base's runAsNonRoot/

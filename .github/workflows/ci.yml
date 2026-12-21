@@ -58,6 +58,18 @@ jobs:
           python3 scripts/check-no-remote-exec.py
           bash scripts/check-no-remote-exec.test.sh
 
+      - name: Deploy/restore scripts share one compose file set; no silent aborts (#935, #1020, #946)
+        # verify_url died under `set -e` on an unreachable URL; restore's `down` knew only three
+        # of six compose files; grep pipelines for absent .env keys ended cron scripts silently.
+        # Functions are cut out of the real scripts and run against docker/curl shims.
+        run: bash scripts/deploy-scripts.test.sh
+
+      - name: Every program the testbed compose starts is shipped by docker/Dockerfile (#929)
+        # The agent service ran `ct-agent` from an image that no longer contained it.
+        run: |
+          python3 scripts/check-testbed-binaries.py
+          bash scripts/check-testbed-binaries.test.sh
+
       - name: Backup publish never overwrites snapshots it did not see (#911, #947)
         # A failed fetch used to be treated like an empty remote and the force-push then
         # deleted every retained snapshot. Local bare repos, no docker/gpg/network.
