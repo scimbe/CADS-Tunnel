@@ -28,11 +28,29 @@
 //!   it's approximated as the Standard rate plus the configured margin
 //!   (`CT_PRICING_PREMIUM_AI_MARGIN_PERCENT`). Reconciling against Mistral's own
 //!   invoice is a real follow-up.
-//! - `max_tokens` is server-side bounded (not just passed through) specifically
-//!   to cap worst-case overdraft: exact cost is only known AFTER the backend
-//!   responds (token count is not knowable in advance), so admission is a
-//!   pre-flight balance/cap check against the bounded worst case, and the debit
-//!   itself happens post-call against the actual usage reported.
+//! - `max_tokens` is server-side bounded (not just passed through) and the
+//!   prompt is estimated (`ceil(bytes/3)` of the serialized `messages`, a
+//!   deliberately conservative figure -- no tokenizer dependency) so the WORST
+//!   case of a call is known before it starts.
+//!
+//! **Reservation lifecycle (#925/#926).** Before the backend is touched, the worst
+//! case (chat: prompt estimate + bounded `max_tokens`; transcription: the full
+//! cost from the reported duration) is RESERVED atomically against the balance
+//! and the free-tier caps in one ledger transaction (`SqliteLedger::reserve_ai`):
+//! concurrent requests cannot all pass a read-only peek and overdraw, and an
+//! account that cannot cover the worst case is refused up front (same 402/403
+//! errors as before). The backend call then runs in a SPAWNED task that is not
+//! cancelled when the client disconnects; it settles the reservation to the
+//! actual usage the backend reported (unused part credited back; an
+//! under-estimated prompt is topped up from what is left of the balance, never
+//! "nothing") or REFUNDS it in full on backend error/timeout/unparseable reply.
+//! Settle and refund are idempotent (the reservation row is consumed
+//! exactly once). If the process dies between reserve and settle, the
+//! reservation row survives in the ledger database and is refunded in full by
+//! `sweep_expired_ai_reservations` (on startup and on every later reservation)
+//! once it is older than `AI_RESERVATION_TTL_SECS` -- the customer is never
+//! silently charged for work that may not have happened; the cost of that choice
+//! is that a call which did complete right before a crash goes unbilled.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +63,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::accounts::LedgerError;
 use crate::pricing::PricingConfig;
-use crate::storage::{LedgerOpError, SqliteLedger};
+use crate::storage::{AiReserveKind, LedgerOpError, SqliteLedger, AI_RESERVATION_TTL_SECS};
 
 /// Which plans unlock Premium-KI access, per the pricing model's own table
 /// ("Zugang ab Medium-Plan"). Plain strings, matching how `plan` is stored
@@ -105,7 +123,16 @@ struct AiUsageState {
 /// crate's convention for `/me/*` overall -- see `#328`'s reasoning on
 /// `authed_billing_router`).
 pub fn ai_usage_router(ledger: Arc<SqliteLedger>, verifier: crate::oidc::OidcVerifierHandle, backends: AiBackendConfig) -> Router {
-    let pricing = Arc::new(PricingConfig::from_env());
+    ai_usage_router_with_pricing(ledger, verifier, backends, PricingConfig::from_env())
+}
+
+pub(crate) fn ai_usage_router_with_pricing(ledger: Arc<SqliteLedger>, verifier: crate::oidc::OidcVerifierHandle, backends: AiBackendConfig, pricing: PricingConfig) -> Router {
+    // Startup sweep: reservations orphaned by a crash are refunded now, not only
+    // when the next request happens to come in.
+    if let Err(e) = ledger.sweep_expired_ai_reservations(AI_RESERVATION_TTL_SECS) {
+        eprintln!("ct-cp ai_usage: startup reservation sweep failed: {e}");
+    }
+    let pricing = Arc::new(pricing);
     Router::new()
         .route("/me/ai/chat", post(ai_chat))
         .route("/me/ai/transcribe", post(ai_transcribe))
@@ -208,56 +235,61 @@ async fn ai_chat(State(st): State<AiUsageState>, headers: HeaderMap, Json(req): 
     } else {
         standard_rate
     };
-    // Pre-flight admission against the worst-case cost (see this module's doc
-    // on why exact cost is only known post-call): a READ-ONLY peek, refusing
-    // before spending a real backend call on an account that's already broke or
-    // capped. The single real debit (cap increment + balance decrement
-    // together, exactly once) happens after the call, against the true cost.
-    let worst_case_cost = (bounded_max_tokens as u64).saturating_mul(rate) / 1000;
+    // Atomic worst-case RESERVATION (replaces the old read-only peek + post-call
+    // debit, #925): the prompt is estimated conservatively and added to the
+    // bounded `max_tokens`; the reserve call checks blocked / free cap / balance
+    // and debits in one transaction, so parallel requests cannot overdraw.
+    let prompt_bytes = serde_json::to_vec(&req.messages).map(|v| v.len()).unwrap_or(0) as u64;
+    let prompt_tokens_estimate = prompt_bytes.div_ceil(3);
+    let worst_case_tokens = prompt_tokens_estimate.saturating_add(bounded_max_tokens as u64);
+    let worst_case_cost = worst_case_tokens.saturating_mul(rate) / 1000;
     let free_cap = if is_premium { None } else { pricing.free_ai_request_cap };
-    let snapshot = st.ledger.ai_usage_for(&account).map_err(|e| internal("ai_chat/ai_usage_for", e))?.ok_or((StatusCode::NOT_FOUND, "unknown account".to_string()))?;
-    if snapshot.plan.is_none() {
-        if let Some(cap) = free_cap {
-            if snapshot.free_requests_used >= cap {
-                // The review's own "cap-boundary upgrade prompt" finding: this is
-                // the single highest-intent conversion moment available, and a
-                // bare error string turned it into a dead end. POST /me/checkout
-                // (crate::paddle, once launched) is the real next step.
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    format!("{} Upgrade to a paid plan (POST /me/checkout) for unlimited Standard-KI requests.", LedgerError::FreeAiCapExceeded),
-                ));
+    let reservation = st.ledger.reserve_ai(&account, worst_case_cost, AiReserveKind::Chat, free_cap).map_err(debit_err)?;
+
+    let ledger = st.ledger.clone();
+    let messages = req.messages;
+    // Spawned: a client disconnect drops THIS handler future but not the task, so
+    // the reservation is always settled or refunded.
+    let task = tokio::spawn(async move {
+        let outcome = call_chat_backend(&backend_url, backend_key.as_deref(), messages, bounded_max_tokens).await;
+        match outcome {
+            Ok(upstream) => {
+                // Prefer the backend's reported usage (prompt + completion). If it
+                // reports none, bill the reserved worst case.
+                let total_tokens = upstream.get("usage").and_then(|u| u.get("total_tokens")).and_then(|v| v.as_u64()).unwrap_or(worst_case_tokens);
+                let actual_cost = total_tokens.saturating_mul(rate) / 1000;
+                match ledger.settle_ai_reservation(&reservation, actual_cost) {
+                    Ok(charged) => Ok(AiChatResp { upstream, credits_spent: charged.unwrap_or(0) }),
+                    Err(e) => {
+                        // The reservation row stays; the sweeper refunds it.
+                        eprintln!("ct-cp ai_usage: settle failed for reservation {reservation}: {e}");
+                        Err(internal("ai_chat/settle", e))
+                    }
+                }
+            }
+            Err(e) => {
+                if let Err(re) = ledger.refund_ai_reservation(&reservation) {
+                    eprintln!("ct-cp ai_usage: refund failed for reservation {reservation} (sweeper will retry): {re}");
+                }
+                Err(e)
             }
         }
-    }
-    if snapshot.balance < worst_case_cost {
-        return Err((StatusCode::PAYMENT_REQUIRED, LedgerError::InsufficientCredit { balance: snapshot.balance, requested: worst_case_cost }.to_string()));
-    }
+    });
+    task.await.map_err(|e| internal("ai_chat/task", e))?.map(Json)
+}
 
+async fn call_chat_backend(backend_url: &str, backend_key: Option<&str>, messages: Vec<serde_json::Value>, max_tokens: u32) -> Result<serde_json::Value, (StatusCode, String)> {
     let client = ai_http_client();
-    let mut body = serde_json::json!({ "messages": req.messages, "max_tokens": bounded_max_tokens });
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("stream".to_string(), serde_json::Value::Bool(false));
-    }
+    let body = serde_json::json!({ "messages": messages, "max_tokens": max_tokens, "stream": false });
     let mut rb = client.post(format!("{backend_url}/v1/chat/completions")).json(&body);
-    if let Some(key) = &backend_key {
+    if let Some(key) = backend_key {
         rb = rb.header("authorization", format!("Bearer {key}"));
     }
     let resp = rb.send().await.map_err(|e| bad_gateway(format!("AI backend request failed: {e}")))?;
     if !resp.status().is_success() {
         return Err(bad_gateway(format!("AI backend returned {}", resp.status())));
     }
-    let upstream: serde_json::Value = resp.json().await.map_err(|e| bad_gateway(format!("AI backend returned an unparseable response: {e}")))?;
-
-    let total_tokens = upstream.get("usage").and_then(|u| u.get("total_tokens")).and_then(|v| v.as_u64()).unwrap_or(bounded_max_tokens as u64);
-    let credits_spent = total_tokens.saturating_mul(rate) / 1000;
-    // The one real debit for this request: decrements the balance by the true
-    // cost AND (for a Free-tier account) increments the free-request counter,
-    // atomically, exactly once. The pre-flight peek above never mutates state,
-    // so there is no double-count regardless of what the backend actually used.
-    st.ledger.debit_ai_chat(&account, credits_spent, free_cap).map_err(debit_err)?;
-
-    Ok(Json(AiChatResp { upstream, credits_spent }))
+    resp.json().await.map_err(|e| bad_gateway(format!("AI backend returned an unparseable response: {e}")))
 }
 
 #[derive(Deserialize)]
@@ -286,26 +318,50 @@ async fn ai_transcribe(State(st): State<AiUsageState>, headers: HeaderMap, Json(
     let rate_per_minute = pricing.standard_stt_credits_per_minute.unwrap_or(0) as u64;
     let credits_cost = (req.duration_seconds as u64).saturating_mul(rate_per_minute) / 60;
 
-    let client = ai_http_client();
-    let body = serde_json::json!({ "audio_base64": req.audio_base64 });
-    let mut rb = client.post(format!("{backend_url}/v1/audio/transcriptions")).json(&body);
-    if let Some(key) = &st.backends.standard_key {
-        rb = rb.header("authorization", format!("Bearer {key}"));
-    }
-    // Debit BEFORE the call this time: unlike chat, the cost is already known
-    // in full up front (duration is client-reported, not backend-dependent),
-    // so there is no "worst-case then true-up" split needed.
-    st.ledger
-        .debit_ai_transcribe(&account, credits_cost, req.duration_seconds, pricing.free_ai_seconds_cap)
+    // The cost is known in full up front (duration is client-reported, a documented
+    // limitation), so the reservation IS the cost; it is refunded in full (balance
+    // and free-seconds counter) if the backend call fails (#926).
+    let reservation = st
+        .ledger
+        .reserve_ai(&account, credits_cost, AiReserveKind::Transcribe { duration_seconds: req.duration_seconds }, pricing.free_ai_seconds_cap)
         .map_err(debit_err)?;
 
+    let ledger = st.ledger.clone();
+    let backend_key = st.backends.standard_key.clone();
+    let audio_base64 = req.audio_base64;
+    let task = tokio::spawn(async move {
+        let outcome = call_transcribe_backend(&backend_url, backend_key.as_deref(), audio_base64).await;
+        match outcome {
+            Ok(upstream) => match ledger.settle_ai_reservation(&reservation, credits_cost) {
+                Ok(charged) => Ok(AiTranscribeResp { upstream, credits_spent: charged.unwrap_or(0) }),
+                Err(e) => {
+                    eprintln!("ct-cp ai_usage: settle failed for reservation {reservation}: {e}");
+                    Err(internal("ai_transcribe/settle", e))
+                }
+            },
+            Err(e) => {
+                if let Err(re) = ledger.refund_ai_reservation(&reservation) {
+                    eprintln!("ct-cp ai_usage: refund failed for reservation {reservation} (sweeper will retry): {re}");
+                }
+                Err(e)
+            }
+        }
+    });
+    task.await.map_err(|e| internal("ai_transcribe/task", e))?.map(Json)
+}
+
+async fn call_transcribe_backend(backend_url: &str, backend_key: Option<&str>, audio_base64: String) -> Result<serde_json::Value, (StatusCode, String)> {
+    let client = ai_http_client();
+    let body = serde_json::json!({ "audio_base64": audio_base64 });
+    let mut rb = client.post(format!("{backend_url}/v1/audio/transcriptions")).json(&body);
+    if let Some(key) = backend_key {
+        rb = rb.header("authorization", format!("Bearer {key}"));
+    }
     let resp = rb.send().await.map_err(|e| bad_gateway(format!("AI backend request failed: {e}")))?;
     if !resp.status().is_success() {
         return Err(bad_gateway(format!("AI backend returned {}", resp.status())));
     }
-    let upstream: serde_json::Value = resp.json().await.map_err(|e| bad_gateway(format!("AI backend returned an unparseable response: {e}")))?;
-
-    Ok(Json(AiTranscribeResp { upstream, credits_spent: credits_cost }))
+    resp.json().await.map_err(|e| bad_gateway(format!("AI backend returned an unparseable response: {e}")))
 }
 
 #[derive(Serialize)]

@@ -1410,6 +1410,22 @@ pub struct AiUsageSnapshot {
     pub free_seconds_used: u32,
 }
 
+/// What an AI reservation ([`SqliteLedger::reserve_ai`]) counts against the
+/// free-tier caps: one request (chat) or the reported seconds (transcription).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiReserveKind {
+    Chat,
+    Transcribe { duration_seconds: u32 },
+}
+
+/// A reservation not settled within this long is refunded by the sweeper (the AI
+/// backend call itself is bounded to 60 s).
+pub const AI_RESERVATION_TTL_SECS: i64 = 300;
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// One row of [`SqliteLedger::list_accounts`] (ADR-0025 admin console).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSummaryRow {
@@ -1454,7 +1470,16 @@ impl SqliteLedger {
                  token           BLOB NOT NULL,
                  price           INTEGER NOT NULL,
                  issued_at       INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS ai_reservations (
+                 id          TEXT PRIMARY KEY,
+                 account     BLOB NOT NULL,
+                 reserved    INTEGER NOT NULL,
+                 free_req    INTEGER NOT NULL DEFAULT 0,
+                 free_secs   INTEGER NOT NULL DEFAULT 0,
+                 created_at  INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS ai_reservations_created ON ai_reservations(created_at);",
         )?;
         // #44: `payments.confirmed` was added after the table's first release;
         // ensure it exists on a pre-existing DB so a top-up write doesn't 500.
@@ -1954,6 +1979,148 @@ impl SqliteLedger {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// #925/#926: atomically RESERVE the worst-case cost of one AI call before the
+    /// backend is touched. In ONE write transaction (single writer): sweep expired
+    /// reservations, check blocked / free cap / balance, debit `worst_case_cost`,
+    /// bump the free-tier counter, and record the reservation. N concurrent callers
+    /// therefore cannot all pass a read-only peek and overdraw: the (N+1)th sees the
+    /// already-reduced balance. Returns the reservation id; the caller MUST end it
+    /// with [`Self::settle_ai_reservation`] or [`Self::refund_ai_reservation`]
+    /// (a crash in between is covered by [`Self::sweep_expired_ai_reservations`]).
+    pub fn reserve_ai(&self, account: &AccountId, worst_case_cost: u64, kind: AiReserveKind, free_cap: Option<u32>) -> Result<String, LedgerOpError> {
+        let mut guard = self.conn.lock_safe();
+        let tx = write_tx(&mut guard)?;
+        Self::sweep_expired_in_tx(&tx, AI_RESERVATION_TTL_SECS)?;
+        let (balance, blocked, plan, requests_used) = Self::ai_row(&tx, account)?;
+        if blocked {
+            return Err(LedgerOpError::Ledger(LedgerError::AccountBlocked));
+        }
+        let is_free_tier = plan.is_none();
+        let (free_req, free_secs) = match kind {
+            AiReserveKind::Chat => (1i64, 0i64),
+            AiReserveKind::Transcribe { duration_seconds } => (0i64, duration_seconds as i64),
+        };
+        if is_free_tier {
+            if let Some(cap) = free_cap {
+                let used = match kind {
+                    AiReserveKind::Chat => requests_used,
+                    AiReserveKind::Transcribe { .. } => {
+                        tx.query_row("SELECT free_ai_seconds_used FROM accounts WHERE account = ?1", params![&account.0[..]], |r| r.get::<_, i64>(0))?.max(0) as u32
+                    }
+                };
+                if used >= cap {
+                    return Err(LedgerOpError::Ledger(LedgerError::FreeAiCapExceeded));
+                }
+            }
+        }
+        Self::check_balance(balance, worst_case_cost)?;
+        // Only a free-tier account's counters are touched (and thus only those are
+        // rolled back on refund): record what was actually incremented.
+        let (inc_req, inc_secs) = if is_free_tier { (free_req, free_secs) } else { (0, 0) };
+        tx.execute(
+            "UPDATE accounts SET balance = balance - ?1, free_ai_requests_used = free_ai_requests_used + ?2, free_ai_seconds_used = free_ai_seconds_used + ?3 WHERE account = ?4",
+            params![worst_case_cost as i64, inc_req, inc_secs, &account.0[..]],
+        )?;
+        let mut idb = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut idb);
+        let id: String = idb.iter().map(|b| format!("{b:02x}")).collect();
+        tx.execute(
+            "INSERT INTO ai_reservations (id, account, reserved, free_req, free_secs, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, &account.0[..], worst_case_cost as i64, inc_req, inc_secs, unix_now_secs()],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Settle a reservation to the ACTUAL cost: the unused part of the reservation
+    /// is credited back; if the actual cost exceeds it (an under-estimated prompt),
+    /// the shortfall is taken from what is left of the balance (never below zero,
+    /// never nothing). Idempotent: a reservation already settled, refunded or swept
+    /// is a no-op returning `Ok(None)`. Returns the credits finally charged.
+    pub fn settle_ai_reservation(&self, id: &str, actual_cost: u64) -> Result<Option<u64>, LedgerOpError> {
+        let mut guard = self.conn.lock_safe();
+        let tx = write_tx(&mut guard)?;
+        let Some((account, reserved, _, _)) = Self::take_reservation(&tx, id)? else {
+            return Ok(None);
+        };
+        let actual = actual_cost.min(i64::MAX as u64) as i64;
+        let charged = if actual <= reserved {
+            tx.execute("UPDATE accounts SET balance = balance + ?1 WHERE account = ?2", params![reserved - actual, account])?;
+            actual
+        } else {
+            let balance: i64 = tx.query_row("SELECT balance FROM accounts WHERE account = ?1", params![account], |r| r.get(0))?;
+            let extra = (actual - reserved).min(balance.max(0));
+            tx.execute("UPDATE accounts SET balance = balance - ?1 WHERE account = ?2", params![extra, account])?;
+            reserved + extra
+        };
+        tx.commit()?;
+        Ok(Some(charged as u64))
+    }
+
+    /// Give a reservation back IN FULL (backend error/timeout/unparseable reply):
+    /// the balance and the free-tier counters are restored. Idempotent like
+    /// [`Self::settle_ai_reservation`]. Returns whether it refunded anything.
+    pub fn refund_ai_reservation(&self, id: &str) -> Result<bool, LedgerOpError> {
+        let mut guard = self.conn.lock_safe();
+        let tx = write_tx(&mut guard)?;
+        let refunded = Self::refund_in_tx(&tx, id)?;
+        tx.commit()?;
+        Ok(refunded)
+    }
+
+    /// Crash safety: a process that dies between `reserve_ai` and settle leaves a
+    /// pending row. Reservations older than `ttl_secs` (the backend call is bounded
+    /// to 60 s, so the default TTL is far beyond any live request) are refunded in
+    /// full -- the customer is never silently charged for work that may not have
+    /// happened. Runs on every reserve and on startup. Returns how many were swept.
+    pub fn sweep_expired_ai_reservations(&self, ttl_secs: i64) -> Result<usize, LedgerOpError> {
+        let mut guard = self.conn.lock_safe();
+        let tx = write_tx(&mut guard)?;
+        let n = Self::sweep_expired_in_tx(&tx, ttl_secs)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    fn sweep_expired_in_tx(tx: &rusqlite::Transaction, ttl_secs: i64) -> Result<usize, LedgerOpError> {
+        let cutoff = unix_now_secs().saturating_sub(ttl_secs);
+        let ids: Vec<String> = {
+            let mut st = tx.prepare("SELECT id FROM ai_reservations WHERE created_at <= ?1")?;
+            let rows = st.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            Self::refund_in_tx(tx, id)?;
+            eprintln!("ct-cp ai_usage: expired AI reservation {id} refunded in full (settlement never arrived)");
+        }
+        Ok(ids.len())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn take_reservation(tx: &rusqlite::Transaction, id: &str) -> Result<Option<(Vec<u8>, i64, i64, i64)>, LedgerOpError> {
+        let row = tx
+            .query_row("SELECT account, reserved, free_req, free_secs FROM ai_reservations WHERE id = ?1", params![id], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+            })
+            .optional()?;
+        if row.is_some() {
+            tx.execute("DELETE FROM ai_reservations WHERE id = ?1", params![id])?;
+        }
+        Ok(row)
+    }
+
+    fn refund_in_tx(tx: &rusqlite::Transaction, id: &str) -> Result<bool, LedgerOpError> {
+        let Some((account, reserved, free_req, free_secs)) = Self::take_reservation(tx, id)? else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE accounts SET balance = balance + ?1, \
+             free_ai_requests_used = MAX(0, free_ai_requests_used - ?2), \
+             free_ai_seconds_used = MAX(0, free_ai_seconds_used - ?3) WHERE account = ?4",
+            params![reserved, free_req, free_secs, account],
+        )?;
+        Ok(true)
     }
 
     /// Shared row fetch for both AI-debit methods: `(balance, blocked, plan, free_ai_requests_used)`.
