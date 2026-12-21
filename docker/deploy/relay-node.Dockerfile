@@ -22,7 +22,7 @@
 # the same release; any mismatch, missing file or unknown architecture aborts the build.
 # Pass CT_AGENT_SHA256=<hex> to additionally pin the expected digest out of band.
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS fetch
-ARG CT_AGENT_REF=v0.8.0
+ARG CT_AGENT_REF=v0.8.1
 ARG CT_AGENT_SHA256=
 ARG TARGETARCH
 RUN apt-get update \
