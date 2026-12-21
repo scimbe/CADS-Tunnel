@@ -77,6 +77,28 @@ fn apply_access_aud(v: OidcVerifier, access_aud: Option<&str>, client_aud: &[(St
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // #948: host-local lost-key recovery for an edge identity binding. Deliberately a
+    // command on the host (it needs the database file) and not an endpoint: the shared admin
+    // token every edge holds must not be able to clear a binding. Runs before anything
+    // else is initialised and exits.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("edge-unbind") {
+        let Some(id) = args.next() else {
+            eprintln!("usage: ct-control-plane edge-unbind <edge-id>   (CT_CONTROL_PLANE_DB selects the database)");
+            std::process::exit(2);
+        };
+        let db = std::env::var("CT_CONTROL_PLANE_DB").unwrap_or_else(|_| "control-plane.db".to_string());
+        return match ct_control_plane::edge_mesh::unbind_on_host(&db, &id) {
+            Ok(msg) => {
+                println!("{msg}");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("edge-unbind: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
     // Post-quantum hybrid TLS key exchange for every rustls/quinn config of this process
     // (CT_TLS_PQ_ONLY=1 drops the classical fallback); see ct_common::tls_provider.
     ct_common::tls_provider::install_default();

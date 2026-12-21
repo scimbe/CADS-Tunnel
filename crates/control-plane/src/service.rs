@@ -163,8 +163,9 @@ pub(crate) fn admin_gate_startup_line(configured: bool) -> String {
          (#194, seit diesem Fix auch #543 -- beide praegen ein Zugangsmittel ohne \
          Besitznachweis), aber diese Faehigkeiten stehen OHNE Nachweis offen: \
          Routing-Registry schreiben (/registry/register), Agentenverzeichnis schreiben, \
-         Pipelines veroeffentlichen, edge-mesh. Fuer einen oeffentlich erreichbaren Betrieb ist \
-         das falsch."
+         Pipelines veroeffentlichen. Die edge-mesh-Routen (/internal/edges/*: Heartbeat, \
+         Lookup, Rehydrate, Rebind) sind seit #934 ebenfalls GAR NICHT eingehaengt (404). \
+         Fuer einen oeffentlich erreichbaren Betrieb ist der Rest falsch."
             .to_string()
     }
 }
@@ -8030,7 +8031,7 @@ mod tests {
         assert!(off.contains("WARNUNG"), "an ungated deployment must say so: {off}");
         // Named capabilities, not a vague "admin routes are open" -- the operator's response
         // differs per route, and the two credential-minting ones are the reason this matters.
-        for route in ["/enroll/issue", "/registry/register", "/bootstrap/mint"] {
+        for route in ["/enroll/issue", "/registry/register", "/bootstrap/mint", "/internal/edges/*"] {
             assert!(off.contains(route), "the warning must name {route}: {off}");
         }
         assert!(

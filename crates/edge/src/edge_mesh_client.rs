@@ -150,7 +150,7 @@ impl HeartbeatSigner {
     /// Load the 32-byte seed (64 hex) from `path`, creating it (mode 0600, random) if the
     /// file does not exist. An ephemeral key would be useless: the control plane binds the
     /// first key it sees to this edge id, so a key lost on restart locks the edge out until
-    /// an operator runs `rebind`.
+    /// an operator runs `ct-control-plane edge-unbind <id>` on the control-plane host (#948).
     pub fn load_or_create(path: &str, mode: SignMode) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(txt) => {

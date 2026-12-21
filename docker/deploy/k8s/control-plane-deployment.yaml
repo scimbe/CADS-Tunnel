@@ -16,7 +16,9 @@
 # config.yaml) for host-ownership authorize/revoke and tunnel revoke pushes,
 # and also gates this control plane's own machine-writer endpoints
 # (/enroll/issue, /registry/*, etc., #87/#90/#161) -- unset leaves those
-# routes open (dev/back-compat), same as compose's CT_CP_EDGE_ADMIN_TOKEN.
+# routes open (dev/back-compat), same as compose's CT_CP_EDGE_ADMIN_TOKEN --
+# EXCEPT the edge-mesh routes (/internal/edges/*), which are not mounted at all without
+# the token (#934).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
