@@ -5,7 +5,13 @@ import { chromium } from 'playwright';
 
 const KC = 'https://auth.bunsenbrenner.org/realms/ct-demo';
 const AUTH = `${KC}/protocol/openid-connect/auth?client_id=ct-portal&redirect_uri=https%3A%2F%2Fbunsenbrenner.org%2Fportal%2Fcallback&response_type=code&scope=openid`;
-const EMAIL = 'ui-sweep-probe@example.org', PASS = 'UiSweep!2026x';
+// #949: Zugangsdaten nie im Repo. Ein Testkonto legt scripts/create-realm-test-account.sh an;
+// Adresse und Passwort kommen nur aus der Umgebung.
+const EMAIL = process.env.KC_SWEEP_EMAIL, PASS = process.env.KC_SWEEP_PASSWORD;
+if (!EMAIL || !PASS) {
+  console.error('KC_SWEEP_EMAIL und KC_SWEEP_PASSWORD setzen (Testkonto, siehe scripts/create-realm-test-account.sh)');
+  process.exit(2);
+}
 
 const rgb = s => (s || '').match(/\d+/g)?.slice(0, 3).map(Number) ?? null;
 const lum = c => { const f = c.map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }); return .2126 * f[0] + .7152 * f[1] + .0722 * f[2]; };

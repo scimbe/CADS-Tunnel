@@ -23,6 +23,14 @@ pattern='-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{3
 # SHA-256 hashes, test vectors (which are separate `hk = "…"` variables, not `VAR=<hex>` literals),
 # commit refs. Verified 0 matches across the current tree.
 pattern="$pattern|CT_CHANNEL_(HOLDER|NOISE|OPERATOR)_KEY[\"']?[[:space:]]*[=:][[:space:]]*[\"']?[0-9a-fA-F]{64}"
+# #949: a literal password assigned in code or a script (`PASS = '...'`, `password: "..."`,
+# `KC_ADMIN_PASSWORD='...'`). A live-realm test account's password sat in a public script this
+# way, and none of the shapes above caught it. Values that are empty, an env/template reference
+# ($X, ${X}, <placeholder>, {{x}}) or shorter than six characters do not trip. Applied only to the
+# operator-facing trees in $pw_paths: the vendored agent prompts under .claude/ carry example
+# logins in prose. Verified 0 matches across those trees at introduction.
+pw_pattern="(^|[^A-Za-z0-9])([A-Za-z0-9]*_)?(PASS|PASSWORD|PASSWD|[Pp]ass|[Pp]assword|[Pp]asswd)[A-Za-z0-9_]*[\"']?[[:space:]]*[=:][[:space:]]*[\"'][^\"'\$<{[:space:]][^\"']{5,}[\"']"
+pw_paths='scripts/ docker/ examples/ config/ crates/ formal/'
 
 # Self-test (#79 regression guard): prove the pattern catches each credential shape
 # and does not false-positive on benign text. Synthetic placeholders only — this
@@ -48,6 +56,22 @@ if [ "${1:-}" = "--selftest" ]; then
   # NOT trip — else every push would false-positive on the codebase's many hashes/test keys.
   printf 'gate.json sha256 = a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90\n' \
     | grep -Eq -e "$pattern" && { echo "SELFTEST FAIL: false positive on a bare 64-hex hash (#198)"; rc=1; }
+  for s in \
+    "const EMAIL = 'probe@example.org', PASS = 'Probe!2026x';" \
+    'KC_ADMIN_PASSWORD="Sw0rdfish-42"' \
+    "  password: 'Hunter2-correct'"
+  do
+    printf '%s\n' "$s" | grep -Eq -e "$pw_pattern" || { echo "SELFTEST FAIL: password literal missed (#949): $s"; rc=1; }
+  done
+  for s in \
+    'const PASS = process.env.KC_SWEEP_PASSWORD;' \
+    'KC_ADMIN_PASSWORD="${KC_ADMIN_PASSWORD:?}"' \
+    'KC_ADMIN_PASSWORD=""' \
+    "password: '<set-me>'" \
+    "--password '\$PW'"
+  do
+    printf '%s\n' "$s" | grep -Eq -e "$pw_pattern" && { echo "SELFTEST FAIL: false positive on a password reference (#949): $s"; rc=1; }
+  done
   [ "$rc" -eq 0 ] && echo "SELFTEST OK: PEM/AWS/Google/GitHub + raw channel-key shapes detected, no false positive"
   exit "$rc"
 fi
@@ -91,6 +115,20 @@ done)
 if [ -n "$hits" ]; then
   fail "credential material in tracked file(s):"
   echo "$hits"
+fi
+
+# 4. #949: literal passwords in the operator-facing trees.
+pw_hits=$(printf '%s\n' "$tracked_files" | while IFS= read -r f; do
+  case "$f" in
+    *.example|scripts/check-no-secrets.sh) continue ;;
+  esac
+  for d in $pw_paths; do
+    case "$f" in ("$d"*) grep -EIlq -e "$pw_pattern" "$f" 2>/dev/null && echo "$f"; break ;; esac
+  done
+done)
+if [ -n "$pw_hits" ]; then
+  fail "literal password in tracked file(s) -- read it from the environment instead:"
+  echo "$pw_hits"
 fi
 
 [ "$status" -eq 0 ] && echo "SECRET-GUARD OK: no committed secrets"
