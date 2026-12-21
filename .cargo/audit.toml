@@ -23,4 +23,51 @@ ignore = [
     # (crates/control-plane/src/portal.rs) — the Marvin attack targets RSA PRIVATE-key operations,
     # which this service never performs in production.
     "RUSTSEC-2023-0071",
+
+    # Added 2026-11-15, cargo-audit remediation pass (session_017HJqFBnMi3BvS8x5aFyMJ6).
+    # EXPIRES 2027-02-13 -- re-run `cargo audit` and `cargo tree -i hickory-proto@0.25.2 -e normal`
+    # / `cargo tree -i hickory-resolver@0.25.2 -e normal` before this date; if either now prints a
+    # real dependent, remove this block and fix for real instead of renewing the expiry.
+    #
+    # The real, compiled hickory-proto/hickory-resolver line (0.26.1 at the time of the original
+    # 0118/0119 ignores above) was upgraded to 0.26.3 in this same pass, which is why 0490, 0491,
+    # 0487, 0489, 0488, 0514, 0513, 0516 and 0515 no longer appear for that line. What's left below
+    # all affect ONLY the second, still-resolved 0.25.2 copy -- the exact same inert optional
+    # dependency the 0118/0119 comment above already documents: `libp2p-dns`/`libp2p-mdns`
+    # (optional deps of the `libp2p` facade crate's own "dns"/"mdns" features), pulled in only
+    # because this workspace's root Cargo.toml enables `libp2p`'s "tokio" feature, whose weak
+    # `libp2p-dns?/tokio` / `libp2p-mdns?/tokio` forwarding keeps a resolver entry for them in
+    # Cargo.lock even though neither "dns" nor "mdns" is itself ever turned on. Confirmed inert the
+    # same way as 0118/0119: `cargo tree -i hickory-proto@0.25.2 -e normal` (and the hickory-resolver
+    # equivalent) print nothing, including after a from-scratch `cargo generate-lockfile`.
+    "RUSTSEC-2026-0490",  # hickory-proto 0.25.2 zone-file lexer panic -- inert libp2p-dns/mdns copy
+    "RUSTSEC-2026-0491",  # hickory-proto 0.25.2 record-count memory amplification -- inert, same copy
+    "RUSTSEC-2026-0532",  # hickory-proto 0.25.2 parent-side NSEC3 zone-cut -- inert, same copy
+    "RUSTSEC-2026-0512",  # hickory-proto 0.25.2 DNSSEC unrelated-RRset accepted -- inert, same copy
+    "RUSTSEC-2026-0505",  # hickory-proto 0.25.2 NSEC3 owner-name not checked -- inert, same copy
+    "RUSTSEC-2026-0531",  # hickory-proto 0.25.2 child-side NSEC/NSEC3 no-DS -- inert, same copy
+    "RUSTSEC-2026-0511",  # hickory-proto 0.25.2 NXDOMAIN for empty non-terminal -- inert, same copy
+    "RUSTSEC-2026-0487",  # hickory-proto 0.25.2 SVCB/HTTPS alpn parse panic -- inert, same copy
+    "RUSTSEC-2026-0504",  # hickory-proto 0.25.2 inverted NSEC3 comparison -- inert, same copy
+    "RUSTSEC-2026-0530",  # hickory-proto 0.25.2 parent-side NSEC zone-cut -- inert, same copy
+    "RUSTSEC-2026-0489",  # hickory-proto 0.25.2 SVCB/HTTPS quote-char panic -- inert, same copy
+    "RUSTSEC-2026-0514",  # hickory-resolver 0.25.2 DNSSEC-failed records returned -- inert, same copy
+
+    # Added 2026-11-18: three more hickory-proto 0.25.2 DNSSEC advisories, same inert
+    # libp2p-dns/mdns copy as the block above (re-checked: `cargo tree [--target all] -i
+    # hickory-proto@0.25.2 -e normal` prints nothing). Compiled 0.26.3 is unaffected
+    # (fixed in >= 0.26.0-beta.1). Same expiry 2027-02-13 as the block above.
+    "RUSTSEC-2026-0549",  # hickory-proto 0.25.2 NSEC3 NODATA at apex accepted -- inert, same copy
+    "RUSTSEC-2026-0550",  # hickory-proto 0.25.2 unsigned NSEC/NSEC3 in proof -- inert, same copy
+    "RUSTSEC-2026-0551",  # hickory-proto 0.25.2 other-class records marked secure -- inert, same copy
+
+    # Added 2026-12-04 (PR #1166 audit gate). EXPIRES 2027-03-04 -- re-check before then.
+    # curve25519-dalek 4.1.3 IS compiled (via ed25519-dalek 2 / x25519-dalek 2; the patched 5.x
+    # line needs the dalek 3.x API). The advisory affects only the AVX-512 IFMA backend, which
+    # 4.1.3 compiles solely under `cfg(all(curve25519_dalek_backend = "simd", nightly))`
+    # (src/backend/mod.rs); this workspace builds on the pinned stable toolchain 1.98.1
+    # (rust-toolchain.toml) and sets no such cfg, so the serial/AVX2 backends are used.
+    # tracker-demo (no rust-toolchain.toml): CI builds with the runner's stable toolchain, never
+    # nightly, and sets no such cfg either -- same conclusion.
+    "RUSTSEC-2026-0620",  # curve25519-dalek AVX-512 scalar-mul bug -- backend not compiled (stable)
 ]
