@@ -99,6 +99,42 @@ pub fn solve(challenge: &Challenge, token: &RoutingToken) -> Result<u64, Difficu
     }
 }
 
+/// How many hashes [`solve_cancellable`] computes between two looks at its cancel flag. One
+/// relaxed atomic load per 4096 SHA-256 hashes is far below measurement noise, while a cancel
+/// still takes effect within well under a millisecond.
+const CANCEL_CHECK_INTERVAL: u64 = 4096;
+
+/// [`solve`] that stops when `cancel` is set (#932). Returns `Ok(None)` if it was cancelled
+/// before a solution was found.
+///
+/// A caller that runs the solve on a blocking thread cannot stop it by dropping the future that
+/// awaits it: `spawn_blocking` work is not cancelled by `tokio::time::timeout` or by dropping the
+/// `JoinHandle`, so a solve for an Edge-supplied difficulty of up to
+/// [`MAX_CLIENT_SOLVABLE_DIFFICULTY`] (about 2^32 hashes) kept a core busy long after the setup
+/// deadline had already reported a timeout. The flag is the cooperative cancellation point the
+/// loop checks every [`CANCEL_CHECK_INTERVAL`] hashes. The difficulty cap is enforced exactly as
+/// in [`solve`], and the solution found is the same for the same inputs.
+pub fn solve_cancellable(
+    challenge: &Challenge,
+    token: &RoutingToken,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<u64>, DifficultyTooHigh> {
+    use std::sync::atomic::Ordering;
+    if challenge.difficulty > MAX_CLIENT_SOLVABLE_DIFFICULTY {
+        return Err(DifficultyTooHigh(challenge.difficulty));
+    }
+    let mut solution = 0u64;
+    loop {
+        if solution % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if verify(challenge, token, solution) {
+            return Ok(Some(solution));
+        }
+        solution += 1;
+    }
+}
+
 /// Why a gated rendezvous request was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GateError {
@@ -252,6 +288,47 @@ mod tests {
             difficulty: (actual + 1) as u8,
         };
         assert_eq!(check_request(&harder, &req), Err(GateError::BadProofOfWork));
+    }
+
+    /// #932: a set cancel flag stops the solve at once, even for a difficulty that would
+    /// otherwise run for minutes (the cap-level 2^32 case a hostile Edge can demand).
+    #[test]
+    fn solve_cancellable_stops_when_the_flag_is_set_932() {
+        use std::sync::atomic::AtomicBool;
+        let c = challenge(MAX_CLIENT_SOLVABLE_DIFFICULTY);
+        let t = RoutingToken([9u8; 32]);
+        let cancel = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        assert_eq!(solve_cancellable(&c, &t, &cancel), Ok(None));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "pre-set flag returns immediately");
+
+        // Set mid-solve from another thread: the loop notices it within the check interval.
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(solve_cancellable(&c, &t, &cancel), Ok(None));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "cancelled mid-solve");
+        setter.join().unwrap();
+    }
+
+    /// #932: without a cancel the cancellable solve finds the very same solution as [`solve`],
+    /// and keeps the #413 difficulty cap.
+    #[test]
+    fn solve_cancellable_matches_solve_and_keeps_the_cap_932() {
+        use std::sync::atomic::AtomicBool;
+        let c = challenge(12);
+        let t = RoutingToken([3u8; 32]);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(solve_cancellable(&c, &t, &cancel), Ok(Some(solve(&c, &t).unwrap())));
+        let too_hard = challenge(MAX_CLIENT_SOLVABLE_DIFFICULTY + 1);
+        assert_eq!(
+            solve_cancellable(&too_hard, &t, &cancel),
+            Err(DifficultyTooHigh(MAX_CLIENT_SOLVABLE_DIFFICULTY + 1))
+        );
     }
 
     #[test]
