@@ -106,6 +106,12 @@ if [ -n "$COMMIT" ] && [ "$COMMIT" != "unknown" ]; then
     || log "WARNUNG: Commit $COMMIT nicht auscheckbar — es wird der aktuelle Stand benutzt"
 fi
 
+# Die Compose-Dateien verlangen CT_TESTBED_TAG (auch fuer `down`); ohne Eintrag in .env
+# wird er aus dem ausgecheckten Commit abgeleitet, wie in deploy-selfhost.sh.
+if [ -z "${CT_TESTBED_TAG:-}" ] && ! grep -q '^CT_TESTBED_TAG=..*' "$SRC/docker/deploy/.env" 2>/dev/null; then
+  export CT_TESTBED_TAG="main-$(git -C "$SRC" rev-parse --short HEAD)"
+fi
+
 log "Stack stoppen (falls er läuft)"
 docker compose -f "$SRC/docker/deploy/compose.selfhost.yml" \
   -f "$SRC/docker/deploy/compose.frontdoor.yml" -f "$SRC/docker/deploy/compose.sso.yml" \

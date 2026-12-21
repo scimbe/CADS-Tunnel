@@ -132,6 +132,12 @@ docker_() {
     docker "$@"
   fi
 }
+# The compose files take their image tag from CT_TESTBED_TAG (required, never `latest`).
+# Precedence: environment, then docker/deploy/.env, then the checked-out commit.
+if [ -z "${CT_TESTBED_TAG:-}" ] && ! grep -q '^CT_TESTBED_TAG=..*' "$ENV_FILE" 2>/dev/null; then
+  CT_TESTBED_TAG="main-$(git -C "$ROOT" rev-parse --short HEAD)"
+  export CT_TESTBED_TAG
+fi
 compose_() {
   local files=(-f "$COMPOSE_BASE")
   [ "$FRONTDOOR" = "1" ] && files+=(-f "$COMPOSE_FRONTDOOR")

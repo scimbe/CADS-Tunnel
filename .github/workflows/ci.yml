@@ -43,6 +43,12 @@ jobs:
       - name: Committed-secret guard
         run: bash scripts/check-no-secrets.sh
 
+      - name: Every deploy image has an explicit, non-latest tag
+        # 2026-12-21: `image: ct-testbed` (implicitly :latest) in compose.masque.yml was
+        # missed when production pinned edge and control-plane; the proxy ran an old image
+        # with critical CVEs for weeks. Our own images take a required ${CT_TESTBED_TAG:?...}.
+        run: python3 scripts/check-pinned-images.py
+
       - name: Backup publish never overwrites snapshots it did not see (#911, #947)
         # A failed fetch used to be treated like an empty remote and the force-push then
         # deleted every retained snapshot. Local bare repos, no docker/gpg/network.
