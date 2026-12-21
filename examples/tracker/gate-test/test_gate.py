@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ende-zu-Ende-Test der Anmelde-Schranke (oauth2-proxy) gegen einen Mock-IdP.
 
-Startet das in compose.tracker.yml gepinnte oauth2-proxy-Image (Digest!) mit GENAU den dort
+Startet das in compose.tracker.yml gepinnte oauth2-proxy-Image (Digest oder fester Tag aus auth.Dockerfile) mit GENAU den dort
 stehenden Flags (nur IdP-URLs auf den Mock und cookie-secure=false ausgetauscht) und prueft:
   * E-Mail-Domain: haw-hamburg.de und beliebige Subdomains zugelassen; praktikum.invalid,
     Look-alikes (evilhaw-hamburg.de, haw-hamburg.de.evil.com, haw-hamburg.de@evil) und nicht
@@ -60,7 +60,10 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 # --- Flags aus compose.tracker.yml uebernehmen ---------------------------------------------
 compose = open(os.path.join(TRACKER, "compose.tracker.yml")).read()
 svc = compose.split("  tracker-auth:\n", 1)[1].split("\nvolumes:", 1)[0]
-image = re.search(r"image: (\S+@sha256:[0-9a-f]{64})", svc).group(1)
+# Entweder ein per Digest gepinntes Upstream-Image oder der lokal aus auth.Dockerfile gebaute
+# Tag (CVE-Fix 2026-12-21); das Image muss dann vorher gebaut sein (docker compose build tracker-auth).
+m = re.search(r"image: (\S+@sha256:[0-9a-f]{64})", svc) or re.search(r"dockerfile: auth\.Dockerfile\n\s+image: (\S+:\S+)", svc)
+image = m.group(1)
 flags = [m.group(1) for m in re.finditer(r"^\s+- (--\S.*)$", svc, re.M)]
 assert any(f.startswith("--email-domain=*.haw-hamburg.de") for f in flags) and "--email-domain=haw-hamburg.de" in flags, "Domain-Flags fehlen in compose"
 assert "--insecure-oidc-allow-unverified-email" not in " ".join(flags)
