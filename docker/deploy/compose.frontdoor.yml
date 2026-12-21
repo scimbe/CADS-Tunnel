@@ -138,8 +138,11 @@ services:
       #                         security.txt stays a 404 (no contact is invented)
       #   SECURITY_CSP          report-only (default) | enforce | off  (see docs/ops/runbook.md)
       #   SECURITY_HSTS_INCLUDE_SUBDOMAINS  0 drops includeSubDomains from HSTS
+      #   SECURITY_HSTS_MAX_AGE  seconds, default 86400 (1 day); raise in stages
+      #                          86400 -> 2592000 -> 31536000, 0 withdraws HSTS
       CT_SECURITY_TXT_CONTACT: "${SECURITY_TXT_CONTACT:-}"
       CT_SECURITY_CSP: "${SECURITY_CSP:-}"
       CT_SECURITY_HSTS_INCLUDE_SUBDOMAINS: "${SECURITY_HSTS_INCLUDE_SUBDOMAINS:-}"
+      CT_SECURITY_HSTS_MAX_AGE: "${SECURITY_HSTS_MAX_AGE:-}"
     volumes:
       - "${PORTAL_CERT_DIR:?set PORTAL_CERT_DIR=<dir with portal fullchain.pem+privkey.pem>}:/certs/portal:ro"

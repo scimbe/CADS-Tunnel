@@ -13,9 +13,13 @@
 //!
 //! Headers set on a configured host (a header the handler already set is kept):
 //!
-//! - `Strict-Transport-Security: max-age=31536000; includeSubDomains` (no `preload`).
-//!   `includeSubDomains` covers every customer tunnel name in the zone; set
-//!   `CT_SECURITY_HSTS_INCLUDE_SUBDOMAINS=0` to drop it.
+//! - `Strict-Transport-Security: max-age=<CT_SECURITY_HSTS_MAX_AGE>; includeSubDomains` (no
+//!   `preload`). `includeSubDomains` covers every customer tunnel name in the zone; set
+//!   `CT_SECURITY_HSTS_INCLUDE_SUBDOMAINS=0` to drop it. `max-age` defaults to one day
+//!   ([`HSTS_MAX_AGE_DEFAULT`]) so a first rollout can be undone within a day; raise it in
+//!   stages (e.g. 86400 -> 2592000 -> 31536000) once every name in the zone has stayed on valid
+//!   HTTPS. `0` withdraws HSTS from browsers that fetch it again. Values above
+//!   [`HSTS_MAX_AGE_MAX`] or not a number fall back to the default with a warning.
 //! - `X-Content-Type-Options: nosniff`
 //! - `Referrer-Policy: strict-origin-when-cross-origin`
 //! - `Permissions-Policy`: camera, microphone, geolocation and other powerful features denied.
@@ -50,6 +54,12 @@ use axum::Router;
 pub const SECURITY_TXT_PATH: &str = "/.well-known/security.txt";
 /// How far ahead the generated `Expires` lies. RFC 9116 asks for less than a year.
 pub const SECURITY_TXT_VALIDITY_DAYS: u64 = 180;
+
+/// HSTS `max-age` (seconds) when `CT_SECURITY_HSTS_MAX_AGE` is unset or invalid: one day.
+pub const HSTS_MAX_AGE_DEFAULT: u64 = 86_400;
+
+/// Largest accepted `CT_SECURITY_HSTS_MAX_AGE`: two years.
+pub const HSTS_MAX_AGE_MAX: u64 = 63_072_000;
 
 /// Content-Security-Policy of the portal host.
 ///
@@ -123,11 +133,24 @@ impl SecurityHeaders {
             set("CT_SECURITY_HSTS_INCLUDE_SUBDOMAINS").as_deref(),
             Some("0" | "false" | "no" | "off")
         );
-        let hsts = HeaderValue::from_static(if include_sub {
-            "max-age=31536000; includeSubDomains"
+        let max_age = match set("CT_SECURITY_HSTS_MAX_AGE") {
+            None => HSTS_MAX_AGE_DEFAULT,
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) if n <= HSTS_MAX_AGE_MAX => n,
+                _ => {
+                    eprintln!(
+                        "ct-control-plane: CT_SECURITY_HSTS_MAX_AGE={v:?} is not 0..={HSTS_MAX_AGE_MAX} -- using {HSTS_MAX_AGE_DEFAULT}"
+                    );
+                    HSTS_MAX_AGE_DEFAULT
+                }
+            },
+        };
+        let hsts = HeaderValue::from_str(&if include_sub {
+            format!("max-age={max_age}; includeSubDomains")
         } else {
-            "max-age=31536000"
-        });
+            format!("max-age={max_age}")
+        })
+        .expect("digits and ASCII only");
 
         let mode = match set("CT_SECURITY_CSP").as_deref() {
             None | Some("report-only") => CspMode::ReportOnly,
@@ -157,7 +180,7 @@ impl SecurityHeaders {
         }
 
         eprintln!(
-            "ct-control-plane: security headers on for host(s) {}; HSTS includeSubDomains={include_sub}; CSP={mode:?}; security.txt {}",
+            "ct-control-plane: security headers on for host(s) {}; HSTS max-age={max_age} includeSubDomains={include_sub}; CSP={mode:?}; security.txt {}",
             hosts.join(","),
             if contacts.is_empty() { "off (CT_SECURITY_TXT_CONTACT unset)" } else { "served" }
         );
@@ -323,7 +346,7 @@ mod tests {
         let a = app(cfg(&[BASE]));
         let r = get_path(&a, Some("portal.example.org"), "/", &[]).await;
         let h = r.headers();
-        assert_eq!(h["strict-transport-security"], "max-age=31536000; includeSubDomains");
+        assert_eq!(h["strict-transport-security"], "max-age=86400; includeSubDomains");
         assert_eq!(h["x-content-type-options"], "nosniff");
         assert_eq!(h["referrer-policy"], "strict-origin-when-cross-origin");
         assert!(h["permissions-policy"].to_str().unwrap().contains("camera=()"));
@@ -363,10 +386,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hsts_max_age_stages_and_invalid_values() {
+        for (v, want) in [
+            ("2592000", "max-age=2592000; includeSubDomains"),
+            ("31536000", "max-age=31536000; includeSubDomains"),
+            ("0", "max-age=0; includeSubDomains"),
+            ("63072001", "max-age=86400; includeSubDomains"),
+            ("-1", "max-age=86400; includeSubDomains"),
+            ("1y", "max-age=86400; includeSubDomains"),
+        ] {
+            let a = app(cfg(&[BASE, ("CT_SECURITY_HSTS_MAX_AGE", v)]));
+            let r = get_path(&a, Some("portal.example.org"), "/", &[]).await;
+            assert_eq!(r.headers()["strict-transport-security"], want, "CT_SECURITY_HSTS_MAX_AGE={v}");
+        }
+    }
+
+    #[tokio::test]
     async fn options_hsts_subdomains_and_csp_modes() {
         let a = app(cfg(&[BASE, ("CT_SECURITY_HSTS_INCLUDE_SUBDOMAINS", "0"), ("CT_SECURITY_CSP", "enforce")]));
         let r = get_path(&a, Some("portal.example.org"), "/", &[]).await;
-        assert_eq!(r.headers()["strict-transport-security"], "max-age=31536000");
+        assert_eq!(r.headers()["strict-transport-security"], "max-age=86400");
         assert_eq!(r.headers()["content-security-policy"], CSP);
         assert!(r.headers().get("content-security-policy-report-only").is_none());
 
