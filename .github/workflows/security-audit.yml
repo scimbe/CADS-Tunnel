@@ -1,0 +1,41 @@
+name: Security audit (daily)
+
+# Der PR-Audit in ci.yml sieht nur, was ein PR beruehrt. Neue Advisories erscheinen aber
+# auch ohne jede Code-Aenderung (RUSTSEC-2026-0649/0650/0659 zu serde_json liessen
+# ploetzlich jede PR rot werden). Dieser Lauf prueft taeglich alle Lockfiles auf main und
+# haelt EIN Issue aktuell, damit die Aktualisierung vor dem naechsten roten PR passiert.
+# Logik und Dry-run: scripts/audit-issue.sh.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: security-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # rust-toolchain.toml pinnt 1.98.1 samt wasm32-Target; fuer den Audit genuegt die
+      # vorinstallierte stabile Toolchain, ohne dass rustup etwas nachlaedt.
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: never
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-audit (pinned)
+        run: cargo install cargo-audit --locked --version 0.22.2
+
+      - name: Audit all lockfiles, maintain the issue
+        # Exit 1 = Schwachstellen gefunden (Issue angelegt/aktualisiert, Lauf bewusst rot),
+        # Exit 2 = Werkzeugfehler (nie als "sauber" gewertet).
+        run: bash scripts/audit-issue.sh
