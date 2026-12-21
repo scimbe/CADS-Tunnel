@@ -289,7 +289,12 @@ services:
   # service, recreate/restart the edge too (it needs recreating for this change anyway).
   keycloak-proxy:
     logging: *default-logging
-    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    # CVE-Fix 2026-12-21: caddy:2.11.9-alpine hatte 21 HIGH (Go 1.27.3, x/net 0.60, compress 1.20.1,
+    # busybox/openssl). Gleiches Caddy-Release, neu gebaut: keycloak-proxy.Dockerfile.
+    build:
+      context: .
+      dockerfile: keycloak-proxy.Dockerfile
+    image: ct-keycloak-proxy:caddy2.11.9-go1.27.5-1
     command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
     user: "65532:65532"
     read_only: true
