@@ -164,3 +164,55 @@ async fn client_disconnect_mid_call_is_still_settled() {
     assert_eq!(mock.finished.load(Ordering::SeqCst), 1);
     assert_eq!(ledger.balance(&account).unwrap(), 5000 - 300, "settled to the reported usage despite the disconnect");
 }
+
+/// Ledger-level lifecycle: settle credits back the unused part, settle/refund are
+/// idempotent, an under-estimated prompt is topped up from what is left (never
+/// below zero), and a reservation orphaned by a crash is refunded by the sweeper.
+#[test]
+fn reservation_lifecycle_settle_refund_idempotency_and_crash_sweep() {
+    use crate::storage::AiReserveKind;
+    let (ledger, account) = funded("lifecycle", 1000);
+
+    // settle below the reservation credits the difference back; a second settle/refund is a no-op
+    let id = ledger.reserve_ai(&account, 400, AiReserveKind::Chat, Some(5)).unwrap();
+    assert_eq!(ledger.balance(&account).unwrap(), 600);
+    assert_eq!(ledger.settle_ai_reservation(&id, 100).unwrap(), Some(100));
+    assert_eq!(ledger.balance(&account).unwrap(), 900);
+    assert_eq!(ledger.settle_ai_reservation(&id, 100).unwrap(), None);
+    assert!(!ledger.refund_ai_reservation(&id).unwrap());
+    assert_eq!(ledger.balance(&account).unwrap(), 900);
+    assert_eq!(ledger.ai_usage_for(&account).unwrap().unwrap().free_requests_used, 1, "a settled request stays counted");
+
+    // actual above the reservation: topped up from the remaining balance, capped at it
+    let id = ledger.reserve_ai(&account, 100, AiReserveKind::Chat, None).unwrap();
+    assert_eq!(ledger.settle_ai_reservation(&id, 5000).unwrap(), Some(100 + 800));
+    assert_eq!(ledger.balance(&account).unwrap(), 0);
+
+    // full refund restores balance and the free-request counter; double refund is a no-op
+    ledger.credit(&account, 50).unwrap();
+    let used = ledger.ai_usage_for(&account).unwrap().unwrap().free_requests_used;
+    let id = ledger.reserve_ai(&account, 50, AiReserveKind::Chat, None).unwrap();
+    assert!(ledger.refund_ai_reservation(&id).unwrap());
+    assert!(!ledger.refund_ai_reservation(&id).unwrap());
+    assert_eq!(ledger.balance(&account).unwrap(), 50);
+    assert_eq!(ledger.ai_usage_for(&account).unwrap().unwrap().free_requests_used, used);
+
+    // crash between reserve and settle: nothing settles it; the sweeper refunds in full
+    let _orphan = ledger.reserve_ai(&account, 50, AiReserveKind::Transcribe { duration_seconds: 30 }, None).unwrap();
+    assert_eq!(ledger.balance(&account).unwrap(), 0);
+    assert_eq!(ledger.sweep_expired_ai_reservations(3600).unwrap(), 0, "young reservations are left alone");
+    assert_eq!(ledger.sweep_expired_ai_reservations(0).unwrap(), 1);
+    assert_eq!(ledger.balance(&account).unwrap(), 50);
+    assert_eq!(ledger.ai_usage_for(&account).unwrap().unwrap().free_seconds_used, 0);
+}
+
+/// The free-tier request cap is enforced atomically at reservation time.
+#[test]
+fn free_cap_is_enforced_at_reservation_and_released_by_refund() {
+    use crate::storage::AiReserveKind;
+    let (ledger, account) = funded("cap", 1000);
+    let id = ledger.reserve_ai(&account, 1, AiReserveKind::Chat, Some(1)).unwrap();
+    assert!(ledger.reserve_ai(&account, 1, AiReserveKind::Chat, Some(1)).is_err(), "cap reached while the first is in flight");
+    ledger.refund_ai_reservation(&id).unwrap();
+    ledger.reserve_ai(&account, 1, AiReserveKind::Chat, Some(1)).expect("slot released by the refund");
+}
