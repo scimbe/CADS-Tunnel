@@ -118,7 +118,10 @@ services:
     # fixes to the current release; 25.0 stopped receiving any since mid-2024. Pinned
     # exact (not a floating :26.7 tag) so a future patch release doesn't apply
     # unverified -- bump deliberately, same isolated-restore-test process each time.
-    image: quay.io/keycloak/keycloak:26.7.3
+    # 2026-12-21: 26.7.3 -> 26.8.4 (critical CVEs), pinned tag@digest. Restore test the same
+    # day on a copy of the production DB: migrations 26.8.0/26.8.2/26.8.3 ran without ERROR,
+    # 216 users and 27 clients preserved. Digest checked against quay.io and the running image.
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
     command: ["start", "--import-realm"]
     depends_on:
       keycloak-postgres:
