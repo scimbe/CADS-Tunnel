@@ -159,6 +159,12 @@ pub async fn client_tunnel_noise(
 
 /// Connect to the Edge's TCP+TLS fallback at `addr`, trusting `edge_cert`
 /// (M12.3b) — used when outbound UDP/QUIC is blocked.
+///
+/// Offers the `ct-edge` ALPN (#941): the `:443` front door routes a hello to the
+/// edge TLS-TCP relay only on that discriminator; without it the hello is classified
+/// by its SNI (`localhost` here) as a browser tunnel and the rung cannot work. The
+/// dedicated TLS-TCP listener's acceptor configures no ALPN, so rustls ignores the offer
+/// there and the handshake is unaffected.
 pub async fn tcp_tls_connect(
     addr: SocketAddr,
     edge_cert: CertificateDer<'static>,
@@ -166,9 +172,10 @@ pub async fn tcp_tls_connect(
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(edge_cert)?;
-    let cfg = rustls::ClientConfig::builder()
+    let mut cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    cfg.alpn_protocols = vec![ct_common::alpn::CT_EDGE_ALPN.as_bytes().to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
     let tcp = TcpStream::connect(addr).await?;
     let server_name = rustls::pki_types::ServerName::try_from("localhost")?;
@@ -813,6 +820,66 @@ mod tests {
     use ct_common::OriginIdentity;
     use ct_edge::transport::build_server_endpoint_with_cert;
     use std::time::Instant;
+
+    /// #941: the real ClientHello of the TLS-TCP rung must classify as the tunnel
+    /// route (`EdgeRelay`) on the `:443` front door, not as a browser tunnel for
+    /// the SNI `localhost`. The hello is captured from the real `tcp_tls_connect`.
+    #[tokio::test]
+    async fn tcp_tls_connect_client_hello_classifies_as_edge_relay_941() {
+        use tokio::io::AsyncReadExt;
+        let (_server, cert) = build_server_endpoint_with_cert().expect("cert");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dial = tokio::spawn(async move { tcp_tls_connect(addr, cert).await.map(|_| ()) });
+
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut hello = Vec::new();
+        let mut hdr = [0u8; 5];
+        sock.read_exact(&mut hdr).await.unwrap();
+        hello.extend_from_slice(&hdr);
+        let mut body = vec![0u8; u16::from_be_bytes([hdr[3], hdr[4]]) as usize];
+        sock.read_exact(&mut body).await.unwrap();
+        hello.extend_from_slice(&body);
+        drop(sock);
+        let _ = dial.await;
+
+        assert_eq!(
+            ct_edge::sni::classify_front_door(&hello, |_| false, None),
+            ct_edge::sni::FrontDoorRoute::EdgeRelay,
+            "the TLS-TCP rung's hello must carry the ct-edge ALPN"
+        );
+    }
+
+    /// #941, end to end: the real client dial through the real `:443` front-door
+    /// code path reaches the tunnel listener's admission protocol (role 'A' + token
+    /// -> "OK"), against an acceptor with no ALPN configured like the production one.
+    #[tokio::test]
+    async fn tcp_tls_connect_reaches_the_tunnel_listener_through_the_front_door_941() {
+        use ct_edge::serve::serve_front_door;
+        use ct_edge::state::EdgeState;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_unused, acceptor, cert) =
+            ct_edge::transport::build_tcp_tls_listener_at("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let state = Arc::new(EdgeState::<Connection>::new());
+        let proxies = std::collections::HashMap::new();
+        let fd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fd_addr = fd.local_addr().unwrap();
+        let fd_task = tokio::spawn(async move {
+            let (tcp, _) = fd.accept().await.unwrap();
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            serve_front_door(tcp, &state, &acceptor, &proxies, None, &challenge, None, None, None, None, None, None, None).await
+        });
+
+        let mut tls = tcp_tls_connect(fd_addr, cert).await.expect("handshake through the front door");
+        tls.write_all(b"A").await.unwrap();
+        tls.write_all(&[0x42u8; 32]).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut ack = [0u8; 2];
+        tls.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK");
+        drop(tls);
+        let _ = tokio::time::timeout(Duration::from_secs(5), fd_task).await;
+    }
 
     /// #202 (frozen): the CPU-bound PoW solve must NOT run inline on the async worker.
     /// On a single-threaded (`current_thread`) runtime there is exactly ONE async worker;

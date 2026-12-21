@@ -12,7 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// ALPN protocol id the tunnel data plane advertises on the unified :443 front
 /// door (#31): a ClientHello carrying it is routed to the edge TLS-TCP relay.
-pub const CT_EDGE_ALPN: &str = "ct-edge";
+/// Defined in `ct-common` so the client that offers it cannot drift from this
+/// classifier (#941).
+pub use ct_common::alpn::CT_EDGE_ALPN;
 
 /// ALPN protocol id an Agent-Fabric **channel** member advertises on the unified
 /// :443 front door (#106): a ClientHello carrying it is routed to the channel broker
