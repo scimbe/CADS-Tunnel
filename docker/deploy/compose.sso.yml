@@ -99,6 +99,17 @@
 # trusted ones itself. Keycloak is reached ONLY through it.
 name: ct-selfhost
 
+# Log rotation: without max-size Docker's default json-file driver grows without
+# bound (edge logs alone: ~95 MB / 2 weeks on the single-host deployment) and no
+# daemon.json is available there. 5 x 20 MB = 100 MB cap per container. YAML
+# anchors do not cross files, so every compose file defines this same block;
+# scripts/check-compose-logging.sh asserts the EFFECTIVE merged config.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   # #307: real production Postgres backend for Keycloak, replacing the single-file
   # embedded H2 (`start-dev`'s default, and what plain `start` would still use
@@ -106,6 +117,7 @@ services:
   # Separate named volume from `keycloak_data` (which still holds the migrated-away
   # H2 file as a rollback artifact, not actively read once this is live).
   keycloak-postgres:
+    logging: *default-logging
     # Pinned base (tag@digest) without gosu, run as postgres (uid 70) directly --
     # see keycloak-postgres.Dockerfile. Was the floating postgres:16-alpine, which on
     # core stayed at whatever 16.x was pulled first (16.14, with a CRITICAL in gosu).
@@ -130,6 +142,7 @@ services:
     restart: unless-stopped
 
   keycloak:
+    logging: *default-logging
     # 2026-09-08: upgraded from :25.0 -- community Keycloak only backports security
     # fixes to the current release; 25.0 stopped receiving any since mid-2024. Pinned
     # exact (not a floating :26.7 tag) so a future patch release doesn't apply
@@ -275,6 +288,7 @@ services:
   # NOTE the edge resolves CT_EDGE_AUTH_ADDR ONCE at start: after recreating this
   # service, recreate/restart the edge too (it needs recreating for this change anyway).
   keycloak-proxy:
+    logging: *default-logging
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
     user: "65532:65532"
@@ -311,6 +325,7 @@ services:
   # forwards to keycloak:8080 with trusted X-Forwarded-*). Assumes the front door +
   # Portal routing are already enabled on the edge (see the header).
   edge:
+    logging: *default-logging
     environment:
       CT_EDGE_AUTH_HOST: "${AUTH_PUBLIC_HOST:?set AUTH_PUBLIC_HOST=auth.<zone>}"
       CT_EDGE_AUTH_ADDR: "keycloak-proxy:8080"
@@ -330,6 +345,7 @@ services:
   # alone enables OIDC — the control-plane fetches the realm JWKS at startup (KC2-c).
   # Wait for Keycloak so the boot-time JWKS fetch lands.
   control-plane:
+    logging: *default-logging
     environment:
       CT_OIDC_ISSUER: "${KEYCLOAK_PUBLIC_URL:?set KEYCLOAK_PUBLIC_URL=https://<AUTH_PUBLIC_HOST>}/realms/ct-demo"
       CT_OIDC_CLIENT_ID: "ct-portal"

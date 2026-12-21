@@ -252,6 +252,17 @@ jobs:
   # WAR gueltiges JSON. Nur Keycloak kennt das Schema, also fragt dieser Job
   # Keycloak. Laeuft nur, wenn die Datei oder ihr Pruefer sich geaendert hat;
   # braucht kein Geheimnis und keine laufende Umgebung.
+  compose-logging:
+    # Cheap (no containers, no build): every service of docker/deploy/compose*.yml must have
+    # a bounded json-file log in the EFFECTIVE merged config. Without max-size the edge log
+    # alone grew ~95 MB in two weeks on the single-host deployment. ubuntu-latest ships the
+    # docker compose v2 plugin this needs.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every compose service has a bounded log (effective config)
+        run: bash scripts/check-compose-logging.sh
+
   realm-import:
     runs-on: ubuntu-latest
     steps:
