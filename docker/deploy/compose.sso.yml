@@ -124,7 +124,7 @@ services:
     build:
       context: .
       dockerfile: keycloak-postgres.Dockerfile
-    image: ct-keycloak-postgres:16.16-1
+    image: ct-keycloak-postgres:16.16-2
     environment:
       POSTGRES_DB: keycloak
       POSTGRES_USER: keycloak
