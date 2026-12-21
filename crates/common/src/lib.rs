@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 pub mod a2a;
+/// ALPN ids shared by client and edge (one definition, so the two cannot drift).
+pub mod alpn;
 /// #779: access windows / auto-expiring exposure -- the pure, wasm32-portable policy type
 /// the portal edits, the control plane stores and pushes, and the edge evaluates locally.
 pub mod access_window;
