@@ -495,17 +495,14 @@ pub(crate) async fn evaluate_one(
         }
         Some(event) => {
             let since = if event == AlertEvent::Down { reference } else { now };
-            if rate_limited(store, &a.subject, now) {
+            // #945: the budget slot is reserved atomically BEFORE sending and settled after.
+            let Some(slot) = reserve_slot(store, &a.subject, &a.tunnel_id, event, now) else {
                 record_skipped_once(store, row, event, now);
                 return;
-            }
+            };
             let payload = AlertPayload::new(event, row, since, unix_now());
             let outcome = deliver(http, &a.webhook_url, &row.secret_hex, &payload, LOOP_ATTEMPTS).await;
-            let recorded =
-                store.record_delivery(&a.tunnel_id, now, event.wire(), outcome.status(), Some(&outcome.detail));
-            if let Err(e) = recorded {
-                eprintln!("ct-cp: alerts: recording delivery for tunnel {} failed: {e}", a.tunnel_id);
-            }
+            settle_slot(store, &a.tunnel_id, slot, now, &outcome);
             let new_state = match event {
                 AlertEvent::Down => "down",
                 AlertEvent::Up => "up",
@@ -528,7 +525,9 @@ pub(crate) async fn evaluate_one(
 
 /// Whether `subject` has used up its hourly delivery budget as of `now`. A store error
 /// counts as limited: refusing one delivery is the cheaper mistake than an unbounded
-/// burst while the database is unhappy.
+/// burst while the database is unhappy. This is a read-only peek (tests, display); every
+/// delivery path must spend through [`reserve_slot`], never "check, then send" (#945).
+#[cfg(test)]
 pub(crate) fn rate_limited(store: &SqliteTunnelStore, subject: &str, now: i64) -> bool {
     match store.delivery_count_since(subject, now - 3600) {
         Ok(n) => n >= MAX_DELIVERIES_PER_HOUR,
@@ -536,6 +535,28 @@ pub(crate) fn rate_limited(store: &SqliteTunnelStore, subject: &str, now: i64) -
             eprintln!("ct-cp: alerts: counting deliveries for the rate limit failed, refusing: {e}");
             true
         }
+    }
+}
+
+/// Spend one slot of `subject`'s hourly budget BEFORE sending (#945): the check and the
+/// consumption are one atomic store step, shared by the loop and the Test button, so N
+/// concurrent deliveries can never exceed [`MAX_DELIVERIES_PER_HOUR`]. `None` = refuse
+/// (budget spent, or the store failed -- fail closed). Pair every `Some` with
+/// [`settle_slot`].
+fn reserve_slot(store: &SqliteTunnelStore, subject: &str, tunnel_id: &str, event: AlertEvent, now: i64) -> Option<i64> {
+    match store.reserve_delivery(subject, tunnel_id, now, event.wire(), MAX_DELIVERIES_PER_HOUR) {
+        Ok(slot) => slot,
+        Err(e) => {
+            eprintln!("ct-cp: alerts: reserving a delivery slot failed, refusing: {e}");
+            None
+        }
+    }
+}
+
+/// Record the real outcome on a slot taken with [`reserve_slot`].
+fn settle_slot(store: &SqliteTunnelStore, tunnel_id: &str, slot: i64, now: i64, outcome: &DeliveryOutcome) {
+    if let Err(e) = store.finish_delivery(slot, tunnel_id, now, outcome.status(), Some(&outcome.detail)) {
+        eprintln!("ct-cp: alerts: recording delivery for tunnel {tunnel_id} failed: {e}");
     }
 }
 
@@ -676,20 +697,18 @@ pub(crate) async fn test_alert(
         Err(e) => return internal("test_alert/lookup", e),
     };
     let now = unix_now();
-    if rate_limited(store, &claims.subject, now) {
-        record_skipped_once(store, &row, AlertEvent::Test, now);
-        return (StatusCode::TOO_MANY_REQUESTS, rate_limit_detail()).into_response();
-    }
     let Some(http) = shared_delivery_http_client() else {
         return internal("test_alert/client", "delivery HTTP client unavailable");
     };
+    // #945: Test spends the same hourly budget as a real alert, reserved atomically before
+    // the (slow) send -- it is neither a bypass nor a race.
+    let Some(slot) = reserve_slot(store, &claims.subject, tunnel_id, AlertEvent::Test, now) else {
+        record_skipped_once(store, &row, AlertEvent::Test, now);
+        return (StatusCode::TOO_MANY_REQUESTS, rate_limit_detail()).into_response();
+    };
     let payload = AlertPayload::new(AlertEvent::Test, &row, row.alert.state_since, now);
     let outcome = deliver(http, &row.alert.webhook_url, &row.secret_hex, &payload, 1).await;
-    let recorded =
-        store.record_delivery(tunnel_id, now, AlertEvent::Test.wire(), outcome.status(), Some(&outcome.detail));
-    if let Err(e) = recorded {
-        return internal("test_alert/record", e);
-    }
+    settle_slot(store, tunnel_id, slot, now, &outcome);
     audit(audit_log, claims, "tunnel_alert_test", tunnel_id, &format!("{}: {}", outcome.status(), outcome.detail));
     Redirect::to("/portal/tunnels").into_response()
 }
@@ -1024,6 +1043,12 @@ mod tests {
     type Received = Arc<Mutex<Vec<(u64, String, Vec<u8>)>>>;
 
     async fn mock_webhook() -> (String, Received) {
+        mock_webhook_delayed(0).await
+    }
+
+    /// Like [`mock_webhook`], but answers only after `delay_ms` -- a slow receiver, which is
+    /// what widens the window between a budget check and the delivery that spends it.
+    async fn mock_webhook_delayed(delay_ms: u64) -> (String, Received) {
         let received: Received = Arc::new(Mutex::new(Vec::new()));
         let sink = received.clone();
         let app = Router::new().route(
@@ -1038,6 +1063,9 @@ mod tests {
                     let ts: u64 = headers.get("x-ct-timestamp").unwrap().to_str().unwrap().parse().unwrap();
                     let sig = headers.get("x-ct-signature").unwrap().to_str().unwrap().to_string();
                     sink.lock().unwrap().push((ts, sig, body.to_vec()));
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
                     StatusCode::NO_CONTENT
                 }
             }),
@@ -1369,6 +1397,64 @@ mod tests {
         let (status, body) = post_form(&app, &path, "alice", "").await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
         assert_eq!(received.lock().unwrap().len(), 1, "nothing more was sent");
+    }
+
+    /// #945: the budget check and its consumption are one step. 20 parallel Test presses
+    /// against a slow receiver with 5 slots left must send exactly 5 -- before the fix every
+    /// request read the same pre-delivery count and all 20 went out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_test_presses_never_exceed_the_hourly_budget() {
+        let (hook_url, received) = mock_webhook_delayed(300).await;
+        let (app, tunnels) = portal_app();
+        let t = tunnels.create("alice", "web", None).unwrap().created().unwrap();
+        tunnels.upsert_alert("alice", &t.id, &hook_url, 300, 1_000).unwrap();
+        let used = MAX_DELIVERIES_PER_HOUR - 5;
+        for i in 0..used {
+            tunnels.record_delivery(&t.id, unix_now() - i, "tunnel.up", "ok", None).unwrap();
+        }
+        let path = format!("/portal/tunnels/{}/alert/test", t.id);
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let (app, path) = (app.clone(), path.clone());
+            set.spawn(async move { post_form(&app, &path, "alice", "").await.0 });
+        }
+        let (mut accepted, mut refused) = (0, 0);
+        while let Some(status) = set.join_next().await {
+            match status.unwrap() {
+                StatusCode::SEE_OTHER => accepted += 1,
+                StatusCode::TOO_MANY_REQUESTS => refused += 1,
+                other => panic!("unexpected {other}"),
+            }
+        }
+        assert_eq!((accepted, refused), (5, 15), "exactly the remaining budget is accepted");
+        assert_eq!(received.lock().unwrap().len(), 5, "and exactly that many requests went out");
+        let spent = tunnels.delivery_count_since("alice", unix_now() - 3_600).unwrap();
+        assert_eq!(spent, MAX_DELIVERIES_PER_HOUR, "the budget is spent, not exceeded");
+    }
+
+    /// #945: the Test button draws on the same hourly budget as real down/up alerts -- it is
+    /// not a way around it, and it cannot starve them past the limit either.
+    #[tokio::test]
+    async fn test_deliveries_count_against_the_budget_shared_with_real_alerts() {
+        let (hook_url, received) = mock_webhook().await;
+        let connected = Arc::new(AtomicBool::new(false));
+        let probe = mock_edge(connected).await;
+        let (app, tunnels) = portal_app();
+        let t = tunnels.create("alice", "web", None).unwrap().created().unwrap();
+        tunnels.upsert_alert("alice", &t.id, &hook_url, 60, 0).unwrap();
+        let path = format!("/portal/tunnels/{}/alert/test", t.id);
+        for n in 0..MAX_DELIVERIES_PER_HOUR {
+            let (status, body) = post_form(&app, &path, "alice", "").await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "test {n}: {body}");
+        }
+        assert_eq!(tunnels.delivery_count_since("alice", unix_now() - 3_600).unwrap(), MAX_DELIVERIES_PER_HOUR);
+        let (status, _) = post_form(&app, &path, "alice", "").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "Test is refused once the budget is spent");
+
+        // The real alert path sees the budget the Test presses spent.
+        tick(&tunnels, Some(&probe), &test_client().unwrap(), unix_now()).await;
+        assert_eq!(received.lock().unwrap().len(), MAX_DELIVERIES_PER_HOUR as usize, "no down alert went out");
+        assert_eq!(tunnels.alert_for("alice", &t.id).unwrap().unwrap().state, "unknown");
     }
 
     #[tokio::test]
