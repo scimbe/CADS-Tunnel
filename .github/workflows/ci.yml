@@ -63,9 +63,10 @@ jobs:
         # deleted every retained snapshot. Local bare repos, no docker/gpg/network.
         run: bash scripts/backup-selfhost.test.sh
 
-      - name: authorize-pipeline.sh keeps the routing token out of URLs (#936)
+      - name: authorize-pipeline.sh keeps the routing token out of URLs, has no side effect before the cert (#936, #904, #907)
         # The token is a bearer credential: a header on the token-less route, never the URL
-        # path (every proxy/LB/access log would keep it). A curl shim records the call.
+        # path (every proxy/LB/access log would keep it). A curl shim records the call. Also:
+        # validation and the cert come before authorize-host/enroll, and --skip-cert exits 0.
         run: bash scripts/authorize-pipeline.test.sh
 
       - name: No new rule without an enforcer
