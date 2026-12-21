@@ -1841,4 +1841,94 @@ mod tests {
         assert_eq!(post_hb(&app, dual.clone()).await, StatusCode::OK);
         assert_eq!(post_hb(&app, dual).await, StatusCode::FORBIDDEN, "replay of the dual body is refused");
     }
+
+    // ---- #934 / #948 -------------------------------------------------------------------
+
+    fn hb_json(id: &str, addr: &str) -> String {
+        format!(r#"{{"id":"{id}","peer_addr":"{addr}"}}"#)
+    }
+
+    #[tokio::test]
+    async fn no_admin_token_configured_mounts_no_mesh_routes_934() {
+        // #934: with no admin token the routes must be ABSENT (404 as if never mounted), not
+        // open. Seed real data first so an open router would answer 200 on every one of them
+        // (a bare 404 from "unknown id" must not be able to pass for the fix).
+        let st = store();
+        st.heartbeat("edge-1", "10.0.0.1:4437", None, now_secs()).unwrap();
+        st.record_ownership("tok-a", Some("a.example.com"), "edge-1", now_secs()).unwrap();
+        let app = edge_mesh_router(st.clone(), None);
+        let calls = [
+            ("POST", "/internal/edges/heartbeat", hb_json("edge-9", "6.6.6.6:1")),
+            ("GET", "/internal/edges/lookup?host=a.example.com", String::new()),
+            ("GET", "/internal/edges/rehydrate/edge-1", String::new()),
+            ("POST", "/internal/edges/edge-1/rebind", String::new()),
+        ];
+        for (m, uri, body) in calls {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(m)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{m} {uri} must be absent without an admin token");
+        }
+        // The unauthenticated heartbeat must also not have written anything.
+        assert!(st.lookup_by_host("a.example.com").unwrap().is_some(), "seed intact");
+        assert_eq!(peer_of_id(&st, "edge-9"), None, "the open heartbeat must not have created a row");
+    }
+
+    fn peer_of_id(s: &SqliteEdgeMesh, id: &str) -> Option<String> {
+        s.conn
+            .lock_safe()
+            .query_row("SELECT peer_addr FROM mesh_edges WHERE id=?1", params![id], |r| r.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn prune_keeps_the_bound_identity_so_a_returning_id_must_present_the_same_key_948() {
+        let (s, pol) = (store(), HeartbeatPolicy::default());
+        let (good, evil) = (signing_key(3), signing_key(4));
+        hb2(&s, &good, "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        // The edge is silent for far longer than the retention cutoff; retention prunes.
+        let _ = s.prune_stale_edges(T0 + 10_000).unwrap();
+        // Another key must NOT be able to claim the id just because the row aged out ...
+        assert_eq!(
+            hb2(&s, &evil, "6.6.6.6:1", T0 + 20_000, 1, T0 + 20_000, &pol),
+            Err(HeartbeatReject::Proof),
+            "pruning must not clear the identity binding"
+        );
+        // ... while the real edge simply comes back with its key (and its seq state).
+        assert_eq!(hb2(&s, &good, "10.0.0.1:2", T0 + 20_001, 2, T0 + 20_001, &pol), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_shared_token_alone_cannot_clear_or_replace_a_binding_948() {
+        let tok = [9u8; 32];
+        let (app, st) = test_router(Some(tok));
+        let (pol, victim, evil) = (HeartbeatPolicy::default(), signing_key(3), signing_key(4));
+        hb2(&st, &victim, "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        let resp = app
+            .oneshot(
+                Request::post("/internal/edges/edge-1/rebind")
+                    .header("x-ct-admin-token", hex32(&tok))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error(), "token-only rebind must be refused, got {}", resp.status());
+        assert_eq!(
+            hb2(&st, &evil, "6.6.6.6:1", T0 + 1, 1, T0 + 1, &pol),
+            Err(HeartbeatReject::Proof),
+            "the attacker's key must still be refused after the token-only rebind attempt"
+        );
+        assert_eq!(peer_of(&st), "10.0.0.1:1", "peer_addr untouched");
+    }
 }
