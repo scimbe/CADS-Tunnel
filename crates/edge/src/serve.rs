@@ -1721,6 +1721,9 @@ pub(crate) enum FrontDoorErrorLog {
     /// A benign abort, a repeat this window: not logged (only under `CT_EDGE_TRACE`);
     /// counted in the metric and in the window summary.
     BenignSuppressed(ClientAbortClass),
+    /// A channel-join refusal the repeat-refusal guard (`join_reject_guard`) already
+    /// logged in full once and is counting in its window summary: not echoed again.
+    RefusalAggregated,
 }
 
 /// #533: log one `:443` front-door handler error, condensing the benign client-abort
@@ -1748,6 +1751,12 @@ fn log_front_door_error_on(
     // handler's `Result` used to be discarded, so a connection that reached the edge
     // but failed anywhere in serve_front_door was completely invisible to the
     // operator. Unclassified == loud, always, first thing.
+    // A repeated identical channel-join refusal: the guard logged its first
+    // occurrence in full and aggregates the rest; echoing it here would put the
+    // per-attempt line straight back. Typed, never string-matched.
+    if crate::channel_broker::is_aggregated_refusal(e) {
+        return FrontDoorErrorLog::RefusalAggregated;
+    }
     let Some(class) = classify_client_abort(e) else {
         eprintln!("ct-edge: {leg} connection error: {e}");
         return FrontDoorErrorLog::Loud;
@@ -4122,6 +4131,9 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
             }
         });
     }
+    // Repeat channel-join refusal guard (aggregated log + tarpit): read CT_EDGE_JOIN_REJECT_*
+    // once, log the effective values.
+    crate::join_reject_guard::init_and_log();
     // #86/#95 (ADR-0018): per-token rendezvous rate limit — at most N rendezvous per
     // routing token per minute. On by DEFAULT now (#95: a public edge must not ship
     // flood-exposed); CT_EDGE_RENDEZVOUS_MAX_PER_MIN tunes it, and `0`/`off` disables
@@ -5739,6 +5751,20 @@ mod tests {
             Some(ClientAbortClass::ConnectionReset),
             "a wrapped ECONNRESET is the same benign abort"
         );
+    }
+
+    /// A channel-join refusal the repeat-refusal guard aggregated is not echoed by the
+    /// front-door handler -- but only that exact typed marker is: the same text from any
+    /// other source stays Loud (#127), and an aggregated refusal never counts as a
+    /// client abort.
+    #[test]
+    fn aggregated_join_refusal_is_not_echoed_but_look_alikes_stay_loud() {
+        let log = front_door_abort_log(FRONT_DOOR_ABORT_LOG_WINDOW_SECS, FRONT_DOOR_ABORT_LOG_MAX_TRACKED_CLASSES);
+        let inner: BoxError = "unknown channel or holder not a member".into();
+        let agg: BoxError = Box::new(crate::channel_broker::AggregatedRefusal(inner));
+        assert_eq!(log_front_door_error(&log, 1_000, &agg), FrontDoorErrorLog::RefusalAggregated);
+        let same_text: BoxError = "unknown channel or holder not a member".into();
+        assert_eq!(log_front_door_error(&log, 1_000, &same_text), FrontDoorErrorLog::Loud);
     }
 
     /// #533 / #127 GUARD: the two real signals the load test drowned — and any other

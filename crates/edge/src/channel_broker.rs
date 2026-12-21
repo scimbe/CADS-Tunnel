@@ -751,6 +751,37 @@ where
 /// caller can report it to the member and classify reachability
 /// ([`ct_common::channel::reachability_class`]).
 pub async fn read_channel_join_on_stream<W, R, F, Fut>(
+    send: W,
+    recv: R,
+    observed: std::net::SocketAddr,
+    now: UnixSeconds,
+    join_timeout: std::time::Duration,
+    authorize: &F,
+) -> Result<
+    (W, R, ChannelJoinRequest, [u8; 32], Option<[u8; 32]>, Option<[u8; 64]>, std::net::SocketAddr),
+    BoxError,
+>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: Fn(ChannelId, [u8; 32]) -> Fut,
+    Fut: std::future::Future<Output = Option<([u8; 32], Option<[u8; 32]>, Option<[u8; 64]>)>>,
+{
+    read_channel_join_on_stream_guarded(crate::join_reject_guard::global(), send, recv, observed, now, join_timeout, authorize).await
+}
+
+/// What `refuse` needs from the surrounding admission: the repeat-refusal guard, the
+/// instant the admission's own `join_timeout` expires, and the wall clock.
+struct RejectCtx<'a> {
+    guard: &'a crate::join_reject_guard::JoinRejectGuard,
+    deadline: tokio::time::Instant,
+    now: UnixSeconds,
+}
+
+/// [`read_channel_join_on_stream`] with an explicit repeat-refusal guard (the process
+/// global in production; a private instance in tests).
+pub(crate) async fn read_channel_join_on_stream_guarded<W, R, F, Fut>(
+    guard: &crate::join_reject_guard::JoinRejectGuard,
     mut send: W,
     mut recv: R,
     observed: std::net::SocketAddr,
@@ -767,6 +798,7 @@ where
     F: Fn(ChannelId, [u8; 32]) -> Fut,
     Fut: std::future::Future<Output = Option<([u8; 32], Option<[u8; 32]>, Option<[u8; 64]>)>>,
 {
+    let rj = RejectCtx { guard, deadline: tokio::time::Instant::now() + join_timeout, now };
     // #124 observability: refuse an admission by logging the per-checkpoint reason
     // server-side with a stable, greppable tag (`ct-edge: channel-join NO [<tag>]`), then
     // sending the refusal on the wire. #524 (superseding #124's bare-`NO`-only wire): the
@@ -782,8 +814,10 @@ where
     // that let a live operator pin a refusal — never a private key or the possession
     // challenge/signature bytes.
     async fn refuse<W: AsyncWrite + Unpin>(
+        rj: &RejectCtx<'_>,
+        chan: Option<[u8; 32]>,
         send: &mut W,
-        tag: &str,
+        tag: &'static str,
         context: &str,
         reason: BoxError,
         peer: std::net::SocketAddr,
@@ -794,19 +828,39 @@ where
         // channel-join for a since-deleted channel/holder forever) had no way to tell WHO
         // was doing it, only that it was happening. Every other tagged refusal below now
         // passes its own `observed` through.
-        if context.is_empty() {
-            eprintln!("ct-edge: channel-join NO [{tag}] peer={peer}: {reason}");
-        } else {
-            eprintln!("ct-edge: channel-join NO [{tag}] peer={peer} {context}: {reason}");
+        //
+        // Repeat-refusal guard: identical refusals (same peer IP, channel, reason) are logged in
+        // full once per window and summarized after (the #530/#533 mechanism), and
+        // after N in a row the answer is held back with exponential backoff. See
+        // `join_reject_guard`.
+        let v = rj.guard.on_reject(peer.ip(), chan, tag, rj.now);
+        if let Some(summary) = v.summary {
+            rj.guard.emit(summary);
         }
+        if v.log_full {
+            if context.is_empty() {
+                rj.guard.emit(format!("ct-edge: channel-join NO [{tag}] peer={peer}: {reason}"));
+            } else {
+                rj.guard.emit(format!("ct-edge: channel-join NO [{tag}] peer={peer} {context}: {reason}"));
+            }
+        }
+        // The delay sits inside the caller's `join_timeout`; never let it eat the whole
+        // budget (the refusal would degrade into an un-categorized `[timeout]` drop).
+        let budget = rj
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(std::time::Duration::from_millis(500));
+        rj.guard.tarpit(v.delay.min(budget)).await;
         let _ = send.write_all(&encode_channel_refusal(tag)).await;
         let _ = send.shutdown().await;
-        reason
+        if v.log_full { reason } else { Box::new(AggregatedRefusal(reason)) }
     }
 
     // #105: bound the framed request + possession round-trip so a peer that opens the
     // stream but never submits a valid join can't wedge the broker's serial round loop.
     let read = async {
+    // The channel the refusal is about: unknown until the request decodes.
+    let mut chan_id: Option<[u8; 32]> = None;
     // Length-framed request so the presenter's send stream stays open for the
     // possession challenge-response below.
     let mut len_buf = [0u8; 2];
@@ -823,7 +877,7 @@ where
     // `ct-wrap` every length is: `is_wrap_join_len` is then `false`.
     let wrap_len = crate::wrap_admission::is_wrap_join_len(len);
     if !wrap_len && (len == 0 || len > 1024) {
-        return Err(refuse(&mut send, "len-oob", "", "channel join request length out of range".into(), observed).await);
+        return Err(refuse(&rj, chan_id, &mut send, "len-oob", "", "channel join request length out of range".into(), observed).await);
     }
     let mut bytes = vec![0u8; len];
     recv.read_exact(&mut bytes)
@@ -837,20 +891,21 @@ where
         match crate::wrap_admission::WrapJoin::decode(&bytes) {
             Ok(w) => (w.unverified_view(), Some(w)),
             Err(crate::wrap_admission::WrapJoinRefusal::Malformed) => {
-                return Err(refuse(&mut send, "malformed", "", "malformed channel join request (v2)".into(), observed).await);
+                return Err(refuse(&rj, chan_id, &mut send, "malformed", "", "malformed channel join request (v2)".into(), observed).await);
             }
             Err(crate::wrap_admission::WrapJoinRefusal::Rejected(e)) => {
-                return Err(refuse(&mut send, "grant-verify", "", format!("channel join v2 rejected: {e}").into(), observed).await);
+                return Err(refuse(&rj, chan_id, &mut send, "grant-verify", "", format!("channel join v2 rejected: {e}").into(), observed).await);
             }
         }
     } else {
         match ChannelJoinRequest::decode(&bytes) {
             Ok(r) => (r, None),
             Err(_) => {
-                return Err(refuse(&mut send, "malformed", "", "malformed channel join request".into(), observed).await);
+                return Err(refuse(&rj, chan_id, &mut send, "malformed", "", "malformed channel join request".into(), observed).await);
             }
         }
     };
+    chan_id = Some(req.grant.grant.channel.0);
     // The public grant fields that identify a live refusal to the operator: the channel
     // id + holder key hex (both public grant bytes — never a secret). Reused verbatim in
     // every post-decode refusal log below so a `[not-member]`/`[grant-verify]`/`[possession]`
@@ -866,7 +921,7 @@ where
     // can't smuggle a LAN SSRF target; `safe_endpoint` is untouched).
     if !admissible_endpoint(&req) {
         return Err(refuse(
-            &mut send,
+            &rj, chan_id, &mut send,
             "endpoint",
             &format!("endpoint={}", req.endpoint),
             "unsafe advertised endpoint".into(),
@@ -883,7 +938,7 @@ where
         && !endpoint_is_attested(&req.endpoint, observed.ip())
     {
         return Err(refuse(
-            &mut send,
+            &rj, chan_id, &mut send,
             "endpoint",
             &format!("endpoint={} observed={}", req.endpoint, observed.ip()),
             "advertised endpoint not corroborated by the observed source address".into(),
@@ -898,7 +953,7 @@ where
             Some(t) => t,
             None => {
                 return Err(DefinitiveJoinRefusal::boxed(
-                    refuse(&mut send, "not-member", &grant_ctx, "unknown channel or holder not a member".into(), observed).await,
+                    refuse(&rj, chan_id, &mut send, "not-member", &grant_ctx, "unknown channel or holder not a member".into(), observed).await,
                 ));
             }
         };
@@ -911,7 +966,7 @@ where
             // only. For every other channel this lookup answers `false` and nothing changes.
             if crate::wrap_admission::channel_is_legacy_forward(&req.grant.grant.channel) {
                 return Err(refuse(
-                    &mut send,
+                    &rj, chan_id, &mut send,
                     "grant-verify",
                     &grant_ctx,
                     "channel grant rejected: a grant v1 cannot authorize a member of a legacy-forward channel".into(),
@@ -920,19 +975,19 @@ where
                 .await);
             }
             if let Err(e) = verify_stateless(&operator, &req.grant, now) {
-                return Err(refuse(&mut send, "grant-verify", &grant_ctx, format!("channel grant rejected: {e}").into(), observed).await);
+                return Err(refuse(&rj, chan_id, &mut send, "grant-verify", &grant_ctx, format!("channel grant rejected: {e}").into(), observed).await);
             }
             req.grant.digest()
         }
         Some(w) => {
             if let Err(e) = w.verify(&operator, now) {
-                return Err(refuse(&mut send, "grant-verify", &grant_ctx, format!("channel grant v2 rejected: {e}").into(), observed).await);
+                return Err(refuse(&rj, chan_id, &mut send, "grant-verify", &grant_ctx, format!("channel grant v2 rejected: {e}").into(), observed).await);
             }
             // The profile sets revocation to `require`: without a revocation source this
             // edge cannot say whether the grant was withdrawn, so it does not admit it.
             if !crate::grant_revocation::source_installed() {
                 return Err(refuse(
-                    &mut send,
+                    &rj, chan_id, &mut send,
                     "grant-status",
                     &grant_ctx,
                     "no revocation source: a legacy-forward member is not admitted without one".into(),
@@ -949,11 +1004,11 @@ where
         crate::grant_revocation::AdmissionVerdict::Allowed => {}
         crate::grant_revocation::AdmissionVerdict::Revoked => {
             return Err(DefinitiveJoinRefusal::boxed(
-                refuse(&mut send, "grant-revoked", &grant_ctx, "this grant has been revoked".into(), observed).await,
+                refuse(&rj, chan_id, &mut send, "grant-revoked", &grant_ctx, "this grant has been revoked".into(), observed).await,
             ));
         }
         crate::grant_revocation::AdmissionVerdict::Unreadable => {
-            return Err(refuse(&mut send, "grant-status", &grant_ctx, "grant revocation state unreadable".into(), observed).await);
+            return Err(refuse(&rj, chan_id, &mut send, "grant-status", &grant_ctx, "grant revocation state unreadable".into(), observed).await);
         }
     }
     // #81 gap 1: a signed grant is bearer bytes until the presenter proves it holds
@@ -978,9 +1033,11 @@ where
         || !verify_holder_possession(&req.grant.grant.holder, &challenge, &sig)
     {
         return Err(DefinitiveJoinRefusal::boxed(
-            refuse(&mut send, "possession", &grant_ctx, "holder possession proof failed".into(), observed).await,
+            refuse(&rj, chan_id, &mut send, "possession", &grant_ctx, "holder possession proof failed".into(), observed).await,
         ));
     }
+    // Admitted: a streak of refusals for this peer and channel is over.
+    rj.guard.on_success(observed.ip(), req.grant.grant.channel.0);
     // ct-wrap: a verified join v2 leaves admission as a ticket (wrap_admission.rs), with the
     // key that tells pairing to check it as one.
     let (req, operator) = match wrap {
@@ -1999,10 +2056,49 @@ impl std::error::Error for DefinitiveJoinRefusal {
     }
 }
 
+/// A refusal whose log line (and the caller's echo of it) was aggregated by the
+/// repeat-refusal guard -- a typed marker so the callers that would otherwise log the
+/// returned error a second time can skip it (never string-matched). It nests with
+/// [`DefinitiveJoinRefusal`] in either order; see [`is_aggregated_refusal`].
+#[derive(Debug)]
+pub struct AggregatedRefusal(pub(crate) BoxError);
+
+impl std::fmt::Display for AggregatedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for AggregatedRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// Walk `e` and its `source()` chain (depth-bounded) looking for an `E`.
+fn chain_has<E: std::error::Error + 'static>(e: &BoxError) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e.as_ref());
+    for _ in 0..8 {
+        match cur {
+            Some(x) if x.downcast_ref::<E>().is_some() => return true,
+            Some(x) => cur = x.source(),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Whether `e` is a refusal the repeat-refusal guard already aggregated: the first
+/// line of its key was logged in full, this one is counted in the window summary, and
+/// the caller must not echo it again.
+pub fn is_aggregated_refusal(e: &BoxError) -> bool {
+    chain_has::<AggregatedRefusal>(e)
+}
+
 /// Whether `e` is a [`DefinitiveJoinRefusal`] -- the predicate the accept-path
 /// penalty call sites share (QUIC broker loop, `:443` front-door arm).
 pub fn is_definitive_join_refusal(e: &BoxError) -> bool {
-    e.downcast_ref::<DefinitiveJoinRefusal>().is_some()
+    chain_has::<DefinitiveJoinRefusal>(e)
 }
 
 fn hex_of(bytes: &[u8]) -> String {
@@ -3895,7 +3991,10 @@ pub(crate) async fn run_channel_broker_loop<F, Fut, N, C, CFut>(
                             "ct-edge: channel-join penalty engaged for {peer_ip} — definitive-refusal budget exhausted; shedding its joins pre-handshake for the rest of the window"
                         );
                     }
-                    eprintln!("ct-edge: channel admit failed: {e}");
+                    // An aggregated refusal was already logged (or counted) by the guard.
+                    if !is_aggregated_refusal(&e) {
+                        eprintln!("ct-edge: channel admit failed: {e}");
+                    }
                     return;
                 }
             };
@@ -10478,5 +10577,126 @@ mod tests {
             let err = decided.expect_err("garbage");
             assert!(err.contains("malformed"), "{err}");
         }
+    }
+
+    // ---- repeat-refusal guard through the real admission path ----------------------
+
+    /// One join attempt over an in-memory duplex against the REAL admission
+    /// (`read_channel_join_on_stream_guarded`). Returns the virtual time the client
+    /// waited for its answer and the server's verdict.
+    async fn guarded_attempt(
+        guard: &std::sync::Arc<crate::join_reject_guard::JoinRejectGuard>,
+        channel: [u8; 32],
+        is_member: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        observed: std::net::SocketAddr,
+        now: UnixSeconds,
+    ) -> (std::time::Duration, Result<(), BoxError>) {
+        use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
+        let holder = holder_sk(0x21);
+        let req = ChannelJoinRequest {
+            grant: grant_h(channel, &holder, Direction::Initiate, 1_000),
+            endpoint: "203.0.113.9:6031".to_string(),
+        };
+        let pk = operator_pubkey();
+        let (client_end, server_end) = tokio::io::duplex(4096);
+        let (srv_r, srv_w) = split(server_end);
+        let g = guard.clone();
+        let server = tokio::spawn(async move {
+            read_channel_join_on_stream_guarded(
+                &g,
+                srv_w,
+                srv_r,
+                observed,
+                now,
+                std::time::Duration::from_secs(15),
+                &move |c: ChannelId, _h: [u8; 32]| {
+                    let m = is_member.load(std::sync::atomic::Ordering::SeqCst);
+                    async move { (m && c.0 == channel).then_some((pk, None, None)) }
+                },
+            )
+            .await
+            .map(|_| ())
+        });
+        let t0 = tokio::time::Instant::now();
+        let (mut cr, mut cw) = split(client_end);
+        let bytes = req.encode();
+        cw.write_all(&(bytes.len() as u16).to_be_bytes()).await.unwrap();
+        cw.write_all(&bytes).await.unwrap();
+        // A refusal is `NO` + token (< 32 bytes) then EOF; an admission starts with the
+        // 32-byte possession challenge.
+        let mut first = [0u8; 32];
+        let mut got = 0;
+        while got < 32 {
+            match cr.read(&mut first[got..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        if got == 32 {
+            cw.write_all(&holder.sign(&first).to_bytes()).await.unwrap();
+        }
+        let verdict = server.await.expect("server task");
+        (t0.elapsed(), verdict)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_identical_refusals_are_aggregated_and_throttled_but_a_valid_join_is_not() {
+        use crate::join_reject_guard::{JoinRejectConfig, JoinRejectGuard};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::Duration;
+        let guard = std::sync::Arc::new(JoinRejectGuard::new(JoinRejectConfig {
+            throttle_after: 3,
+            delay_base: Duration::from_secs(1),
+            delay_cap: Duration::from_secs(4),
+            log_window_secs: 100,
+            ..JoinRejectConfig::default()
+        }));
+        let observed: std::net::SocketAddr = "203.0.113.60:40100".parse().unwrap();
+        let deleted_channel = [0x61u8; 32];
+        let live_channel = [0x62u8; 32];
+        let nobody = std::sync::Arc::new(AtomicBool::new(false));
+        let member = std::sync::Arc::new(AtomicBool::new(true));
+
+        // The production case: a stale client keeps joining a deleted channel.
+        let mut waits = Vec::new();
+        let mut errs = Vec::new();
+        for _ in 0..6 {
+            let (w, r) = guarded_attempt(&guard, deleted_channel, nobody.clone(), observed, 500).await;
+            waits.push(w.as_secs());
+            errs.push(r.expect_err("not a member"));
+        }
+        assert_eq!(waits, vec![0, 0, 1, 2, 4, 4], "the 3rd identical refusal is the first delayed; backoff doubles up to the cap");
+        assert!(errs.iter().all(is_definitive_join_refusal), "aggregation must not change the penalty's typed classification");
+        let aggregated: Vec<bool> = errs.iter().map(is_aggregated_refusal).collect();
+        assert_eq!(aggregated, vec![false, true, true, true, true, true], "only the first is echoed by the callers");
+
+        // Logs: ONE full refusal line for six attempts, no summary yet.
+        let lines = guard.emitted();
+        assert_eq!(lines.iter().filter(|l| l.contains("channel-join NO [not-member]")).count(), 1, "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("summary")), "{lines:?}");
+
+        // A valid join from the SAME peer (another channel) is neither delayed nor logged as a refusal.
+        let (w, r) = guarded_attempt(&guard, live_channel, member.clone(), observed, 500).await;
+        assert!(r.is_ok(), "valid join admitted");
+        assert_eq!(w, Duration::ZERO, "a valid join is never delayed");
+
+        // The streak on the deleted channel continues (a success elsewhere does not clear it) ...
+        let (w, _) = guarded_attempt(&guard, deleted_channel, nobody.clone(), observed, 500).await;
+        assert_eq!(w, Duration::from_secs(4));
+        // ... but once the channel DOES admit this peer, the streak is gone: refuse again -> no delay.
+        let (w, r) = guarded_attempt(&guard, deleted_channel, member.clone(), observed, 500).await;
+        assert!(r.is_ok() && w == Duration::ZERO, "a recreated channel with a valid grant is admitted at once");
+        member.store(false, SeqCst);
+        let (w, _) = guarded_attempt(&guard, deleted_channel, nobody.clone(), observed, 500).await;
+        assert_eq!(w, Duration::ZERO, "success cleared the state: the refusal counter restarted");
+
+        // After the window elapses the next refusal emits ONE summary carrying the count.
+        let (_, _) = guarded_attempt(&guard, deleted_channel, nobody.clone(), observed, 700).await;
+        let summaries: Vec<String> = guard.emitted().into_iter().filter(|l| l.contains("refusal summary")).collect();
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert!(summaries[0].contains("peer=203.0.113.60") && summaries[0].contains("[not-member] x"), "{}", summaries[0]);
+        assert_eq!(guard.rejects_total(), 9);
+        assert!(guard.throttled_total() >= 4);
+        assert!(guard.tracked_keys() <= guard.max_keys());
     }
 }

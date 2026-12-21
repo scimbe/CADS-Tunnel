@@ -490,9 +490,12 @@ async fn handle_ws_channel_join(
             }
             // Name the source, as the other two transports' refusal lines do -- an
             // unattributable refusal cannot be correlated with anything (#268d40e).
-            match peer_ip {
-                Some(ip) => eprintln!("ct-edge: ws-channel join refused peer={ip}: {e}"),
-                None => eprintln!("ct-edge: ws-channel join refused: {e}"),
+            // A refusal the repeat-refusal guard already aggregated is not echoed again.
+            if !crate::channel_broker::is_aggregated_refusal(&e) {
+                match peer_ip {
+                    Some(ip) => eprintln!("ct-edge: ws-channel join refused peer={ip}: {e}"),
+                    None => eprintln!("ct-edge: ws-channel join refused: {e}"),
+                }
             }
         }
     }
