@@ -17,6 +17,7 @@ pub mod channel_broker;
 pub mod config;
 pub mod edge_mesh_client;
 pub mod ja4;
+pub mod join_reject_guard;
 pub mod log_throttle;
 pub mod observe;
 pub mod pki;

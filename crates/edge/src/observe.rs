@@ -133,6 +133,35 @@ completely, while both at 0 means nothing was measured, not that offload succeed
          # here and are still logged line by line (#127).\n\
          # TYPE ct_edge_front_door_client_aborts_total counter\n\
          ct_edge_front_door_client_aborts_total {front_door_client_aborts}\n\
+         # HELP ct_edge_channel_join_refusals_total Channel-join refusals decided since start,\n\
+         # INCLUDING the ones whose log line the repeat-refusal guard aggregates.\n\
+         # TYPE ct_edge_channel_join_refusals_total counter\n\
+         ct_edge_channel_join_refusals_total {jr_rejects}\n\
+         # HELP ct_edge_channel_join_refusals_throttled_total Refusal responses held back by the\n\
+         # repeat-refusal tarpit (N identical refusals in a row from one peer+channel+reason).\n\
+         # TYPE ct_edge_channel_join_refusals_throttled_total counter\n\
+         ct_edge_channel_join_refusals_throttled_total {jr_throttled}\n\
+         # HELP ct_edge_channel_join_refusals_tarpit_shed_total Refusals that deserved a delay but\n\
+         # were answered at once because the tarpit slots were all taken.\n\
+         # TYPE ct_edge_channel_join_refusals_tarpit_shed_total counter\n\
+         ct_edge_channel_join_refusals_tarpit_shed_total {jr_shed}\n\
+         # HELP ct_edge_channel_join_refusals_log_suppressed_total Refusal log lines aggregated\n\
+         # into the window summary instead of being written one by one.\n\
+         # TYPE ct_edge_channel_join_refusals_log_suppressed_total counter\n\
+         ct_edge_channel_join_refusals_log_suppressed_total {jr_suppressed}\n\
+         # HELP ct_edge_channel_join_refusals_evicted_total Streak entries evicted at the table\n\
+         # cap. Rising together with tracked_keys at max = key rotation or a spread storm.\n\
+         # TYPE ct_edge_channel_join_refusals_evicted_total counter\n\
+         ct_edge_channel_join_refusals_evicted_total {jr_evicted}\n\
+         # HELP ct_edge_channel_join_refusals_tracked_keys Streaks currently tracked.\n\
+         # TYPE ct_edge_channel_join_refusals_tracked_keys gauge\n\
+         ct_edge_channel_join_refusals_tracked_keys {jr_tracked}\n\
+         # HELP ct_edge_channel_join_refusals_tracked_keys_max Capacity of that table.\n\
+         # TYPE ct_edge_channel_join_refusals_tracked_keys_max gauge\n\
+         ct_edge_channel_join_refusals_tracked_keys_max {jr_max}\n\
+         # HELP ct_edge_channel_join_refusals_tarpitted Connections being held by the tarpit now.\n\
+         # TYPE ct_edge_channel_join_refusals_tarpitted gauge\n\
+         ct_edge_channel_join_refusals_tarpitted {jr_now}\n\
          # HELP ct_edge_failovers_total Relays that failed over to a non-primary agent.\n\
          # TYPE ct_edge_failovers_total counter\n\
          ct_edge_failovers_total {failovers}\n\
@@ -174,6 +203,14 @@ completely, while both at 0 means nothing was measured, not that offload succeed
         channel_park_reaped = crate::channel_broker::channel_park_reaped_total(),
         channel_park_superseded = crate::channel_broker::channel_park_superseded_total(),
         front_door_client_aborts = crate::serve::front_door_client_aborts_total(),
+        jr_rejects = crate::join_reject_guard::global().rejects_total(),
+        jr_throttled = crate::join_reject_guard::global().throttled_total(),
+        jr_shed = crate::join_reject_guard::global().tarpit_shed_total(),
+        jr_suppressed = crate::join_reject_guard::global().log_suppressed_total(),
+        jr_evicted = crate::join_reject_guard::global().evictions_total(),
+        jr_tracked = crate::join_reject_guard::global().tracked_keys(),
+        jr_max = crate::join_reject_guard::global().max_keys(),
+        jr_now = crate::join_reject_guard::global().tarpitted_now(),
         failovers = state.failovers_total(),
         tcp_parked = state.tcp_parked(),
         reaper_tick_line = reaper_tick_line,
