@@ -543,6 +543,27 @@ if [ -n "${RUNNING:-}" ] && [ "$RUNNING" = "true" ]; then
   fi
 fi
 
+# --- Plattenplatz ---------------------------------------------------------------
+# 2026-12-21: Die Platte des Einzelhosts stand kurz bei 462 MB frei (alte Images und
+# Build-Cache). Voll heisst: SQLite der CP und Docker-Logs schreiben nicht mehr, Builds
+# und Image-Pulls scheitern mitten im Rollout. Geprueft werden / und Dockers Datenwurzel
+# (oft dasselbe Dateisystem, dann nur einmal). Prozent wird auf ganze Zahl gerundet, damit
+# die Mail-Daempfung unten nicht bei jedem Lauf eine "neue" Meldung sieht.
+DISK_MIN_PCT="${CT_WATCH_DISK_MIN_FREE_PCT:-15}"
+DISK_PATHS="/ $(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+DISK_SEEN=""
+for dp in $DISK_PATHS; do
+  [ -e "$dp" ] || continue
+  read -r dfs dsize davail < <(df -Pk "$dp" 2>/dev/null | awk 'NR==2 {print $1, $2, $4}') || true
+  [ -n "${dsize:-}" ] && [ "$dsize" -gt 0 ] || { ALARMS+=("Plattenplatz fuer '$dp' konnte NICHT geprueft werden (df ohne Ergebnis) -- kein Freispruch."); continue; }
+  case " $DISK_SEEN " in *" $dfs "*) continue ;; esac
+  DISK_SEEN="$DISK_SEEN $dfs"
+  dpct=$(( davail * 100 / dsize ))
+  if [ "$dpct" -lt "$DISK_MIN_PCT" ]; then
+    ALARMS+=("Plattenplatz knapp: '$dp' ($dfs) hat nur noch ${dpct} % frei ($(( davail / 1048576 )) GiB), Schwelle ${DISK_MIN_PCT} % (CT_WATCH_DISK_MIN_FREE_PCT). Zuerst ungenutzte Images und Build-Cache pruefen (docker system df).")
+  fi
+done
+
 if [ "${#ALARMS[@]}" -eq 0 ]; then
   log "Edge in Ordnung (Dienste geprueft: $SITES_CHECKED)"
   rm -f "$STATE_DIR/last-alarm"
