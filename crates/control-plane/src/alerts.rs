@@ -495,17 +495,14 @@ pub(crate) async fn evaluate_one(
         }
         Some(event) => {
             let since = if event == AlertEvent::Down { reference } else { now };
-            if rate_limited(store, &a.subject, now) {
+            // #945: the budget slot is reserved atomically BEFORE sending and settled after.
+            let Some(slot) = reserve_slot(store, &a.subject, &a.tunnel_id, event, now) else {
                 record_skipped_once(store, row, event, now);
                 return;
-            }
+            };
             let payload = AlertPayload::new(event, row, since, unix_now());
             let outcome = deliver(http, &a.webhook_url, &row.secret_hex, &payload, LOOP_ATTEMPTS).await;
-            let recorded =
-                store.record_delivery(&a.tunnel_id, now, event.wire(), outcome.status(), Some(&outcome.detail));
-            if let Err(e) = recorded {
-                eprintln!("ct-cp: alerts: recording delivery for tunnel {} failed: {e}", a.tunnel_id);
-            }
+            settle_slot(store, &a.tunnel_id, slot, now, &outcome);
             let new_state = match event {
                 AlertEvent::Down => "down",
                 AlertEvent::Up => "up",
@@ -528,7 +525,9 @@ pub(crate) async fn evaluate_one(
 
 /// Whether `subject` has used up its hourly delivery budget as of `now`. A store error
 /// counts as limited: refusing one delivery is the cheaper mistake than an unbounded
-/// burst while the database is unhappy.
+/// burst while the database is unhappy. This is a read-only peek (tests, display); every
+/// delivery path must spend through [`reserve_slot`], never "check, then send" (#945).
+#[cfg(test)]
 pub(crate) fn rate_limited(store: &SqliteTunnelStore, subject: &str, now: i64) -> bool {
     match store.delivery_count_since(subject, now - 3600) {
         Ok(n) => n >= MAX_DELIVERIES_PER_HOUR,
@@ -536,6 +535,28 @@ pub(crate) fn rate_limited(store: &SqliteTunnelStore, subject: &str, now: i64) -
             eprintln!("ct-cp: alerts: counting deliveries for the rate limit failed, refusing: {e}");
             true
         }
+    }
+}
+
+/// Spend one slot of `subject`'s hourly budget BEFORE sending (#945): the check and the
+/// consumption are one atomic store step, shared by the loop and the Test button, so N
+/// concurrent deliveries can never exceed [`MAX_DELIVERIES_PER_HOUR`]. `None` = refuse
+/// (budget spent, or the store failed -- fail closed). Pair every `Some` with
+/// [`settle_slot`].
+fn reserve_slot(store: &SqliteTunnelStore, subject: &str, tunnel_id: &str, event: AlertEvent, now: i64) -> Option<i64> {
+    match store.reserve_delivery(subject, tunnel_id, now, event.wire(), MAX_DELIVERIES_PER_HOUR) {
+        Ok(slot) => slot,
+        Err(e) => {
+            eprintln!("ct-cp: alerts: reserving a delivery slot failed, refusing: {e}");
+            None
+        }
+    }
+}
+
+/// Record the real outcome on a slot taken with [`reserve_slot`].
+fn settle_slot(store: &SqliteTunnelStore, tunnel_id: &str, slot: i64, now: i64, outcome: &DeliveryOutcome) {
+    if let Err(e) = store.finish_delivery(slot, tunnel_id, now, outcome.status(), Some(&outcome.detail)) {
+        eprintln!("ct-cp: alerts: recording delivery for tunnel {tunnel_id} failed: {e}");
     }
 }
 
@@ -676,20 +697,18 @@ pub(crate) async fn test_alert(
         Err(e) => return internal("test_alert/lookup", e),
     };
     let now = unix_now();
-    if rate_limited(store, &claims.subject, now) {
-        record_skipped_once(store, &row, AlertEvent::Test, now);
-        return (StatusCode::TOO_MANY_REQUESTS, rate_limit_detail()).into_response();
-    }
     let Some(http) = shared_delivery_http_client() else {
         return internal("test_alert/client", "delivery HTTP client unavailable");
     };
+    // #945: Test spends the same hourly budget as a real alert, reserved atomically before
+    // the (slow) send -- it is neither a bypass nor a race.
+    let Some(slot) = reserve_slot(store, &claims.subject, tunnel_id, AlertEvent::Test, now) else {
+        record_skipped_once(store, &row, AlertEvent::Test, now);
+        return (StatusCode::TOO_MANY_REQUESTS, rate_limit_detail()).into_response();
+    };
     let payload = AlertPayload::new(AlertEvent::Test, &row, row.alert.state_since, now);
     let outcome = deliver(http, &row.alert.webhook_url, &row.secret_hex, &payload, 1).await;
-    let recorded =
-        store.record_delivery(tunnel_id, now, AlertEvent::Test.wire(), outcome.status(), Some(&outcome.detail));
-    if let Err(e) = recorded {
-        return internal("test_alert/record", e);
-    }
+    settle_slot(store, tunnel_id, slot, now, &outcome);
     audit(audit_log, claims, "tunnel_alert_test", tunnel_id, &format!("{}: {}", outcome.status(), outcome.detail));
     Redirect::to("/portal/tunnels").into_response()
 }

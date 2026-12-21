@@ -2977,7 +2977,20 @@ impl SqliteTunnelStore {
              CREATE INDEX IF NOT EXISTS idx_tunnel_alert_deliveries_tunnel_ts
                  ON tunnel_alert_deliveries (tunnel_id, ts);",
         )?;
-        // ===== #777 dead-man alerts (end) =====
+        /// Keep a tunnel's delivery log to [`ALERT_DELIVERY_KEEP`] rows (newest by id).
+fn prune_deliveries(tx: &rusqlite::Transaction<'_>, tunnel_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM tunnel_alert_deliveries
+         WHERE tunnel_id = ?1
+           AND id NOT IN (
+               SELECT id FROM tunnel_alert_deliveries WHERE tunnel_id = ?1 ORDER BY id DESC LIMIT ?2
+           )",
+        params![tunnel_id, ALERT_DELIVERY_KEEP],
+    )?;
+    Ok(())
+}
+
+// ===== #777 dead-man alerts (end) =====
         // #781 (fleet view): the last successful bridge probe per tunnel -- the agent
         // version `bridge/status` reported and the readiness flags `bridge/config`
         // reported -- so the fleet page can show them WITHOUT dialing any agent on page
@@ -5707,14 +5720,7 @@ impl SqliteTunnelStore {
             "INSERT INTO tunnel_alert_deliveries (tunnel_id, ts, event, status, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![tunnel_id, ts, event, status, detail],
         )?;
-        tx.execute(
-            "DELETE FROM tunnel_alert_deliveries
-             WHERE tunnel_id = ?1
-               AND id NOT IN (
-                   SELECT id FROM tunnel_alert_deliveries WHERE tunnel_id = ?1 ORDER BY id DESC LIMIT ?2
-               )",
-            params![tunnel_id, ALERT_DELIVERY_KEEP],
-        )?;
+        prune_deliveries(&tx, tunnel_id)?;
         tx.execute(
             "UPDATE tunnel_alerts
              SET last_delivery_at = ?1,
@@ -5723,6 +5729,78 @@ impl SqliteTunnelStore {
              WHERE tunnel_id = ?3",
             params![ts, status, tunnel_id],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// #945: spend one slot of `subject`'s hourly delivery budget **before** sending, as one
+    /// atomic step. Inside a single immediate write transaction it counts the owner's
+    /// deliveries since `ts - 3600` -- finished (`ok`/`failed`) and still-in-flight
+    /// (`pending`) alike -- and, only if that is below `limit`, inserts a `pending` row and
+    /// returns its id. `Ok(None)` means the budget is spent and nothing was written.
+    /// The caller must then call [`finish_delivery`](Self::finish_delivery) with the outcome.
+    /// A crash in between leaves a `pending` row that keeps counting for that hour: the
+    /// budget fails closed, it never leaks.
+    pub fn reserve_delivery(
+        &self,
+        subject: &str,
+        tunnel_id: &str,
+        ts: i64,
+        event: &str,
+        limit: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        let mut guard = self.writer.lock_safe();
+        let tx = write_tx(&mut guard)?;
+        let spent: i64 = tx.query_row(
+            "SELECT COUNT(*)
+             FROM tunnel_alert_deliveries d JOIN tunnel_alerts a ON a.tunnel_id = d.tunnel_id
+             WHERE a.subject = ?1 AND d.ts >= ?2 AND d.status IN ('ok', 'failed', 'pending')",
+            params![subject, ts - 3600],
+            |r| r.get(0),
+        )?;
+        if spent >= limit {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO tunnel_alert_deliveries (tunnel_id, ts, event, status, detail)
+             VALUES (?1, ?2, ?3, 'pending', NULL)",
+            params![tunnel_id, ts, event],
+        )?;
+        let id = tx.last_insert_rowid();
+        prune_deliveries(&tx, tunnel_id)?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Settle a [`reserve_delivery`](Self::reserve_delivery) row with the real outcome
+    /// (`ok` / `failed`) and fold it into the alert row's `last_delivery_*`/`failures`
+    /// exactly like [`record_delivery`](Self::record_delivery). Only a row that is still
+    /// `pending` is touched, so a double finish cannot rewrite history.
+    pub fn finish_delivery(
+        &self,
+        id: i64,
+        tunnel_id: &str,
+        ts: i64,
+        status: &str,
+        detail: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let mut guard = self.writer.lock_safe();
+        let tx = write_tx(&mut guard)?;
+        let settled = tx.execute(
+            "UPDATE tunnel_alert_deliveries SET status = ?1, detail = ?2
+             WHERE id = ?3 AND tunnel_id = ?4 AND status = 'pending'",
+            params![status, detail, id, tunnel_id],
+        )?;
+        if settled == 1 {
+            tx.execute(
+                "UPDATE tunnel_alerts
+                 SET last_delivery_at = ?1,
+                     last_delivery_status = ?2,
+                     failures = CASE ?2 WHEN 'ok' THEN 0 WHEN 'failed' THEN failures + 1 ELSE failures END
+                 WHERE tunnel_id = ?3",
+                params![ts, status, tunnel_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -5750,14 +5828,14 @@ impl SqliteTunnelStore {
         rows.collect()
     }
 
-    /// How many deliveries actually went out (`ok` or `failed` -- a rate-limit `skipped`
-    /// row does not count, or the limit would extend itself) for ALL of `subject`'s
+    /// How many deliveries went out or are in flight (`ok`, `failed` or `pending` -- a
+    /// rate-limit `skipped` row does not count, or the limit would extend itself) for ALL of `subject`'s
     /// alerts since `since` -- the per-owner rate limit's input.
     pub fn delivery_count_since(&self, subject: &str, since: i64) -> rusqlite::Result<i64> {
         self.read().query_row(
             "SELECT COUNT(*)
              FROM tunnel_alert_deliveries d JOIN tunnel_alerts a ON a.tunnel_id = d.tunnel_id
-             WHERE a.subject = ?1 AND d.ts >= ?2 AND d.status IN ('ok', 'failed')",
+             WHERE a.subject = ?1 AND d.ts >= ?2 AND d.status IN ('ok', 'failed', 'pending')",
             params![subject, since],
             |r| r.get(0),
         )
