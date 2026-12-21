@@ -7455,6 +7455,9 @@ pub fn persistent_control_plane_router(
     // nothing else of the control plane answers. Off unless CT_WRAP_DEMO_HOST and
     // CT_WRAP_DEMO_DIR are set.
     let app = crate::wrap_demo::with_wrap_demo(app, crate::wrap_demo::WrapDemoConfig::from_env(), session_key);
+    // Security response headers + /.well-known/security.txt for the portal host only (the edge
+    // is a byte pipe and cannot add them). Outermost, so every portal response carries them.
+    let app = crate::security_headers::with_security_headers(app, crate::security_headers::SecurityHeaders::from_env());
     Ok(app)
 }
 

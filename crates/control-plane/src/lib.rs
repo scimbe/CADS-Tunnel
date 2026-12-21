@@ -47,6 +47,7 @@ pub mod payment_provider;
 pub mod pricing;
 pub mod registry;
 pub mod retention;
+pub mod security_headers;
 pub mod service;
 pub mod storage;
 pub mod topology;
