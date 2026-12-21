@@ -178,7 +178,7 @@ browser login. A follow-up should add a Keycloak k8s Deployment (mirroring
 | `CT_PORTAL_SESSION_KEY` | control plane | **HMAC key for the portal session cookie** (#294) — a *distinct* secret from the webhook one above, since that one is shared with an external payment provider; unset ⇒ a random key is generated at boot, so portal sessions just don't survive a restart until it's set |
 | `CT_ADMIN_SUPER_EMAIL` | control plane | ADR-0025 — the one Google account allowed to reach the admin console and manage other admins. **Required, fail-closed**: the process refuses to start without it, same posture as `CT_EDGE_ADMIN_TOKEN` — unlike most vars in this table, there is no "unset ⇒ feature off" option here |
 | `CT_CP_UNAUTH_WRITE_PER_MIN` | control plane | **opt-in** per-IP rate cap on the unauthenticated DB-writer endpoints, bounding disk-DoS from a single address (#87); positive integer ⇒ on, unset ⇒ off |
-| `CT_CP_EDGE_ADMIN_TOKEN` | control plane | **opt-in** 64-hex shared admin token gating the machine/operator writer endpoints (`/enroll/issue`, `/registry/register`, `POST /registry/agents`, `/accounts/open`, `/payment/intent`, `/billing/issue`, `/bootstrap/mint`) (#87/#90/#161); unset ⇒ those routes stay open (dev/back-compat). Reads, customer `/me/*`, and the portal are unaffected. The front-door overlay sets it from `CT_EDGE_ADMIN_TOKEN`, so the edge and control plane share one value |
+| `CT_CP_EDGE_ADMIN_TOKEN` | control plane | **required for multi-edge** 64-hex shared admin token. **Unset ⇒ the edge-mesh routes `/internal/edges/*` are not mounted at all (404) and the control plane logs `ERROR #934` at startup (#934)**; it gates the machine/operator writer endpoints (`/enroll/issue`, `/registry/register`, `POST /registry/agents`, `/accounts/open`, `/payment/intent`, `/billing/issue`, `/bootstrap/mint`) (#87/#90/#161); unset ⇒ those routes stay open (dev/back-compat). Reads, customer `/me/*`, and the portal are unaffected. The front-door overlay sets it from `CT_EDGE_ADMIN_TOKEN`, so the edge and control plane share one value |
 | `CT_BRIDGE_HOLDER_KEY` / `CT_BRIDGE_NOISE_KEY` | control plane | Agent-bridges-v2 — this deployment's own shared identity for dialing a tunnel owner's agent (over the platform's own channel broker) on their behalf, from the portal's "Agent bridges" page. 64 hex chars each (`openssl rand -hex 32` twice). **Optional, graceful** — unlike `CT_ADMIN_SUPER_EMAIL` above, unset or malformed just disables the dialer (the two Agent-bridges portal routes 503 clearly); it does **not** stop the process from booting |
 | `CT_CHANNEL_BROKER` | control plane | Agent-bridges-v2 — `host:port` of the Agent-Fabric channel broker the bridge dialer above connects through; unset ⇒ defaults to this deployment's own production broker address (`bunsenbrenner.org:4435`) — not a secret, override only for a different/self-hosted broker |
 | `CT_PORTAL_BASE_URL` | control plane | public base URL embedded in the customer install one-liner (`/portal/tunnels/{id}/install`), e.g. `https://<zone>`; **unset ⇒ silently defaults to `https://localhost`** (warned at startup, #68). The front-door overlay wires it from `PORTAL_PUBLIC_HOST` |
@@ -1033,6 +1033,43 @@ Nothing changes in Keycloak or in the session format for it: the subject has bee
 | `CT_EDGE_AUDIT_LOG_PATH` | — (off) | #603: enables the durable, host-only connection-source audit log (`crates/edge/src/audit_log.rs`) at the given SQLite file path — e.g. `/shared/conn-audit.sqlite3`, inside the already-persisted `shared` volume. Purely evidentiary (timestamp, source IP, transport, routing token/channel — see privacy policy §9), not a network-reachable interface. Unset (the shipped default) leaves every accept path's audit-log call a true no-op |
 | `CT_EDGE_AUDIT_LOG_RETENTION_SECS` | `604800` (7 days) | how long `CT_EDGE_AUDIT_LOG_PATH` rows are kept before the hourly retention sweep deletes them. Only meaningful when the path above is set |
 
+### Edge identity key: rotate and lost-key recovery (#934, #948)
+
+**No token, no mesh routes (#934).** `/internal/edges/{heartbeat,lookup,rehydrate,:id/rebind}` are mounted only when
+`CT_CP_EDGE_ADMIN_TOKEN` is set. Without it they answer 404 and the control plane logs
+`ct-cp: ERROR #934: CT_CP_EDGE_ADMIN_TOKEN is NOT SET -- the edge-mesh routes ... are NOT MOUNTED`. There is no
+"allow open" switch: before this change the same omission exposed every routing token (`rehydrate`) and let anyone
+redirect an edge's `peer_addr`. A single-edge deployment without the token never used these routes (the edge's mesh
+client needs the same token). **Check before rolling out:** the control plane must have the same 64-hex value as the
+edges' `CT_EDGE_ADMIN_TOKEN` (`docker/deploy/.env`, the k8s `ct-edge-admin-token` Secret); in compose.selfhost the
+control plane receives it from `CT_EDGE_ADMIN_TOKEN`, which defaults to empty.
+
+**The shared token no longer unbinds an identity (#948).** Every edge holds the shared token, so it cannot also be the
+authority over *which key speaks for which edge id*.
+
+* Pruning (`prune_stale_edges`, 7 days) keeps rows that have a bound key; only unbound stale rows are deleted. A
+  returning edge must present the same key. (Stale bound rows are inert: lookups and the assignment pool filter by
+  `last_seen`.)
+* **Key rotation** (the edge still has its old key): `POST /internal/edges/<id>/rebind` with the shared token **and** a
+  JSON body `{"new_pubkey":<64 hex>,"ts":<unix s>,"sig_old":<128 hex>,"sig_new":<128 hex>}`. Both signatures are
+  ed25519 over `ct_common::edge_heartbeat::signing_bytes_rotate(id, old_pubkey, new_pubkey, ts)` (domain
+  `ct-edge-mesh-rotate-v1`), one by the currently bound key (authority), one by the new key (proof it exists). `ts` must
+  be within `CT_CP_EDGE_HEARTBEAT_SKEW_SECS`. The heartbeat sequence is kept, so rotating neither resets replay
+  protection nor re-enables v1. Answers: 200 rotated, 403 token alone or bad/stale proof, 404 unknown id, 409 id has no
+  bound key / same key. The control plane logs `NOTICE edge identity key ... ROTATED`.
+* **Lost key** (fresh volume, restored host): not possible over the network. On the control-plane host:
+
+  ```sh
+  docker compose exec control-plane ct-control-plane edge-unbind <edge-id>      # compose
+  kubectl exec deploy/control-plane -- ct-control-plane edge-unbind <edge-id>   # k8s
+  ```
+
+  It clears the bound key and sequence of that id directly in the database (`CT_CONTROL_PLANE_DB`, safe while the
+  control plane runs) and logs `NOTICE ... CLEARED by the host operator`. The edge's next signed heartbeat binds its new
+  key. Exit status 1 = unknown id. Decommissioning an edge for good: run `edge-unbind`, then the normal 7-day pruning
+  removes the row.
+* The pre-#948 call `POST .../rebind` with no body (token only) now answers 403 and changes nothing.
+
 ### Signed edge heartbeat with freshness (#983)
 
 The mesh heartbeat (`POST /internal/edges/heartbeat`, every 30 s) can carry an ed25519 proof. Until #983 that proof
@@ -1044,13 +1081,13 @@ heartbeat only if `|ts - now| <= skew` **and** `seq` is greater than the last ac
 | variable | side | default | meaning |
 |---|---|---|---|
 | `CT_EDGE_HEARTBEAT_SIGN` | edge | `off` | `off` = the unsigned heartbeat every edge sent before (byte-identical). `dual` = `v2` proof **plus** the legacy `v1` pair in one body. `v2` = `v2` proof only. Anything else logs and stays unsigned |
-| `CT_EDGE_HEARTBEAT_KEY_FILE` | edge | — | required for `dual`/`v2`: a **persistent** file holding the 32-byte ed25519 seed as 64 hex; created `0600` on first start. Keep it on a volume that survives a container recreate: the control plane binds the first key it sees to the edge id, so a lost key locks that id out until `rebind` (below) |
+| `CT_EDGE_HEARTBEAT_KEY_FILE` | edge | — | required for `dual`/`v2`: a **persistent** file holding the 32-byte ed25519 seed as 64 hex; created `0600` on first start. Keep it on a volume that survives a container recreate: the control plane binds the first key it sees to the edge id, so a lost key locks that id out until an operator runs `edge-unbind` on the control-plane host (see *Edge identity key: rotate and lost-key recovery*, #948) |
 | `CT_CP_EDGE_HEARTBEAT_SKEW_SECS` | control plane | `120` | freshness window for `v2`, inclusive, clamped to 1–3600. Edge and control plane clocks must agree within it (NTP) |
 | `CT_CP_EDGE_HEARTBEAT_REFUSE_V1` | control plane | off | `1` refuses **signed v1** heartbeats (HTTP 403). Unsigned heartbeats of ids with no bound key are not affected (every edge without `CT_EDGE_HEARTBEAT_SIGN` and the control plane's own boot self-heartbeat send exactly those) |
 
 Rules that hold regardless of the switches: once an id has completed one `v2` heartbeat, `v1` for that id is refused
-(no downgrade, a captured old `v1` body cannot roll back state set by a newer `v2`); `POST /internal/edges/:id/rebind`
-clears the bound key **and** the sequence.
+(no downgrade, a captured old `v1` body cannot roll back state set by a newer `v2`). The bound key is changed only by a
+signed rotation or by the host operator, never by the shared admin token alone (#948, below).
 
 **Rollout (order does not matter, because the default accepts everything old):**
 
@@ -1063,12 +1100,12 @@ clears the bound key **and** the sequence.
    `CT_CP_EDGE_HEARTBEAT_REFUSE_V1=1`, and switch edges to `v2` once no control plane that sees them can be rolled back.
 
 **Rollback:** the bound key lives in `mesh_edges.pubkey`, which an old control plane also reads. A `dual` edge keeps
-working against it (it verifies the `v1` pair). A `v2`-only edge does not: set `CT_EDGE_HEARTBEAT_SIGN=off` **and** call
-`rebind` for that id, or go back to `dual`. The new column `mesh_edges.hb_seq` is additive and ignored by old binaries.
+working against it (it verifies the `v1` pair). A `v2`-only edge does not: set `CT_EDGE_HEARTBEAT_SIGN=off` **and** run
+`edge-unbind` for that id (below), or go back to `dual`. The new column `mesh_edges.hb_seq` is additive and ignored by old binaries.
 
 **Symptoms.** `ct-edge: signed mesh heartbeat refused by the control plane (403): ... freshness window` = clock skew
 between edge and control plane (fix NTP; the edge's `last_seen` goes stale meanwhile, so lookups stop resolving to it).
-`... sequence is not newer` after an edge host's clock was **set back** past its last heartbeat = `rebind` that id.
+`... sequence is not newer` after an edge host's clock was **set back** past its last heartbeat = `edge-unbind` that id (below).
 
 **Reading a mesh-relay failure (#549).** Once `CT_EDGE_MESH_RELAY_ENABLED` is on, a browser
 request for a peer-owned hostname can fail in two ways that look identical from the browser

@@ -385,7 +385,7 @@ check_no_silent_security_downgrade() {
   # annotated must not thereby become invisible.
   local rows=(
     "CT_EDGE_REQUIRE_ATTESTED_ENDPOINT|exactly-1|endpoint attestation (#546): a channel join from an address that contradicts the advertised one is refused"
-    "CT_CP_EDGE_ADMIN_TOKEN|non-empty|the control plane's admin gate (#543): without a token it does not fail -- it is simply absent"
+    "CT_CP_EDGE_ADMIN_TOKEN|non-empty|the control plane's admin gate (#543): without a token it does not fail -- it is simply absent, and so are the edge-mesh routes (#934)"
     "CT_EDGE_ADMIN_TOKEN|non-empty|tunnel revocation on the edge (#27 RB3): absent, the edge cannot cut a revoked tunnel at all"
     "CT_PORTAL_SESSION_KEY|non-empty|a stable portal session key: absent, every restart signs sessions with a fresh random key and logs everyone out"
     "CT_OIDC_ISSUER|non-empty|OIDC/SSO on the portal: absent, /me/* stays disabled"

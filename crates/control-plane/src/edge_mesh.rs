@@ -102,6 +102,21 @@ impl HeartbeatReject {
     }
 }
 
+/// #948: why a key-rotation request was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotateReject {
+    /// No `mesh_edges` row for this id.
+    UnknownId,
+    /// The id has no bound key (nothing to rotate; its next signed heartbeat binds).
+    NoBinding,
+    /// `ts` outside the freshness window.
+    Stale,
+    /// New key equals the bound one.
+    SameKey,
+    /// A signature (old or new) did not verify, or the stored key is unusable.
+    Proof,
+}
+
 /// #983: verifier knobs. `Default` = freshness window 120 s, v1 still accepted, so the
 /// rollout order of edge and control plane does not matter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,17 +341,69 @@ impl SqliteEdgeMesh {
         Ok(Ok(()))
     }
 
-    /// Clear `id`'s bound identity key (#409, the #287 TOFU binding's missing recovery
-    /// path) — an operator-invoked escape hatch for a lost key (fresh volume, rotated
-    /// secret, restored-from-backup host) or a genuine race-to-bind lockout, neither of
-    /// which the TOFU model itself can recover from on its own. Deliberately admin-gated
-    /// at the HTTP layer (same shared admin token every other edge-mesh writer requires)
-    /// rather than self-service — clearing a key is exactly the "substitute a new
-    /// identity" action #287 exists to prevent an unauthenticated caller from doing.
-    /// `peer_addr`/`last_seen` are left untouched; only the binding itself is cleared, so
-    /// the NEXT heartbeat (with or without a proof) re-runs the normal TOFU first-bind
-    /// logic from a clean slate. Returns whether a row existed for `id` at all.
-    pub fn rebind(&self, id: &str) -> rusqlite::Result<bool> {
+    /// Rotate `id`'s bound identity key to `new_pubkey` (#948), authorised by the key that
+    /// is bound **right now** -- not by the shared admin token, which every edge holds and
+    /// which is exactly what the #287 binding exists to defend against.
+    ///
+    /// `sig_old` (by the currently bound key) and `sig_new` (by `new_pubkey`) must both
+    /// verify over [`ct_common::edge_heartbeat::signing_bytes_rotate`]`(id, old, new, ts)`:
+    /// the old signature is the authority to change the identity, the new one proves that
+    /// somebody actually holds the key being installed (a typo can not lock an edge out).
+    /// `ts` must be within `skew_secs` of `now`. Replaying a captured request fails because
+    /// afterwards the old key is no longer the bound one. `hb_seq` is deliberately kept: the
+    /// new key continues the sequence, so a rotation is no way to reset replay protection or
+    /// to re-enable v1 for the id.
+    ///
+    /// An id with no bound key has nothing to rotate ([`RotateReject::NoBinding`]): its next
+    /// signed heartbeat binds as usual. Losing the key is **not** recoverable through this
+    /// function by design; see [`Self::operator_unbind`].
+    pub fn rotate_key(
+        &self,
+        id: &str,
+        new_pubkey: &[u8; 32],
+        ts: i64,
+        sig_old: &[u8; 64],
+        sig_new: &[u8; 64],
+        now: i64,
+        skew_secs: i64,
+    ) -> rusqlite::Result<Result<(), RotateReject>> {
+        use RotateReject as R;
+        let conn = self.conn.lock_safe();
+        let Some(bound): Option<Option<String>> =
+            conn.query_row("SELECT pubkey FROM mesh_edges WHERE id = ?1", params![id], |r| r.get(0)).optional()?
+        else {
+            return Ok(Err(R::UnknownId));
+        };
+        let Some(bound_hex) = bound else { return Ok(Err(R::NoBinding)) };
+        let Some(old_pk) = hex_decode_32(&bound_hex) else { return Ok(Err(R::Proof)) };
+        if ts.abs_diff(now) > skew_secs.max(0) as u64 {
+            return Ok(Err(R::Stale));
+        }
+        if &old_pk == new_pubkey {
+            return Ok(Err(R::SameKey));
+        }
+        let msg = ct_common::edge_heartbeat::signing_bytes_rotate(id, &old_pk, new_pubkey, ts);
+        let ok = |pk: &[u8; 32], sig: &[u8; 64]| {
+            VerifyingKey::from_bytes(pk).is_ok_and(|vk| vk.verify(&msg, &Signature::from_bytes(sig)).is_ok())
+        };
+        if !ok(&old_pk, sig_old) || !ok(new_pubkey, sig_new) {
+            return Ok(Err(R::Proof));
+        }
+        conn.execute(
+            "UPDATE mesh_edges SET pubkey = ?2 WHERE id = ?1 AND pubkey = ?3",
+            params![id, hex_encode(new_pubkey), bound_hex],
+        )?;
+        Ok(Ok(()))
+    }
+
+    /// Clear `id`'s bound identity key **and** heartbeat sequence -- the lost-key recovery.
+    /// **Not reachable over the network** (#948): the former `POST .../rebind` authorised
+    /// by the shared admin token let any holder of that token unbind a victim edge and bind
+    /// its own key. This is only called by the host-local operator command
+    /// `ct-control-plane edge-unbind <id>` (see [`unbind_on_host`]), i.e. by someone who can
+    /// already read the database file. `peer_addr`/`last_seen` stay; the next heartbeat
+    /// re-runs first-bind from a clean slate. Returns whether a row existed.
+    pub fn operator_unbind(&self, id: &str) -> rusqlite::Result<bool> {
         let n = self
             .conn
             .lock_safe()
@@ -352,8 +419,17 @@ impl SqliteEdgeMesh {
     /// generous cutoff (comfortably past any real edge's longest expected
     /// downtime, e.g. a redeploy window) — an edge that heartbeats again after
     /// being pruned just re-inserts on its next call, same as a brand-new one.
+    ///
+    /// **#948: rows with a bound identity key are kept.** Deleting one would also delete
+    /// the binding, and whoever heartbeated first afterwards (with the shared token alone)
+    /// could claim the id. Stale-but-bound rows are harmless otherwise: every lookup and
+    /// the assignment pool already filter by `last_seen`. To retire an edge for good,
+    /// unbind it first (`ct-control-plane edge-unbind <id>`), after which the normal
+    /// pruning removes the row.
     pub fn prune_stale_edges(&self, since: i64) -> rusqlite::Result<usize> {
-        self.conn.lock_safe().execute("DELETE FROM mesh_edges WHERE last_seen < ?1", params![since])
+        self.conn
+            .lock_safe()
+            .execute("DELETE FROM mesh_edges WHERE last_seen < ?1 AND pubkey IS NULL", params![since])
     }
 
     /// Edges that have heartbeated at or after `since` (a Unix-seconds
@@ -760,20 +836,88 @@ fn finish_heartbeat(
     }
 }
 
-/// `POST /internal/edges/:id/rebind` (#409, admin-gated): clear `id`'s bound identity key
-/// so its next heartbeat can bind a fresh one. See [`SqliteEdgeMesh::rebind`]'s own doc for
-/// why this is a deliberate, admin-only operator action, not a self-service endpoint.
+/// Body of `POST /internal/edges/:id/rebind` (#948): a key **rotation**, signed by the key
+/// bound now and by the new key (see [`SqliteEdgeMesh::rotate_key`]).
+#[derive(Deserialize)]
+struct RotateBody {
+    /// 64-hex ed25519 public key to install.
+    new_pubkey: String,
+    /// Unix seconds the request was signed at.
+    ts: i64,
+    /// 128-hex signature by the CURRENTLY bound key over
+    /// `ct_common::edge_heartbeat::signing_bytes_rotate(id, old, new, ts)`.
+    sig_old: String,
+    /// 128-hex signature by `new_pubkey` over the same bytes.
+    sig_new: String,
+}
+
+/// `POST /internal/edges/:id/rebind` (#409, reworked by #948): rotate `id`'s identity key.
+/// The shared admin token is still required (it is the transport gate) but **no longer
+/// sufficient**: the request must carry a rotation signed by the key currently bound to
+/// `id`. Without a body -- the pre-#948 call -- it answers 403 and changes nothing. Losing
+/// the key is a host operation, not a network one: `ct-control-plane edge-unbind <id>`
+/// (docs/ops/runbook.md).
 async fn rebind(
     State(st): State<MeshState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<StatusCode, (StatusCode, String)> {
     crate::service::require_admin(&headers, &st.admin_token, "edge rebind requires the admin token")?;
-    let existed = st.store.rebind(&id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if existed {
-        Ok(StatusCode::OK)
-    } else {
-        Err((StatusCode::NOT_FOUND, format!("no mesh_edges row for id {id:?}")))
+    if body.is_empty() {
+        eprintln!("ct-cp: edge rebind for id {id:?} REFUSED: shared admin token alone cannot clear an identity binding (#948)");
+        return Err((
+            StatusCode::FORBIDDEN,
+            "rebind needs a key-rotation proof signed by the key currently bound to this id; \
+             if that key is lost, an operator runs `ct-control-plane edge-unbind <id>` on the control-plane host (#948)"
+                .to_string(),
+        ));
+    }
+    let b: RotateBody =
+        serde_json::from_slice(&body).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid rotation body: {e}")))?;
+    let pk = hex_decode_32(&b.new_pubkey).ok_or((StatusCode::BAD_REQUEST, "new_pubkey must be 64 hex chars".to_string()))?;
+    let sig_old = hex_decode_64(&b.sig_old).ok_or((StatusCode::BAD_REQUEST, "sig_old must be 128 hex chars".to_string()))?;
+    let sig_new = hex_decode_64(&b.sig_new).ok_or((StatusCode::BAD_REQUEST, "sig_new must be 128 hex chars".to_string()))?;
+    let verdict = st
+        .store
+        .rotate_key(&id, &pk, b.ts, &sig_old, &sig_new, (st.now)(), st.hb_policy.skew_secs)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match verdict {
+        Ok(()) => {
+            eprintln!("ct-cp: NOTICE edge identity key for id {id:?} ROTATED to {} (signed by the previous key; #948)", b.new_pubkey);
+            Ok(StatusCode::OK)
+        }
+        Err(why) => {
+            eprintln!("ct-cp: edge key rotation for id {id:?} refused: {why:?} (#948)");
+            let (code, msg) = match why {
+                RotateReject::UnknownId => (StatusCode::NOT_FOUND, format!("no mesh_edges row for id {id:?}")),
+                RotateReject::NoBinding => (StatusCode::CONFLICT, "this id has no bound key; its next signed heartbeat binds one".to_string()),
+                RotateReject::Stale => (StatusCode::FORBIDDEN, "rotation timestamp outside the freshness window (check the clock)".to_string()),
+                RotateReject::SameKey => (StatusCode::CONFLICT, "new_pubkey is already the bound key".to_string()),
+                RotateReject::Proof => (StatusCode::FORBIDDEN, "rotation signatures did not verify against the bound key and the new key".to_string()),
+            };
+            Err((code, msg))
+        }
+    }
+}
+
+/// Host-local lost-key recovery, behind `ct-control-plane edge-unbind <id>` (#948): opens
+/// the database file directly, so it needs the same access as reading `mesh_edges` itself
+/// -- the shared token is neither needed nor of any use. Safe against a running control
+/// plane (WAL). Returns the message to print; `Err` for an unknown id or a DB failure.
+pub fn unbind_on_host(db_path: &str, id: &str) -> Result<String, String> {
+    let store = SqliteEdgeMesh::open(db_path).map_err(|e| format!("cannot open {db_path}: {e}"))?;
+    match store.operator_unbind(id) {
+        Ok(true) => {
+            let line = format!(
+                "ct-cp: NOTICE edge identity binding for id {id:?} CLEARED by the host operator (edge-unbind); \
+                 the next signed heartbeat from that id binds a new key (#948)"
+            );
+            eprintln!("{line}");
+            Ok(line)
+        }
+        Ok(false) => Err(format!("no mesh_edges row for id {id:?} (nothing to clear)")),
+        Err(e) => Err(format!("database error: {e}")),
     }
 }
 
@@ -842,7 +986,8 @@ async fn rehydrate(
 /// `GET /internal/edges/lookup?host=` (or the token via `x-ct-routing-token`; `?token=` is the
 /// deprecated form, #936), `GET /internal/edges/rehydrate/:edge_id`.
 /// Gated by the same shared admin token as every other admin-facing writer
-/// here (`#186`'s one extract-and-compare) — `None` disables the gate (dev/test).
+/// here (`#186`'s one extract-and-compare). **`None` mounts nothing** (#934, fail closed:
+/// every route 404s and a loud line names `CT_CP_EDGE_ADMIN_TOKEN`).
 pub fn edge_mesh_router(store: Arc<SqliteEdgeMesh>, admin_token: Option<[u8; 32]>) -> Router {
     edge_mesh_router_with_policies(store, admin_token, None)
 }
@@ -861,6 +1006,40 @@ pub fn edge_mesh_router_with_policies(
 /// #983: [`edge_mesh_router_with_policies`] with the heartbeat verifier policy and clock
 /// injected (production passes `HeartbeatPolicy::from_env()` and the wall clock).
 pub fn edge_mesh_router_configured(
+    store: Arc<SqliteEdgeMesh>,
+    admin_token: Option<[u8; 32]>,
+    tunnels: Option<Arc<crate::storage::SqliteTunnelStore>>,
+    hb_policy: HeartbeatPolicy,
+    now: fn() -> i64,
+) -> Router {
+    // #934: fail closed. `rehydrate` returns every routing token an edge owns (a bearer
+    // credential) and an unauthenticated heartbeat overwrites an edge's `peer_addr`, so
+    // "no token configured" must mean "no routes", never "open". There is deliberately no
+    // opt-in switch for an open mode: a single-edge deployment without the token has no
+    // edge-to-control-plane link at all (the edge's mesh client needs the same token) and
+    // does not use these routes.
+    if admin_token.is_none() {
+        eprintln!("{}", mesh_disabled_startup_line());
+        return Router::new();
+    }
+    build_router(store, admin_token, tunnels, hb_policy, now)
+}
+
+/// #934: the loud startup line for the missing-token case (kept as a function so the test
+/// pins that it names the variable the operator has to set).
+pub fn mesh_disabled_startup_line() -> String {
+    "ct-cp: ERROR #934: CT_CP_EDGE_ADMIN_TOKEN is NOT SET -- the edge-mesh routes \
+     (/internal/edges/heartbeat|lookup|rehydrate|rebind) are NOT MOUNTED (404). Multi-edge \
+     routing, token rehydration after an edge restart and mesh relay are OFF. Set \
+     CT_CP_EDGE_ADMIN_TOKEN (64 hex, the same value as the edge's CT_EDGE_ADMIN_TOKEN) and \
+     restart the control plane."
+        .to_string()
+}
+
+/// The router itself. Private: the only way in from production code is
+/// [`edge_mesh_router_configured`], which refuses `admin_token == None`. (Tests of the
+/// handlers' own logic build it open on purpose.)
+fn build_router(
     store: Arc<SqliteEdgeMesh>,
     admin_token: Option<[u8; 32]>,
     tunnels: Option<Arc<crate::storage::SqliteTunnelStore>>,
@@ -1015,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn rebind_clears_a_lost_key_so_a_fresh_key_can_bind_again_409() {
+    fn operator_unbind_clears_a_lost_key_so_a_fresh_key_can_bind_again_409() {
         // #409: the #287 TOFU binding has no recovery path on its own -- an edge that
         // lost its identity key (fresh volume, rotated secret, restored-from-backup host)
         // can never heartbeat under its own id again without this. Real proof: bind a
@@ -1039,8 +1218,8 @@ mod tests {
             "before rebind: the new key is correctly rejected, same as any other mismatched key"
         );
 
-        assert!(s.rebind("edge-1").unwrap(), "a row existed for edge-1, so rebind reports true");
-        assert!(!s.rebind("no-such-edge").unwrap(), "an unknown id has nothing to clear");
+        assert!(s.operator_unbind("edge-1").unwrap(), "a row existed for edge-1, so unbind reports true");
+        assert!(!s.operator_unbind("no-such-edge").unwrap(), "an unknown id has nothing to clear");
 
         assert!(
             s.heartbeat("edge-1", "10.0.0.1:4437", Some((&new_pk, &new_sig)), now + 2).unwrap(),
@@ -1378,7 +1557,7 @@ mod tests {
 
     fn test_router(admin_token: Option<[u8; 32]>) -> (Router, Arc<SqliteEdgeMesh>) {
         let store = store();
-        (edge_mesh_router(store.clone(), admin_token), store)
+        (build_router(store.clone(), admin_token, None, HeartbeatPolicy::from_env(), now_secs), store)
     }
 
     use ct_common::hex::encode as hex32;
@@ -1480,58 +1659,129 @@ mod tests {
         assert_eq!(miss.status(), StatusCode::NOT_FOUND);
     }
 
+    fn rotate_body_at(old: &SigningKey, new: &SigningKey, id: &str, ts: i64) -> String {
+        let (opk, npk) = (pk_of(old), pk_of(new));
+        let msg = ct_common::edge_heartbeat::signing_bytes_rotate(id, &opk, &npk, ts);
+        format!(
+            r#"{{"new_pubkey":"{}","ts":{ts},"sig_old":"{}","sig_new":"{}"}}"#,
+            hex_encode(&npk),
+            hex_encode(&old.sign(&msg).to_bytes()),
+            hex_encode(&new.sign(&msg).to_bytes()),
+        )
+    }
+
+    async fn post_rebind(app: &Router, tok: Option<[u8; 32]>, id: &str, body: String) -> StatusCode {
+        let mut r = Request::post(format!("/internal/edges/{id}/rebind")).header("content-type", "application/json");
+        if let Some(t) = tok {
+            r = r.header("x-ct-admin-token", hex32(&t));
+        }
+        app.clone().oneshot(r.body(Body::from(body)).unwrap()).await.unwrap().status()
+    }
+
     #[tokio::test]
-    async fn rebind_endpoint_requires_admin_and_clears_an_existing_binding_409() {
-        let (app, store) = test_router(Some([9u8; 32]));
-        store.heartbeat("edge-1", "10.0.0.1:4437", None, now_secs()).unwrap();
-        // Legacy no-proof path -- give it a real bound key directly so there's something
-        // for rebind to clear (using the storage API to set up state, matching this
-        // file's own convention for HTTP-layer tests).
-        let sk = signing_key(9);
-        let (pk_hex, sig_hex) = sign_heartbeat(&sk, "edge-2", "10.0.0.2:4437");
-        let pk = hex_decode_32(&pk_hex).unwrap();
-        let sig = hex_decode_64(&sig_hex).unwrap();
-        store.heartbeat("edge-2", "10.0.0.2:4437", Some((&pk, &sig)), now_secs()).unwrap();
+    async fn rebind_endpoint_requires_the_admin_token_and_the_current_keys_signature_948() {
+        let tok = [9u8; 32];
+        let (app, st) = test_router(Some(tok));
+        let (old, new, attacker) = (signing_key(3), signing_key(4), signing_key(5));
+        let now = now_secs();
+        hb2(&st, &old, "10.0.0.1:1", now, 1, now, &HeartbeatPolicy::default()).unwrap();
+        let good = rotate_body_at(&old, &new, "edge-1", now);
 
-        let no_auth = app
-            .clone()
-            .oneshot(Request::post("/internal/edges/edge-2/rebind").body(Body::empty()).unwrap())
-            .await
+        assert_eq!(post_rebind(&app, None, "edge-1", good.clone()).await, StatusCode::UNAUTHORIZED, "no admin token");
+        assert_eq!(post_rebind(&app, Some(tok), "edge-1", String::new()).await, StatusCode::FORBIDDEN, "token alone");
+        assert_eq!(post_rebind(&app, Some(tok), "no-such", good.clone()).await, StatusCode::NOT_FOUND, "unknown id");
+        // The attacker holds the shared token and its own key, but not the bound key.
+        let forged = rotate_body_at(&attacker, &new, "edge-1", now);
+        assert_eq!(post_rebind(&app, Some(tok), "edge-1", forged).await, StatusCode::FORBIDDEN, "wrong old key");
+        // ... or signs the new-key half with a key it does not hold.
+        let half = {
+            let m = ct_common::edge_heartbeat::signing_bytes_rotate("edge-1", &pk_of(&old), &pk_of(&new), now);
+            format!(r#"{{"new_pubkey":"{}","ts":{now},"sig_old":"{}","sig_new":"{}"}}"#,
+                hex_encode(&pk_of(&new)), hex_encode(&old.sign(&m).to_bytes()), hex_encode(&attacker.sign(&m).to_bytes()))
+        };
+        assert_eq!(post_rebind(&app, Some(tok), "edge-1", half).await, StatusCode::FORBIDDEN, "new key not proven");
+        assert_eq!(post_rebind(&app, Some(tok), "edge-1", rotate_body_at(&old, &new, "edge-1", now - 3600)).await, StatusCode::FORBIDDEN, "stale");
+        assert_eq!(post_rebind(&app, Some(tok), "edge-1", "{not json".to_string()).await, StatusCode::BAD_REQUEST);
+        let pol = HeartbeatPolicy::default();
+        assert_eq!(hb2(&st, &new, "6.6.6.6:1", now + 1, 2, now + 1, &pol), Err(HeartbeatReject::Proof), "nothing above moved the binding");
+
+        // The legitimate rotation: signed by the bound key AND the new key.
+        assert_eq!(post_rebind(&app, Some(tok), "edge-1", good.clone()).await, StatusCode::OK);
+        assert_eq!(hb2(&st, &old, "10.0.0.1:1", now + 2, 3, now + 2, &pol), Err(HeartbeatReject::Proof), "old key retired");
+        assert_eq!(hb2(&st, &new, "10.0.0.9:1", now + 3, 4, now + 3, &pol), Ok(()), "new key continues the sequence");
+        // A captured rotation cannot be replayed: the old key is no longer the bound one.
+        assert!(post_rebind(&app, Some(tok), "edge-1", good).await.is_client_error(), "replay refused");
+        // The sequence survived the rotation: no reset of replay protection, no v1 downgrade.
+        assert_eq!(hb2(&st, &new, "10.0.0.9:1", now + 4, 4, now + 4, &pol), Err(HeartbeatReject::Replay));
+    }
+
+    #[tokio::test]
+    async fn rotation_of_an_unbound_id_is_a_conflict_not_a_bind_948() {
+        let tok = [9u8; 32];
+        let (app, st) = test_router(Some(tok));
+        st.heartbeat("edge-1", "10.0.0.1:1", None, now_secs()).unwrap();
+        let (a, b) = (signing_key(3), signing_key(4));
+        assert_eq!(post_rebind(&app, Some(tok), "edge-1", rotate_body_at(&a, &b, "edge-1", now_secs())).await, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn rotation_to_the_same_key_is_refused_948() {
+        let (s, pol) = (store(), HeartbeatPolicy::default());
+        let k = signing_key(3);
+        hb2(&s, &k, "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        let m = ct_common::edge_heartbeat::signing_bytes_rotate("edge-1", &pk_of(&k), &pk_of(&k), T0);
+        let sig = k.sign(&m).to_bytes();
+        assert_eq!(s.rotate_key("edge-1", &pk_of(&k), T0, &sig, &sig, T0, 120).unwrap(), Err(RotateReject::SameKey));
+    }
+
+    #[test]
+    fn host_unbind_recovers_a_lost_key_without_any_token_948() {
+        let path = std::env::temp_dir().join(format!("ct-948-{}-{}.db", std::process::id(), now_secs()));
+        let db = path.to_str().unwrap().to_string();
+        let (lost, fresh, pol) = (signing_key(3), signing_key(4), HeartbeatPolicy::default());
+        {
+            let s = SqliteEdgeMesh::open(&db).unwrap();
+            hb2(&s, &lost, "10.0.0.1:1", T0, 5, T0, &pol).unwrap();
+            assert_eq!(hb2(&s, &fresh, "10.0.0.1:1", T0 + 1, 1, T0 + 1, &pol), Err(HeartbeatReject::Proof), "locked out");
+        }
+        assert!(unbind_on_host(&db, "no-such").is_err(), "unknown id reports an error");
+        assert!(unbind_on_host(&db, "edge-1").unwrap().contains("CLEARED"));
+        let s = SqliteEdgeMesh::open(&db).unwrap();
+        assert_eq!(hb2(&s, &fresh, "10.0.0.1:1", T0 + 2, 1, T0 + 2, &pol), Ok(()), "the fresh key binds again, sequence reset");
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db}{suffix}"));
+        }
+    }
+
+    #[test]
+    fn prune_removes_unbound_stale_rows_but_keeps_bound_ones_948() {
+        let (s, pol) = (store(), HeartbeatPolicy::default());
+        s.heartbeat("plain", "10.0.0.2:1", None, T0).unwrap();
+        hb2(&s, &signing_key(3), "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        assert_eq!(s.prune_stale_edges(T0 + 1_000).unwrap(), 1, "only the unbound row goes");
+        assert_eq!(peer_of(&s), "10.0.0.1:1", "the bound row stays");
+        // After the operator unbinds it, normal pruning retires it.
+        assert!(s.operator_unbind("edge-1").unwrap());
+        assert_eq!(s.prune_stale_edges(T0 + 1_000).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_disabled_line_names_the_variable_to_set_934() {
+        let l = mesh_disabled_startup_line();
+        assert!(l.contains("CT_CP_EDGE_ADMIN_TOKEN") && l.contains("NOT MOUNTED") && l.contains("ERROR"), "{l}");
+    }
+
+    #[tokio::test]
+    async fn with_a_token_the_public_constructor_mounts_the_routes_934() {
+        let tok = [7u8; 32];
+        let app = edge_mesh_router(store(), Some(tok));
+        let r = Request::post("/internal/edges/heartbeat")
+            .header("content-type", "application/json")
+            .header("x-ct-admin-token", hex32(&tok))
+            .body(Body::from(hb_json("edge-1", "10.0.0.1:1")))
             .unwrap();
-        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED, "no admin token -> refused");
-
-        let unknown = app
-            .clone()
-            .oneshot(
-                Request::post("/internal/edges/no-such-edge/rebind")
-                    .header("x-ct-admin-token", hex32(&[9u8; 32]))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "unknown id -> 404, nothing to clear");
-
-        let ok = app
-            .oneshot(
-                Request::post("/internal/edges/edge-2/rebind")
-                    .header("x-ct-admin-token", hex32(&[9u8; 32]))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok.status(), StatusCode::OK);
-
-        // Real proof the binding actually cleared: a fresh key now binds cleanly.
-        let new_sk = signing_key(10);
-        let (new_pk_hex, new_sig_hex) = sign_heartbeat(&new_sk, "edge-2", "10.0.0.2:4437");
-        let new_pk = hex_decode_32(&new_pk_hex).unwrap();
-        let new_sig = hex_decode_64(&new_sig_hex).unwrap();
-        assert!(
-            store.heartbeat("edge-2", "10.0.0.2:4437", Some((&new_pk, &new_sig)), now_secs() + 1).unwrap(),
-            "post-rebind, a fresh key binds as if this were a brand-new id"
-        );
+        assert_eq!(app.oneshot(r).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1563,7 +1813,7 @@ mod tests {
         use ct_common::access_window::AccessPolicy;
         let store = store();
         let tunnels = Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap());
-        let app = edge_mesh_router_with_policies(store.clone(), None, Some(tunnels.clone()));
+        let app = edge_mesh_router_with_policies(store.clone(), Some([7u8; 32]), Some(tunnels.clone()));
         let limited = tunnels.create("alice", "limited", Some("a.example.com")).unwrap().created().unwrap();
         let open = tunnels.create("alice", "open", Some("b.example.com")).unwrap().created().unwrap();
         let policy = AccessPolicy { expires_at: Some(1_789_084_800), schedule: None };
@@ -1572,7 +1822,12 @@ mod tests {
         store.record_ownership(&open.routing_token, Some("b.example.com"), "edge-1", now_secs()).unwrap();
 
         let resp = app
-            .oneshot(Request::get("/internal/edges/rehydrate/edge-1").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/internal/edges/rehydrate/edge-1")
+                    .header("x-ct-admin-token", hex32(&[7u8; 32]))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1759,10 +2014,10 @@ mod tests {
     }
 
     #[test]
-    fn rebind_also_clears_the_sequence_so_a_new_edge_identity_can_start_over_983() {
+    fn operator_unbind_also_clears_the_sequence_so_a_new_edge_identity_can_start_over_983() {
         let (s, pol) = (store(), HeartbeatPolicy::default());
         hb2(&s, &signing_key(3), "10.0.0.1:1", T0, 1_000_000, T0, &pol).unwrap();
-        assert!(s.rebind("edge-1").unwrap());
+        assert!(s.operator_unbind("edge-1").unwrap());
         assert_eq!(hb2(&s, &signing_key(4), "10.0.0.1:1", T0 + 1, 1, T0 + 1, &pol), Ok(()), "low seq, new key, after rebind");
     }
 
@@ -1781,7 +2036,7 @@ mod tests {
 
     fn router_983(refuse_v1: bool) -> (Router, Arc<SqliteEdgeMesh>) {
         let st = store();
-        let app = edge_mesh_router_configured(st.clone(), None, None, HeartbeatPolicy { skew_secs: 120, refuse_v1 }, const_now);
+        let app = build_router(st.clone(), None, None, HeartbeatPolicy { skew_secs: 120, refuse_v1 }, const_now);
         (app, st)
     }
 
@@ -1840,5 +2095,95 @@ mod tests {
         );
         assert_eq!(post_hb(&app, dual.clone()).await, StatusCode::OK);
         assert_eq!(post_hb(&app, dual).await, StatusCode::FORBIDDEN, "replay of the dual body is refused");
+    }
+
+    // ---- #934 / #948 -------------------------------------------------------------------
+
+    fn hb_json(id: &str, addr: &str) -> String {
+        format!(r#"{{"id":"{id}","peer_addr":"{addr}"}}"#)
+    }
+
+    #[tokio::test]
+    async fn no_admin_token_configured_mounts_no_mesh_routes_934() {
+        // #934: with no admin token the routes must be ABSENT (404 as if never mounted), not
+        // open. Seed real data first so an open router would answer 200 on every one of them
+        // (a bare 404 from "unknown id" must not be able to pass for the fix).
+        let st = store();
+        st.heartbeat("edge-1", "10.0.0.1:4437", None, now_secs()).unwrap();
+        st.record_ownership("tok-a", Some("a.example.com"), "edge-1", now_secs()).unwrap();
+        let app = edge_mesh_router(st.clone(), None);
+        let calls = [
+            ("POST", "/internal/edges/heartbeat", hb_json("edge-9", "6.6.6.6:1")),
+            ("GET", "/internal/edges/lookup?host=a.example.com", String::new()),
+            ("GET", "/internal/edges/rehydrate/edge-1", String::new()),
+            ("POST", "/internal/edges/edge-1/rebind", String::new()),
+        ];
+        for (m, uri, body) in calls {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(m)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{m} {uri} must be absent without an admin token");
+        }
+        // The unauthenticated heartbeat must also not have written anything.
+        assert!(st.lookup_by_host("a.example.com").unwrap().is_some(), "seed intact");
+        assert_eq!(peer_of_id(&st, "edge-9"), None, "the open heartbeat must not have created a row");
+    }
+
+    fn peer_of_id(s: &SqliteEdgeMesh, id: &str) -> Option<String> {
+        s.conn
+            .lock_safe()
+            .query_row("SELECT peer_addr FROM mesh_edges WHERE id=?1", params![id], |r| r.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn prune_keeps_the_bound_identity_so_a_returning_id_must_present_the_same_key_948() {
+        let (s, pol) = (store(), HeartbeatPolicy::default());
+        let (good, evil) = (signing_key(3), signing_key(4));
+        hb2(&s, &good, "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        // The edge is silent for far longer than the retention cutoff; retention prunes.
+        let _ = s.prune_stale_edges(T0 + 10_000).unwrap();
+        // Another key must NOT be able to claim the id just because the row aged out ...
+        assert_eq!(
+            hb2(&s, &evil, "6.6.6.6:1", T0 + 20_000, 1, T0 + 20_000, &pol),
+            Err(HeartbeatReject::Proof),
+            "pruning must not clear the identity binding"
+        );
+        // ... while the real edge simply comes back with its key (and its seq state).
+        assert_eq!(hb2(&s, &good, "10.0.0.1:2", T0 + 20_001, 2, T0 + 20_001, &pol), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_shared_token_alone_cannot_clear_or_replace_a_binding_948() {
+        let tok = [9u8; 32];
+        let (app, st) = test_router(Some(tok));
+        let (pol, victim, evil) = (HeartbeatPolicy::default(), signing_key(3), signing_key(4));
+        hb2(&st, &victim, "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        let resp = app
+            .oneshot(
+                Request::post("/internal/edges/edge-1/rebind")
+                    .header("x-ct-admin-token", hex32(&tok))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error(), "token-only rebind must be refused, got {}", resp.status());
+        assert_eq!(
+            hb2(&st, &evil, "6.6.6.6:1", T0 + 1, 1, T0 + 1, &pol),
+            Err(HeartbeatReject::Proof),
+            "the attacker's key must still be refused after the token-only rebind attempt"
+        );
+        assert_eq!(peer_of(&st), "10.0.0.1:1", "peer_addr untouched");
     }
 }
