@@ -1,0 +1,13 @@
+# Pinned acme.sh release used for Let's Encrypt issuance (#933). Read by
+# scripts/install-acme-sh.sh (Docker build + host installs); nothing else may
+# override these values -- there is deliberately no environment override.
+#
+# ACME_SH_SHA256 is the sha256 of the UNCOMPRESSED tar stream of
+# https://github.com/acmesh-official/acme.sh/archive/refs/tags/<VERSION>.tar.gz
+# (not of the .tar.gz: GitHub does not guarantee byte-stable gzip output).
+#
+# To update: see docs/dns01-desec.md ("Updating the pinned acme.sh").
+ACME_SH_VERSION=3.1.6
+ACME_SH_SHA256=227a3d4f52d43a3d44493f109473c9ba2f1f5a15b053bc70876e3ad09208acb3
+# Informational: the commit the tag pointed to when it was pinned.
+ACME_SH_COMMIT=807da6498377ee5e0cf43a78091f46f12dc59a89

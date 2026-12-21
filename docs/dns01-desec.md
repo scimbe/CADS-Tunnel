@@ -161,6 +161,27 @@ by hand instead, remember to `export DEDYN_TOKEN=<your deSEC token>`.
 Related: #31 (universal :443 / FD4), #23 (Browser Plane / BP4c), #30/#33 (domain
 + reachability), ADR-0019.
 
+## Updating the pinned acme.sh
+
+acme.sh is pinned by version **and** checksum in `scripts/acme-sh.pin` (#933). The production
+image bakes the verified release into `/opt/acme-sh` at build time; `lib-acme.sh` installs from
+there (or, on a plain host, through `scripts/install-acme-sh.sh`, which verifies the checksum
+before extracting and fails closed). The installer step runs without `DESEC_TOKEN`; only the
+issue/renew calls receive it. Nothing is fetched at runtime in the control-plane container.
+
+To bump the version:
+
+```bash
+V=3.1.8   # the new release tag from github.com/acmesh-official/acme.sh
+curl -fsSL "https://github.com/acmesh-official/acme.sh/archive/refs/tags/$V.tar.gz" | gzip -dc | shasum -a 256
+git ls-remote https://github.com/acmesh-official/acme.sh "refs/tags/$V^{}"   # commit, informational
+```
+
+Put the version, the sha256 (of the **uncompressed** tar, printed above) and the commit into
+`scripts/acme-sh.pin`, review the upstream diff, run `bash scripts/check-no-remote-exec.test.sh`,
+and rebuild the image. CI (`scripts/check-no-remote-exec.py`) rejects any other way of fetching
+or executing remote code.
+
 ## Leaf key type
 
 `scripts/lib-acme.sh` issues new certificates with a P-384 key (`acme.sh --keylength ec-384`)

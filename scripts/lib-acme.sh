@@ -5,43 +5,33 @@
 # Not executable on its own — `source` it. Callers must already have
 # log()/ok()/warn()/die() defined. Reads STAGING/SKIP_CERT if set (default 0).
 
-# #1030: pinned release tag for the installer below, instead of piping
-# get.acme.sh into sh. Bump deliberately, not on every run.
-ACME_SH_VERSION="${ACME_SH_VERSION:-3.1.6}"
+# #933: acme.sh is pinned by version AND sha256 in scripts/acme-sh.pin and is never
+# fetched through a mutable ref or piped into a shell. Preferred source is the verified
+# tree baked into the production image at build time (ACME_SH_SRC, default /opt/acme-sh);
+# without it (host installs) scripts/install-acme-sh.sh downloads the pinned release and
+# verifies the checksum BEFORE anything is executed. There is no version override.
+_ACME_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ensure_acme_sh() {
   local acme_email="${1:?ensure_acme_sh needs an ACME account email}"
   if [ ! -x "$HOME/.acme.sh/acme.sh" ]; then
-    # #1030: this host and shell also hold the zone-wide DESEC_TOKEN -- a
-    # changed or compromised get.acme.sh endpoint could otherwise run
-    # arbitrary code right next to it. Install from a pinned release tag
-    # instead of piping an unpinned, mutable URL into sh.
-    local tmp_dir
-    tmp_dir="$(mktemp -d)"
-    # The RETURN trap stays armed after this function returns and fires again when the
-    # CALLER (issue_cert) returns, where the local tmp_dir no longer exists: under
-    # `set -u` that aborted every first issuance with "tmp_dir: unbound variable"
-    # AFTER the cert was already issued. Disarm it on first use.
-    trap 'rm -rf "${tmp_dir:-}"; trap - RETURN' RETURN
-    if command -v git >/dev/null 2>&1; then
-      git clone --depth 1 --branch "$ACME_SH_VERSION" https://github.com/acmesh-official/acme.sh "$tmp_dir/acme.sh" >/dev/null 2>&1 \
-        || die "could not clone acme.sh $ACME_SH_VERSION"
-    else
-      # The control-plane image has no git (only curl/tar), and cert_issuer.rs runs this
-      # script inside it: the clone above failed there on every first issuance
-      # ("could not clone acme.sh"), found on the core rollout of ebded93. Same pinned
-      # tag, fetched as the release tarball instead.
-      mkdir -p "$tmp_dir/acme.sh"
-      curl -fsSL "https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_SH_VERSION.tar.gz" \
-        | tar xz -C "$tmp_dir/acme.sh" --strip-components=1 \
-        || die "could not download acme.sh $ACME_SH_VERSION"
+    local src="${ACME_SH_SRC:-/opt/acme-sh}" tmp_dir=""
+    if [ ! -x "$src/acme.sh" ]; then
+      tmp_dir="$(mktemp -d)"
+      "$_ACME_LIB_DIR/install-acme-sh.sh" "$tmp_dir/acme.sh" >&2 \
+        || { rm -rf "$tmp_dir"; die "could not obtain a checksum-verified acme.sh (see scripts/acme-sh.pin)"; }
+      src="$tmp_dir/acme.sh"
     fi
     # Without a crontab binary (the control-plane image) acme.sh refuses to install
     # ("Pre-check failed"). Renewal there is the control plane's job, not cron's, so
     # install without the cron entry; on a host with crontab nothing changes.
     local cron_flag=()
     command -v crontab >/dev/null 2>&1 || cron_flag=(--nocron)
-    (cd "$tmp_dir/acme.sh" && ./acme.sh --install -m "$acme_email" ${cron_flag[@]+"${cron_flag[@]}"} >/dev/null) || die "acme.sh --install failed"
+    # The installer step runs WITHOUT the zone-wide deSEC token in its environment;
+    # only the issue/renew calls in issue_cert get it.
+    (cd "$src" && env -u DESEC_TOKEN -u DEDYN_TOKEN ./acme.sh --install -m "$acme_email" ${cron_flag[@]+"${cron_flag[@]}"} >/dev/null) \
+      || { [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"; die "acme.sh --install failed"; }
+    [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
   fi
   [ -n "${DESEC_TOKEN:-}" ] || die "DESEC_TOKEN not set for acme.sh"
   # acme.sh's dns_desec hook uses the legacy dedyn.io variable name, not DESEC_TOKEN.

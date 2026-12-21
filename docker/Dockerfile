@@ -174,6 +174,11 @@ RUN apt-get update \
 # own installer/issuance both need them). `bash`, not just `sh`, because
 # `lib-acme.sh` uses bash-array syntax (`local server_flag=(...)`) internally.
 COPY scripts/lib-acme.sh /app/scripts/lib-acme.sh
+# #933: acme.sh is baked in at BUILD time from the release pinned (version + sha256) in
+# scripts/acme-sh.pin; the build fails on a checksum mismatch. At runtime lib-acme.sh
+# installs from /opt/acme-sh and never downloads anything while the deSEC token exists.
+COPY scripts/acme-sh.pin scripts/install-acme-sh.sh /app/scripts/
+RUN /app/scripts/install-acme-sh.sh /opt/acme-sh
 # `CT_CP_ACME_HOME` (default `/data/acme`, `service.rs`) must be writable by
 # this image's non-root uid 65532 for acme.sh to install itself + keep its
 # account state there -- `/data` is already the control-plane's own named
