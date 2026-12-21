@@ -60,6 +60,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit_log::SqliteAuditLog;
 use crate::payment_provider::WebhookVerifier;
+use crate::webhook_guard::{check_url, GuardedResolver, WebhookPolicy};
 use crate::portal::{escape, SessionClaims};
 use crate::storage::{AlertDelivery, AlertRow, AlertUpsert, SqliteTunnelStore, TunnelAlert};
 
@@ -168,42 +169,63 @@ impl DeliveryOutcome {
     }
 }
 
-/// A `reqwest::Error`'s `Display` embeds the request URL (query string included), so it
-/// must never reach a log row -- classify instead.
-fn describe_error(e: &reqwest::Error) -> &'static str {
-    if e.is_timeout() {
-        "timeout"
-    } else if e.is_connect() {
-        "connection failed"
-    } else if e.is_redirect() {
-        "redirect refused"
-    } else {
-        "request failed"
+/// The outbound webhook client plus the egress policy it enforces (#927).
+///
+/// * 5 s per attempt and NO redirect following -- a redirect would let an owner-supplied
+///   URL bounce this process at an address nobody validated.
+/// * No proxy (`HTTP(S)_PROXY` is ignored): through a proxy the *proxy* resolves and
+///   dials, which would bypass the address check below.
+/// * DNS goes through [`GuardedResolver`]: the socket is opened to exactly the public
+///   addresses it returns, so a rebinding answer cannot reach an internal host.
+///
+/// On a builder error the caller must fail closed (no delivery) rather than fall back to
+/// a default `reqwest::Client`, which has no timeout, follows redirects and resolves
+/// anything.
+pub(crate) struct WebhookClient {
+    http: reqwest::Client,
+    policy: WebhookPolicy,
+}
+
+impl WebhookClient {
+    pub(crate) fn with_policy(policy: WebhookPolicy) -> Result<Self, reqwest::Error> {
+        let http = reqwest::Client::builder()
+            .timeout(DELIVERY_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(GuardedResolver::new(&policy)))
+            .user_agent("ct-control-plane-alerts/1")
+            .build()?;
+        Ok(Self { http, policy })
     }
 }
 
-/// The outbound webhook client: 5 s per attempt, and NO redirect following -- a
-/// redirect would let an owner-supplied URL bounce this process at an address the
-/// URL validation never saw. On a builder error, the caller must fail closed (no
-/// delivery) rather than fall back to a differently-configured client: a default
-/// `reqwest::Client` has no client-level timeout and follows redirects, which is
-/// exactly the safety property this function exists to enforce.
-pub(crate) fn delivery_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .timeout(DELIVERY_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("ct-control-plane-alerts/1")
-        .build()
+/// The production client: policy from the operator environment (see
+/// [`crate::webhook_guard`]); strict by default.
+pub(crate) fn delivery_http_client() -> Result<WebhookClient, reqwest::Error> {
+    WebhookClient::with_policy(WebhookPolicy::from_env())
+}
+
+fn test_aware_client() -> Result<WebhookClient, reqwest::Error> {
+    // The unit tests' mock receivers live on loopback.
+    #[cfg(test)]
+    return test_client();
+    #[cfg(not(test))]
+    delivery_http_client()
+}
+
+#[cfg(test)]
+fn test_client() -> Result<WebhookClient, reqwest::Error> {
+    WebhookClient::with_policy(WebhookPolicy::loopback_for_tests())
 }
 
 /// The shared client for one-off deliveries outside the loop (the portal's Test
 /// button), built once instead of per request. `None` if construction ever failed --
 /// logged once, and every call after that returns the same cached `None` rather than
 /// retrying a build that is unlikely to start succeeding.
-fn shared_delivery_http_client() -> Option<&'static reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+fn shared_delivery_http_client() -> Option<&'static WebhookClient> {
+    static CLIENT: std::sync::OnceLock<Option<WebhookClient>> = std::sync::OnceLock::new();
     CLIENT
-        .get_or_init(|| match delivery_http_client() {
+        .get_or_init(|| match test_aware_client() {
             Ok(c) => Some(c),
             Err(e) => {
                 eprintln!("ct-cp: alerts: building the delivery HTTP client failed, Test deliveries disabled: {e}");
@@ -216,7 +238,7 @@ fn shared_delivery_http_client() -> Option<&'static reqwest::Client> {
 /// POST `payload` to `url`, signed with `secret`, up to `attempts` times with
 /// [`BACKOFF`] between attempts. The signed timestamp is `payload.sent_at`.
 pub(crate) async fn deliver(
-    http: &reqwest::Client,
+    client: &WebhookClient,
     url: &str,
     secret: &str,
     payload: &AlertPayload,
@@ -233,13 +255,24 @@ pub(crate) async fn deliver(
     };
     let ts = u64::try_from(payload.sent_at).unwrap_or(0);
     let signature = signature_header(secret, ts, &body);
-    let mut last = String::new();
+    // Re-checked on every delivery, not only at registration: an alert stored before
+    // the guard (or under a looser operator policy) must not keep reaching internal
+    // targets. A refused target is final -- no retries, nothing sent.
+    let parsed = reqwest::Url::parse(url).map_err(|_| "not a valid URL").and_then(|u| check_url(&u, &client.policy).map(|()| u));
+    let target = match parsed {
+        Ok(u) => u,
+        Err(why) => {
+            eprintln!("ct-cp: alerts: delivery to {} refused: {why}", url_host_for_log(url));
+            return DeliveryOutcome { ok: false, detail: "failed: target not permitted".to_string() };
+        }
+    };
     for attempt in 0..attempts.max(1) {
         if attempt > 0 {
             tokio::time::sleep(BACKOFF[(attempt - 1).min(BACKOFF.len() - 1)]).await;
         }
-        let sent = http
-            .post(url)
+        let sent = client
+            .http
+            .post(target.clone())
             .header(header::CONTENT_TYPE, "application/json")
             .header("X-CT-Timestamp", ts.to_string())
             .header("X-CT-Signature", &signature)
@@ -247,21 +280,14 @@ pub(crate) async fn deliver(
             .body(body.clone())
             .send()
             .await;
-        match sent {
-            Ok(resp) if resp.status().is_success() => {
-                return DeliveryOutcome {
-                    ok: true,
-                    detail: format!("HTTP {} (attempt {})", resp.status().as_u16(), attempt + 1),
-                }
-            }
-            Ok(resp) => last = format!("HTTP {}", resp.status().as_u16()),
-            Err(e) => last = describe_error(&e).to_string(),
+        // Only "delivered or not" is recorded and shown: the receiver's status code,
+        // a timeout vs. a refused connection, etc. would let an owner probe whatever
+        // the URL points at (#927). Details go to nobody, deliberately.
+        if matches!(&sent, Ok(resp) if resp.status().is_success()) {
+            return DeliveryOutcome { ok: true, detail: format!("delivered (attempt {})", attempt + 1) };
         }
     }
-    DeliveryOutcome {
-        ok: false,
-        detail: format!("{last} after {} attempt(s)", attempts.max(1)),
-    }
+    DeliveryOutcome { ok: false, detail: format!("failed after {} attempt(s)", attempts.max(1)) }
 }
 
 /// The edge-admin lookups the loop needs, mirroring `portal_api`'s
@@ -408,7 +434,7 @@ pub(crate) async fn run_alert_loop_with(
 /// One evaluation pass over every enabled alert. Sequential per alert (a delivery's
 /// retries wait inside this call), which is what the loop's skip-missed-ticks policy
 /// is for. `now` is injected for the tests' deterministic thresholds.
-pub(crate) async fn tick(store: &SqliteTunnelStore, probe: Option<&EdgeProbe>, http: &reqwest::Client, now: i64) {
+pub(crate) async fn tick(store: &SqliteTunnelStore, probe: Option<&EdgeProbe>, http: &WebhookClient, now: i64) {
     let Some(probe) = probe else {
         return;
     };
@@ -433,7 +459,7 @@ pub(crate) async fn tick(store: &SqliteTunnelStore, probe: Option<&EdgeProbe>, h
 /// same event's three attempts every single tick.
 pub(crate) async fn evaluate_one(
     store: &SqliteTunnelStore,
-    http: &reqwest::Client,
+    http: &WebhookClient,
     row: &AlertRow,
     up: bool,
     now: i64,
@@ -538,26 +564,27 @@ pub struct AlertForm {
     pub threshold_minutes: String,
 }
 
-/// `https://` only, or `http://` to `127.0.0.1` / `localhost` / `[::1]` (a local
-/// receiver, and the tests' mock server); never embedded credentials.
+/// A webhook target as the portal accepts it: `https://` (plain `http://` only with the
+/// operator opt-in), no embedded credentials, and no IP-literal / `localhost` target
+/// that is loopback, private, link-local or otherwise internal (#927). Host names are
+/// additionally checked against their resolved addresses at connect time.
 pub fn validate_webhook_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+    validate_webhook_url_with(raw, &WebhookPolicy::from_env())
+}
+
+pub(crate) fn validate_webhook_url_with(raw: &str, policy: &WebhookPolicy) -> Result<reqwest::Url, &'static str> {
     let raw = raw.trim();
     if raw.is_empty() || raw.len() > 2048 {
         return Err("webhook URL must be between 1 and 2048 characters");
     }
     let url = reqwest::Url::parse(raw).map_err(|_| "webhook URL is not a valid absolute URL")?;
-    let host = url.host_str().ok_or("webhook URL needs a host")?;
+    if url.host_str().is_none() {
+        return Err("webhook URL needs a host");
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("webhook URL must not embed credentials");
     }
-    let scheme_ok = match url.scheme() {
-        "https" => true,
-        "http" => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
-        _ => false,
-    };
-    if !scheme_ok {
-        return Err("webhook URL must use https:// (http:// is allowed for 127.0.0.1 / localhost only)");
-    }
+    check_url(&url, policy)?;
     Ok(url)
 }
 
@@ -854,17 +881,31 @@ mod tests {
     // ----- URL / threshold validation -----
 
     #[test]
-    fn webhook_url_validation_allows_https_and_loopback_http_only() {
-        assert!(validate_webhook_url("https://hooks.example/ct?token=x").is_ok());
-        assert!(validate_webhook_url("http://127.0.0.1:8080/hook").is_ok());
-        assert!(validate_webhook_url("http://localhost/hook").is_ok());
-        assert!(validate_webhook_url("http://[::1]:9/hook").is_ok());
-        assert!(validate_webhook_url("http://hooks.example/ct").is_err(), "plain http to a real host");
-        assert!(validate_webhook_url("ftp://hooks.example/ct").is_err());
-        assert!(validate_webhook_url("javascript:alert(1)").is_err());
-        assert!(validate_webhook_url("https://user:pw@hooks.example/ct").is_err(), "embedded credentials");
-        assert!(validate_webhook_url("").is_err());
-        assert!(validate_webhook_url("not a url").is_err());
+    fn webhook_url_validation_is_https_only_and_refuses_internal_targets() {
+        let strict = WebhookPolicy::default();
+        let v = |u: &str| validate_webhook_url_with(u, &strict);
+        assert!(v("https://hooks.example/ct?token=x").is_ok());
+        assert!(v("http://hooks.example/ct").is_err(), "plain http to a real host");
+        for internal in [
+            "http://127.0.0.1:8080/hook",
+            "https://127.0.0.1:8080/hook",
+            "http://localhost/hook",
+            "https://localhost/hook",
+            "https://[::1]:9/hook",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.1.2.3/x",
+            "https://[::ffff:127.0.0.1]/x",
+        ] {
+            assert!(v(internal).is_err(), "{internal}");
+        }
+        assert!(v("ftp://hooks.example/ct").is_err());
+        assert!(v("javascript:alert(1)").is_err());
+        assert!(v("https://user:pw@hooks.example/ct").is_err(), "embedded credentials");
+        assert!(v("").is_err());
+        assert!(v("not a url").is_err());
+        // Operator opt-ins.
+        let lab = WebhookPolicy::loopback_for_tests();
+        assert!(validate_webhook_url_with("http://127.0.0.1:8080/hook", &lab).is_ok());
     }
 
     #[test]
@@ -1032,7 +1073,7 @@ mod tests {
             Some(AlertUpsert::Created { secret_hex }) => secret_hex,
             other => panic!("{other:?}"),
         };
-        let http = delivery_http_client().unwrap();
+        let http = test_client().unwrap();
 
         // Down from creation, still under the threshold: nothing, state untouched.
         tick(&store, Some(&probe), &http, 100).await;
@@ -1090,7 +1131,7 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!(log[0].event, "tunnel.down");
         assert_eq!(log[0].status, "ok");
-        assert_eq!(log[0].detail.as_deref(), Some("HTTP 204 (attempt 1)"));
+        assert_eq!(log[0].detail.as_deref(), Some("delivered (attempt 1)"));
     }
 
     #[tokio::test]
@@ -1103,11 +1144,11 @@ mod tests {
         let (hook_url, received) = mock_webhook().await;
         let (store, id) = store_with_tunnel();
         store.upsert_alert("alice", &id, &hook_url, 60, 0).unwrap();
-        tick(&store, Some(&probe), &delivery_http_client().unwrap(), 10_000).await;
+        tick(&store, Some(&probe), &test_client().unwrap(), 10_000).await;
         assert!(received.lock().unwrap().is_empty());
         assert_eq!(store.alert_for("alice", &id).unwrap().unwrap().state, "unknown");
         // And with no edge configured at all, likewise.
-        tick(&store, None, &delivery_http_client().unwrap(), 10_000).await;
+        tick(&store, None, &test_client().unwrap(), 10_000).await;
         assert!(received.lock().unwrap().is_empty());
     }
 
@@ -1129,7 +1170,7 @@ mod tests {
 
         // The 21st (a real down transition) is refused: nothing sent, state NOT transitioned
         // (so it catches up later), one skipped row -- and only one, however often refused.
-        let http = delivery_http_client().unwrap();
+        let http = test_client().unwrap();
         tick(&store, Some(&probe), &http, now).await;
         tick(&store, Some(&probe), &http, now + 60).await;
         assert!(received.lock().unwrap().is_empty(), "no delivery went out");
@@ -1330,8 +1371,44 @@ mod tests {
         let log = tunnels.deliveries_for("alice", &t.id, 10).unwrap();
         assert_eq!(log[0].status, "failed");
         let detail = log[0].detail.clone().unwrap();
-        assert!(detail.starts_with("connection failed") || detail.starts_with("request failed"), "{detail}");
+        assert_eq!(detail, "failed after 1 attempt(s)", "coarse outcome only");
         assert!(!detail.contains("SECRET") && !detail.contains("hook"), "{detail}");
         assert_eq!(tunnels.alert_for("alice", &t.id).unwrap().unwrap().failures, 1);
+    }
+
+    /// #927: with the default (strict) policy a webhook to loopback is refused both at
+    /// registration and at delivery, the receiver never sees a request, and the outcome
+    /// is a coarse "failed" that reveals nothing about the target.
+    #[tokio::test]
+    async fn loopback_webhook_is_refused_without_operator_opt_in() {
+        let (hook_url, received) = mock_webhook().await; // http://127.0.0.1:<port>/hook
+        let strict = WebhookPolicy::default();
+        assert!(validate_webhook_url_with(&hook_url, &strict).is_err(), "registration refuses it");
+        assert!(validate_webhook_url_with(&hook_url.replace("http://", "https://"), &strict).is_err());
+
+        // A row stored before the guard existed: delivery must still refuse.
+        let (store, id) = store_with_tunnel();
+        let secret = match store.upsert_alert("alice", &id, &hook_url, 300, 0).unwrap() {
+            Some(AlertUpsert::Created { secret_hex }) => secret_hex,
+            other => panic!("{other:?}"),
+        };
+        let row = store.alert_row_for("alice", &id).unwrap().unwrap();
+        let payload = AlertPayload::new(AlertEvent::Test, &row, 0, 1_000);
+        let client = WebhookClient::with_policy(strict.clone()).unwrap();
+        let out = deliver(&client, &hook_url, &secret, &payload, 3).await;
+        assert!(!out.ok);
+        assert_eq!(out.detail, "failed: target not permitted");
+        assert!(received.lock().unwrap().is_empty(), "the loopback receiver was never contacted");
+
+        // A host *name* is stopped at connect time by the resolver, on the resolved address.
+        let by_name = hook_url.replace("127.0.0.1", "localhost.");
+        let out = deliver(&client, &by_name, &secret, &payload, 1).await;
+        assert!(!out.ok);
+        assert!(received.lock().unwrap().is_empty());
+
+        // Control: the same receiver is reachable once the operator allow-lists it.
+        let lab = WebhookClient::with_policy(WebhookPolicy::loopback_for_tests()).unwrap();
+        assert!(deliver(&lab, &hook_url, &secret, &payload, 1).await.ok);
+        assert_eq!(received.lock().unwrap().len(), 1);
     }
 }
