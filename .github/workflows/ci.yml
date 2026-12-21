@@ -68,6 +68,18 @@ jobs:
         # path (every proxy/LB/access log would keep it). A curl shim records the call.
         run: bash scripts/authorize-pipeline.test.sh
 
+      - name: A staging certificate is never reused for production, and the reverse (#950)
+        # issue_cert used to keep any cert valid for >7 days, whichever Let's Encrypt
+        # environment issued it: a --staging run left an untrusted cert behind that a normal
+        # run then called fine. acme.sh and docker are shims; no network.
+        run: bash scripts/lib-acme.test.sh
+
+      - name: Watchdog restarts roles with OPERATOR_PUBKEY and never aborts mid-loop (#938, #946)
+        # serve-role.sh requires OPERATOR_PUBKEY; the watchdog did not pass it, so every restart
+        # died at startup. A role without complete settings is skipped before its process is
+        # stopped. serve-role.sh is a stub, curl a shim.
+        run: bash scripts/channel-ops/watchdog-serve-roles.test.sh
+
       - name: No new rule without an enforcer
         # #579: four times on 2026-08-18 the same shape turned up -- something built,
         # tested and documented that nothing live calls (#576 the policy consulted in the
