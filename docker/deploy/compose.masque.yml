@@ -48,8 +48,20 @@
 
 name: ct-selfhost
 
+# Log rotation: without max-size Docker's default json-file driver grows without
+# bound (edge logs alone: ~95 MB / 2 weeks on the single-host deployment) and no
+# daemon.json is available there. 5 x 20 MB = 100 MB cap per container. YAML
+# anchors do not cross files, so every compose file defines this same block;
+# scripts/check-compose-logging.sh asserts the EFFECTIVE merged config.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   masque-proxy:
+    logging: *default-logging
     build:
       context: ../..
       dockerfile: docker/Dockerfile
@@ -78,6 +90,7 @@ services:
     restart: unless-stopped
 
   edge:
+    logging: *default-logging
     environment:
       CT_EDGE_MASQUE_HOST: "${MASQUE_PUBLIC_HOST:?set MASQUE_PUBLIC_HOST=masque.<zone>}"
       CT_EDGE_MASQUE_ADDR: "127.0.0.1:4434"
@@ -90,6 +103,7 @@ services:
       - "${MASQUE_CERT_DIR:?set MASQUE_CERT_DIR=<host dir with masque fullchain.pem+privkey.pem>}:/certs/masque:ro"
 
   control-plane:
+    logging: *default-logging
     environment:
       # ADR-0025 Decision 6: the admin console's cert-expiry dashboard's own
       # third fixed slot -- same shared-volume-with-the-edge convention as

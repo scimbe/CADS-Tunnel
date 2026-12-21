@@ -64,8 +64,20 @@
 
 name: ct-selfhost
 
+# Log rotation: without max-size Docker's default json-file driver grows without
+# bound (edge logs alone: ~95 MB / 2 weeks on the single-host deployment) and no
+# daemon.json is available there. 5 x 20 MB = 100 MB cap per container. YAML
+# anchors do not cross files, so every compose file defines this same block;
+# scripts/check-compose-logging.sh asserts the EFFECTIVE merged config.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   edge:
+    logging: *default-logging
     environment:
       CT_EDGE_ADMIN_UI_HOST: "${ADMIN_UI_PUBLIC_HOST:?set ADMIN_UI_PUBLIC_HOST=admin.<zone>}"
       # Decision 5: the SAME backend as Portal (control-plane:8090) -- no new
@@ -82,6 +94,7 @@ services:
       - "${ADMIN_UI_CERT_DIR:?set ADMIN_UI_CERT_DIR=<host dir with admin-ui fullchain.pem+privkey.pem>}:/certs/admin-ui:ro"
 
   control-plane:
+    logging: *default-logging
     environment:
       # ADR-0025 Decision 6/Domain Ops: the cert-expiry dashboard's fourth fixed
       # slot -- reads this front door's OWN cert off the shared filesystem,

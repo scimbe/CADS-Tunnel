@@ -11,8 +11,20 @@
 
 name: ct-selfhost
 
+# Log rotation: without max-size Docker's default json-file driver grows without
+# bound (edge logs alone: ~95 MB / 2 weeks on the single-host deployment) and no
+# daemon.json is available there. 5 x 20 MB = 100 MB cap per container. YAML
+# anchors do not cross files, so every compose file defines this same block;
+# scripts/check-compose-logging.sh asserts the EFFECTIVE merged config.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   control-plane:
+    logging: *default-logging
     build:
       context: ../..
       dockerfile: docker/Dockerfile
@@ -130,6 +142,7 @@ services:
       start_period: 5s
 
   edge:
+    logging: *default-logging
     image: ct-testbed
     command: ["ct-edge"]
     # 2026-08-15 outage (15 min, :443 fully down): the daemon's DEFAULT soft
