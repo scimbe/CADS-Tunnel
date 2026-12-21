@@ -105,7 +105,11 @@ struct AiUsageState {
 /// crate's convention for `/me/*` overall -- see `#328`'s reasoning on
 /// `authed_billing_router`).
 pub fn ai_usage_router(ledger: Arc<SqliteLedger>, verifier: crate::oidc::OidcVerifierHandle, backends: AiBackendConfig) -> Router {
-    let pricing = Arc::new(PricingConfig::from_env());
+    ai_usage_router_with_pricing(ledger, verifier, backends, PricingConfig::from_env())
+}
+
+pub(crate) fn ai_usage_router_with_pricing(ledger: Arc<SqliteLedger>, verifier: crate::oidc::OidcVerifierHandle, backends: AiBackendConfig, pricing: PricingConfig) -> Router {
+    let pricing = Arc::new(pricing);
     Router::new()
         .route("/me/ai/chat", post(ai_chat))
         .route("/me/ai/transcribe", post(ai_transcribe))

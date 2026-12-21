@@ -11,6 +11,8 @@ pub mod accounts;
 pub mod acme_broker;
 pub mod alerts;
 pub mod ai_usage;
+#[cfg(test)]
+mod ai_billing_tests;
 pub mod admin_identity;
 pub mod audit_log;
 pub mod billing;
