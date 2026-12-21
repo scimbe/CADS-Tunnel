@@ -111,7 +111,8 @@ pub async fn dial_edge(
 /// Edge directly (unlike single-tunnel/forward modes, which route through
 /// `dial_rung`'s own per-rung timeout via the Ladder) -- a blackholed or
 /// stalled Edge IP hung the bare call forever, and p2p mode's 5-attempt retry
-/// loop never advanced past attempt 1.
+/// loop never advanced past attempt 1. (#912: forward mode now bounds its dial through
+/// [`client_forward_conn`]'s own `dial_deadline`, not through the Ladder.)
 pub async fn dial_edge_timed(
     edge: SocketAddr,
     edge_cert: CertificateDer<'static>,
@@ -364,15 +365,15 @@ pub async fn client_tunnel_stream<P>(
 where
     P: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut send, mut recv) = conn.open_bi().await?;
-
-    // Bound the rendezvous + Noise handshake with `setup_deadline`, mirroring the
-    // one-shot timed tunnels (issue #123): if the edge accepts the connection but
-    // never relays (no agent for the token, or a stalled/hostile edge), setup
-    // fails fast instead of leaving this task blocked forever on a handshake read
-    // while holding the local socket open. The bridge itself runs unbounded once
-    // the session is up.
-    let transport = match tokio::time::timeout(setup_deadline, async {
+    // Bound the stream open, the rendezvous and the Noise handshake with `setup_deadline`,
+    // mirroring the one-shot timed tunnels (issue #123): if the edge accepts the connection but
+    // never relays (no agent for the token, or a stalled/hostile edge), setup fails fast instead
+    // of leaving this task blocked forever on a handshake read while holding the local socket
+    // open. #912: `open_bi()` is inside the bound too -- quinn resolves it only once the peer
+    // grants stream credit, so an exhausted or never-granting edge used to block it for good.
+    // The bridge itself runs unbounded once the session is up.
+    let (transport, send, recv) = match tokio::time::timeout(setup_deadline, async {
+        let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(b"C").await?;
 
         let mut chal = [0u8; 17];
@@ -392,7 +393,7 @@ where
         send.write_all(&frame(&buf[..n])).await?;
         let m2 = read_frame(&mut recv).await?;
         hs.read_message(&m2, &mut tmp)?;
-        Ok::<_, BoxError>(hs.into_transport_mode()?)
+        Ok::<_, BoxError>((hs.into_transport_mode()?, send, recv))
     })
     .await
     {
@@ -420,18 +421,31 @@ pub(crate) async fn client_forward_conn(
     shared: &tokio::sync::Mutex<Option<Connection>>,
     edge_addr: SocketAddr,
     edge_cert: CertificateDer<'static>,
+    dial_deadline: Duration,
 ) -> Result<Connection, BoxError> {
-    let mut guard = shared.lock().await;
-    let needs_dial = match guard.as_ref() {
-        Some(c) => c.close_reason().is_some(),
-        None => true,
-    };
-    if needs_dial {
-        let conn = dial_edge(edge_addr, edge_cert).await?;
-        *guard = Some(conn.clone());
-        Ok(conn)
-    } else {
-        Ok(guard.as_ref().expect("checked Some above").clone())
+    // #912: the lock wait AND the redial are bounded by `dial_deadline`. The dial used to be a
+    // bare `dial_edge` under the lock, so against a blackholed edge every accepted local
+    // connection queued on the lock and then repeated its own full-length dial one after the
+    // other, each holding its local socket open. Now no local connection waits longer than
+    // `dial_deadline` for a connection, whatever the connections ahead of it are doing.
+    match tokio::time::timeout(dial_deadline, async {
+        let mut guard = shared.lock().await;
+        let needs_dial = match guard.as_ref() {
+            Some(c) => c.close_reason().is_some(),
+            None => true,
+        };
+        if needs_dial {
+            let conn = dial_edge(edge_addr, edge_cert).await?;
+            *guard = Some(conn.clone());
+            Ok(conn)
+        } else {
+            Ok(guard.as_ref().expect("checked Some above").clone())
+        }
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(tunnel_timeout_error(dial_deadline)),
     }
 }
 
@@ -480,7 +494,7 @@ pub async fn client_forward(
         let cap = cap.clone();
         let shared_conn = shared_conn.clone();
         tokio::spawn(async move {
-            match client_forward_conn(&shared_conn, edge_addr, edge_cert).await {
+            match client_forward_conn(&shared_conn, edge_addr, edge_cert, setup_deadline).await {
                 Ok(conn) => {
                     // Never `conn.close()` here -- it's shared; closing it here would
                     // sever every OTHER local connection currently riding it. A dead
@@ -512,16 +526,16 @@ pub async fn client_tunnel_udp(
     local: UdpSocket,
     setup_deadline: Duration,
 ) -> Result<(), BoxError> {
-    let (mut send, mut recv) = conn.open_bi().await?;
-
     // #419: bound the rendezvous + Noise handshake, mirroring every other
     // client entry point (`client_tunnel_stream`'s `setup_deadline`,
     // `client_tunnel_noise_timed`/`client_tunnel_noise_tcp_timed`'s `deadline`)
     // -- this was the one mode the existing timeout sweep missed, so a stalled
     // or hostile Edge could block this task on the setup read forever instead
-    // of failing fast. The datagram bridge itself stays unbounded once the
-    // session is actually up, same as every sibling.
-    let transport = match tokio::time::timeout(setup_deadline, async {
+    // of failing fast. #912: `open_bi()` (which waits for the peer's stream
+    // credit) is inside the bound as well. The datagram bridge itself stays
+    // unbounded once the session is actually up, same as every sibling.
+    let (transport, mut send, mut recv) = match tokio::time::timeout(setup_deadline, async {
+        let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(b"C").await?;
 
         let mut chal = [0u8; 17];
@@ -540,7 +554,7 @@ pub async fn client_tunnel_udp(
         send.write_all(&frame(&buf[..n])).await?;
         let m2 = read_frame(&mut recv).await?;
         hs.read_message(&m2, &mut tmp)?;
-        Ok::<_, BoxError>(hs.into_transport_mode()?)
+        Ok::<_, BoxError>((hs.into_transport_mode()?, send, recv))
     })
     .await
     {
@@ -805,12 +819,17 @@ pub async fn query_direct_endpoint(
 /// UDP self-test (M10.4): bind a local app UDP socket, send `payload` as one
 /// datagram through [`client_tunnel_udp`] to the Origin, and return the echoed
 /// datagram. The tunnel runs concurrently and is torn down once the echo arrives.
+///
+/// #914/#942: `deadline` bounds the whole exchange -- tunnel setup AND the wait for the echo.
+/// UDP has no EOF, so a lost or never-sent echo datagram used to block `app.recv` forever;
+/// now it ends in the same timeout error as every other tunnel operation.
 pub async fn udp_selftest(
     conn: &Connection,
     token: &RoutingToken,
     cap: &Capability,
     client_private: &[u8; 32],
     payload: &[u8],
+    deadline: Duration,
 ) -> Result<Vec<u8>, BoxError> {
     // A local "app" socket mutually connected to the tunnel's local socket.
     let app = UdpSocket::bind("127.0.0.1:0").await?;
@@ -821,21 +840,26 @@ pub async fn udp_selftest(
     local.connect(app_addr).await?;
 
     let mut got = vec![0u8; 65535];
-    tokio::select! {
-        // #419: same DEFAULT_STREAM_SETUP_DEADLINE every other setup-bounded
-        // client entry point uses.
-        r = client_tunnel_udp(conn, token, cap, client_private, local, DEFAULT_STREAM_SETUP_DEADLINE) => {
-            r?;
-            Err("udp tunnel exited before the echo arrived".into())
+    let exchange = async {
+        tokio::select! {
+            // #419: the same setup deadline every other setup-bounded client entry point uses.
+            r = client_tunnel_udp(conn, token, cap, client_private, local, deadline) => {
+                r?;
+                Err("udp tunnel exited before the echo arrived".into())
+            }
+            res = async {
+                app.send(payload).await?;
+                let n = app.recv(&mut got).await?;
+                Ok::<usize, std::io::Error>(n)
+            } => {
+                let n = res?;
+                Ok(got[..n].to_vec())
+            }
         }
-        res = async {
-            app.send(payload).await?;
-            let n = app.recv(&mut got).await?;
-            Ok::<usize, std::io::Error>(n)
-        } => {
-            let n = res?;
-            Ok(got[..n].to_vec())
-        }
+    };
+    match tokio::time::timeout(deadline, exchange).await {
+        Ok(r) => r,
+        Err(_) => Err(tunnel_timeout_error(deadline)),
     }
 }
 
@@ -1124,6 +1148,92 @@ mod tests {
         edge.abort();
     }
 
+    /// #912: against a blackholed edge (a UDP port nobody answers on) the forward path's shared
+    /// dial must give up at its deadline for EVERY queued local connection. Before, the bare
+    /// `dial_edge` ran under the mutex, so the queued connections each waited for the one ahead
+    /// and then ran their own full-length dial (quinn's idle timeout is ~30s each).
+    #[tokio::test]
+    async fn client_forward_conn_is_bounded_against_a_blackholed_edge_912() {
+        let (_server, cert) = build_server_endpoint_with_cert().expect("cert");
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = blackhole.local_addr().unwrap();
+        let shared: Arc<tokio::sync::Mutex<Option<Connection>>> = Arc::new(tokio::sync::Mutex::new(None));
+
+        let started = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let shared = shared.clone();
+            let cert = cert.clone();
+            tasks.push(tokio::spawn(async move {
+                client_forward_conn(&shared, addr, cert, Duration::from_millis(400)).await
+            }));
+        }
+        for t in tasks {
+            let r = tokio::time::timeout(Duration::from_secs(10), t)
+                .await
+                .expect("every queued local connection is released by the deadline")
+                .unwrap();
+            assert!(r.expect_err("blackholed edge").to_string().contains("timed out"));
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        drop(blackhole);
+    }
+
+    /// Hold every bidi stream the peer will grant, so the next `open_bi()` can only resolve once
+    /// credit is returned -- which a stalled edge never does.
+    async fn exhaust_stream_credit(conn: &Connection) -> Vec<(quinn::SendStream, quinn::RecvStream)> {
+        let mut held = Vec::new();
+        while let Ok(Ok(streams)) = tokio::time::timeout(Duration::from_millis(100), conn.open_bi()).await {
+            held.push(streams);
+            assert!(held.len() < 100_000, "stream credit never ran out");
+        }
+        held
+    }
+
+    /// #912: `client_tunnel_stream` / `client_tunnel_udp` called `open_bi()` before entering the
+    /// setup timeout, so a connection whose stream credit is exhausted blocked them -- and the
+    /// local socket they hold -- indefinitely.
+    #[tokio::test]
+    async fn tunnel_setup_is_bounded_when_stream_credit_is_exhausted_912() {
+        let token = RoutingToken([0x12u8; 32]);
+        let origin_kp = generate_static_keypair();
+        let client_kp = generate_static_keypair();
+        let (server, cert) = build_server_endpoint_with_cert().expect("edge");
+        let addr = server.local_addr().expect("addr");
+        let edge = tokio::spawn(async move {
+            let _conn = server.accept().await.unwrap().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let cap = Capability {
+            token: token.clone(),
+            origin: OriginIdentity(origin_kp.public),
+            edge_addr: addr.to_string(),
+        };
+        let conn = dial_edge(addr, cert).await.expect("client dial");
+        let _held = exhaust_stream_credit(&conn).await;
+
+        let (app, _peer) = tokio::io::duplex(4096);
+        let started = Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_tunnel_stream(&conn, &token, &cap, &client_kp.private, app, Duration::from_millis(300)),
+        )
+        .await
+        .expect("stream setup must not block on open_bi");
+        assert!(r.expect_err("no stream credit").to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let local = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            client_tunnel_udp(&conn, &token, &cap, &client_kp.private, local, Duration::from_millis(300)),
+        )
+        .await
+        .expect("udp setup must not block on open_bi");
+        assert!(r.expect_err("no stream credit").to_string().contains("timed out"));
+        edge.abort();
+    }
+
     /// #366: `client_forward`'s shared-connection helper must actually reuse
     /// the cached QUIC connection across calls, not silently redial every
     /// time. A real fake edge counts every genuine QUIC connection it accepts
@@ -1152,9 +1262,9 @@ mod tests {
         });
 
         let shared: tokio::sync::Mutex<Option<Connection>> = tokio::sync::Mutex::new(None);
-        let conn1 = client_forward_conn(&shared, addr, cert.clone()).await.expect("first dial");
-        let conn2 = client_forward_conn(&shared, addr, cert.clone()).await.expect("second call");
-        let conn3 = client_forward_conn(&shared, addr, cert).await.expect("third call");
+        let conn1 = client_forward_conn(&shared, addr, cert.clone(), Duration::from_secs(10)).await.expect("first dial");
+        let conn2 = client_forward_conn(&shared, addr, cert.clone(), Duration::from_secs(10)).await.expect("second call");
+        let conn3 = client_forward_conn(&shared, addr, cert, Duration::from_secs(10)).await.expect("third call");
 
         assert_eq!(conn1.stable_id(), conn2.stable_id(), "second call reused the cached connection");
         assert_eq!(conn1.stable_id(), conn3.stable_id(), "third call reused the cached connection too");
@@ -1196,7 +1306,7 @@ mod tests {
         });
 
         let shared: tokio::sync::Mutex<Option<Connection>> = tokio::sync::Mutex::new(None);
-        let conn1 = client_forward_conn(&shared, addr, cert.clone()).await.expect("first dial");
+        let conn1 = client_forward_conn(&shared, addr, cert.clone(), Duration::from_secs(10)).await.expect("first dial");
         assert!(conn1.close_reason().is_none(), "freshly dialed connection is not closed");
 
         // Simulate the shared connection dying (network blip / edge restart):
@@ -1204,7 +1314,7 @@ mod tests {
         conn1.close(0u32.into(), b"simulated death");
         assert!(conn1.close_reason().is_some(), "close() takes effect immediately per quinn's own docs");
 
-        let conn2 = client_forward_conn(&shared, addr, cert).await.expect("redial after death");
+        let conn2 = client_forward_conn(&shared, addr, cert, Duration::from_secs(10)).await.expect("redial after death");
         assert_ne!(
             conn1.stable_id(),
             conn2.stable_id(),

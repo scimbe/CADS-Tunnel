@@ -106,10 +106,19 @@ async fn authorize(state: &Dns01State, token: &str, hostname: &str) -> Result<()
     }
 }
 
+/// What is left of the convergence budget `total` once `elapsed` of it went into earlier steps of
+/// the same request (#995); `None` when less than [`ct_dns::convergence::MIN_POLL_BUDGET`] is
+/// left -- too little to start a poll with, which is reported as a timeout rather than handed to
+/// a wait that would read it as "no node reachable".
+fn remaining_budget(total: std::time::Duration, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+    total.checked_sub(elapsed).filter(|left| *left >= ct_dns::convergence::MIN_POLL_BUDGET)
+}
+
 async fn publish(
     State(state): State<Dns01State>,
     Json(req): Json<ChallengeReq>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let entered = std::time::Instant::now();
     authorize(&state, &req.token, &req.hostname).await?;
     // #233: ownership alone is not enough -- the admission broker must have
     // actually admitted this hostname (an open claim offer, or already
@@ -149,9 +158,18 @@ async fn publish(
         // for the exact same record+value share one poll instead of each hammering
         // all 12 deSEC nodes independently.
         let key = format!("{}/{}/{}", client.domain(), record_name, req.value);
+        // #995: the remote agent's request timeout is DEFAULT_TIMEOUT plus a small margin and
+        // covers this whole request, including the deSEC write above (whose throttle retries can
+        // take minutes). The wait gets what is left of that budget, not a fresh DEFAULT_TIMEOUT.
+        let Some(budget) = remaining_budget(DEFAULT_TIMEOUT, entered.elapsed()) else {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("published, but the deSEC write used the whole {DEFAULT_TIMEOUT:?} convergence budget"),
+            ));
+        };
         match state
             .convergence
-            .wait_for_convergence(&key, DESEC_NODES, client.domain(), &record_name, &req.value, DEFAULT_TIMEOUT)
+            .wait_for_convergence(&key, DESEC_NODES, client.domain(), &record_name, &req.value, budget)
             .await
         {
             // #955: a node can be unreachable from this control plane specifically
@@ -186,7 +204,7 @@ async fn publish(
             // different thing for an operator to go fix. Report both, clearly
             // separated, so the message actually points at the right cause.
             Convergence::TimedOut { lagging, unreachable } => {
-                let mut detail = format!("published, but not yet converged across all deSEC nodes after {DEFAULT_TIMEOUT:?}");
+                let mut detail = format!("published, but not yet converged across all deSEC nodes after {budget:?}");
                 if !lagging.is_empty() {
                     detail.push_str(&format!(" -- still lagging (resolved and reachable, not yet updated): {}", lagging.join(", ")));
                 }
@@ -241,6 +259,17 @@ mod tests {
 
     fn tunnels() -> Arc<SqliteTunnelStore> {
         Arc::new(SqliteTunnelStore::open_in_memory().unwrap())
+    }
+
+    /// #995: the convergence wait only gets what the deSEC write left of the request budget.
+    #[test]
+    fn remaining_budget_is_what_the_write_left_over_995() {
+        use std::time::Duration;
+        assert_eq!(super::remaining_budget(Duration::from_secs(300), Duration::from_secs(40)), Some(Duration::from_secs(260)));
+        assert_eq!(super::remaining_budget(Duration::from_secs(300), Duration::ZERO), Some(Duration::from_secs(300)));
+        assert_eq!(super::remaining_budget(Duration::from_secs(300), Duration::from_secs(300)), None);
+        assert_eq!(super::remaining_budget(Duration::from_secs(300), Duration::from_secs(295)), None, "below the poll floor");
+        assert_eq!(super::remaining_budget(Duration::from_secs(300), Duration::from_secs(900)), None);
     }
 
     /// Create a tunnel row for `hostname` and admit it straight to `gruen` --

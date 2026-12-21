@@ -37,7 +37,10 @@
 //! — which matters, because a reporting agent's host had UDP/53 blocked
 //! entirely and could not run any authoritative check of its own.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// tokio's clock, not std's: identical in production, and the one a paused-time test (#995) drives.
+use tokio::time::Instant;
 
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -70,6 +73,13 @@ pub const DESEC_NODES: &[&str] = &[
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// #995: the least time worth starting a poll with: one full SOA+TXT query round on a single
+/// address. A budget that earlier steps of the same request (the poll-slot wait, the deSEC
+/// write) have already shrunk below this is reported as [`Convergence::TimedOut`] instead of
+/// being handed to [`wait_for_convergence`], whose resolution phase would run out of time and be
+/// read as the fail-open [`Convergence::NoNodesReachable`] -- "proceed unchecked" -- for what is
+/// really an exhausted budget.
+pub const MIN_POLL_BUDGET: Duration = Duration::from_secs(6);
 
 /// Outcome of waiting for a record to reach every node.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +144,7 @@ pub async fn wait_for_convergence(
     if addrs.is_empty() {
         return Convergence::NoNodesReachable;
     }
-    loop {
+    poll_until(started, deadline, || {
         // #354: probe every node concurrently (JoinSet), not one after another --
         // a strictly sequential poll round could take up to
         // nodes.len() * addrs_per_node * QUERY_TIMEOUT (worst case, all nodes
@@ -147,15 +157,54 @@ pub async fn wait_for_convergence(
         for (host, ips) in &addrs {
             set.spawn(probe_node(host.clone(), ips.clone(), zone.to_string(), name.to_string(), expected.to_string()));
         }
-        let (answered, lagging, unreachable) = drain_probe_round(set).await;
+        set
+    })
+    .await
+}
+
+/// The poll loop of [`wait_for_convergence`], with the probe round injectable so its timing is
+/// testable without real DNS. `spawn_round` starts one probe task per node.
+///
+/// #995: `deadline` is honoured strictly. A round used to run to completion (up to
+/// `2 * QUERY_TIMEOUT` per address of a node) and the loop then slept a full `POLL_INTERVAL`
+/// before checking the clock again, so the wait could end ~17s after `timeout` -- past the 320s
+/// request timeout the remote agent derives from [`DEFAULT_TIMEOUT`], which then restarts the
+/// ACME order and throws the propagation progress away. Now every round is cut off at the
+/// deadline, the sleep never runs past it, and the clock is checked right after the sleep.
+async fn poll_until<F>(started: Instant, deadline: Instant, mut spawn_round: F) -> Convergence
+where
+    F: FnMut() -> tokio::task::JoinSet<ProbeOutcome>,
+{
+    // What the last completed round saw: reported if the deadline arrives while sleeping.
+    let mut last: (Vec<String>, Vec<String>);
+    loop {
+        let (answered, lagging, unreachable, pending) = drain_probe_round_until(spawn_round(), deadline).await;
+        if pending > 0 {
+            // The deadline cut this round short: the nodes still probing are unknown, never
+            // "converged" -- fail closed as a timeout, naming them in the unreachable list.
+            let mut lagging = lagging;
+            let mut unreachable = unreachable;
+            unreachable.push(format!("({pending} node probe(s) had not finished when the deadline passed)"));
+            lagging.sort();
+            unreachable.sort();
+            return Convergence::TimedOut { lagging, unreachable };
+        }
+        last = (lagging.clone(), unreachable.clone());
         if let Some(outcome) = round_outcome(answered, lagging, unreachable, started.elapsed(), Instant::now() >= deadline) {
             return outcome;
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
+        if Instant::now() >= deadline {
+            let (mut lagging, mut unreachable) = std::mem::take(&mut last);
+            lagging.sort();
+            unreachable.sort();
+            return Convergence::TimedOut { lagging, unreachable };
+        }
     }
 }
 
-/// Decide one poll round's outcome from [`drain_probe_round`]'s tally --
+/// Decide one poll round's outcome from [`drain_probe_round_until`]'s tally --
 /// `None` means keep polling. Pulled out of the loop above so the decision
 /// itself, in particular #955's "a node unreachable from this vantage point
 /// must not block an otherwise-fully-converged round", is unit-testable
@@ -266,11 +315,16 @@ async fn probe_node(
 /// inside the DNS resolution library, but the blast radius of letting it
 /// propagate was disproportionate: it would take down the WHOLE wait, not
 /// just that one node's probe.
-async fn drain_probe_round(mut set: tokio::task::JoinSet<ProbeOutcome>) -> (usize, Vec<String>, Vec<String>) {
+async fn drain_probe_round_until(
+    mut set: tokio::task::JoinSet<ProbeOutcome>,
+    deadline: Instant,
+) -> (usize, Vec<String>, Vec<String>, usize) {
     let mut answered = 0usize;
     let mut lagging = Vec::new();
     let mut unreachable = Vec::new();
-    while let Some(res) = set.join_next().await {
+    // #995: stop collecting at `deadline`. Whatever is still running is counted as `pending`
+    // and aborted when `set` is dropped on return.
+    while let Ok(Some(res)) = tokio::time::timeout_at(deadline, set.join_next()).await {
         let outcome = match res {
             Ok(outcome) => outcome,
             Err(join_err) => {
@@ -290,6 +344,15 @@ async fn drain_probe_round(mut set: tokio::task::JoinSet<ProbeOutcome>) -> (usiz
             ProbeOutcome::Unreachable(host) => unreachable.push(host),
         }
     }
+    let pending = set.len();
+    (answered, lagging, unreachable, pending)
+}
+
+/// Test convenience: drain a whole round with no deadline.
+#[cfg(test)]
+async fn drain_probe_round(set: tokio::task::JoinSet<ProbeOutcome>) -> (usize, Vec<String>, Vec<String>) {
+    let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
+    let (answered, lagging, unreachable, _pending) = drain_probe_round_until(set, far).await;
     (answered, lagging, unreachable)
 }
 
@@ -355,7 +418,33 @@ impl ConvergenceCoalescer {
         expected: &str,
         timeout: Duration,
     ) -> Convergence {
-        self.coalesce(key, || wait_for_convergence(nodes, zone, name, expected, timeout)).await
+        self.coalesce_budgeted(key, timeout, |budget| wait_for_convergence(nodes, zone, name, expected, budget)).await
+    }
+
+    /// [`Self::coalesce`] for a poll with a time budget (#995). `timeout` is the caller's budget
+    /// for the WHOLE call, including the wait for a poll slot (up to [`Self::PERMIT_WAIT`]); the
+    /// poll is handed only what is left of it once it actually starts. The subtraction happens
+    /// inside the closure `coalesce` runs after the permit is held, so the coalescing core and
+    /// its other callers are untouched.
+    async fn coalesce_budgeted<F, Fut>(&self, key: &str, timeout: Duration, poll: F) -> Convergence
+    where
+        F: FnOnce(Duration) -> Fut,
+        Fut: std::future::Future<Output = Convergence>,
+    {
+        let entered = Instant::now();
+        self.coalesce(key, || async move {
+            let left = timeout.saturating_sub(entered.elapsed());
+            if left < MIN_POLL_BUDGET {
+                return Convergence::TimedOut {
+                    lagging: Vec::new(),
+                    unreachable: vec![format!(
+                        "(only {left:?} of the {timeout:?} budget was left when a poll slot became free)"
+                    )],
+                };
+            }
+            poll(left).await
+        })
+        .await
     }
 
     /// Core coalescing logic (#301), independent of what "poll" actually does --
@@ -1155,5 +1244,119 @@ mod tests {
         }
         assert!(results.iter().all(|r| *r == Convergence::Saturated), "every caller for the contended key sees the same Saturated result: {results:?}");
         assert_eq!(poll_count.load(std::sync::atomic::Ordering::SeqCst), 0, "the poll closure never ran -- no slot was ever available");
+    }
+    fn lagging_round() -> tokio::task::JoinSet<ProbeOutcome> {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async { ProbeOutcome::Converged });
+        set.spawn(async { ProbeOutcome::Lagging("slow.example".to_string()) });
+        set
+    }
+
+    /// #995: the sleep between rounds must never run past the deadline. With a 7s budget and a
+    /// 5s poll interval the second sleep is capped to 2s; the old loop slept a full interval
+    /// and ended at ~10s.
+    #[tokio::test(start_paused = true)]
+    async fn poll_until_does_not_sleep_past_the_deadline_995() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(7);
+        let out = poll_until(started, deadline, lagging_round).await;
+        assert_eq!(
+            out,
+            Convergence::TimedOut { lagging: vec!["slow.example".to_string()], unreachable: vec![] }
+        );
+        assert!(started.elapsed() <= Duration::from_secs(7) + Duration::from_millis(50), "ended at {:?}", started.elapsed());
+    }
+
+    /// #995: a probe round that outlasts the deadline (every query timing out, twice per
+    /// address) is cut off at the deadline and reported as a timeout, never as converged and not
+    /// after the round happens to finish.
+    #[tokio::test(start_paused = true)]
+    async fn poll_until_cuts_a_stuck_round_off_at_the_deadline_995() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(7);
+        let out = poll_until(started, deadline, || {
+            let mut set = tokio::task::JoinSet::new();
+            set.spawn(async { ProbeOutcome::Converged });
+            set.spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                ProbeOutcome::Converged
+            });
+            set
+        })
+        .await;
+        match out {
+            Convergence::TimedOut { unreachable, .. } => {
+                assert!(unreachable.iter().any(|u| u.contains("1 node probe")), "names the unfinished probe: {unreachable:?}")
+            }
+            other => panic!("a round cut off by the deadline must time out, got {other:?}"),
+        }
+        assert!(started.elapsed() <= Duration::from_secs(7) + Duration::from_millis(50), "ended at {:?}", started.elapsed());
+    }
+
+    /// #995: time spent waiting for a poll slot counts against the caller's budget.
+    #[tokio::test(start_paused = true)]
+    async fn the_permit_wait_is_deducted_from_the_poll_budget_995() {
+        let c = std::sync::Arc::new(ConvergenceCoalescer::new());
+        // Occupy every slot for 6s.
+        let mut holders = Vec::new();
+        for i in 0..ConvergenceCoalescer::MAX_CONCURRENT_POLLERS {
+            let c = c.clone();
+            holders.push(tokio::spawn(async move {
+                c.coalesce(&format!("holder-{i}"), || async {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    Convergence::NoNodesReachable
+                })
+                .await
+            }));
+        }
+        tokio::task::yield_now().await;
+        let budget = c
+            .coalesce_budgeted("late", Duration::from_secs(30), |budget| async move {
+                assert_eq!(budget, Duration::from_secs(24), "30s minus the 6s spent waiting for a slot");
+                Convergence::NoNodesReachable
+            })
+            .await;
+        assert_eq!(budget, Convergence::NoNodesReachable);
+        for h in holders {
+            h.await.unwrap();
+        }
+    }
+    /// #995: a budget the slot wait has used up (or all but ~nothing of) is a timeout -- never
+    /// the fail-open `NoNodesReachable` a starved resolution phase would turn it into -- and the
+    /// poll is not even started.
+    #[tokio::test(start_paused = true)]
+    async fn an_exhausted_budget_is_a_timeout_never_no_nodes_reachable_995() {
+        let c = std::sync::Arc::new(ConvergenceCoalescer::new());
+        let mut holders = Vec::new();
+        for i in 0..ConvergenceCoalescer::MAX_CONCURRENT_POLLERS {
+            let c = c.clone();
+            holders.push(tokio::spawn(async move {
+                c.coalesce(&format!("holder-{i}"), || async {
+                    tokio::time::sleep(Duration::from_secs(9)).await;
+                    Convergence::NoNodesReachable
+                })
+                .await
+            }));
+        }
+        tokio::task::yield_now().await;
+        // 8s budget, slot frees after 9s: nothing is left.
+        let out = c
+            .coalesce_budgeted("late", Duration::from_secs(8), |_| async {
+                assert!(false, "the poll must not start");
+                Convergence::NoNodesReachable
+            })
+            .await;
+        assert!(matches!(out, Convergence::TimedOut { .. }), "got {out:?}");
+        // The same through a direct call with a budget below the floor and a free slot.
+        let out = c
+            .coalesce_budgeted("tiny", MIN_POLL_BUDGET - Duration::from_millis(1), |_| async {
+                assert!(false, "no poll");
+                Convergence::NoNodesReachable
+            })
+            .await;
+        assert!(matches!(out, Convergence::TimedOut { .. }), "got {out:?}");
+        for h in holders {
+            h.await.unwrap();
+        }
     }
 }
