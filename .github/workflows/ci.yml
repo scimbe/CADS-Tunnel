@@ -49,6 +49,15 @@ jobs:
         # with critical CVEs for weeks. Our own images take a required ${CT_TESTBED_TAG:?...}.
         run: python3 scripts/check-pinned-images.py
 
+      - name: No unpinned remote execution; acme.sh pinned by version + sha256 (#933)
+        # The control plane ran `curl get.acme.sh | sh` (later a mutable tag) next to the zone-wide
+        # deSEC token. The guard fails on any download piped into a shell/interpreter, a Dockerfile
+        # ADD of a URL, or acme.sh fetched outside the checksum-verifying scripts/install-acme-sh.sh.
+        # The selftest proves a tampered archive is refused and the guard flags each pattern.
+        run: |
+          python3 scripts/check-no-remote-exec.py
+          bash scripts/check-no-remote-exec.test.sh
+
       - name: Backup publish never overwrites snapshots it did not see (#911, #947)
         # A failed fetch used to be treated like an empty remote and the force-push then
         # deleted every retained snapshot. Local bare repos, no docker/gpg/network.
