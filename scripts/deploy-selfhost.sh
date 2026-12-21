@@ -138,6 +138,10 @@ if [ -z "${CT_TESTBED_TAG:-}" ] && ! grep -q '^CT_TESTBED_TAG=..*' "$ENV_FILE" 2
   CT_TESTBED_TAG="main-$(git -C "$ROOT" rev-parse --short HEAD)"
   export CT_TESTBED_TAG
 fi
+if [ -z "${CT_RELAY_NODE_TAG:-}" ] && ! grep -q '^CT_RELAY_NODE_TAG=..*' "$ENV_FILE" 2>/dev/null; then
+  CT_RELAY_NODE_TAG="main-$(git -C "$ROOT" rev-parse --short HEAD)"
+  export CT_RELAY_NODE_TAG
+fi
 compose_() {
   local files=(-f "$COMPOSE_BASE")
   [ "$FRONTDOOR" = "1" ] && files+=(-f "$COMPOSE_FRONTDOOR")

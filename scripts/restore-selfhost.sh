@@ -111,6 +111,9 @@ fi
 if [ -z "${CT_TESTBED_TAG:-}" ] && ! grep -q '^CT_TESTBED_TAG=..*' "$SRC/docker/deploy/.env" 2>/dev/null; then
   export CT_TESTBED_TAG="main-$(git -C "$SRC" rev-parse --short HEAD)"
 fi
+if [ -z "${CT_RELAY_NODE_TAG:-}" ] && ! grep -q '^CT_RELAY_NODE_TAG=..*' "$SRC/docker/deploy/.env" 2>/dev/null; then
+  export CT_RELAY_NODE_TAG="main-$(git -C "$SRC" rev-parse --short HEAD)"
+fi
 
 log "Stack stoppen (falls er läuft)"
 docker compose -f "$SRC/docker/deploy/compose.selfhost.yml" \

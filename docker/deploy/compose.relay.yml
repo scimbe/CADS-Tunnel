@@ -45,7 +45,7 @@ services:
     build:
       context: .
       dockerfile: relay-node.Dockerfile
-    image: ct-relay-node:${CT_TESTBED_TAG:?set CT_TESTBED_TAG, e.g. main-<sha>-ctwrap; never latest}
+    image: ct-relay-node:${CT_RELAY_NODE_TAG:?set CT_RELAY_NODE_TAG, e.g. main-<sha>; never latest}
     # #667: run as non-root (matches the image's own USER 65532:65532 default,
     # relay-node.Dockerfile) -- explicit here too so a future base-image change
     # can't silently widen this back to root, same reasoning as #305's control-
