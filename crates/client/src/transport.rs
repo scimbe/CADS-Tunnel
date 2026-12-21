@@ -845,8 +845,9 @@ mod tests {
 
     /// #906: a zero-length, truncated or non-certificate file is not an Edge certificate;
     /// `load_cert` must refuse it so the startup wait keeps waiting instead of ending on it.
-    #[test]
-    fn load_cert_rejects_empty_and_partial_files_906() {
+    // `#[tokio::test]`: building the Edge endpoint that yields a real certificate needs a runtime.
+    #[tokio::test]
+    async fn load_cert_rejects_empty_and_partial_files_906() {
         let (_server, cert) = ct_edge::transport::build_server_endpoint_with_cert().expect("cert");
         let dir = std::env::temp_dir().join(format!("ct-load-cert-906-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
