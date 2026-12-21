@@ -5,13 +5,12 @@
 //! for the evaluation (M6).
 
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::transport::{
-    client_tunnel_noise, client_tunnel_stream, dial_edge, udp_selftest,
-    DEFAULT_STREAM_SETUP_DEADLINE,
+    client_tunnel_noise, client_tunnel_stream, dial_edge, dial_edge_timed, tunnel_timeout_error, udp_selftest,
 };
 use ct_common::Capability;
 use rustls::pki_types::CertificateDer;
@@ -29,6 +28,41 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// that hits this cap fails the existing length/content check below rather than silently
 /// succeeding on truncated data.
 const MAX_BULK_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Per-iteration deadline for a bench run (#914/#942). The client binary derives it from
+/// `CT_CLIENT_TUNNEL_TIMEOUT_SECS`, the deadline every other tunnel operation already uses;
+/// this is its default. A deadline hit ends only that iteration -- it counts as a skipped one,
+/// exactly like an iteration that errors, so a sweep still produces its RESULT row.
+pub const DEFAULT_ITERATION_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Aborts the spawned task when dropped, so an iteration that ends early (its deadline, an
+/// error) never leaves its tunnel or writer task running with the connection it owns.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read `r` to EOF (capped at [`MAX_BULK_BYTES`]) with `idle` as the longest the peer may stay
+/// silent between two reads. This bounds a peer that keeps the stream open without answering
+/// (which `read_to_end` waits on forever), while a healthy bulk transfer that is merely slow --
+/// the point of the throughput bench under a netem rate cap -- is not cut off, because every
+/// chunk that arrives restarts the clock.
+async fn read_to_end_idle<R: AsyncRead + Unpin>(r: R, idle: Duration) -> Result<Vec<u8>, BoxError> {
+    let mut r = r.take(MAX_BULK_BYTES);
+    let mut got = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match tokio::time::timeout(idle, r.read(&mut chunk)).await {
+            Ok(Ok(0)) => return Ok(got),
+            Ok(Ok(n)) => got.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(tunnel_timeout_error(idle)),
+        }
+    }
+}
 
 /// CSV header for a sweep result file. The M16 statistical columns
 /// (`stddev_ms`, `ci95_ms`, `p99_ms`) are appended after the original M6 columns
@@ -120,21 +154,30 @@ async fn run_once(
     cap: &Capability,
     client_private: &[u8; 32],
     payload: &[u8],
+    deadline: Duration,
 ) -> Result<f64, BoxError> {
-    let start = Instant::now();
-    let conn = dial_edge(edge_addr, edge_cert).await?;
-    let response = client_tunnel_noise(&conn, &cap.token, cap, client_private, payload).await?;
-    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    conn.close(0u32.into(), b"done");
-    if response == payload {
-        Ok(elapsed)
-    } else {
-        Err("bench response mismatch".into())
+    // #914/#942: one deadline over the whole iteration (dial + tunnel + echo).
+    let iteration = async {
+        let start = Instant::now();
+        let conn = dial_edge(edge_addr, edge_cert).await?;
+        let response = client_tunnel_noise(&conn, &cap.token, cap, client_private, payload).await?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        conn.close(0u32.into(), b"done");
+        if response == payload {
+            Ok(elapsed)
+        } else {
+            Err("bench response mismatch".into())
+        }
+    };
+    match tokio::time::timeout(deadline, iteration).await {
+        Ok(r) => r,
+        Err(_) => Err(tunnel_timeout_error(deadline)),
     }
 }
 
 /// Run `iterations` fresh-connection Noise round-trips, returning per-iteration
-/// latency in milliseconds. Failed iterations are skipped.
+/// latency in milliseconds. Failed iterations -- including ones that hit `deadline`
+/// (#914) -- are skipped.
 pub async fn run_bench(
     edge_addr: SocketAddr,
     edge_cert: CertificateDer<'static>,
@@ -142,10 +185,11 @@ pub async fn run_bench(
     client_private: &[u8; 32],
     payload: &[u8],
     iterations: usize,
+    deadline: Duration,
 ) -> Vec<f64> {
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
-        if let Ok(ms) = run_once(edge_addr, edge_cert.clone(), cap, client_private, payload).await {
+        if let Ok(ms) = run_once(edge_addr, edge_cert.clone(), cap, client_private, payload, deadline).await {
             samples.push(ms);
         }
     }
@@ -162,39 +206,37 @@ async fn run_once_stream(
     cap: &Capability,
     client_private: &[u8; 32],
     payload: &[u8],
+    deadline: Duration,
 ) -> Result<f64, BoxError> {
     let start = Instant::now();
-    let conn = dial_edge(edge_addr, edge_cert).await?;
+    // #914/#942: dial and tunnel setup are bounded by `deadline`; the echo read below by the
+    // same value as an inactivity limit (see `read_to_end_idle`).
+    let conn = dial_edge_timed(edge_addr, edge_cert, deadline).await?;
     let (app_local, app_remote) = tokio::io::duplex(64 * 1024);
 
     let token = cap.token.clone();
     let cap_c = cap.clone();
     let client_private = *client_private;
-    let tunnel =
-        tokio::spawn(
-            async move {
-                client_tunnel_stream(
-                    &conn,
-                    &token,
-                    &cap_c,
-                    &client_private,
-                    app_local,
-                    DEFAULT_STREAM_SETUP_DEADLINE,
-                )
-                .await
-            },
-        );
+    let mut tunnel = AbortOnDrop(tokio::spawn(async move {
+        client_tunnel_stream(&conn, &token, &cap_c, &client_private, app_local, deadline).await
+    }));
 
-    // Drive the local app end: send the payload, half-close so the pump sees
-    // EOF, then read the echoed bytes back.
+    // Drive the local app end: send the payload and half-close so the pump sees EOF -- on its
+    // own task, like the throughput variant, because a payload larger than the buffers would
+    // otherwise deadlock (the echo fills the return path before anyone reads it) -- then read
+    // the echoed bytes back.
     let (r, mut w) = tokio::io::split(app_remote);
-    w.write_all(payload).await?;
-    w.shutdown().await?;
-    let mut got = Vec::new();
-    r.take(MAX_BULK_BYTES).read_to_end(&mut got).await?;
+    let payload_owned = payload.to_vec();
+    let _writer = AbortOnDrop(tokio::spawn(async move {
+        w.write_all(&payload_owned).await?;
+        w.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    }));
+    let got = read_to_end_idle(r, deadline).await?;
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
-    let _ = tunnel.await;
+    // A tunnel that does not wind down after the echo is aborted (drop guard), not waited for.
+    let _ = tokio::time::timeout(deadline, &mut tunnel.0).await;
     if got == payload {
         Ok(elapsed)
     } else {
@@ -212,11 +254,12 @@ pub async fn run_bench_stream(
     client_private: &[u8; 32],
     payload: &[u8],
     iterations: usize,
+    deadline: Duration,
 ) -> Vec<f64> {
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         if let Ok(ms) =
-            run_once_stream(edge_addr, edge_cert.clone(), cap, client_private, payload).await
+            run_once_stream(edge_addr, edge_cert.clone(), cap, client_private, payload, deadline).await
         {
             samples.push(ms);
         }
@@ -233,16 +276,25 @@ async fn run_once_udp(
     cap: &Capability,
     client_private: &[u8; 32],
     payload: &[u8],
+    deadline: Duration,
 ) -> Result<f64, BoxError> {
-    let start = Instant::now();
-    let conn = dial_edge(edge_addr, edge_cert).await?;
-    let response = udp_selftest(&conn, &cap.token, cap, client_private, payload).await?;
-    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    conn.close(0u32.into(), b"done");
-    if response == payload {
-        Ok(elapsed)
-    } else {
-        Err("udp bench response mismatch".into())
+    // #914/#942: one deadline over dial + tunnel + echo; `udp_selftest` bounds its own echo wait
+    // with the same value, so a lost datagram ends the iteration instead of blocking the sweep.
+    let iteration = async {
+        let start = Instant::now();
+        let conn = dial_edge(edge_addr, edge_cert).await?;
+        let response = udp_selftest(&conn, &cap.token, cap, client_private, payload, deadline).await?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        conn.close(0u32.into(), b"done");
+        if response == payload {
+            Ok(elapsed)
+        } else {
+            Err("udp bench response mismatch".into())
+        }
+    };
+    match tokio::time::timeout(deadline, iteration).await {
+        Ok(r) => r,
+        Err(_) => Err(tunnel_timeout_error(deadline)),
     }
 }
 
@@ -256,11 +308,12 @@ pub async fn run_bench_udp(
     client_private: &[u8; 32],
     payload: &[u8],
     iterations: usize,
+    deadline: Duration,
 ) -> Vec<f64> {
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         if let Ok(ms) =
-            run_once_udp(edge_addr, edge_cert.clone(), cap, client_private, payload).await
+            run_once_udp(edge_addr, edge_cert.clone(), cap, client_private, payload, deadline).await
         {
             samples.push(ms);
         }
@@ -285,43 +338,37 @@ async fn run_once_throughput(
     cap: &Capability,
     client_private: &[u8; 32],
     payload: &[u8],
+    deadline: Duration,
 ) -> Result<f64, BoxError> {
     let start = Instant::now();
-    let conn = dial_edge(edge_addr, edge_cert).await?;
+    // #914/#942: dial and tunnel setup are bounded by `deadline`; the transfer itself is not
+    // cut off by a total time (a bulk run under a rate cap legitimately takes long) but must keep
+    // making progress -- `deadline` is the longest the echo may stay silent.
+    let conn = dial_edge_timed(edge_addr, edge_cert, deadline).await?;
     let (app_local, app_remote) = tokio::io::duplex(256 * 1024);
 
     let token = cap.token.clone();
     let cap_c = cap.clone();
     let client_private = *client_private;
-    let tunnel =
-        tokio::spawn(
-            async move {
-                client_tunnel_stream(
-                    &conn,
-                    &token,
-                    &cap_c,
-                    &client_private,
-                    app_local,
-                    DEFAULT_STREAM_SETUP_DEADLINE,
-                )
-                .await
-            },
-        );
+    let mut tunnel = AbortOnDrop(tokio::spawn(async move {
+        client_tunnel_stream(&conn, &token, &cap_c, &client_private, app_local, deadline).await
+    }));
 
     let (r, mut w) = tokio::io::split(app_remote);
     let payload_owned = payload.to_vec();
-    let writer = tokio::spawn(async move {
+    let mut writer = AbortOnDrop(tokio::spawn(async move {
         w.write_all(&payload_owned).await?;
         w.shutdown().await?;
         Ok::<(), std::io::Error>(())
-    });
+    }));
 
-    let mut got = Vec::with_capacity(payload.len());
-    r.take(MAX_BULK_BYTES).read_to_end(&mut got).await?;
+    let got = read_to_end_idle(r, deadline).await?;
     let elapsed = start.elapsed().as_secs_f64();
 
-    writer.await??;
-    let _ = tunnel.await;
+    if let Ok(joined) = tokio::time::timeout(deadline, &mut writer.0).await {
+        joined??;
+    }
+    let _ = tokio::time::timeout(deadline, &mut tunnel.0).await;
     if got.len() == payload.len() && got == payload {
         Ok(elapsed)
     } else {
@@ -343,12 +390,13 @@ pub async fn run_bench_throughput(
     client_private: &[u8; 32],
     payload: &[u8],
     iterations: usize,
+    deadline: Duration,
 ) -> Option<Throughput> {
     let mut total_bytes: u64 = 0;
     let mut total_secs: f64 = 0.0;
     for _ in 0..iterations {
         if let Ok(secs) =
-            run_once_throughput(edge_addr, edge_cert.clone(), cap, client_private, payload).await
+            run_once_throughput(edge_addr, edge_cert.clone(), cap, client_private, payload, deadline).await
         {
             total_bytes += payload.len() as u64;
             total_secs += secs;
@@ -649,7 +697,7 @@ mod tests {
             }
         });
 
-        let samples = run_bench(addr, cert, &cap, &client_kp.private, b"ping", 3).await;
+        let samples = run_bench(addr, cert, &cap, &client_kp.private, b"ping", 3, DEFAULT_ITERATION_DEADLINE).await;
         assert_eq!(samples.len(), 3, "three successful Noise round-trips measured");
         assert!(summarize(&samples).is_some());
 
@@ -751,7 +799,7 @@ mod tests {
             }
         });
 
-        let samples = run_bench_stream(addr, cert, &cap, &client_kp.private, b"ping-stream", 3).await;
+        let samples = run_bench_stream(addr, cert, &cap, &client_kp.private, b"ping-stream", 3, DEFAULT_ITERATION_DEADLINE).await;
         assert_eq!(samples.len(), 3, "three streaming round-trips measured");
         assert!(summarize(&samples).is_some());
 
@@ -857,7 +905,7 @@ mod tests {
 
         // 256 KiB per transfer × 2 iterations = 512 KiB aggregated.
         let payload = vec![0x5au8; 256 * 1024];
-        let t = run_bench_throughput(addr, cert, &cap, &client_kp.private, &payload, 2)
+        let t = run_bench_throughput(addr, cert, &cap, &client_kp.private, &payload, 2, DEFAULT_ITERATION_DEADLINE)
             .await
             .expect("bulk transfer produced a throughput");
         assert_eq!(t.bytes, 2 * 256 * 1024, "aggregate bytes over 2 transfers");
@@ -951,7 +999,7 @@ mod tests {
             }
         });
 
-        let samples = run_bench_udp(addr, cert, &cap, &client_kp.private, b"ping-udp", 3).await;
+        let samples = run_bench_udp(addr, cert, &cap, &client_kp.private, b"ping-udp", 3, DEFAULT_ITERATION_DEADLINE).await;
         assert_eq!(samples.len(), 3, "three UDP round-trips measured");
         assert!(summarize(&samples).is_some());
 
@@ -994,5 +1042,187 @@ mod tests {
         assert!(result.is_ok(), "a capped read must return once the cap is hit, not hang");
         assert!(result.unwrap().is_ok(), "reaching the cap is Ok, not an error");
         assert_eq!(got.len(), SMALL_CAP as usize, "growth stops exactly at the cap");
+    }
+    /// #914/#942: an Edge that accepts the QUIC connection and then never speaks. Every bench
+    /// mode must give up on each iteration at its deadline and report no samples, instead of
+    /// blocking the sweep on the first stalled iteration.
+    #[tokio::test]
+    async fn bench_iterations_against_a_silent_edge_are_skipped_914() {
+        use ct_common::noise::generate_static_keypair;
+        use ct_common::{OriginIdentity, RoutingToken};
+        use ct_edge::transport::build_server_endpoint_with_cert;
+
+        let (server, cert) = build_server_endpoint_with_cert().expect("edge");
+        let addr = server.local_addr().expect("addr");
+        let edge = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(inc) = server.accept().await {
+                if let Ok(conn) = inc.await {
+                    held.push(conn);
+                }
+            }
+        });
+        let origin_kp = generate_static_keypair();
+        let client_kp = generate_static_keypair();
+        let cap = Capability {
+            token: RoutingToken([0x91; 32]),
+            origin: OriginIdentity(origin_kp.public),
+            edge_addr: addr.to_string(),
+        };
+        let deadline = Duration::from_millis(300);
+        // Outer guard: a hang must fail the test, not stall the suite.
+        let all = async {
+            let a = run_bench(addr, cert.clone(), &cap, &client_kp.private, b"x", 2, deadline).await;
+            let b = run_bench_stream(addr, cert.clone(), &cap, &client_kp.private, b"x", 2, deadline).await;
+            let c = run_bench_udp(addr, cert.clone(), &cap, &client_kp.private, b"x", 2, deadline).await;
+            let d = run_bench_throughput(addr, cert.clone(), &cap, &client_kp.private, b"x", 2, deadline).await;
+            (a, b, c, d)
+        };
+        let started = Instant::now();
+        let (a, b, c, d) = tokio::time::timeout(Duration::from_secs(20), all)
+            .await
+            .expect("a silent edge must not stall the sweep");
+        assert!(a.is_empty() && b.is_empty() && c.is_empty(), "stalled iterations are skipped");
+        assert!(d.is_none(), "no throughput without a successful transfer");
+        assert!(started.elapsed() < Duration::from_secs(15), "took {:?}", started.elapsed());
+        edge.abort();
+    }
+
+    /// #914/#942: the tunnel comes up fine but the Origin never answers -- the shape the
+    /// setup-only bounds do not cover. A TCP origin that accepts and stays silent (stream,
+    /// throughput: the echo read would wait forever) and a UDP origin that swallows datagrams
+    /// (the self-test's echo wait would wait forever).
+    #[tokio::test]
+    async fn bench_iterations_against_a_silent_origin_are_skipped_914() {
+        use ct_agent::serve::{serve_noise_stream, serve_noise_udp};
+        use ct_common::metrics::TunnelMetrics;
+        use ct_common::noise::generate_static_keypair;
+        use ct_common::pow::Challenge;
+        use ct_common::{OriginIdentity, RoutingToken};
+        use ct_edge::serve::serve_connection;
+        use ct_edge::state::EdgeState;
+        use ct_edge::transport::{build_client_endpoint, build_server_endpoint_with_cert};
+        use quinn::Connection;
+        use std::sync::Arc;
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let token = RoutingToken([0x92; 32]);
+        let challenge = Challenge { nonce: [0x44; 16], difficulty: 6 };
+        let origin_kp = generate_static_keypair();
+        let client_kp = generate_static_keypair();
+
+        // Silent TCP origin: accepts, holds the socket, never reads or writes.
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp.local_addr().unwrap();
+        let tcp_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = tcp.accept().await {
+                held.push(sock);
+            }
+        });
+        // Silent UDP origin: receives every datagram, never answers.
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp.local_addr().unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while udp.recv_from(&mut buf).await.is_ok() {}
+        });
+
+        let state = Arc::new(EdgeState::<Connection>::new());
+        let (server, cert) = build_server_endpoint_with_cert().expect("edge");
+        let addr = server.local_addr().expect("addr");
+        let cap = Capability {
+            token: token.clone(),
+            origin: OriginIdentity(origin_kp.public),
+            edge_addr: addr.to_string(),
+        };
+        let state_e = state.clone();
+        let chal_e = challenge.clone();
+        let edge = tokio::spawn(async move {
+            while let Some(inc) = server.accept().await {
+                let state = state_e.clone();
+                let chal = chal_e.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = inc.await {
+                        let _ = serve_connection(&conn, &state, &chal).await;
+                        conn.closed().await;
+                    }
+                });
+            }
+        });
+        let agent_ep = build_client_endpoint(cert.clone()).expect("agent ep");
+        let agent_conn = agent_ep.connect(addr, "localhost").expect("cfg").await.expect("agent conn");
+        let (mut rs, mut rr) = agent_conn.open_bi().await.unwrap();
+        rs.write_all(b"A").await.unwrap();
+        rs.write_all(&token.0).await.unwrap();
+        rs.finish().unwrap();
+        assert_eq!(rr.read_to_end(8).await.unwrap(), b"OK");
+        let origin_priv = origin_kp.private;
+        let metrics = Arc::new(TunnelMetrics::new());
+        let gate = Arc::new(ct_agent::local_auth::LocalAuthGate::from_env(None, |_| None).unwrap().0);
+        // One agent serves both protocols; the modes below run one after another and `udp_mode`
+        // tells it which silent origin the next stream belongs to.
+        let udp_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let udp_mode_agent = udp_mode.clone();
+        let agent_task = tokio::spawn(async move {
+            while let Ok((s, r)) = agent_conn.accept_bi().await {
+                let m = Arc::clone(&metrics);
+                let g = Arc::clone(&gate);
+                let udp_mode = udp_mode_agent.clone();
+                tokio::spawn(async move {
+                    if udp_mode.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = serve_noise_udp(s, r, udp_addr, &[origin_priv]).await;
+                    } else {
+                        let _ = serve_noise_stream(s, r, tcp_addr, &[origin_priv], m, &g).await;
+                    }
+                });
+            }
+        });
+
+        let deadline = Duration::from_millis(500);
+        let payload = vec![7u8; 4096];
+        let started = Instant::now();
+        let run = async {
+            udp_mode.store(false, std::sync::atomic::Ordering::SeqCst);
+            let b = run_bench_stream(addr, cert.clone(), &cap, &client_kp.private, &payload, 2, deadline).await;
+            let d = run_bench_throughput(addr, cert.clone(), &cap, &client_kp.private, &payload, 2, deadline).await;
+            udp_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+            let c = run_bench_udp(addr, cert.clone(), &cap, &client_kp.private, b"ping", 2, deadline).await;
+            (b, c, d)
+        };
+        let (b, c, d) = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("a silent origin must not stall the sweep");
+        assert!(b.is_empty(), "stream iterations against a silent origin are skipped");
+        assert!(c.is_empty(), "UDP iterations whose echo never arrives are skipped");
+        assert!(d.is_none(), "no throughput from a silent origin");
+        assert!(started.elapsed() < Duration::from_secs(25), "took {:?}", started.elapsed());
+
+        agent_task.abort();
+        edge.abort();
+        tcp_task.abort();
+        udp_task.abort();
+    }
+
+    /// #914: `read_to_end_idle` returns a healthy slow stream whole, and fails a silent one.
+    #[tokio::test(start_paused = true)]
+    async fn read_to_end_idle_bounds_silence_not_total_time_914() {
+        // Slow but alive: one byte every 4s for 5 bytes (20s total) with a 5s idle limit.
+        let (local, mut remote) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                remote.write_all(b"x").await.unwrap();
+            }
+            remote.shutdown().await.unwrap();
+        });
+        let got = read_to_end_idle(local, Duration::from_secs(5)).await.expect("slow but alive");
+        assert_eq!(got, b"xxxxx");
+        writer.await.unwrap();
+
+        // Silent: keeps the stream open, sends nothing.
+        let (local, _remote) = tokio::io::duplex(64);
+        let err = read_to_end_idle(local, Duration::from_secs(5)).await.expect_err("silent peer");
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

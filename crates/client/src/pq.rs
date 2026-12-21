@@ -156,8 +156,14 @@ pub async fn client_tunnel_stream_pq<P>(
 where
     P: AsyncRead + AsyncWrite + Unpin,
 {
-    let (send, recv) = conn.open_bi().await?;
-    tunnel_stream_on(send, recv, token, pq, app, setup_deadline).await
+    // #912: `open_bi()` resolves only once the peer grants stream credit; bound it, and give the
+    // setup that follows only what is left of `setup_deadline`.
+    let started = std::time::Instant::now();
+    let (send, recv) = match tokio::time::timeout(setup_deadline, conn.open_bi()).await {
+        Ok(r) => r?,
+        Err(_) => return Err(tunnel_timeout_error(setup_deadline)),
+    };
+    tunnel_stream_on(send, recv, token, pq, app, setup_deadline.saturating_sub(started.elapsed())).await
 }
 
 /// [`crate::transport::client_forward`] under `ct-e2e/1`: accept plain TCP connections on
@@ -186,7 +192,7 @@ pub async fn client_forward_pq(
         let pq = pq.clone();
         let shared_conn = shared_conn.clone();
         tokio::spawn(async move {
-            match client_forward_conn(&shared_conn, edge_addr, edge_cert).await {
+            match client_forward_conn(&shared_conn, edge_addr, edge_cert, setup_deadline).await {
                 Ok(conn) => {
                     // The connection is shared; it is never closed here (see client_forward).
                     if let Err(e) = client_tunnel_stream_pq(&conn, &token, &pq, sock, setup_deadline).await {

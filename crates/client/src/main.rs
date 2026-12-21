@@ -313,6 +313,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let edge_addr: SocketAddr = cap.edge_addr.parse()?;
 
+    // Overall deadline for a tunnel operation once the edge connection is up, so the client
+    // never hangs when the edge accepts the connection but cannot relay (issue #2 — e.g. no
+    // agent registered for the token). Configurable via CT_CLIENT_TUNNEL_TIMEOUT_SECS (default
+    // 10s). #914/#942: the udp self-test and every bench iteration use it as well.
+    let tunnel_timeout = Duration::from_secs(
+        std::env::var("CT_CLIENT_TUNNEL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10),
+    );
+
     // The Client's ephemeral Noise static key (its static key is not pinned by
     // the Origin in Noise_IK, so a fresh one per run is fine).
     let client_kp = generate_static_keypair();
@@ -329,6 +340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &cap,
             &client_kp.private,
             payload.as_bytes(),
+            tunnel_timeout,
         )
         .await?;
         println!(
@@ -451,6 +463,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &client_kp.private,
             &bulk,
             iterations.max(1),
+            tunnel_timeout,
         )
         .await
         .ok_or("throughput bench produced no successful transfer")?;
@@ -478,6 +491,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &client_kp.private,
                     payload.as_bytes(),
                     iterations,
+                    tunnel_timeout,
                 )
                 .await
             }
@@ -489,6 +503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &client_kp.private,
                     payload.as_bytes(),
                     iterations,
+                    tunnel_timeout,
                 )
                 .await
             }
@@ -502,6 +517,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &client_kp.private,
                     payload.as_bytes(),
                     iterations,
+                    tunnel_timeout,
                 )
                 .await
             }
@@ -544,16 +560,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     })
     .await
     .ok_or_else(|| format!("ct-client: no edge rung reachable (tried the :{edge_port}/:443 ladder)"))?;
-    // Overall deadline for the tunnel operation once the edge connection is up,
-    // so the client never hangs when the edge accepts the connection but cannot
-    // relay (issue #2 — e.g. no agent registered for the token). Configurable via
-    // CT_CLIENT_TUNNEL_TIMEOUT_SECS (default 10s).
-    let tunnel_timeout = Duration::from_secs(
-        std::env::var("CT_CLIENT_TUNNEL_TIMEOUT_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(10),
-    );
     // Report the transport family ("quic"/"tcp") as before, so existing smoke
     // greps (via=quic / via=tcp) keep working across the new :443 rungs.
     let (response, via) = match picked {

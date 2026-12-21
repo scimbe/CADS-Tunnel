@@ -53,7 +53,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// on, with margin for the surrounding request/response overhead --
 /// `DesecClient` (a fast, direct API call with no convergence wait inside
 /// it) keeps the original 10s via `http_client()` below, unaffected.
-const REMOTE_AGENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(320);
+///
+/// #995: derived from [`crate::convergence::DEFAULT_TIMEOUT`] (plus 20s of request/response
+/// margin) instead of a hand-picked 320. The convergence wait now honours that budget
+/// strictly -- slot wait, probe rounds and sleeps all count against it -- so the response is
+/// there before this timeout, not after.
+const REMOTE_AGENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(crate::convergence::DEFAULT_TIMEOUT.as_secs() + 20);
 
 /// Shared client construction for both HTTP-backed DNS-01 clients (#486): an
 /// explicit connect timeout and overall request timeout, so a stalling
