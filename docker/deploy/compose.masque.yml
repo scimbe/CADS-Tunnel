@@ -66,7 +66,7 @@ services:
       context: ../..
       dockerfile: docker/Dockerfile
       target: production
-    image: ct-testbed
+    image: ct-testbed:${CT_TESTBED_TAG:?set CT_TESTBED_TAG, e.g. main-<sha>-ctwrap; never latest}
     command: ["masque-proxy"]
     # Shares the edge container's network namespace -- see the header comment for
     # why. No `ports:`/`expose:` here: under a shared network_mode those are

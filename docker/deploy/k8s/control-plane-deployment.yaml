@@ -44,7 +44,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: control-plane
-          image: ct-testbed
+          image: ct-testbed:unset-use-kustomize-images
           command: ["ct-control-plane"]
           envFrom:
             - configMapRef:

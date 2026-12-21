@@ -111,6 +111,8 @@ docker compose \
   --env-file docker/deploy/.env up --build -d
 ```
 
+`CT_TESTBED_TAG` must be set in `docker/deploy/.env` (or exported) for every `docker compose` call on these files; see `docs/install.md`.
+
 1. Wait for Keycloak to become healthy (`docker compose ... ps`); the realm
    imports on first boot.
 2. If the control-plane started before Keycloak was ready and logged OIDC as

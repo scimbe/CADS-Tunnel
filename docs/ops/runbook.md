@@ -12,6 +12,12 @@ cp docker/deploy/.env.example docker/deploy/.env   # then edit secrets
 docker compose -f docker/deploy/compose.selfhost.yml --env-file docker/deploy/.env up --build -d
 ```
 
+> **Image tag (required).** The compose files tag the locally built images as
+> `ct-testbed:${CT_TESTBED_TAG}` and refuse to run without it (never `latest`).
+> `scripts/deploy-selfhost.sh` derives `main-<short git sha>`; for manual `docker compose`
+> calls set `CT_TESTBED_TAG` in `docker/deploy/.env` (or export it). Guard:
+> `scripts/check-pinned-images.py`.
+
 Brings up the control plane (durable `cpdata` volume) and one edge, both with
 `restart: unless-stopped` and a `/readyz` healthcheck. The base stack publishes
 the **mesh-plane relay on `:4433`** and the **Agent-Fabric channel

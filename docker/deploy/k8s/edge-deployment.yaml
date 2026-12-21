@@ -66,7 +66,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: edge
-          image: ct-testbed
+          image: ct-testbed:unset-use-kustomize-images
           command: ["ct-edge"]
           envFrom:
             - configMapRef:

@@ -34,7 +34,7 @@ services:
       # this same built image/tag, so it gets the slim target too without its own
       # build block.
       target: production
-    image: ct-testbed
+    image: ct-testbed:${CT_TESTBED_TAG:?set CT_TESTBED_TAG, e.g. main-<sha>-ctwrap; never latest}
     command: ["ct-control-plane"]
     # #305: run as non-root (matches the image's own USER 65532:65532 default,
     # docker/Dockerfile) -- explicit here too so a future base-image change can't
@@ -143,7 +143,7 @@ services:
 
   edge:
     logging: *default-logging
-    image: ct-testbed
+    image: ct-testbed:${CT_TESTBED_TAG:?set CT_TESTBED_TAG, e.g. main-<sha>-ctwrap; never latest}
     command: ["ct-edge"]
     # 2026-08-15 outage (15 min, :443 fully down): the daemon's DEFAULT soft
     # nofile limit of 1024 is far below what the edge terminates under a real

@@ -100,6 +100,12 @@ cp docker/deploy/.env.example docker/deploy/.env   # edit ports / OIDC issuer / 
 docker compose -f docker/deploy/compose.selfhost.yml --env-file docker/deploy/.env up --build -d
 ```
 
+> **Image tag (required).** The compose files tag the locally built images as
+> `ct-testbed:${CT_TESTBED_TAG}` and refuse to run without it (never `latest`).
+> `scripts/deploy-selfhost.sh` derives `main-<short git sha>`; for manual `docker compose`
+> calls set `CT_TESTBED_TAG` in `docker/deploy/.env` (or export it). Guard:
+> `scripts/check-pinned-images.py`.
+
 The control plane persists to a named volume and restarts on failure; the edge
 comes up once the control plane is healthy.
 
