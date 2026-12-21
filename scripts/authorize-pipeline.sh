@@ -84,8 +84,33 @@ done
 CERT_DIR="${CERT_DIR:-$HOME/ct-pipeline-certs/$HOST}"
 
 [ -f "$ENV_FILE" ] || die "no $ENV_FILE — run this from an operator checkout with the deployment's .env"
-ADMIN_TOKEN="$(grep -E '^CT_EDGE_ADMIN_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2-)"
+
+# Read KEY from the env file. A missing key yields "" (not a pipeline failure): under
+# `set -eo pipefail` a grep without a match would otherwise end the script silently,
+# before the `die` with the actual reason below can run (#946).
+env_get() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true; }
+
+# Validate EVERYTHING and obtain the cert before the first side effect (#904). The edge
+# authorization and the single-use join token cannot be undone: if they came first, a
+# missing DESEC_TOKEN or a failed ACME run left the host authorized for a routing token
+# nobody saw and burned a join token, and every retry authorized yet another token. The
+# DNS-01 cert does not depend on the authorization, so it comes first and is cached
+# (issue_cert skips issuance while the files are valid), which makes a retry cheap.
+ADMIN_TOKEN="$(env_get CT_EDGE_ADMIN_TOKEN)"
 [ -n "$ADMIN_TOKEN" ] || die "CT_EDGE_ADMIN_TOKEN not found in $ENV_FILE"
+
+# --- cert (#219): issued HERE with the operator's DESEC_TOKEN; the pipeline
+# never sees that token, only the resulting single-hostname cert files. -------
+if [ "$SKIP_CERT" = "1" ]; then
+  warn "--skip-cert given — no cert issued; the pipeline's origin needs one to serve HTTPS"
+else
+  DESEC_TOKEN="$(env_get DESEC_TOKEN)"
+  [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN not found in $ENV_FILE (needed to issue the cert; see docs/dns01-desec.md)"
+  export DESEC_TOKEN
+  # shellcheck source=lib-acme.sh
+  . "$ROOT/scripts/lib-acme.sh"
+  issue_cert "$HOST" "$CERT_DIR" true "$ACME_EMAIL"
+fi
 
 ROUTING_TOKEN="$(openssl rand -hex 32)"
 
@@ -99,38 +124,32 @@ curl -fsS -X POST "https://$PORTAL_PUBLIC_HOST/registry/authorize-host/$HOST" \
 echo
 ok "authorized"
 
-JOIN_TOKEN=""
+# The tokens are printed the moment they exist, not in a summary at the end: whatever
+# fails afterwards, the operator already holds every secret that was created.
+echo
+echo "Relay these to the pipeline maintainer OUT OF BAND (never GitHub/public):"
+echo
+echo "CT_AGENT_TOKEN=$ROUTING_TOKEN"
+
 if [ -n "$TENANT" ]; then
   log "minting a single-use join token for tenant=$TENANT"
   JOIN_TOKEN="$(curl -fsS -X POST "https://$PORTAL_PUBLIC_HOST/enroll/issue" \
     -H 'content-type: application/json' \
     -H "x-ct-admin-token: $ADMIN_TOKEN" \
-    -d "$(build_issue_body "$TENANT")")"
+    -d "$(build_issue_body "$TENANT")")" \
+    || die "minting the join token failed — CT_AGENT_TOKEN above is already authorized for $HOST; do not authorize again, mint the join token separately"
   ok "minted"
+  echo "CT_AGENT_JOIN_TOKEN response: $JOIN_TOKEN"
 fi
-
-# --- cert (#219): issued HERE with the operator's DESEC_TOKEN; the pipeline
-# never sees that token, only the resulting single-hostname cert files. -------
-if [ "$SKIP_CERT" = "1" ]; then
-  warn "--skip-cert given — no cert issued; the pipeline's origin needs one to serve HTTPS"
-else
-  DESEC_TOKEN="$(grep -E '^DESEC_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2-)"
-  [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN not found in $ENV_FILE (needed to issue the cert; see docs/dns01-desec.md)"
-  export DESEC_TOKEN
-  # shellcheck source=lib-acme.sh
-  . "$ROOT/scripts/lib-acme.sh"
-  issue_cert "$HOST" "$CERT_DIR" true "$ACME_EMAIL"
-fi
-
-echo
-echo "Relay these to the pipeline maintainer OUT OF BAND (never GitHub/public):"
-echo
-echo "CT_AGENT_TOKEN=$ROUTING_TOKEN"
-[ -n "$JOIN_TOKEN" ] && echo "CT_AGENT_JOIN_TOKEN response: $JOIN_TOKEN"
 if [ "$SKIP_CERT" != "1" ]; then
   echo "cert:  $CERT_DIR/fullchain.pem"
   echo "key:   $CERT_DIR/privkey.pem   (paste the contents — this is the sensitive one)"
 fi
 echo
 echo "They onboard with: CT_AGENT_HOSTNAME=$HOST CT_AGENT_TOKEN=<above> CT_AGENT_JOIN_TOKEN=<above> ct-agent onboard"
-[ "$SKIP_CERT" != "1" ] && echo "Their Caddyfile serves the two files above directly: tls /certs/fullchain.pem /certs/privkey.pem — no DESEC_TOKEN, no ACME client needed on their side."
+# An `[ test ] && echo` as the last line would make the script's exit status the test's (1
+# under --skip-cert) after a fully successful run (#907).
+if [ "$SKIP_CERT" != "1" ]; then
+  echo "Their Caddyfile serves the two files above directly: tls /certs/fullchain.pem /certs/privkey.pem — no DESEC_TOKEN, no ACME client needed on their side."
+fi
+exit 0
