@@ -143,7 +143,7 @@ fi
 # Overlay rationale (relay-gate #330, MASQUE ADR-0024 M4, admin console ADR-0025) lives with the
 # list itself in scripts/lib-compose.sh. Each call re-reads .env, as before.
 compose_() {
-  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO" || return 1
   docker_ compose "${COMPOSE_FILE_ARGS[@]}" --env-file "$ENV_FILE" "$@"
 }
 
@@ -282,7 +282,7 @@ ensure_portal_cert() {
   [ "$FRONTDOOR" = "1" ] || return 0
   export DESEC_TOKEN="${DESEC_TOKEN:-$(env_get DESEC_TOKEN)}"
   [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN unavailable for acme.sh (check $ENV_FILE)"
-  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO" || die "compose file set could not be resolved (see above)"
   issue_cert "$PORTAL_PUBLIC_HOST" "$PORTAL_CERT_DIR" \
     "docker compose $(compose_files_shell_args) --env-file '$ENV_FILE' restart edge" \
     "$ACME_EMAIL"
@@ -292,7 +292,7 @@ ensure_auth_cert() {
   [ "$SSO" = "1" ] || return 0
   export DESEC_TOKEN="${DESEC_TOKEN:-$(env_get DESEC_TOKEN)}"
   [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN unavailable for acme.sh (check $ENV_FILE)"
-  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO" || die "compose file set could not be resolved (see above)"
   issue_cert "$AUTH_PUBLIC_HOST" "$AUTH_CERT_DIR" \
     "docker compose $(compose_files_shell_args) --env-file '$ENV_FILE' restart edge" \
     "$ACME_EMAIL"
@@ -340,7 +340,7 @@ check_no_silent_security_downgrade() {
   #
   # So: read the switches out of the compose files this deploy actually uses. A switch added
   # to a compose file is watched the day it is added, without anyone remembering this script.
-  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO" || die "compose file set could not be resolved (see above)"
   local composes=("${COMPOSE_FILES[@]}")
   local watched
   watched=$(grep -hoE '^[[:space:]]+CT_[A-Z_]+: "\$\{CT_[A-Z_]+:-\}"' "${composes[@]}" 2>/dev/null \
@@ -493,7 +493,7 @@ main() {
   [ "$FRONTDOOR" = "1" ] && echo "  Public portal:  https://$PORTAL_PUBLIC_HOST/"
   [ "$SSO" = "1" ] && echo "  SSO login:      https://$AUTH_PUBLIC_HOST/ (realm ct-demo)"
   [ "$HELP_SITE" = "1" ] && echo "  Help demo:      https://help.$PORTAL_PUBLIC_HOST/"
-  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO" || die "compose file set could not be resolved (see above)"
   echo "  Logs:           docker compose $(compose_files_shell_args) --env-file $ENV_FILE logs -f"
 }
 main

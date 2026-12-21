@@ -1322,3 +1322,27 @@ und Exit-Code bleiben davon unberührt.
 
     tail /var/tmp/cads-edge-watch/cron.log     # Verlauf
     ./scripts/edge-watch.sh                    # von Hand, Exit 0 = still
+
+## Restore and host-local compose overlays
+
+`scripts/restore-selfhost.sh` and `scripts/deploy-selfhost.sh` build the compose file set from one
+place (`scripts/lib-compose.sh`): the base file, `--frontdoor`/`--sso`, and the overlays the
+deployment's `.env` opts into (relay, masque, admin). Files that live **outside** the repository
+(a site file with fixed container IPs, an image pin) cannot be found that way. List them in the
+host's `docker/deploy/.env` (it is part of the backup snapshot):
+
+```
+CT_COMPOSE_SITE_OVERLAYS=/home/ops/site.compose.yml:~/db-pin.compose.yml
+```
+
+Colon-separated, absolute paths (a leading `~/` is `$HOME`), appended after the repo overlays in
+that order. A relative path or a file that does not exist aborts the script with the path named,
+before anything is stopped or started. Before a restore or redeploy, print the resolved list and
+compare it with what is running (read-only):
+
+```bash
+scripts/compose-files.sh --frontdoor --sso            # or: scripts/restore-selfhost.sh --print-compose-files
+docker inspect <edge-container> --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+```
+
+The site files themselves are not in the snapshot: copy them to the new host before restoring.

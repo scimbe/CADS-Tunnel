@@ -20,6 +20,14 @@
 #                                                      relay gate from the recreated edge
 #   masque  (ADR-0024 M4)  CT_MASQUE_PROXY_TOKEN
 #   admin   (ADR-0025)     ADMIN_UI_PUBLIC_HOST      -- the overlay's own opt-in signal
+#
+# Host-local overlays: CT_COMPOSE_SITE_OVERLAYS in .env = colon-separated ABSOLUTE paths (a
+# leading `~/` is expanded to $HOME), appended after the repo overlays in the listed order. They
+# are files that live outside the repository (fixed container IPs, an image pin, ...) which the
+# running stack uses and which no script could otherwise know about -- a restore or redeploy
+# silently dropped them. Fail closed: a relative path or a file that does not exist makes this
+# function print the reason to stderr and RETURN 1; every caller must abort on that (`|| die`,
+# `|| return 1`), because continuing would build a partial stack. Unset/empty: no change.
 compose_files() {
   local env_file="$1" dir="$2" frontdoor="$3" sso="$4"
   COMPOSE_FILES=("$dir/compose.selfhost.yml")
@@ -33,6 +41,23 @@ compose_files() {
   fi
   if grep -q '^ADMIN_UI_PUBLIC_HOST=..*' "$env_file" 2>/dev/null; then
     COMPOSE_FILES+=("$dir/compose.admin.yml")
+  fi
+  local site entry
+  site="$(grep -E '^CT_COMPOSE_SITE_OVERLAYS=' "$env_file" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"' || true)"
+  if [ -n "$site" ]; then
+    local IFS=: parts
+    read -r -a parts <<<"$site"
+    IFS=$' \t\n'
+    for entry in ${parts[@]+"${parts[@]}"}; do
+      [ -n "$entry" ] || continue
+      case "$entry" in "~/"*) entry="$HOME/${entry#\~/}" ;; esac
+      case "$entry" in
+        /*) ;;
+        *) echo "CT_COMPOSE_SITE_OVERLAYS: '$entry' is not an absolute path (in $env_file)" >&2; return 1 ;;
+      esac
+      [ -f "$entry" ] || { echo "CT_COMPOSE_SITE_OVERLAYS: overlay file not found: $entry (listed in $env_file)" >&2; return 1; }
+      COMPOSE_FILES+=("$entry")
+    done
   fi
   COMPOSE_FILE_ARGS=()
   local f

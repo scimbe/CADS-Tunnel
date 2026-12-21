@@ -45,6 +45,37 @@ if [ -f "$DIR/lib-compose.sh" ]; then
   compose_files "$D/env.all" "$D" 1 1;   check "alle Overlays aus der .env, feste Reihenfolge" test "$(names)" = "selfhost frontdoor sso relay masque admin"
   printf 'CT_MASQUE_PROXY_TOKEN=\nCT_RELAY_NODE_PEER=\n' > "$D/env.empty"
   compose_files "$D/env.empty" "$D" 1 0; check "leere Schluessel schalten kein Overlay ein" test "$(names)" = "selfhost frontdoor"
+  # Host-local Overlays (CT_COMPOSE_SITE_OVERLAYS): angehaengt, in Reihenfolge, fail-closed.
+  : > "$D/site1.yml"; : > "$D/site2.yml"; mkdir -p "$T/home"; : > "$T/home/pin.yml"
+  compose_files "$D/env.none" "$D" 1 0
+  BASE_LIST="${COMPOSE_FILES[*]}"
+  echo 'CT_COMPOSE_SITE_OVERLAYS=' > "$D/env.siteempty"
+  compose_files "$D/env.siteempty" "$D" 1 0
+  check "Site-Overlays leer: Liste unveraendert" test "${COMPOSE_FILES[*]}" = "$BASE_LIST"
+  echo "CT_COMPOSE_SITE_OVERLAYS=$D/site2.yml:$D/site1.yml" > "$D/env.site"
+  compose_files "$D/env.site" "$D" 1 0
+  check "Site-Overlays: nach den Repo-Overlays, in der genannten Reihenfolge" test "${COMPOSE_FILES[*]}" = "$BASE_LIST $D/site2.yml $D/site1.yml"
+  check "Site-Overlays erscheinen als -f im Argument-Array" bash -c 'printf "%s\n" "$@" | grep -qx -- "-f"' _ "${COMPOSE_FILE_ARGS[@]}"
+  check "Site-Overlays stehen im reloadcmd-String" bash -c 'grep -q "site2.yml" <<<"$1"' _ "$(compose_files_shell_args)"
+  echo 'CT_COMPOSE_SITE_OVERLAYS=~/pin.yml' > "$D/env.tilde"
+  HOME="$T/home" compose_files "$D/env.tilde" "$D" 0 0
+  check "Site-Overlays: ~/ wird zu \$HOME" test "${COMPOSE_FILES[1]}" = "$T/home/pin.yml"
+  echo "CT_COMPOSE_SITE_OVERLAYS=$D/site1.yml:$D/gibt-es-nicht.yml" > "$D/env.missing"
+  MSG="$(compose_files "$D/env.missing" "$D" 0 0 2>&1 >/dev/null)"; RCM=$?
+  check "Site-Overlay fehlt: Rueckgabe ungleich 0" test "$RCM" -ne 0
+  check "Site-Overlay fehlt: Meldung nennt den Pfad" grep -q "gibt-es-nicht.yml" <<<"$MSG"
+  echo "CT_COMPOSE_SITE_OVERLAYS=site1.yml" > "$D/env.rel"
+  MSG="$(compose_files "$D/env.rel" "$D" 0 0 2>&1 >/dev/null)"; RCR=$?
+  check "relativer Pfad wird abgelehnt (Rueckgabe ungleich 0, Meldung)" bash -c 'test "$1" -ne 0 && grep -q "not an absolute path" <<<"$2"' _ "$RCR" "$MSG"
+  # Hilfsmodi (nur lesend): compose-files.sh und restore --print-compose-files.
+  OUT="$(bash "$DIR/compose-files.sh" --frontdoor "$D/env.site" "$D" 2>&1)"
+  check "compose-files.sh gibt die aufgeloeste Liste aus" test "$OUT" = "$(printf '%s\n' "$D/compose.selfhost.yml" "$D/compose.frontdoor.yml" "$D/site2.yml" "$D/site1.yml")"
+  bash "$DIR/compose-files.sh" "$D/env.missing" "$D" >/dev/null 2>&1
+  check "compose-files.sh: fehlendes Site-Overlay -> Exit ungleich 0" test "$?" -ne 0
+  mkdir -p "$T/rsrc/docker/deploy"; cp "$D/env.site" "$T/rsrc/docker/deploy/.env"
+  OUT="$(CADS_TUNNEL_SRC="$T/rsrc" bash "$DIR/restore-selfhost.sh" --print-compose-files 2>&1)"
+  check "restore-selfhost.sh --print-compose-files: erzwingt frontdoor+sso, haengt Site-Overlays an, aendert nichts" \
+    bash -c 'grep -q compose.sso.yml <<<"$1" && grep -q site1.yml <<<"$1"' _ "$OUT"
   compose_files "$D/env.all" "$D" 0 0
   check "COMPOSE_FILE_ARGS sind -f-Paare" test "${COMPOSE_FILE_ARGS[0]}" = "-f" -a "${COMPOSE_FILE_ARGS[1]}" = "$D/compose.selfhost.yml" -a "${#COMPOSE_FILE_ARGS[@]}" -eq 8
 
@@ -60,6 +91,11 @@ if [ -f "$DIR/lib-compose.sh" ]; then
   GOT="$(bash "$T/compose_.sh" 2>&1 | tr '\n' ' ')"
   check "deploy-selfhost.sh compose_ ruft docker compose mit der Overlay-Liste auf" \
     test "$GOT" = "compose -f $D/compose.selfhost.yml -f $D/compose.frontdoor.yml -f $D/compose.relay.yml -f $D/compose.masque.yml -f $D/compose.admin.yml --env-file $D/env.all up -d "
+  # deploy: ein fehlendes Site-Overlay darf nie zu einem Teil-Stack fuehren (auch nicht in `|| true`).
+  sed "s|ENV_FILE='$D/env.all'|ENV_FILE='$D/env.missing'|" "$T/compose_.sh" > "$T/compose_missing.sh"
+  echo 'compose_ down -v || true; echo AFTER' >> "$T/compose_missing.sh"
+  OUT="$(bash "$T/compose_missing.sh" 2>&1)"
+  check "deploy compose_: fehlendes Site-Overlay -> kein docker-Aufruf" bash -c '! grep -qx "compose" <<<"$1" && grep -q "gibt-es-nicht.yml" <<<"$1"' _ "$OUT"
 fi
 check "deploy-selfhost.sh haelt keine eigene Overlay-Auswahl mehr" bash -c '! grep -qE "CT_RELAY_NODE_PEER=\.\.|CT_MASQUE_PROXY_TOKEN=\.\.|ADMIN_UI_PUBLIC_HOST=\.\." "$1"' _ "$DIR/deploy-selfhost.sh"
 # restore-selfhost.sh: der `down`-Block laeuft unveraendert gegen einen docker-Shim; ein
