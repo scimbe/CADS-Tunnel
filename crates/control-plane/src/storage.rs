@@ -2977,20 +2977,7 @@ impl SqliteTunnelStore {
              CREATE INDEX IF NOT EXISTS idx_tunnel_alert_deliveries_tunnel_ts
                  ON tunnel_alert_deliveries (tunnel_id, ts);",
         )?;
-        /// Keep a tunnel's delivery log to [`ALERT_DELIVERY_KEEP`] rows (newest by id).
-fn prune_deliveries(tx: &rusqlite::Transaction<'_>, tunnel_id: &str) -> rusqlite::Result<()> {
-    tx.execute(
-        "DELETE FROM tunnel_alert_deliveries
-         WHERE tunnel_id = ?1
-           AND id NOT IN (
-               SELECT id FROM tunnel_alert_deliveries WHERE tunnel_id = ?1 ORDER BY id DESC LIMIT ?2
-           )",
-        params![tunnel_id, ALERT_DELIVERY_KEEP],
-    )?;
-    Ok(())
-}
-
-// ===== #777 dead-man alerts (end) =====
+        // ===== #777 dead-man alerts (end) =====
         // #781 (fleet view): the last successful bridge probe per tunnel -- the agent
         // version `bridge/status` reported and the readiness flags `bridge/config`
         // reported -- so the fleet page can show them WITHOUT dialing any agent on page
@@ -5840,6 +5827,19 @@ impl SqliteTunnelStore {
             |r| r.get(0),
         )
     }
+}
+
+/// Keep a tunnel's delivery log to [`ALERT_DELIVERY_KEEP`] rows (newest by id).
+fn prune_deliveries(tx: &rusqlite::Transaction<'_>, tunnel_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM tunnel_alert_deliveries
+         WHERE tunnel_id = ?1
+           AND id NOT IN (
+               SELECT id FROM tunnel_alert_deliveries WHERE tunnel_id = ?1 ORDER BY id DESC LIMIT ?2
+           )",
+        params![tunnel_id, ALERT_DELIVERY_KEEP],
+    )?;
+    Ok(())
 }
 
 // ===== #777 dead-man alerts (end) =====
