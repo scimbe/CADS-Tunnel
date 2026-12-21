@@ -45,8 +45,10 @@ themselves than hand it to an LLM.
  <div class="name">hello-handler.sh</div>
  <p>The actual service logic. It follows one contract: read one request from stdin, write one response to
  stdout. The starter implementation just echoes what it's given
- (<code>read -r request; echo "Hello, world! You said: ${request}"</code>) — this is the only file you need
- to replace to build your own idea. It can be a shell script, a call to <code>claude -p</code>, a call to
+ (<code>request=$(cat); echo "Hello, world! You said: ${request}"</code>) — this is the only file you need
+ to replace to build your own idea. Read the request with <code>$(cat)</code>, never with <code>read -r</code>:
+ the platform delivers it without a trailing newline, so <code>read -r</code> returns non-zero at the end of
+ input and, under <code>set -e</code>, ends the handler with empty output before it ever answers. It can be a shell script, a call to <code>claude -p</code>, a call to
  an API you own, or anything else that speaks the same stdin/stdout contract.</p>
 </div>
 
