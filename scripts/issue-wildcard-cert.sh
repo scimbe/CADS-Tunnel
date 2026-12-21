@@ -64,7 +64,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ -f "$ENV_FILE" ] || die "no $ENV_FILE — run this from an operator checkout with the deployment's .env"
-DESEC_TOKEN="$(grep -E '^DESEC_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2-)"
+# `|| true`: a missing key must reach the `die` below instead of ending the script silently (#946).
+DESEC_TOKEN="$(grep -E '^DESEC_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2- || true)"
 [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN not found in $ENV_FILE (see docs/dns01-desec.md)"
 export DESEC_TOKEN
 

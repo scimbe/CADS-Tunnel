@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Test: Deploy-/Restore-/Cron-Skripte -- (#935) verify_url bricht unter set -e nicht ab;
+# (#1020) EINE Compose-Dateiliste fuer deploy und restore; (#946) fehlende .env-Schluessel
+# beenden die Skripte nicht mehr still. Kein docker, kein Netz: docker_ und curl sind Shims,
+# Funktionen werden aus den echten Skripten herausgeschnitten und ausgefuehrt.
+#   bash scripts/deploy-scripts.test.sh
+# SCRIPTS_DIR=<pfad> prueft ein anderes scripts-Verzeichnis (Nachweis: auf altem Stand rot).
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIR="${SCRIPTS_DIR:-$HERE}"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+FAILS=0
+check() { local d="$1"; shift; if "$@"; then echo "ok   - $d"; else echo "FAIL - $d"; FAILS=$((FAILS+1)); fi; }
+# Eine Funktion `name() { ... }` (Beginn in Spalte 0, Ende `}` in Spalte 0) aus einem Skript.
+extract_fn() { sed -n "/^$2() {/,/^}/p" "$1"; }
+
+# --- #935: verify_url ---------------------------------------------------------------------
+mkdir -p "$T/bin"
+printf '#!/bin/sh\nexit 7\n' > "$T/bin/curl"; chmod +x "$T/bin/curl"      # Host nicht erreichbar
+{
+  echo 'set -euo pipefail'
+  echo 'warn() { echo "WARN: $*"; }; ok() { echo "OK: $*"; }'
+  extract_fn "$DIR/deploy-selfhost.sh" verify_url
+  echo 'verify_url https://unreachable.example/ -k'
+  echo 'echo REACHED_AFTER_VERIFY'
+} > "$T/verify.sh"
+OUT="$(PATH="$T/bin:$PATH" bash "$T/verify.sh" 2>&1)"; RC=$?
+check "#935: verify_url mit nicht erreichbarer URL: Skript laeuft weiter" grep -q REACHED_AFTER_VERIFY <<<"$OUT"
+check "#935: ... mit Warnung und Code 000" grep -q "WARN: https://unreachable.example/ -> 000" <<<"$OUT"
+check "#935: ... und Exit 0" test "$RC" -eq 0
+
+# --- #1020: eine Compose-Dateiliste ---------------------------------------------------------
+check "lib-compose.sh existiert" test -f "$DIR/lib-compose.sh"
+D="$T/deploy"; mkdir -p "$D"
+names() { local out="" f; for f in "${COMPOSE_FILES[@]}"; do out="$out $(basename "$f" .yml | sed 's/^compose\.//')"; done; echo "${out# }"; }
+if [ -f "$DIR/lib-compose.sh" ]; then
+  # shellcheck disable=SC1091
+  . "$DIR/lib-compose.sh"
+  : > "$D/env.none"
+  compose_files "$D/env.none" "$D" 0 0;  check "nur Basis"                            test "$(names)" = "selfhost"
+  compose_files "$D/env.none" "$D" 1 1;  check "Frontdoor + SSO nach Flags"           test "$(names)" = "selfhost frontdoor sso"
+  printf 'CT_RELAY_NODE_PEER=abc\nCT_MASQUE_PROXY_TOKEN=tok\nADMIN_UI_PUBLIC_HOST=admin.example\n' > "$D/env.all"
+  compose_files "$D/env.all" "$D" 1 1;   check "alle Overlays aus der .env, feste Reihenfolge" test "$(names)" = "selfhost frontdoor sso relay masque admin"
+  printf 'CT_MASQUE_PROXY_TOKEN=\nCT_RELAY_NODE_PEER=\n' > "$D/env.empty"
+  compose_files "$D/env.empty" "$D" 1 0; check "leere Schluessel schalten kein Overlay ein" test "$(names)" = "selfhost frontdoor"
+  compose_files "$D/env.all" "$D" 0 0
+  check "COMPOSE_FILE_ARGS sind -f-Paare" test "${COMPOSE_FILE_ARGS[0]}" = "-f" -a "${COMPOSE_FILE_ARGS[1]}" = "$D/compose.selfhost.yml" -a "${#COMPOSE_FILE_ARGS[@]}" -eq 8
+
+  # deploy-selfhost.sh: compose_ nutzt genau diese Liste (docker_ als Echo-Shim).
+  {
+    echo 'set -euo pipefail'
+    echo "DEPLOY_DIR='$D'; ENV_FILE='$D/env.all'; FRONTDOOR=1; SSO=0"
+    echo ". '$DIR/lib-compose.sh'"
+    echo 'docker_() { printf "%s\n" "$@"; }'
+    extract_fn "$DIR/deploy-selfhost.sh" compose_
+    echo 'compose_ up -d'
+  } > "$T/compose_.sh"
+  GOT="$(bash "$T/compose_.sh" 2>&1 | tr '\n' ' ')"
+  check "deploy-selfhost.sh compose_ ruft docker compose mit der Overlay-Liste auf" \
+    test "$GOT" = "compose -f $D/compose.selfhost.yml -f $D/compose.frontdoor.yml -f $D/compose.relay.yml -f $D/compose.masque.yml -f $D/compose.admin.yml --env-file $D/env.all up -d "
+fi
+check "deploy-selfhost.sh haelt keine eigene Overlay-Auswahl mehr" bash -c '! grep -qE "CT_RELAY_NODE_PEER=\.\.|CT_MASQUE_PROXY_TOKEN=\.\.|ADMIN_UI_PUBLIC_HOST=\.\." "$1"' _ "$DIR/deploy-selfhost.sh"
+# restore-selfhost.sh: der `down`-Block laeuft unveraendert gegen einen docker-Shim; ein
+# vorhandenes Masque-/Relay-/Admin-Overlay der abzuloesenden .env gehoert zum Abbau.
+mkdir -p "$T/src/docker/deploy"
+printf 'CT_MASQUE_PROXY_TOKEN=tok\nADMIN_UI_PUBLIC_HOST=admin.example\n' > "$T/src/docker/deploy/.env"
+printf '#!/bin/sh\necho "$@" > "$DOCKER_LOG"\n' > "$T/bin/docker"; chmod +x "$T/bin/docker"
+{
+  echo 'set -euo pipefail'
+  echo "SRC='$T/src'"
+  echo "source '$DIR/lib-compose.sh' 2>/dev/null || true"
+  echo 'log() { :; }'
+  sed -n '/^log "Stack stoppen/,/down 2>\/dev\/null || true$/p' "$DIR/restore-selfhost.sh"
+} > "$T/restore-down.sh"
+DOCKER_LOG="$T/docker.log" PATH="$T/bin:$PATH" bash "$T/restore-down.sh" >/dev/null 2>&1
+check "#1020: restore-selfhost.sh baut mit frontdoor, sso und den .env-Overlays ab" \
+  bash -c 'for w in compose.selfhost.yml compose.frontdoor.yml compose.sso.yml compose.masque.yml compose.admin.yml " down"; do grep -q -- "$w" "$1" || exit 1; done; ! grep -q compose.relay.yml "$1"' _ "$T/docker.log"
+check "restore-selfhost.sh bindet lib-compose.sh ein und tut compose down damit" \
+  bash -c 'grep -q "lib-compose.sh" "$1" && grep -q "compose_files " "$1" && ! grep -q "compose.sso.yml" "$1"' _ "$DIR/restore-selfhost.sh"
+
+# --- #946: grep-Pipelines unter pipefail ---------------------------------------------------
+# Die SMTP-Zeilen der vier Cron-/Mail-Skripte werden unveraendert ausgefuehrt, gegen eine .env
+# OHNE KC_SMTP_*-Schluessel: sie duerfen das Skript nicht beenden.
+: > "$T/empty.env"
+for f in backup-freshness-check backup-verify edge-watch mail-recovery-bundle; do
+  { echo 'set -euo pipefail'; echo "ENVFILE='$T/empty.env'"
+    grep -E "^\s*SMTP_[A-Z]+=\\$\\(grep" "$DIR/$f.sh"
+    echo 'echo "port=[${SMTP_PORT}]"; echo REACHED'; } > "$T/smtp-$f.sh"
+  OUT="$(bash "$T/smtp-$f.sh" 2>&1)"
+  check "#946: $f.sh liest fehlende KC_SMTP_*-Schluessel ohne Abbruch" grep -q REACHED <<<"$OUT"
+done
+# issue-wildcard-cert.sh: fehlendes DESEC_TOKEN -> die Fehlermeldung, nicht stilles Ende.
+mkdir -p "$T/w/scripts" "$T/w/docker/deploy"
+cp "$DIR/issue-wildcard-cert.sh" "$T/w/scripts/"; : > "$T/w/docker/deploy/.env"
+OUT="$(bash "$T/w/scripts/issue-wildcard-cert.sh" 2>&1)"
+check "#946: issue-wildcard-cert.sh meldet ein fehlendes DESEC_TOKEN" grep -q "DESEC_TOKEN not found" <<<"$OUT"
+# Regel fuer kuenftige Aenderungen: keine Zuweisung aus einer grep-Pipeline ohne Rueckfall.
+for f in backup-freshness-check backup-verify edge-watch mail-recovery-bundle issue-wildcard-cert; do
+  check "#946: $f.sh hat keine ungeschuetzte grep-Pipeline in einer Zuweisung" \
+    bash -c '! grep -E "^\s*[A-Za-z_][A-Za-z0-9_]*=\"?\\$\(grep .*\|" "$1" | grep -v "|| "' _ "$DIR/$f.sh"
+done
+
+[ "$FAILS" -eq 0 ] || { echo "$FAILS Pruefung(en) fehlgeschlagen"; exit 1; }
+echo "alle Pruefungen gruen"

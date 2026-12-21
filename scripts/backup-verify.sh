@@ -148,11 +148,13 @@ fi
 
 log "ALARM: $ALARM"
 if [ -r "$ENVFILE" ]; then
-  SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-  SMTP_PORT=$(grep -E '^KC_SMTP_PORT=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-  SMTP_USER=$(grep -E '^KC_SMTP_USER=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-  SMTP_PASS=$(grep -E '^KC_SMTP_PASSWORD=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
-  SMTP_FROM=$(grep -E '^KC_SMTP_FROM=' "$ENVFILE" | cut -d= -f2- | tr -d '"')
+  # `|| true`: a key absent from .env must reach the fallbacks below (Python's `SMTP_PORT or 465`,
+  # the explicit error text), not end the script under `set -eo pipefail` (#946).
+  SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_PORT=$(grep -E '^KC_SMTP_PORT=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_USER=$(grep -E '^KC_SMTP_USER=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_PASS=$(grep -E '^KC_SMTP_PASSWORD=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_FROM=$(grep -E '^KC_SMTP_FROM=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
   export SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_FROM TO ALARM
   python3 - <<'PY' || log "Warnung: Mailversand fehlgeschlagen"
 import os, smtplib, ssl

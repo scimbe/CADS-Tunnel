@@ -21,6 +21,8 @@ umask 077
 
 # shellcheck source=./lib-backup.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
+# shellcheck source=./lib-compose.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-compose.sh"
 
 BACKUP_REPO="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
 SRC_REPO="${CADS_SRC_REPO:-https://github.com/scimbe/CADS-Tunnel.git}"
@@ -116,8 +118,13 @@ if [ -z "${CT_RELAY_NODE_TAG:-}" ] && ! grep -q '^CT_RELAY_NODE_TAG=..*' "$SRC/d
 fi
 
 log "Stack stoppen (falls er läuft)"
-docker compose -f "$SRC/docker/deploy/compose.selfhost.yml" \
-  -f "$SRC/docker/deploy/compose.frontdoor.yml" -f "$SRC/docker/deploy/compose.sso.yml" \
+# The same file set deploy-selfhost.sh would use (#1020). frontdoor and sso are forced because
+# the restore redeploys with --frontdoor --sso below; the optional overlays (relay, masque,
+# admin) come from the .env of the stack being replaced -- masque-proxy shares the edge's
+# network namespace, so a `down` that does not know the overlay leaves it orphaned. Without a
+# previous .env there is no such overlay and nothing running to stop.
+compose_files "$SRC/docker/deploy/.env" "$SRC/docker/deploy" 1 1
+docker compose "${COMPOSE_FILE_ARGS[@]}" \
   --env-file "$SRC/docker/deploy/.env" down 2>/dev/null || true
 
 log "Secrets und Zertifikate zurückspielen"

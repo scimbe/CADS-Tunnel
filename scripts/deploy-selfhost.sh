@@ -43,12 +43,10 @@ DEPLOY_DIR="$ROOT/docker/deploy"
 ENV_FILE="$DEPLOY_DIR/.env"
 ENV_EXAMPLE="$DEPLOY_DIR/.env.example"
 DESEC_EXAMPLE="$ROOT/config/desec.env.example"
-COMPOSE_BASE="$DEPLOY_DIR/compose.selfhost.yml"
-COMPOSE_FRONTDOOR="$DEPLOY_DIR/compose.frontdoor.yml"
-COMPOSE_SSO="$DEPLOY_DIR/compose.sso.yml"
-COMPOSE_RELAY="$DEPLOY_DIR/compose.relay.yml"
-COMPOSE_MASQUE="$DEPLOY_DIR/compose.masque.yml"
-COMPOSE_ADMIN="$DEPLOY_DIR/compose.admin.yml"
+# The compose file set (base + flags + .env-keyed overlays) is resolved in one place,
+# shared with restore-selfhost.sh (#1020): see compose_files in scripts/lib-compose.sh.
+# shellcheck source=lib-compose.sh
+. "$ROOT/scripts/lib-compose.sh"
 
 FRESH=0
 FRONTDOOR=0
@@ -142,41 +140,11 @@ if [ -z "${CT_RELAY_NODE_TAG:-}" ] && ! grep -q '^CT_RELAY_NODE_TAG=..*' "$ENV_F
   CT_RELAY_NODE_TAG="main-$(git -C "$ROOT" rev-parse --short HEAD)"
   export CT_RELAY_NODE_TAG
 fi
+# Overlay rationale (relay-gate #330, MASQUE ADR-0024 M4, admin console ADR-0025) lives with the
+# list itself in scripts/lib-compose.sh. Each call re-reads .env, as before.
 compose_() {
-  local files=(-f "$COMPOSE_BASE")
-  [ "$FRONTDOOR" = "1" ] && files+=(-f "$COMPOSE_FRONTDOOR")
-  [ "$SSO" = "1" ] && files+=(-f "$COMPOSE_SSO")
-  # Relay-gate overlay (#330): auto-included whenever the deployment has provisioned a
-  # relay-node peer id in its .env. This overlay used to be applied only by hand, so every
-  # scripted redeploy silently DROPPED CT_EDGE_RELAY_UPSTREAM/CT_EDGE_RELAY_NODE_PEER from
-  # the recreated edge -- the relay gate then answered every NAT'd channel member with
-  # "relay gate not configured" while the rest of the edge looked perfectly healthy.
-  # Live incident 2026-08-13 19:34 UTC: one such redeploy took the gate away mid-testing;
-  # accept-side members waited out their whole park window and surfaced it as a bogus
-  # "edge relay refused the channel join" ~40s later. Keying on the .env value keeps
-  # gate-less deployments byte-identical to before.
-  if grep -q '^CT_RELAY_NODE_PEER=..*' "$ENV_FILE" 2>/dev/null; then
-    files+=(-f "$COMPOSE_RELAY")
-  fi
-  # MASQUE overlay (ADR-0024 M4): same auto-include convention as the relay-gate
-  # overlay above, for the same reason -- masque-proxy runs `network_mode:
-  # service:edge` (compose.masque.yml), so leaving this overlay out of a redeploy
-  # doesn't just fail to update it, it ORPHANS the existing masque-proxy container
-  # against the now-dead network namespace of the edge container that redeploy
-  # just recreated (found live, 2026-08-26: a redeploy without --masque left
-  # masque-proxy "Up" but netns-dead). Keying on CT_MASQUE_PROXY_TOKEN keeps
-  # deployments that never opted into MASQUE byte-identical to before.
-  if grep -q '^CT_MASQUE_PROXY_TOKEN=..*' "$ENV_FILE" 2>/dev/null; then
-    files+=(-f "$COMPOSE_MASQUE")
-  fi
-  # Admin console overlay (ADR-0025): same auto-include convention as MASQUE/relay
-  # above -- ADMIN_UI_PUBLIC_HOST is the overlay's own opt-in signal (compose.admin.yml's
-  # header comment), keyed the same way so a deployment that hasn't configured the
-  # admin console stays byte-identical to before.
-  if grep -q '^ADMIN_UI_PUBLIC_HOST=..*' "$ENV_FILE" 2>/dev/null; then
-    files+=(-f "$COMPOSE_ADMIN")
-  fi
-  docker_ compose "${files[@]}" --env-file "$ENV_FILE" "$@"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  docker_ compose "${COMPOSE_FILE_ARGS[@]}" --env-file "$ENV_FILE" "$@"
 }
 
 # --- 1. Docker + Buildx + Compose plugin -------------------------------------
@@ -314,8 +282,9 @@ ensure_portal_cert() {
   [ "$FRONTDOOR" = "1" ] || return 0
   export DESEC_TOKEN="${DESEC_TOKEN:-$(env_get DESEC_TOKEN)}"
   [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN unavailable for acme.sh (check $ENV_FILE)"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
   issue_cert "$PORTAL_PUBLIC_HOST" "$PORTAL_CERT_DIR" \
-    "docker compose -f '$COMPOSE_BASE' -f '$COMPOSE_FRONTDOOR' --env-file '$ENV_FILE' restart edge" \
+    "docker compose $(compose_files_shell_args) --env-file '$ENV_FILE' restart edge" \
     "$ACME_EMAIL"
 }
 
@@ -323,8 +292,9 @@ ensure_auth_cert() {
   [ "$SSO" = "1" ] || return 0
   export DESEC_TOKEN="${DESEC_TOKEN:-$(env_get DESEC_TOKEN)}"
   [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN unavailable for acme.sh (check $ENV_FILE)"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
   issue_cert "$AUTH_PUBLIC_HOST" "$AUTH_CERT_DIR" \
-    "docker compose -f '$COMPOSE_BASE' -f '$COMPOSE_FRONTDOOR' -f '$COMPOSE_SSO' --env-file '$ENV_FILE' restart edge" \
+    "docker compose $(compose_files_shell_args) --env-file '$ENV_FILE' restart edge" \
     "$ACME_EMAIL"
 }
 
@@ -370,12 +340,8 @@ check_no_silent_security_downgrade() {
   #
   # So: read the switches out of the compose files this deploy actually uses. A switch added
   # to a compose file is watched the day it is added, without anyone remembering this script.
-  local composes=("$COMPOSE_BASE")
-  [ "$FRONTDOOR" = "1" ] && composes+=("$COMPOSE_FRONTDOOR")
-  [ "$SSO" = "1" ] && composes+=("$COMPOSE_SSO")
-  grep -q '^CT_RELAY_NODE_PEER=..*' "$ENV_FILE" 2>/dev/null && composes+=("$COMPOSE_RELAY")
-  grep -q '^CT_MASQUE_PROXY_TOKEN=..*' "$ENV_FILE" 2>/dev/null && composes+=("$COMPOSE_MASQUE")
-  grep -q '^ADMIN_UI_PUBLIC_HOST=..*' "$ENV_FILE" 2>/dev/null && composes+=("$COMPOSE_ADMIN")
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  local composes=("${COMPOSE_FILES[@]}")
   local watched
   watched=$(grep -hoE '^[[:space:]]+CT_[A-Z_]+: "\$\{CT_[A-Z_]+:-\}"' "${composes[@]}" 2>/dev/null \
             | grep -oE 'CT_[A-Z_]+' | sort -u)
@@ -492,7 +458,11 @@ verify() {
 verify_url() {
   local url="$1"; shift
   local code
-  code="$(curl -sS -m 10 "$@" -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)"
+  # `|| true` is what makes the 000 fallback and the warning below reachable: under
+  # `set -e` a curl failure (DNS not propagated yet, connection refused -- exactly the cases the
+  # warning is for) used to end the script here, without the summary, after a deploy that worked
+  # (#935). Same pattern as edge-watch.sh.
+  code="$(curl -sS -m 10 "$@" -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
   code="${code:-000}"
   if [ "$code" = "200" ]; then
     ok "$url -> 200"
@@ -523,6 +493,7 @@ main() {
   [ "$FRONTDOOR" = "1" ] && echo "  Public portal:  https://$PORTAL_PUBLIC_HOST/"
   [ "$SSO" = "1" ] && echo "  SSO login:      https://$AUTH_PUBLIC_HOST/ (realm ct-demo)"
   [ "$HELP_SITE" = "1" ] && echo "  Help demo:      https://help.$PORTAL_PUBLIC_HOST/"
-  echo "  Logs:           docker compose -f $COMPOSE_BASE $([ "$FRONTDOOR" = "1" ] && echo "-f $COMPOSE_FRONTDOOR") $([ "$SSO" = "1" ] && echo "-f $COMPOSE_SSO") --env-file $ENV_FILE logs -f"
+  compose_files "$ENV_FILE" "$DEPLOY_DIR" "$FRONTDOOR" "$SSO"
+  echo "  Logs:           docker compose $(compose_files_shell_args) --env-file $ENV_FILE logs -f"
 }
 main
