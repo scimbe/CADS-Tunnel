@@ -371,20 +371,22 @@ mod tests {
         let history_offline = offline;
         let mock = Router::new()
             .route(
-                "/admin/tunnel-status/:token",
-                axum::routing::get(move |axum::extract::Path(token): axum::extract::Path<String>| {
+                "/admin/tunnel-status", // #936: token in `x-ct-routing-token`, no path route
+                axum::routing::get(move |headers: HeaderMap| {
                     let offline = status_offline.clone();
                     async move {
+                        let token = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         let connected = !offline.lock().unwrap().contains(&token);
                         Json(serde_json::json!({ "connected": connected, "bytes_received": 0, "bytes_sent": 0 }))
                     }
                 }),
             )
             .route(
-                "/internal/tunnel/history/:token",
-                axum::routing::get(move |axum::extract::Path(token): axum::extract::Path<String>| {
+                "/internal/tunnel/history",
+                axum::routing::get(move |headers: HeaderMap| {
                     let offline = history_offline.clone();
                     async move {
+                        let token = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         if offline.lock().unwrap().contains(&token) {
                             return StatusCode::NOT_FOUND.into_response();
                         }

@@ -11,21 +11,61 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use quinn::Connection;
 use serde::Serialize;
 
 use crate::state::EdgeState;
+use ct_common::legacy_token::LegacyTokenWarn;
 use ct_common::RoutingToken;
 
 /// Build the admin router (#27 revoke, #23 BP4b authorize-host, #153 host-auth dump,
 /// monitoring-feature v1 tunnel-status, ADR-0025 Decision 6 bulk tunnel-status).
 pub fn admin_router(state: Arc<EdgeState<Connection>>) -> Router {
+    admin_router_with_warn(state, Arc::new(LegacyTokenWarn::stderr("ct-edge")))
+}
+
+/// The routes whose *path* carries a routing token (#666/#936). Each has a header-form
+/// sibling; a request that matches one of these is the deprecated form.
+const LEGACY_TOKEN_ROUTES: &[&str] = &[
+    "/admin/revoke/:token",
+    "/admin/authorize-host/:token/:host",
+    "/admin/tunnel-status/:token",
+    "/internal/tunnel/history/:token_hex",
+    "/internal/tunnel/receipts/:token_hex",
+];
+
+/// #936: log (once per route + peer IP) that a caller still uses the token-in-URL form.
+/// Logs the route *pattern* and the peer address only -- never the request path or query.
+async fn legacy_token_layer(State(warn): State<Arc<LegacyTokenWarn>>, req: Request, next: Next) -> Response {
+    if let Some(route) = req.extensions().get::<MatchedPath>().map(|m| m.as_str()) {
+        if LEGACY_TOKEN_ROUTES.contains(&route) {
+            let caller = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            warn.note(route, &caller);
+        }
+    }
+    next.run(req).await
+}
+
+/// [`admin_router`] with an injectable deprecation sink (tests assert on the notices).
+pub fn admin_router_with_warn(state: Arc<EdgeState<Connection>>, warn: Arc<LegacyTokenWarn>) -> Router {
     Router::new()
         .route("/admin/revoke/:token", post(revoke))
+        // #936: header forms (`x-ct-routing-token`) of the token-in-path admin routes --
+        // the bare prefix, no fixed word under it (a literal segment would collide with the
+        // `:token` capture on an older edge and answer an ambiguous 400 instead of 404).
+        // The path forms above/below stay mounted for senders of an older release; a
+        // use of one is logged once per caller (see `legacy_token_layer`).
+        .route("/admin/revoke", post(revoke_via_header))
         .route("/admin/authorize-host/:token/:host", post(authorize_host))
         // #666: the routing token is a bearer credential -- carrying it in the URL path
         // means it lands in every proxy/LB/access log between the control plane and this
@@ -44,6 +84,7 @@ pub fn admin_router(state: Arc<EdgeState<Connection>>) -> Router {
         .route("/admin/agent-key/reload", post(reload_agent_key))
         .route("/admin/agent-key/status", get(agent_key_status))
         .route("/admin/tunnel-status/:token", get(tunnel_status))
+        .route("/admin/tunnel-status", get(tunnel_status_via_header))
         // Static route, same path prefix as the `:token` one above -- axum/matchit
         // prefers an exact literal match over a same-position dynamic segment, so
         // this never collides with a (63-hex-char-short, in any case) real token.
@@ -67,6 +108,7 @@ pub fn admin_router(state: Arc<EdgeState<Connection>>) -> Router {
         // card -- same listener, gate, and `/internal/...` naming as the #763 presence
         // routes above, for the same reason (the CP is its only caller).
         .route("/internal/tunnel/history/:token_hex", get(tunnel_history))
+        .route("/internal/tunnel/history", get(tunnel_history_via_header))
         // Operator overview (`/admin-ui/agents`): 24 h summaries for many tokens in one call.
         .route("/admin/tunnel-history/bulk", post(tunnel_history_bulk))
         // #782: signed forensic receipts -- the edge's receipts public key and a token's
@@ -74,12 +116,14 @@ pub fn admin_router(state: Arc<EdgeState<Connection>>) -> Router {
         // listener, gate and `/internal/...` naming as the history route above.
         .route("/internal/receipts/pubkey", get(receipts_pubkey))
         .route("/internal/tunnel/receipts/:token_hex", get(tunnel_receipts))
+        .route("/internal/tunnel/receipts", get(tunnel_receipts_via_header))
         // #779: the control plane pushes a tunnel's access window here on every change
         // (and alongside a fresh hostname authorization); boot-time state comes from the
         // rehydrate replay instead. Routing token via the `x-ct-routing-token` header,
         // never the path (#666) -- same posture as the `:host`-only authorize-host route.
         .route("/internal/tunnel/access-policy", post(set_access_policy))
         .with_state(state)
+        .route_layer(axum::middleware::from_fn_with_state(warn, legacy_token_layer))
 }
 
 /// Constant-time check of the `x-ct-admin-token` header against the shared secret.
@@ -112,7 +156,8 @@ pub async fn serve_admin(
     listen: SocketAddr,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    axum::serve(listener, admin_router(state))
+    // `ConnectInfo` so the #936 deprecation notice can name the calling peer.
+    axum::serve(listener, admin_router(state).into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(std::io::Error::other)
 }
@@ -122,10 +167,25 @@ async fn revoke(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> StatusCode {
-    if !admin_authed(&state, &headers) {
+    revoke_inner(&state, &headers, &token)
+}
+
+/// #936: `POST /admin/revoke` with the routing token in `x-ct-routing-token`. Like the
+/// legacy form this never answers 404 (200 / 400 / 401 only), which is what lets a newer
+/// control plane tell "this edge predates the route" (404) from a real answer and fall
+/// back to the URL form for exactly that case.
+async fn revoke_via_header(State(state): State<Arc<EdgeState<Connection>>>, headers: HeaderMap) -> StatusCode {
+    let Some(token) = routing_token_from_header(&headers) else {
+        return if admin_authed(&state, &headers) { StatusCode::BAD_REQUEST } else { StatusCode::UNAUTHORIZED };
+    };
+    revoke_inner(&state, &headers, &token)
+}
+
+fn revoke_inner(state: &EdgeState<Connection>, headers: &HeaderMap, token: &str) -> StatusCode {
+    if !admin_authed(state, headers) {
         return StatusCode::UNAUTHORIZED;
     }
-    match parse_token_hex(&token) {
+    match parse_token_hex(token) {
         Some(t) => {
             state.revoke_token(&RoutingToken(t));
             StatusCode::OK
@@ -423,13 +483,36 @@ async fn tunnel_status(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Result<Json<TunnelStatusResp>, StatusCode> {
+    tunnel_status_inner(&state, &headers, &token)
+}
+
+/// #936: `GET /admin/tunnel-status` with the token in `x-ct-routing-token`. Never 404s
+/// (same fallback-detection property as [`revoke_via_header`]).
+async fn tunnel_status_via_header(
+    State(state): State<Arc<EdgeState<Connection>>>,
+    headers: HeaderMap,
+) -> Result<Json<TunnelStatusResp>, StatusCode> {
     if !admin_authed(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let Some(t) = parse_token_hex(&token) else {
+    let Some(token) = routing_token_from_header(&headers) else {
         return Err(StatusCode::BAD_REQUEST);
     };
-    Ok(Json(tunnel_status_of(&state, &RoutingToken(t))))
+    tunnel_status_inner(&state, &headers, &token)
+}
+
+fn tunnel_status_inner(
+    state: &EdgeState<Connection>,
+    headers: &HeaderMap,
+    token: &str,
+) -> Result<Json<TunnelStatusResp>, StatusCode> {
+    if !admin_authed(state, headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(t) = parse_token_hex(token) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    Ok(Json(tunnel_status_of(state, &RoutingToken(t))))
 }
 
 #[derive(serde::Deserialize)]
@@ -622,10 +705,34 @@ async fn tunnel_history(
     Path(token_hex): Path<String>,
     Query(q): Query<TunnelHistoryQuery>,
 ) -> Result<Json<TunnelHistoryResp>, StatusCode> {
+    tunnel_history_inner(&state, &headers, &token_hex, q).await
+}
+
+/// #936: `GET /internal/tunnel/history?limit=N` with the token in `x-ct-routing-token`.
+async fn tunnel_history_via_header(
+    State(state): State<Arc<EdgeState<Connection>>>,
+    headers: HeaderMap,
+    Query(q): Query<TunnelHistoryQuery>,
+) -> Result<Json<TunnelHistoryResp>, StatusCode> {
     if !admin_authed(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let Some(t) = parse_token_hex(&token_hex) else {
+    let Some(token) = routing_token_from_header(&headers) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    tunnel_history_inner(&state, &headers, &token, q).await
+}
+
+async fn tunnel_history_inner(
+    state: &EdgeState<Connection>,
+    headers: &HeaderMap,
+    token_hex: &str,
+    q: TunnelHistoryQuery,
+) -> Result<Json<TunnelHistoryResp>, StatusCode> {
+    if !admin_authed(state, headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(t) = parse_token_hex(token_hex) else {
         return Err(StatusCode::BAD_REQUEST);
     };
     let Some(history) = state.tunnel_history() else {
@@ -814,10 +921,35 @@ async fn tunnel_receipts(
     Path(token_hex): Path<String>,
     Query(q): Query<TunnelReceiptsQuery>,
 ) -> Result<Json<TunnelReceiptsResp>, StatusCode> {
+    tunnel_receipts_inner(&state, &headers, &token_hex, q).await
+}
+
+/// #936: `GET /internal/tunnel/receipts?limit=N&since=T` with the token in
+/// `x-ct-routing-token`.
+async fn tunnel_receipts_via_header(
+    State(state): State<Arc<EdgeState<Connection>>>,
+    headers: HeaderMap,
+    Query(q): Query<TunnelReceiptsQuery>,
+) -> Result<Json<TunnelReceiptsResp>, StatusCode> {
     if !admin_authed(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let Some(t) = parse_token_hex(&token_hex) else {
+    let Some(token) = routing_token_from_header(&headers) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    tunnel_receipts_inner(&state, &headers, &token, q).await
+}
+
+async fn tunnel_receipts_inner(
+    state: &EdgeState<Connection>,
+    headers: &HeaderMap,
+    token_hex: &str,
+    q: TunnelReceiptsQuery,
+) -> Result<Json<TunnelReceiptsResp>, StatusCode> {
+    if !admin_authed(state, headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(t) = parse_token_hex(token_hex) else {
         return Err(StatusCode::BAD_REQUEST);
     };
     let Some(history) = state.tunnel_history() else {
@@ -2184,5 +2316,147 @@ mod tests {
             clean.ready_for_enforce,
             "a lone proven admission makes the untouched tunnel ready"
         );
+    }
+}
+
+/// #936: the token-in-URL admin routes gained `x-ct-routing-token` header forms. The URL
+/// forms stay for senders of an older release, and say so once per caller.
+#[cfg(test)]
+mod header_forms_936_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    const SECRET: [u8; 32] = [0x22; 32];
+
+    fn secret_hex() -> String {
+        SECRET.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn state() -> Arc<EdgeState<Connection>> {
+        let s = Arc::new(EdgeState::<Connection>::new());
+        s.set_admin_token(SECRET);
+        s
+    }
+
+    async fn call(app: Router, mut req: axum::http::request::Builder, admin: bool, tok: Option<String>) -> StatusCode {
+        if admin {
+            req = req.header("x-ct-admin-token", secret_hex());
+        }
+        if let Some(t) = tok {
+            req = req.header("x-ct-routing-token", t);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+    }
+
+    fn captured() -> (Arc<LegacyTokenWarn>, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let l2 = lines.clone();
+        (Arc::new(LegacyTokenWarn::with_sink("ct-edge", move |s| l2.lock().unwrap().push(s.to_string()))), lines)
+    }
+
+    /// Every header route: no admin token -> 401, admin token but no/garbled routing token
+    /// -> 400, never a 404 for revoke / tunnel-status (a control plane tells "this edge
+    /// predates the route" from a real answer by exactly that).
+    #[tokio::test]
+    async fn header_routes_gate_on_admin_then_on_the_routing_token() {
+        let st = state();
+        let tok = "ab".repeat(32);
+        for (method_get, path) in [
+            (false, "/admin/revoke"),
+            (true, "/admin/tunnel-status"),
+            (true, "/internal/tunnel/history"),
+            (true, "/internal/tunnel/receipts"),
+        ] {
+            let req = |app: Router, admin: bool, t: Option<String>| {
+                let b = if method_get { Request::get(path) } else { Request::post(path) };
+                call(app, b, admin, t)
+            };
+            assert_eq!(req(admin_router(st.clone()), false, Some(tok.clone())).await, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(req(admin_router(st.clone()), true, None).await, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(req(admin_router(st.clone()), true, Some("not-hex".into())).await, StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_via_header_revokes_exactly_like_the_path_form() {
+        let st = state();
+        let app = admin_router(st.clone());
+        let s = call(app, Request::post("/admin/revoke"), true, Some("aa".repeat(32))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(st.is_revoked(&RoutingToken([0xaa; 32])));
+        // The legacy path form still works for an older control plane.
+        let s = call(admin_router(st.clone()), Request::post(format!("/admin/revoke/{}", "bb".repeat(32))), true, None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(st.is_revoked(&RoutingToken([0xbb; 32])));
+    }
+
+    #[tokio::test]
+    async fn tunnel_status_via_header_matches_the_path_form() {
+        let st = state();
+        let tok = "cd".repeat(32);
+        let body = |app: Router, req: axum::http::request::Builder, hdr: Option<String>| async move {
+            let mut req = req.header("x-ct-admin-token", secret_hex());
+            if let Some(h) = hdr {
+                req = req.header("x-ct-routing-token", h);
+            }
+            let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
+        };
+        let via_header = body(admin_router(st.clone()), Request::get("/admin/tunnel-status"), Some(tok.clone())).await;
+        let via_path = body(admin_router(st.clone()), Request::get(format!("/admin/tunnel-status/{tok}")), None).await;
+        assert_eq!(via_header, via_path);
+    }
+
+    #[tokio::test]
+    async fn history_and_receipts_via_header_serve_the_same_gate_as_the_path_form() {
+        let st = state();
+        let tok = "ef".repeat(32);
+        // Store disabled -> 404 on both forms (the CP fails open on that).
+        for path in ["/internal/tunnel/history", "/internal/tunnel/receipts"] {
+            assert_eq!(call(admin_router(st.clone()), Request::get(path), true, Some(tok.clone())).await, StatusCode::NOT_FOUND, "{path}");
+        }
+        st.set_tunnel_history(Arc::new(crate::tunnel_history::SqliteTunnelHistory::open_in_memory().unwrap()));
+        assert_eq!(call(admin_router(st.clone()), Request::get("/internal/tunnel/history?limit=1"), true, Some(tok.clone())).await, StatusCode::OK);
+        assert_eq!(
+            call(admin_router(st.clone()), Request::get(format!("/internal/tunnel/history/{tok}?limit=1")), true, None).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_path_forms_are_logged_once_per_caller_without_the_token_and_header_forms_are_silent() {
+        let st = state();
+        let (warn, lines) = captured();
+        let app = admin_router_with_warn(st.clone(), warn);
+        let tok = "9a".repeat(32);
+        let peer = |ip: [u8; 4]| ConnectInfo(SocketAddr::from((ip, 40000)));
+        let send = |app: Router, path: String, ip: [u8; 4]| async move {
+            let mut req = Request::get(path).header("x-ct-admin-token", secret_hex()).body(Body::empty()).unwrap();
+            req.extensions_mut().insert(peer(ip));
+            app.oneshot(req).await.unwrap().status()
+        };
+        for _ in 0..3 {
+            send(app.clone(), format!("/admin/tunnel-status/{tok}"), [10, 0, 0, 1]).await;
+        }
+        send(app.clone(), format!("/admin/tunnel-status/{tok}"), [10, 0, 0, 2]).await;
+        send(app.clone(), format!("/internal/tunnel/history/{tok}"), [10, 0, 0, 1]).await;
+        // Header forms: no notice at all.
+        for _ in 0..3 {
+            let mut req = Request::get("/admin/tunnel-status")
+                .header("x-ct-admin-token", secret_hex())
+                .header("x-ct-routing-token", &tok)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(peer([10, 0, 0, 1]));
+            app.clone().oneshot(req).await.unwrap();
+        }
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 3, "status@.1, status@.2, history@.1: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains(&tok) && !l.contains(&secret_hex())), "no secret in a notice: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("/admin/tunnel-status/:token") && l.contains("10.0.0.2")));
     }
 }

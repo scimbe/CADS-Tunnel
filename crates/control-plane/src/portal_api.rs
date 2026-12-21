@@ -2235,12 +2235,18 @@ async fn admin_ui_disable_hostname(
     if let Some((edge_url, edge_token)) = &st.domain_admin.edge_admin {
         match st.tunnels.routing_token_for_hostname(&host) {
             Ok(Some(token)) => {
-                let endpoint = format!("{}/admin/revoke/{}", edge_url.trim_end_matches('/'), token);
-                match edge_admin_http_client()
-                    .post(&endpoint)
-                    .header("x-ct-admin-token", edge_token.as_str())
-                    .send()
-                    .await
+                // #936: token in the `x-ct-routing-token` header, not the URL.
+                match crate::edge_admin_route::send_edge_admin(
+                    &edge_admin_http_client(),
+                    reqwest::Method::POST,
+                    edge_url,
+                    "/admin/revoke",
+                    &token,
+                    edge_token.as_str(),
+                    &[],
+                    true,
+                )
+                .await
                 {
                     Ok(r) if r.status().is_success() => detail = "revoked the live tunnel on this hostname".to_string(),
                     Ok(r) => {
@@ -4439,13 +4445,20 @@ struct EdgeTunnelStatus {
 /// makes.
 async fn edge_tunnel_status(st: &ApiState, routing_token_hex: &str) -> Option<EdgeTunnelStatus> {
     let edge = st.edge_admin.as_ref()?;
-    let endpoint = format!("{}/admin/tunnel-status/{routing_token_hex}", edge.url.trim_end_matches('/'));
-    let resp = edge_admin_http_client()
-        .get(&endpoint)
-        .header("x-ct-admin-token", edge.token.as_ref())
-        .send()
-        .await
-        .ok()?;
+    // #936: token in the `x-ct-routing-token` header, not the URL (URL-form fallback only
+    // against an edge that predates the header route -- tunnel-status never 404s itself).
+    let resp = crate::edge_admin_route::send_edge_admin(
+        &edge_admin_http_client(),
+        reqwest::Method::GET,
+        &edge.url,
+        "/admin/tunnel-status",
+        routing_token_hex,
+        edge.token.as_ref(),
+        &[],
+        true,
+    )
+    .await
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -4511,14 +4524,21 @@ struct EdgeSessionRow {
 /// let a slow edge turn into a slow page.
 async fn edge_tunnel_history(st: &ApiState, routing_token_hex: &str, limit: usize) -> Option<EdgeTunnelHistory> {
     let edge = st.edge_admin.as_ref()?;
-    let endpoint = format!("{}/internal/tunnel/history/{routing_token_hex}", edge.url.trim_end_matches('/'));
-    let resp = edge_presence_http_client()
-        .get(&endpoint)
-        .query(&[("limit", limit)])
-        .header("x-ct-admin-token", edge.token.as_ref())
-        .send()
-        .await
-        .ok()?;
+    // #936: token in the `x-ct-routing-token` header, not the URL. No URL-form fallback:
+    // this route answers 404 itself when the history store is disabled, so a 404 can't be
+    // told from an old edge -- it fails open as documented above.
+    let resp = crate::edge_admin_route::send_edge_admin(
+        &edge_presence_http_client(),
+        reqwest::Method::GET,
+        &edge.url,
+        "/internal/tunnel/history",
+        routing_token_hex,
+        edge.token.as_ref(),
+        &[("limit", limit.to_string())],
+        false,
+    )
+    .await
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -5358,8 +5378,19 @@ async fn teardown_revoked_tunnel(
     let Some((edge_url, edge_token)) = edge_admin else {
         return;
     };
-    let endpoint = format!("{}/admin/revoke/{}", edge_url.trim_end_matches('/'), routing_token);
-    match edge_admin_http_client().post(&endpoint).header("x-ct-admin-token", edge_token.as_str()).send().await {
+    // #936: token in the `x-ct-routing-token` header, not the URL.
+    match crate::edge_admin_route::send_edge_admin(
+        &edge_admin_http_client(),
+        reqwest::Method::POST,
+        edge_url,
+        "/admin/revoke",
+        routing_token,
+        edge_token.as_str(),
+        &[],
+        true,
+    )
+    .await
+    {
         Ok(r) if r.status().is_success() => {}
         Ok(r) => eprintln!("ct-cp: edge revoke for tunnel {tunnel_id} returned {}", r.status()),
         Err(e) => eprintln!("ct-cp: edge revoke for tunnel {tunnel_id} failed: {}", redact_routing_tokens(&e.to_string())),
@@ -5397,14 +5428,20 @@ async fn delete_tunnel(
             }
         }
         if let Some(edge) = &st.edge_admin {
-            let endpoint = format!("{}/admin/revoke/{}", edge.url.trim_end_matches('/'), routing_token);
             // Best-effort: the DB row is already gone; log if the edge call fails
             // so an operator can see a tunnel that may still be serving.
-            match edge_admin_http_client()
-                .post(&endpoint)
-                .header("x-ct-admin-token", edge.token.as_ref())
-                .send()
-                .await
+            // #936: token in the `x-ct-routing-token` header, not the URL.
+            match crate::edge_admin_route::send_edge_admin(
+                &edge_admin_http_client(),
+                reqwest::Method::POST,
+                &edge.url,
+                "/admin/revoke",
+                &routing_token,
+                edge.token.as_ref(),
+                &[],
+                true,
+            )
+            .await
             {
                 Ok(r) if r.status().is_success() => {}
                 Ok(r) => eprintln!("ct-cp: edge revoke for tunnel {id} returned {}", r.status()),
@@ -10397,11 +10434,12 @@ mod tests {
         let revoked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let mock = Router::new()
             .route(
-                "/admin/revoke/:token",
+                // #936: the token arrives in `x-ct-routing-token`; this mock has NO `:token` path route.
+                "/admin/revoke",
                 post(
                     |axum::extract::State(rec): axum::extract::State<Arc<Mutex<Vec<(String, String)>>>>,
-                     headers: HeaderMap,
-                     Path(token): Path<String>| async move {
+                     headers: HeaderMap| async move {
+                        let token = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         let auth = headers.get("x-ct-admin-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         rec.lock().unwrap().push((token, auth));
                         StatusCode::OK
@@ -11454,18 +11492,19 @@ mod tests {
     async fn delete_tunnel_propagates_the_revoke_to_the_edge() {
         // #27 RB4b: revoking a tunnel POSTs the edge admin revoke endpoint with
         // the tunnel's routing token + admin auth, so the live tunnel is torn down.
-        use axum::extract::{Path as AxPath, State as AxState};
+        use axum::extract::State as AxState;
         use axum::http::HeaderMap as AxHeaderMap;
         use std::sync::Mutex;
 
         let received: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let mock = Router::new()
             .route(
-                "/admin/revoke/:token",
+                // #936: the token arrives in `x-ct-routing-token`; this mock has NO `:token` path route.
+                "/admin/revoke",
                 post(
                     |AxState(rec): AxState<Arc<Mutex<Option<(String, String)>>>>,
-                     headers: AxHeaderMap,
-                     AxPath(token): AxPath<String>| async move {
+                     headers: AxHeaderMap| async move {
+                        let token = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         let auth = headers
                             .get("x-ct-admin-token")
                             .and_then(|v| v.to_str().ok())
@@ -11660,7 +11699,7 @@ mod tests {
         // if the edge call fails), and must never be shown for a tunnel the caller
         // doesn't own (implicitly covered: tunnels_page only ever queries the
         // caller's own routing_token).
-        use axum::extract::{Path as AxPath, State as AxState};
+        use axum::extract::State as AxState;
         use axum::http::HeaderMap as AxHeaderMap;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11671,8 +11710,9 @@ mod tests {
         let mock = Router::new()
             .route("/admin/authorize-host/:host", post(|| async { StatusCode::OK }))
             .route(
-                "/admin/tunnel-status/:token",
-                axum::routing::get(move |AxState(_): AxState<()>, headers: AxHeaderMap, AxPath(token): AxPath<String>| {
+                // #936: token in `x-ct-routing-token`; no `:token` path route on this mock.
+                "/admin/tunnel-status",
+                axum::routing::get(move |AxState(_): AxState<()>, headers: AxHeaderMap| {
                     let seen = seen.clone();
                     let conn = conn.clone();
                     async move {
@@ -11681,6 +11721,7 @@ mod tests {
                             Some("edge-secret"),
                             "the portal must authenticate this call the same way as every other edge-admin call"
                         );
+                        let token = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         *seen.lock().unwrap() = Some(token);
                         Json(serde_json::json!({
                             "connected": conn.load(Ordering::SeqCst),
@@ -12959,16 +13000,17 @@ mod tests {
     /// above). `enable` then reverses only the future-block half.
     #[tokio::test]
     async fn admin_ui_disable_hostname_revokes_the_live_tunnel_and_blocks_future_reauthorization() {
-        use axum::extract::Path as AxPath;
         let host = "blocked.example.org";
         let received: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mock = Router::new().route(
-            "/admin/revoke/:token",
+            // #936: token in `x-ct-routing-token`; no `:token` path route on this mock.
+            "/admin/revoke",
             post({
                 let received = received.clone();
-                move |AxPath(token): AxPath<String>| {
+                move |headers: axum::http::HeaderMap| {
                     let received = received.clone();
                     async move {
+                        let token = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         received.lock().unwrap().push(token);
                         StatusCode::OK
                     }
@@ -16061,10 +16103,9 @@ mod tests {
         let mock = Router::new()
             .route("/admin/authorize-host/:host", post(|| async { StatusCode::OK }))
             .route(
-                "/admin/tunnel-status/:token",
+                "/admin/tunnel-status", // #936: header form only
                 axum::routing::get(
-                    move |axum::extract::State(_): axum::extract::State<()>,
-                          axum::extract::Path(_token): axum::extract::Path<String>| {
+                    move |axum::extract::State(_): axum::extract::State<()>| {
                         let conn = conn.clone();
                         async move {
                             Json(serde_json::json!({
@@ -16168,8 +16209,8 @@ mod tests {
     async fn mock_edge_with_presence(presence: Option<serde_json::Value>) -> (String, Arc<std::sync::Mutex<Option<String>>>) {
         let asked: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         let mut mock = Router::new().route(
-            "/admin/tunnel-status/:token",
-            axum::routing::get(|axum::extract::Path(_token): axum::extract::Path<String>| async {
+            "/admin/tunnel-status", // #936: header form only (no `:token` path route)
+            axum::routing::get(|| async {
                 Json(serde_json::json!({ "connected": true, "registrations": 1, "bytes_received": 0, "bytes_sent": 0 }))
             }),
         );
@@ -16294,19 +16335,18 @@ mod tests {
     async fn mock_edge_with_history(history: Option<serde_json::Value>) -> (String, HistoryAsked) {
         let asked: HistoryAsked = Arc::new(std::sync::Mutex::new(None));
         let mut mock = Router::new().route(
-            "/admin/tunnel-status/:token",
-            axum::routing::get(|axum::extract::Path(_token): axum::extract::Path<String>| async {
+            "/admin/tunnel-status", // #936: header form only (no `:token` path route)
+            axum::routing::get(|| async {
                 Json(serde_json::json!({ "connected": true, "registrations": 1, "bytes_received": 0, "bytes_sent": 0 }))
             }),
         );
         if let Some(body) = history {
             let asked = asked.clone();
             mock = mock.route(
-                "/internal/tunnel/history/:token_hex",
+                "/internal/tunnel/history", // #936: header form only (no `:token_hex` path route)
                 axum::routing::get(
-                    move |headers: HeaderMap,
-                          axum::extract::Path(token_hex): axum::extract::Path<String>,
-                          axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                    move |headers: HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                        let token_hex = headers.get("x-ct-routing-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                         let asked = asked.clone();
                         let body = body.clone();
                         async move {
@@ -16933,5 +16973,32 @@ mod tests {
 
         let (_, _, csv) = get_raw(&app, "/portal/usage.csv", Some("alice")).await;
         assert!(csv.lines().any(|l| l == r#""site","site.example",,,,"#), "empty number fields: {csv}");
+    }
+
+    /// #936: revoking at the edge sends the token in `x-ct-routing-token`, not the URL path --
+    /// and against an edge that predates the header route (404) it still revokes, via the
+    /// URL form, because a silently-failed revoke would leave the tunnel serving.
+    #[tokio::test]
+    async fn teardown_revoke_uses_the_header_route_and_falls_back_for_an_old_edge_936() {
+        use crate::edge_admin_route::test_support::recording_edge;
+        let tok = "3c".repeat(32);
+
+        let (base, seen) = recording_edge(|_| StatusCode::OK).await;
+        teardown_revoked_tunnel(Some(&(base, "edge-secret".to_string())), None, &tok, "t1").await;
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].0, "/admin/revoke", "token-less route");
+            assert_eq!(seen[0].1.as_deref(), Some(tok.as_str()));
+        }
+
+        // Old edge: only `/admin/revoke/:token` exists.
+        let (base, seen) =
+            recording_edge(|p| if p.starts_with("/admin/revoke/") { StatusCode::OK } else { StatusCode::NOT_FOUND }).await;
+        teardown_revoked_tunnel(Some(&(base, "edge-secret".to_string())), None, &tok, "t2").await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "header route first, then the URL-form fallback: {seen:?}");
+        assert_eq!(seen[0].0, "/admin/revoke");
+        assert_eq!(seen[1].0, format!("/admin/revoke/{tok}"));
     }
 }

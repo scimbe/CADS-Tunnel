@@ -114,6 +114,8 @@ pub fn registry_router(state: SharedRegistry) -> Router {
     Router::new()
         .route("/registry/register", post(register_tunnel))
         .route("/registry/resolve/:token", get(resolve_tunnel))
+        // #936: header form (`x-ct-routing-token`); the path form stays for older callers.
+        .route("/registry/resolve", get(resolve_tunnel_via_header))
         .with_state(state)
 }
 
@@ -150,7 +152,24 @@ async fn resolve_tunnel(
     State(reg): State<SharedRegistry>,
     Path(token_hex): Path<String>,
 ) -> Result<Json<ResolveResp>, StatusCode> {
-    let token = hex_decode_32(&token_hex).ok_or(StatusCode::BAD_REQUEST)?;
+    resolve_tunnel_inner(&reg, &token_hex)
+}
+
+/// #936: `GET /registry/resolve` with the routing token in `x-ct-routing-token`.
+async fn resolve_tunnel_via_header(
+    State(reg): State<SharedRegistry>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<ResolveResp>, StatusCode> {
+    let token_hex = headers
+        .get("x-ct-routing-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    resolve_tunnel_inner(&reg, token_hex)
+}
+
+fn resolve_tunnel_inner(reg: &SharedRegistry, token_hex: &str) -> Result<Json<ResolveResp>, StatusCode> {
+    let token = hex_decode_32(token_hex).ok_or(StatusCode::BAD_REQUEST)?;
     let guard = reg.lock_safe();
     let info = guard.lookup(&RoutingToken(token)).ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(ResolveResp {

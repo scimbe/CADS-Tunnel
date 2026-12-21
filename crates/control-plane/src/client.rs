@@ -223,13 +223,16 @@ impl ControlPlaneClient {
         Ok(())
     }
 
-    /// `GET /registry/resolve/:token` — the Rendezvous lookup. Returns the
+    /// `GET /registry/resolve` (routing token in `x-ct-routing-token`, #936; a control plane older
+    /// than #936 only has the `/:token` path form and answers 404 here) — the Rendezvous lookup. Returns the
     /// `(tenant, agent)` bound to the routing token, or [`CpError::Status`]
     /// (404) if unknown.
     pub async fn resolve(&self, token: &RoutingToken) -> CpResult<(TenantId, AgentId)> {
         let resp = self
             .http
-            .get(format!("{}/registry/resolve/{}", self.base, hex_encode(&token.0)))
+            // #936: the routing token is a bearer credential -- header, not URL path.
+            .get(format!("{}/registry/resolve", self.base))
+            .header("x-ct-routing-token", hex_encode(&token.0))
             .send()
             .await?;
         let resp = ok(resp)?;
@@ -870,5 +873,20 @@ mod tests {
             .register_agent(&holder_hex, "https://you.example/.well-known/agent-card.json", &roles, &skills)
             .await;
         assert!(matches!(unauth, Err(CpError::Status(_))), "missing admin token is a Status error (401)");
+    }
+
+    /// #936: the Rendezvous lookup names the tunnel in `x-ct-routing-token`, not the URL path.
+    #[tokio::test]
+    async fn resolve_sends_the_routing_token_in_a_header_never_in_the_url_936() {
+        use crate::edge_admin_route::test_support::recording_edge;
+        let (base, seen) = recording_edge(|_| axum::http::StatusCode::NOT_FOUND).await;
+        let cp = ControlPlaneClient::new(&base);
+        let token = RoutingToken([0x6b; 32]);
+        let _ = cp.resolve(&token).await; // the mock answers 404; only the request matters
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let hex = hex_encode(&token.0);
+        assert!(!seen[0].0.contains(&hex), "routing token in the URL: {}", seen[0].0);
+        assert_eq!(seen[0].1.as_deref(), Some(hex.as_str()));
     }
 }
