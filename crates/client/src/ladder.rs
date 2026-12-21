@@ -225,11 +225,21 @@ fn network_signature_from(override_env: Option<String>, egress: Option<std::net:
 /// Best-effort local egress IP: "connect" a UDP socket to an unrouted public
 /// address (no packet is sent — it only makes the OS pick the default-route source
 /// interface) and read the socket's local address. `None` when there is no route.
+///
+/// #943: IPv4 first (unchanged, so a dual-stack host keeps its `v4:` key); an IPv6-only host
+/// has no IPv4 route, so it falls back to the same probe against 2001:db8::1 (the IPv6
+/// documentation prefix, RFC 3849) and the `v6:` arm of [`network_signature_from`] is reachable.
 fn local_egress_ip() -> Option<std::net::IpAddr> {
-    let sock = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     // 192.0.2.1 is TEST-NET-1 (RFC 5737): never a real host, so nothing is
     // contacted; connect() only fixes the source interface via the routing table.
-    sock.connect(("192.0.2.1", 9)).ok()?;
+    egress_ip_via("0.0.0.0", "192.0.2.1").or_else(|| egress_ip_via("::", "2001:db8::1"))
+}
+
+/// Bind a UDP socket on `bind`, "connect" it to `probe` and report the source address the OS
+/// picked, or `None` when the family is unavailable or has no route.
+fn egress_ip_via(bind: &str, probe: &str) -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind((bind, 0)).ok()?;
+    sock.connect((probe, 9)).ok()?;
     sock.local_addr().ok().map(|a| a.ip())
 }
 
@@ -238,6 +248,20 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex};
+
+    /// #943: the egress probe works per family, so an IPv6-only host (no IPv4 route) can
+    /// still derive a network signature. Loopback stands in for the routable probe address;
+    /// the IPv6 half is skipped on a host without IPv6.
+    #[test]
+    fn egress_probe_reports_the_source_address_per_family_943() {
+        assert_eq!(egress_ip_via("0.0.0.0", "127.0.0.1"), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            eprintln!("skipping the IPv6 half: no IPv6 loopback on this host");
+            return;
+        }
+        assert_eq!(egress_ip_via("::", "::1"), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert_eq!(egress_ip_via("0.0.0.0", "::1"), None, "a probe address of the other family never yields a source");
+    }
 
     #[test]
     fn filtered_ladder_keeps_only_tcp_when_forced() {

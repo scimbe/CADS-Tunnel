@@ -1,6 +1,6 @@
 //! Client → Edge transport (M5.3a).
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,8 +62,27 @@ pub(crate) async fn build_request_blocking(challenge: &Challenge, token: &Routin
 /// process-wide `static`) avoids that hazard entirely, mirroring
 /// `client_forward_conn`'s own explicitly-owned-and-passed shared-state
 /// pattern (#366) rather than a bare global.
+///
+/// #943: this endpoint is IPv4-only and quinn rejects an IPv6 remote on it -- every QUIC dial
+/// to an IPv6 `edge_addr` (or IPv6 direct candidate) failed that way. Use
+/// [`new_client_endpoint_for`], which picks the bind family from the remote; this no-argument
+/// form stays IPv4 so that existing callers keep their exact behaviour (a dual-stack socket
+/// would, for example, report IPv4 peers as v4-mapped `::ffff:a.b.c.d` addresses).
 pub fn new_client_endpoint() -> io::Result<Endpoint> {
     Endpoint::client(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+}
+
+/// [`new_client_endpoint`] with the bind family chosen from the `remote` it will dial (#943):
+/// an IPv4 remote keeps the plain `0.0.0.0:0` socket exactly as before (no behaviour change on
+/// IPv4 or IPv4-only hosts, no v4-mapped peer addresses), an IPv6 remote gets `[::]:0`. A host
+/// without IPv6 yields the bind error here instead of a later, untargeted connect failure.
+pub fn new_client_endpoint_for(remote: SocketAddr) -> io::Result<Endpoint> {
+    match remote {
+        SocketAddr::V4(_) => Endpoint::client(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
+        SocketAddr::V6(_) => Endpoint::client(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot bind an IPv6 QUIC client socket to dial {remote}: {e}"))
+        }),
+    }
 }
 
 /// Dial the Edge over `endpoint`, trusting `edge_cert`, via quinn's own
@@ -103,7 +122,7 @@ pub async fn dial_edge(
     edge: SocketAddr,
     edge_cert: CertificateDer<'static>,
 ) -> Result<Connection, BoxError> {
-    let endpoint = new_client_endpoint()?;
+    let endpoint = new_client_endpoint_for(edge)?;
     dial_edge_with_endpoint(&endpoint, edge, edge_cert).await
 }
 
@@ -692,9 +711,12 @@ const DIRECT_HEAD_START: Duration = Duration::from_millis(75);
 /// direct connect still wins outright without ever touching `edge_conn`.
 ///
 /// Real correctness properties preserved, not just perf: if the relay
-/// resolves first (whether success or error), that IS the terminal outcome,
-/// exactly as when relay was the last-resort fallback before -- there is no
-/// "fall back again" past the relay. If direct resolves first with an error,
+/// resolves first with a SUCCESS, that is the outcome. #913: a relay that
+/// resolves first with an ERROR is not terminal while the direct attempt is
+/// still in flight -- before #374 the relay was never evaluated until direct
+/// had failed, so a fast relay failure could not pre-empt a viable direct
+/// path. The still-running direct attempt (bounded by `timeout`) is awaited
+/// and the relay error is returned only if direct fails as well. If direct resolves first with an error,
 /// this keeps polling the SAME already-in-flight relay future (not a fresh
 /// one) for its real result, matching the original "then try relay" order
 /// while still getting the real concurrency win. Cancelling whichever side
@@ -722,11 +744,22 @@ pub async fn client_tunnel_p2p_or_relay(
         return Ok((false, resp));
     };
 
+    // #913: the direct attempt is bounded as a whole -- connect AND Noise exchange -- by the
+    // same `timeout` the relay gets (`client_tunnel_direct` has no deadline of its own, and
+    // `client_direct_connect` only bounds the connect), so keeping it alive after a relay
+    // failure (below) can never outlast the overall setup deadline.
     let direct_fut = std::pin::pin!(async {
-        let conn = client_direct_connect(candidate, cert, timeout).await?;
-        let resp = client_tunnel_direct(&conn, token, cap, client_private, payload).await;
-        conn.close(0u32.into(), b"done");
-        resp
+        match tokio::time::timeout(timeout, async {
+            let conn = client_direct_connect(candidate, cert, timeout).await?;
+            let resp = client_tunnel_direct(&conn, token, cap, client_private, payload).await;
+            conn.close(0u32.into(), b"done");
+            resp
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(tunnel_timeout_error(timeout)),
+        }
     });
     let relay_fut = std::pin::pin!(async {
         tokio::time::sleep(DIRECT_HEAD_START).await;
@@ -742,11 +775,18 @@ pub async fn client_tunnel_p2p_or_relay(
             let resp = relay_fut.await?;
             Ok((false, resp))
         }
-        futures_util::future::Either::Right((relay_result, _direct_dropped)) => {
-            // Relay is the terminal fallback -- its result (success or error)
-            // is the real outcome either way, matching the original
-            // "direct, then relay, nothing past that" order.
-            Ok((false, relay_result?))
+        futures_util::future::Either::Right((Ok(resp), _direct_dropped)) => Ok((false, resp)),
+        futures_util::future::Either::Right((Err(relay_err), direct_fut)) => {
+            // #913: the relay failed while the direct attempt is still in flight. Before #374
+            // the relay was only tried after direct had failed, so a relay error never
+            // pre-empted a direct path that was still viable (e.g. the agent's edge
+            // registration is gone but its direct listener is alive). Keep waiting for the
+            // SAME direct future -- it is already bounded by `timeout` above -- and only
+            // surface the relay error if direct fails too.
+            match direct_fut.await {
+                Ok(resp) => Ok((true, resp)),
+                Err(direct_err) => Err(format!("relay failed: {relay_err}; direct failed: {direct_err}").into()),
+            }
         }
     }
 }
@@ -1534,6 +1574,167 @@ mod tests {
         assert_eq!(seen[0], 0x01, "v1 tag");
         assert_eq!(&seen[1..], &token.0[..], "raw RoutingToken.0 after the tag");
         assert_eq!(seen, direct_handshake_payload(&token).to_vec(), "byte-exact ct-common encoding");
+        conn.close(0u32.into(), b"done");
+    }
+
+    /// #913: a relay that fails FAST must not abort a direct attempt that is still in flight.
+    /// The edge connection is closed up front, so the relay attempt (which starts after the
+    /// 75ms head start) errors immediately, while the agent's direct listener only answers
+    /// after 400ms. Before the fix the relay error was returned as terminal and the call failed
+    /// although direct would have succeeded.
+    #[tokio::test]
+    async fn p2p_or_relay_waits_for_direct_when_the_relay_fails_fast_913() {
+        let token = RoutingToken([0xD1u8; 32]);
+        let origin_kp = generate_static_keypair();
+        let client_kp = generate_static_keypair();
+        let cap = Capability {
+            token: token.clone(),
+            origin: OriginIdentity(origin_kp.public),
+            edge_addr: "127.0.0.1:4433".into(),
+        };
+
+        // A slow-but-alive direct listener (the agent): answers the Noise exchange after 400ms.
+        let (agent_ep, agent_cert) = build_server_endpoint_with_cert().expect("agent direct listener");
+        let agent_addr = agent_ep.local_addr().expect("addr");
+        let origin_priv = origin_kp.private;
+        let agent = tokio::spawn(async move {
+            let conn = agent_ep.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let mut hs = origin_handshake(&origin_priv).unwrap();
+            let mut buf = vec![0u8; 65535];
+            let mut tmp = vec![0u8; 65535];
+            let m1 = read_frame(&mut recv).await.unwrap();
+            hs.read_message(&m1, &mut tmp).unwrap();
+            let n = hs.write_message(&[], &mut buf).unwrap();
+            send.write_all(&frame(&buf[..n])).await.unwrap();
+            let mut transport = hs.into_transport_mode().unwrap();
+            let ct = read_frame(&mut recv).await.unwrap();
+            let n = transport.read_message(&ct, &mut tmp).unwrap();
+            let request = tmp[..n].to_vec();
+            let n = transport.write_message(&request, &mut buf).unwrap();
+            send.write_all(&frame(&buf[..n])).await.unwrap();
+            let _ = send.finish();
+            conn
+        });
+
+        // The Edge connection is already dead: every relay attempt errors at once.
+        let (edge_ep, edge_cert) = build_server_endpoint_with_cert().expect("edge");
+        let edge_addr = edge_ep.local_addr().expect("addr");
+        let edge = tokio::spawn(async move {
+            let _conn = edge_ep.accept().await.unwrap().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let edge_conn = dial_edge(edge_addr, edge_cert).await.expect("edge dial");
+        edge_conn.close(0u32.into(), b"gone");
+
+        let r = client_tunnel_p2p_or_relay(
+            &edge_conn,
+            &token,
+            &cap,
+            &client_kp.private,
+            b"direct-wins",
+            Some((agent_addr, agent_cert)),
+            Duration::from_secs(5),
+        )
+        .await;
+        let (used_direct, resp) = r.expect("the viable direct attempt must not be aborted by the failed relay");
+        assert!(used_direct, "the response came over the direct path");
+        assert_eq!(resp, b"direct-wins");
+        let _agent_conn = agent.await.unwrap();
+        edge.abort();
+    }
+
+    /// #913: when relay AND direct fail, the error names both; and the overall `timeout` still
+    /// bounds a direct attempt that never answers (the relay failing must not extend the wait).
+    #[tokio::test]
+    async fn p2p_or_relay_reports_both_failures_within_the_deadline_913() {
+        let token = RoutingToken([0xD2u8; 32]);
+        let origin_kp = generate_static_keypair();
+        let client_kp = generate_static_keypair();
+        let cap = Capability {
+            token: token.clone(),
+            origin: OriginIdentity(origin_kp.public),
+            edge_addr: "127.0.0.1:4433".into(),
+        };
+        // Direct listener that completes QUIC but never answers the Noise exchange.
+        let (agent_ep, agent_cert) = build_server_endpoint_with_cert().expect("agent");
+        let agent_addr = agent_ep.local_addr().expect("addr");
+        let agent = tokio::spawn(async move {
+            let _conn = agent_ep.accept().await.unwrap().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (edge_ep, edge_cert) = build_server_endpoint_with_cert().expect("edge");
+        let edge_addr = edge_ep.local_addr().expect("addr");
+        let edge = tokio::spawn(async move {
+            let _conn = edge_ep.accept().await.unwrap().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let edge_conn = dial_edge(edge_addr, edge_cert).await.expect("edge dial");
+        edge_conn.close(0u32.into(), b"gone");
+
+        let start = Instant::now();
+        let r = client_tunnel_p2p_or_relay(
+            &edge_conn,
+            &token,
+            &cap,
+            &client_kp.private,
+            b"x",
+            Some((agent_addr, agent_cert)),
+            Duration::from_millis(500),
+        )
+        .await;
+        let msg = r.expect_err("both paths fail").to_string();
+        assert!(msg.contains("relay failed") && msg.contains("direct failed"), "names both: {msg}");
+        assert!(start.elapsed() < Duration::from_secs(3), "bounded by the deadline, took {:?}", start.elapsed());
+        agent.abort();
+        edge.abort();
+    }
+
+    /// #943: an IPv6 edge address must be dialable. The client endpoint used to bind
+    /// `0.0.0.0:0` only, so quinn rejected every IPv6 remote. Skipped (not failed) on a host
+    /// without IPv6 loopback.
+    #[tokio::test]
+    async fn dial_edge_reaches_an_ipv6_edge_943() {
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            eprintln!("skipping: no IPv6 loopback on this host");
+            return;
+        }
+        let (server, cert) =
+            ct_edge::transport::build_server_endpoint_at("[::1]:0".parse().unwrap()).expect("v6 edge");
+        let addr = server.local_addr().expect("addr");
+        assert!(addr.is_ipv6());
+        let accept = tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+        let conn = tokio::time::timeout(Duration::from_secs(5), dial_edge(addr, cert))
+            .await
+            .expect("no hang")
+            .expect("an IPv6 edge address can be dialed");
+        let _server_conn = accept.await.unwrap();
+        conn.close(0u32.into(), b"done");
+    }
+
+    /// #943: the bind family follows the remote. IPv4 remotes keep the plain IPv4 socket (no
+    /// behaviour change on IPv4-only hosts); IPv6 remotes get an IPv6 socket.
+    #[tokio::test]
+    async fn client_endpoint_family_follows_the_remote_943() {
+        let v4 = new_client_endpoint_for("192.0.2.1:4433".parse().unwrap()).expect("v4 endpoint");
+        assert!(v4.local_addr().unwrap().is_ipv4(), "IPv4 remote keeps the IPv4 socket");
+
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            let v6 = new_client_endpoint_for("[2001:db8::1]:4433".parse().unwrap()).expect("v6 endpoint");
+            assert!(v6.local_addr().unwrap().is_ipv6(), "IPv6 remote gets an IPv6 socket");
+        }
+
+        // An IPv4 edge is still dialed through the IPv4 socket, with its address unchanged.
+        let (server, cert) = build_server_endpoint_with_cert().expect("edge");
+        let addr = server.local_addr().expect("addr");
+        let accept = tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+        let conn = tokio::time::timeout(Duration::from_secs(5), dial_edge(addr, cert))
+            .await
+            .expect("no hang")
+            .expect("IPv4 edge still dialable");
+        assert_eq!(conn.remote_address(), addr, "no v4-mapped rewriting of the peer address");
+        let _server_conn = accept.await.unwrap();
         conn.close(0u32.into(), b"done");
     }
 
