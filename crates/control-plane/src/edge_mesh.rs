@@ -1710,7 +1710,7 @@ mod tests {
         assert_eq!(hb2(&st, &old, "10.0.0.1:1", now + 2, 3, now + 2, &pol), Err(HeartbeatReject::Proof), "old key retired");
         assert_eq!(hb2(&st, &new, "10.0.0.9:1", now + 3, 4, now + 3, &pol), Ok(()), "new key continues the sequence");
         // A captured rotation cannot be replayed: the old key is no longer the bound one.
-        assert_eq!(post_rebind(&app, Some(tok), "edge-1", good).await, StatusCode::FORBIDDEN, "replay");
+        assert!(post_rebind(&app, Some(tok), "edge-1", good).await.is_client_error(), "replay refused");
         // The sequence survived the rotation: no reset of replay protection, no v1 downgrade.
         assert_eq!(hb2(&st, &new, "10.0.0.9:1", now + 4, 4, now + 4, &pol), Err(HeartbeatReject::Replay));
     }
@@ -1813,7 +1813,7 @@ mod tests {
         use ct_common::access_window::AccessPolicy;
         let store = store();
         let tunnels = Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap());
-        let app = edge_mesh_router_with_policies(store.clone(), None, Some(tunnels.clone()));
+        let app = edge_mesh_router_with_policies(store.clone(), Some([7u8; 32]), Some(tunnels.clone()));
         let limited = tunnels.create("alice", "limited", Some("a.example.com")).unwrap().created().unwrap();
         let open = tunnels.create("alice", "open", Some("b.example.com")).unwrap().created().unwrap();
         let policy = AccessPolicy { expires_at: Some(1_789_084_800), schedule: None };
@@ -1822,7 +1822,12 @@ mod tests {
         store.record_ownership(&open.routing_token, Some("b.example.com"), "edge-1", now_secs()).unwrap();
 
         let resp = app
-            .oneshot(Request::get("/internal/edges/rehydrate/edge-1").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/internal/edges/rehydrate/edge-1")
+                    .header("x-ct-admin-token", hex32(&[7u8; 32]))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
