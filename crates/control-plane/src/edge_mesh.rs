@@ -47,13 +47,93 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 /// so a captured signature over one `peer_addr` can't be replayed to claim a different one
 /// for the same, legitimately-owned `id`.
 pub fn edge_heartbeat_signing_bytes(id: &str, peer_addr: &str) -> Vec<u8> {
-    const DOMAIN: &[u8] = b"ct-edge-mesh-heartbeat-v1";
-    let mut m = Vec::with_capacity(DOMAIN.len() + 8 + id.len() + peer_addr.len());
-    m.extend_from_slice(DOMAIN);
-    m.extend_from_slice(&(id.len() as u64).to_le_bytes());
-    m.extend_from_slice(id.as_bytes());
-    m.extend_from_slice(peer_addr.as_bytes());
-    m
+    ct_common::edge_heartbeat::signing_bytes_v1(id, peer_addr)
+}
+
+/// #983: the v2 preimage (signed `ts` + `seq`, new domain tag) -- see
+/// [`ct_common::edge_heartbeat::signing_bytes_v2`].
+pub fn edge_heartbeat_signing_bytes_v2(id: &str, peer_addr: &str, ts: i64, seq: u64) -> Vec<u8> {
+    ct_common::edge_heartbeat::signing_bytes_v2(id, peer_addr, ts, seq)
+}
+
+fn verify_heartbeat_proof_v2(pubkey: &[u8; 32], sig: &[u8; 64], id: &str, peer_addr: &str, ts: i64, seq: u64) -> bool {
+    match VerifyingKey::from_bytes(pubkey) {
+        Ok(vk) => vk
+            .verify(&edge_heartbeat_signing_bytes_v2(id, peer_addr, ts, seq), &Signature::from_bytes(sig))
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// #983: the proof a heartbeat carries. `V1` signs only (id, peer_addr) and has no
+/// freshness; `V2` adds `ts` + `seq` inside the signature.
+#[derive(Clone, Copy)]
+pub enum HeartbeatProof<'a> {
+    None,
+    V1(&'a [u8; 32], &'a [u8; 64]),
+    V2 { pubkey: &'a [u8; 32], sig: &'a [u8; 64], ts: i64, seq: u64 },
+}
+
+/// #983: why a heartbeat was refused (all map to HTTP 403; the reason is for the log and
+/// the response text, so an operator can tell a skewed clock from an attack).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatReject {
+    /// Missing, mismatching or non-verifying proof for an id with a bound key (#287).
+    Proof,
+    /// v2 `ts` outside the freshness window.
+    Stale,
+    /// v2 `seq` not greater than the last accepted one for this id (replay / reorder).
+    Replay,
+    /// A v1 signed proof while `CT_CP_EDGE_HEARTBEAT_REFUSE_V1` is on.
+    V1Refused,
+    /// A v1 signed proof for an id that already completed a v2 heartbeat (downgrade).
+    V1AfterV2,
+}
+
+impl HeartbeatReject {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Proof => "heartbeat rejected: this id has a bound identity key and the presented proof did not verify against it (#287)",
+            Self::Stale => "heartbeat rejected: v2 timestamp outside the freshness window (check the edge's clock) (#983)",
+            Self::Replay => "heartbeat rejected: v2 sequence is not newer than the last accepted one (#983)",
+            Self::V1Refused => "heartbeat rejected: v1 signed heartbeats are refused by this control plane (CT_CP_EDGE_HEARTBEAT_REFUSE_V1) (#983)",
+            Self::V1AfterV2 => "heartbeat rejected: this id already uses v2 heartbeats, v1 is a downgrade (#983)",
+        }
+    }
+}
+
+/// #983: verifier knobs. `Default` = freshness window 120 s, v1 still accepted, so the
+/// rollout order of edge and control plane does not matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartbeatPolicy {
+    /// v2 heartbeats are accepted iff `|ts - now| <= skew_secs` (inclusive).
+    pub skew_secs: i64,
+    /// Refuse v1 *signed* proofs. Unsigned heartbeats for ids without a bound key are NOT
+    /// affected (every deployed edge and this control plane's own boot self-heartbeat send
+    /// exactly those).
+    pub refuse_v1: bool,
+}
+
+impl Default for HeartbeatPolicy {
+    fn default() -> Self {
+        Self { skew_secs: 120, refuse_v1: false }
+    }
+}
+
+impl HeartbeatPolicy {
+    /// `CT_CP_EDGE_HEARTBEAT_SKEW_SECS` (default 120, clamped to 1..=3600) and
+    /// `CT_CP_EDGE_HEARTBEAT_REFUSE_V1` (`1`/`true`/`on`; default off).
+    pub fn from_env() -> Self {
+        let skew_secs = std::env::var("CT_CP_EDGE_HEARTBEAT_SKEW_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v.clamp(1, 3600))
+            .unwrap_or(120);
+        let refuse_v1 = std::env::var("CT_CP_EDGE_HEARTBEAT_REFUSE_V1")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false);
+        Self { skew_secs, refuse_v1 }
+    }
 }
 
 /// Verify `sig` is `pubkey`'s ed25519 signature over
@@ -120,6 +200,9 @@ impl SqliteEdgeMesh {
         // upgrade. NULL means "no identity key bound yet" (a legacy or not-yet-upgraded
         // edge), preserving today's exact behavior for anyone not yet presenting a key.
         ensure_column(&conn, "mesh_edges", "pubkey", "TEXT")?;
+        // #983: last accepted v2 heartbeat sequence. NULL = this id never completed a v2
+        // heartbeat (v1/unsigned only); non-NULL also locks the id against v1 downgrade.
+        ensure_column(&conn, "mesh_edges", "hb_seq", "INTEGER")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -153,43 +236,94 @@ impl SqliteEdgeMesh {
         proof: Option<(&[u8; 32], &[u8; 64])>,
         now: i64,
     ) -> rusqlite::Result<bool> {
-        let conn = self.conn.lock_safe();
-        let existing_pubkey: Option<String> = conn
-            .query_row("SELECT pubkey FROM mesh_edges WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?
-            .flatten();
-        let proof_pubkey_hex = proof.map(|(pk, _)| hex_encode(pk));
+        let proof = match proof {
+            Some((pk, sig)) => HeartbeatProof::V1(pk, sig),
+            None => HeartbeatProof::None,
+        };
+        Ok(self.heartbeat_checked(id, peer_addr, proof, now, &HeartbeatPolicy::default())?.is_ok())
+    }
 
-        if let Some(bound_hex) = &existing_pubkey {
-            // A key is already bound to this id: every heartbeat must present a proof
-            // verifying under THAT SAME key. Anything else is a rejected impersonation
-            // attempt (or a downgrade attempt), not a silent overwrite.
-            let verifies = match (proof, proof_pubkey_hex.as_deref()) {
-                (Some((pk, sig)), Some(presented_hex)) if presented_hex == bound_hex => {
-                    verify_heartbeat_proof(pk, sig, id, peer_addr)
+    /// [`Self::heartbeat`] with the v2 proof (#983) and the verifier policy. Everything
+    /// (key lookup, freshness, signature, sequence check and the write) runs under one
+    /// connection lock, so two concurrent replays of one body cannot both pass the
+    /// sequence check.
+    ///
+    /// **v2** (`ts`+`seq` inside the signature): accepted only if `|ts - now| <=
+    /// policy.skew_secs`, the signature verifies (against the bound key, or itself for a
+    /// first bind) and `seq` is strictly greater than the last accepted `seq` of this id.
+    /// **v1** (no freshness): behaves as before #983 unless `policy.refuse_v1` is set, and
+    /// is always refused for an id that already completed a v2 heartbeat -- otherwise a
+    /// captured v1 body could roll back the `peer_addr` a newer v2 heartbeat set. Unsigned
+    /// heartbeats for ids without a bound key are unchanged.
+    pub fn heartbeat_checked(
+        &self,
+        id: &str,
+        peer_addr: &str,
+        proof: HeartbeatProof<'_>,
+        now: i64,
+        policy: &HeartbeatPolicy,
+    ) -> rusqlite::Result<Result<(), HeartbeatReject>> {
+        use HeartbeatReject as R;
+        let conn = self.conn.lock_safe();
+        let (existing_pubkey, last_seq): (Option<String>, Option<i64>) = conn
+            .query_row("SELECT pubkey, hb_seq FROM mesh_edges WHERE id = ?1", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .unwrap_or((None, None));
+
+        let (proof_pubkey_hex, new_seq): (Option<String>, Option<i64>) = match proof {
+            HeartbeatProof::None => {
+                // A key bound to this id means every heartbeat must prove itself
+                // (a missing proof is a downgrade attempt, not a legacy caller).
+                if existing_pubkey.is_some() {
+                    return Ok(Err(R::Proof));
                 }
-                _ => false,
-            };
-            if !verifies {
-                return Ok(false);
+                (None, None)
             }
-        } else if let Some((pk, sig)) = proof {
-            // No key bound yet: a presented proof must at least verify against ITSELF
-            // before we trust-on-first-use bind it — a malformed/garbage signature must
-            // never get recorded as this id's now-permanent identity.
-            if !verify_heartbeat_proof(pk, sig, id, peer_addr) {
-                return Ok(false);
+            HeartbeatProof::V1(pk, sig) => {
+                if policy.refuse_v1 {
+                    return Ok(Err(R::V1Refused));
+                }
+                if last_seq.is_some() {
+                    return Ok(Err(R::V1AfterV2));
+                }
+                let presented = hex_encode(pk);
+                // Bound: the SAME key must verify. Unbound: the proof must at least verify
+                // against itself before it is trust-on-first-use bound -- a garbage
+                // signature must never become this id's identity.
+                if existing_pubkey.as_deref().is_some_and(|b| b != presented) || !verify_heartbeat_proof(pk, sig, id, peer_addr) {
+                    return Ok(Err(R::Proof));
+                }
+                (Some(presented), None)
             }
-        }
-        // Either no key was ever bound and none is presented now (legacy path, unchanged
-        // behavior), or the presented proof verified against the bound/about-to-be-bound key.
+            HeartbeatProof::V2 { pubkey, sig, ts, seq } => {
+                // abs_diff: `ts` is attacker-controlled before the first bind, so no
+                // signed subtraction that could overflow.
+                if ts.abs_diff(now) > policy.skew_secs.max(0) as u64 {
+                    return Ok(Err(R::Stale));
+                }
+                let presented = hex_encode(pubkey);
+                if existing_pubkey.as_deref().is_some_and(|b| b != presented)
+                    || !verify_heartbeat_proof_v2(pubkey, sig, id, peer_addr, ts, seq)
+                {
+                    return Ok(Err(R::Proof));
+                }
+                let Ok(seq_i) = i64::try_from(seq) else { return Ok(Err(R::Proof)) };
+                if last_seq.is_some_and(|l| seq_i <= l) {
+                    return Ok(Err(R::Replay));
+                }
+                (Some(presented), Some(seq_i))
+            }
+        };
         conn.execute(
-            "INSERT INTO mesh_edges (id, peer_addr, last_seen, pubkey) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO mesh_edges (id, peer_addr, last_seen, pubkey, hb_seq) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET peer_addr = excluded.peer_addr, last_seen = excluded.last_seen,
-                 pubkey = COALESCE(mesh_edges.pubkey, excluded.pubkey)",
-            params![id, peer_addr, now, proof_pubkey_hex],
+                 pubkey = COALESCE(mesh_edges.pubkey, excluded.pubkey),
+                 hb_seq = COALESCE(excluded.hb_seq, mesh_edges.hb_seq)",
+            params![id, peer_addr, now, proof_pubkey_hex, new_seq],
         )?;
-        Ok(true)
+        Ok(Ok(()))
     }
 
     /// Clear `id`'s bound identity key (#409, the #287 TOFU binding's missing recovery
@@ -206,7 +340,7 @@ impl SqliteEdgeMesh {
         let n = self
             .conn
             .lock_safe()
-            .execute("UPDATE mesh_edges SET pubkey = NULL WHERE id = ?1", params![id])?;
+            .execute("UPDATE mesh_edges SET pubkey = NULL, hb_seq = NULL WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
 
@@ -504,6 +638,24 @@ struct HeartbeatBody {
     /// private half.
     #[serde(default)]
     signature: Option<String>,
+    /// #983: the v2 proof (signed `ts` + `seq`, see [`edge_heartbeat_signing_bytes_v2`]).
+    /// A separate object, not new meaning for `pubkey`/`signature`: a control plane that
+    /// predates #983 ignores the unknown field and treats the heartbeat as v1/unsigned, so
+    /// the edge can be upgraded first. When present it takes precedence over the v1 pair.
+    #[serde(default)]
+    proof_v2: Option<ProofV2Body>,
+}
+
+#[derive(Deserialize)]
+struct ProofV2Body {
+    /// 64-hex ed25519 public key.
+    pubkey: String,
+    /// Unix seconds the edge signed at.
+    ts: i64,
+    /// Strictly increasing per edge id (the edge seeds it from its clock in ms).
+    seq: u64,
+    /// 128-hex signature over `edge_heartbeat_signing_bytes_v2(id, peer_addr, ts, seq)`.
+    signature: String,
 }
 
 #[derive(Deserialize)]
@@ -539,6 +691,11 @@ struct MeshState {
     /// constructor, every pre-existing test) = rehydrate answers without policies,
     /// byte-for-byte what it answered before.
     tunnels: Option<Arc<crate::storage::SqliteTunnelStore>>,
+    /// #983: freshness window / v1 switch for the heartbeat verifier.
+    hb_policy: HeartbeatPolicy,
+    /// #983: the clock the heartbeat handler uses (injected so tests need neither
+    /// `set_var` nor sleeping).
+    now: fn() -> i64,
 }
 
 use ct_common::time::now_secs_i64 as now_secs;
@@ -549,6 +706,15 @@ async fn heartbeat(
     Json(body): Json<HeartbeatBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     crate::service::require_admin(&headers, &st.admin_token, "edge heartbeat requires the admin token")?;
+    let now = (st.now)();
+    // #983: a v2 proof takes precedence. Malformed hex is a 400, never "no proof" (same
+    // reasoning as the v1 branch below).
+    if let Some(p2) = &body.proof_v2 {
+        let pk = hex_decode_32(&p2.pubkey).ok_or((StatusCode::BAD_REQUEST, "proof_v2.pubkey must be 64 hex chars".to_string()))?;
+        let sig = hex_decode_64(&p2.signature).ok_or((StatusCode::BAD_REQUEST, "proof_v2.signature must be 128 hex chars".to_string()))?;
+        let proof = HeartbeatProof::V2 { pubkey: &pk, sig: &sig, ts: p2.ts, seq: p2.seq };
+        return finish_heartbeat(&st, &body.id, &body.peer_addr, proof, now);
+    }
     // #287: a pubkey/signature present but not valid 64/128-hex is a malformed proof, not
     // "no proof" -- reject outright rather than silently treating it as an unkeyed
     // heartbeat (which would let a malformed-on-purpose request bypass a bound key's check
@@ -562,17 +728,35 @@ async fn heartbeat(
         (None, None) => None,
         _ => return Err((StatusCode::BAD_REQUEST, "pubkey and signature must be presented together".to_string())),
     };
-    let accepted = st
+    if proof.is_some() {
+        // #983: deprecated -- v1 carries no freshness. One line per heartbeat (30 s per
+        // edge), so an operator can see which edges still need the v2 signer.
+        eprintln!("ct-cp: edge heartbeat for id {:?} uses the deprecated v1 proof (no freshness, replayable; #983) -- upgrade the edge to v2 signing", body.id);
+    }
+    let hp = match &proof {
+        Some((pk, sig)) => HeartbeatProof::V1(pk, sig),
+        None => HeartbeatProof::None,
+    };
+    finish_heartbeat(&st, &body.id, &body.peer_addr, hp, now)
+}
+
+fn finish_heartbeat(
+    st: &MeshState,
+    id: &str,
+    peer_addr: &str,
+    proof: HeartbeatProof<'_>,
+    now: i64,
+) -> Result<StatusCode, (StatusCode, String)> {
+    match st
         .store
-        .heartbeat(&body.id, &body.peer_addr, proof.as_ref().map(|(pk, sig)| (pk, sig)), now_secs())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if accepted {
-        Ok(StatusCode::OK)
-    } else {
-        Err((
-            StatusCode::FORBIDDEN,
-            "heartbeat rejected: this id has a bound identity key and the presented proof did not verify against it (#287)".to_string(),
-        ))
+        .heartbeat_checked(id, peer_addr, proof, now, &st.hb_policy)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Ok(()) => Ok(StatusCode::OK),
+        Err(why) => {
+            eprintln!("ct-cp: edge heartbeat for id {id:?} refused: {why:?}");
+            Err((StatusCode::FORBIDDEN, why.message().to_string()))
+        }
     }
 }
 
@@ -671,13 +855,25 @@ pub fn edge_mesh_router_with_policies(
     admin_token: Option<[u8; 32]>,
     tunnels: Option<Arc<crate::storage::SqliteTunnelStore>>,
 ) -> Router {
+    edge_mesh_router_configured(store, admin_token, tunnels, HeartbeatPolicy::from_env(), now_secs)
+}
+
+/// #983: [`edge_mesh_router_with_policies`] with the heartbeat verifier policy and clock
+/// injected (production passes `HeartbeatPolicy::from_env()` and the wall clock).
+pub fn edge_mesh_router_configured(
+    store: Arc<SqliteEdgeMesh>,
+    admin_token: Option<[u8; 32]>,
+    tunnels: Option<Arc<crate::storage::SqliteTunnelStore>>,
+    hb_policy: HeartbeatPolicy,
+    now: fn() -> i64,
+) -> Router {
     crate::legacy_token_layer::warn_legacy_token_forms(
         Router::new()
             .route("/internal/edges/heartbeat", post(heartbeat))
             .route("/internal/edges/lookup", get(lookup))
             .route("/internal/edges/rehydrate/:edge_id", get(rehydrate))
             .route("/internal/edges/:id/rebind", post(rebind))
-            .with_state(MeshState { store, admin_token, tunnels }),
+            .with_state(MeshState { store, admin_token, tunnels, hb_policy, now }),
         crate::legacy_token_layer::MESH_LOOKUP_LEGACY,
     )
 }
@@ -1410,5 +1606,239 @@ mod tests {
         assert_eq!(get("/internal/edges/lookup?token=deadbeef", None).await.unwrap().status(), StatusCode::OK, "legacy query form");
         assert_eq!(get("/internal/edges/lookup?host=h.example", None).await.unwrap().status(), StatusCode::OK, "host form");
         assert_eq!(get("/internal/edges/lookup", None).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    // #983: freshness (signed ts) + replay protection (signed, strictly increasing seq).
+
+    const T0: i64 = 1_800_000_000;
+
+    fn pk_of(sk: &SigningKey) -> [u8; 32] {
+        sk.verifying_key().to_bytes()
+    }
+
+    fn sig_v2(sk: &SigningKey, id: &str, addr: &str, ts: i64, seq: u64) -> [u8; 64] {
+        sk.sign(&edge_heartbeat_signing_bytes_v2(id, addr, ts, seq)).to_bytes()
+    }
+
+    fn hb2(s: &SqliteEdgeMesh, sk: &SigningKey, addr: &str, ts: i64, seq: u64, now: i64, pol: &HeartbeatPolicy) -> Result<(), HeartbeatReject> {
+        let (pk, sig) = (pk_of(sk), sig_v2(sk, "edge-1", addr, ts, seq));
+        s.heartbeat_checked("edge-1", addr, HeartbeatProof::V2 { pubkey: &pk, sig: &sig, ts, seq }, now, pol).unwrap()
+    }
+
+    fn hb1(s: &SqliteEdgeMesh, sk: &SigningKey, addr: &str, now: i64, pol: &HeartbeatPolicy) -> Result<(), HeartbeatReject> {
+        let pk = pk_of(sk);
+        let sig = sk.sign(&edge_heartbeat_signing_bytes("edge-1", addr)).to_bytes();
+        s.heartbeat_checked("edge-1", addr, HeartbeatProof::V1(&pk, &sig), now, pol).unwrap()
+    }
+
+    fn peer_of(s: &SqliteEdgeMesh) -> String {
+        s.conn.lock_safe().query_row("SELECT peer_addr FROM mesh_edges WHERE id='edge-1'", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn v2_binds_and_accepts_increasing_sequence_983() {
+        let (s, sk, pol) = (store(), signing_key(3), HeartbeatPolicy::default());
+        assert_eq!(hb2(&s, &sk, "10.0.0.1:1", T0, 1, T0, &pol), Ok(()), "first v2 binds");
+        assert_eq!(hb2(&s, &sk, "10.0.0.1:1", T0 + 30, 2, T0 + 30, &pol), Ok(()));
+        assert_eq!(hb2(&s, &sk, "10.0.0.2:1", T0 + 60, 9, T0 + 60, &pol), Ok(()), "gaps in seq are fine");
+        assert_eq!(peer_of(&s), "10.0.0.2:1");
+    }
+
+    #[test]
+    fn captured_v2_heartbeat_replayed_after_the_window_is_rejected_983() {
+        let (s, sk, pol) = (store(), signing_key(3), HeartbeatPolicy::default());
+        let (pk, sig) = (pk_of(&sk), sig_v2(&sk, "edge-1", "10.0.0.1:1", T0, 5));
+        let p = HeartbeatProof::V2 { pubkey: &pk, sig: &sig, ts: T0, seq: 5 };
+        assert_eq!(s.heartbeat_checked("edge-1", "10.0.0.1:1", p, T0, &pol).unwrap(), Ok(()));
+        // Same bytes, an hour later: stale (and also a replayed seq).
+        assert_eq!(s.heartbeat_checked("edge-1", "10.0.0.1:1", p, T0 + 3600, &pol).unwrap(), Err(HeartbeatReject::Stale));
+        // Same bytes, inside the window: refused by the sequence check.
+        assert_eq!(s.heartbeat_checked("edge-1", "10.0.0.1:1", p, T0 + 5, &pol).unwrap(), Err(HeartbeatReject::Replay));
+    }
+
+    #[test]
+    fn captured_v2_heartbeat_cannot_refresh_an_edge_that_never_sent_it_again_983() {
+        // The attack from the issue: edge dies, an attacker replays its last body later to keep
+        // last_seen fresh. The replay is stale; last_seen must stay where the real edge left it.
+        let (s, sk, pol) = (store(), signing_key(3), HeartbeatPolicy::default());
+        hb2(&s, &sk, "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        assert_eq!(hb2(&s, &sk, "10.0.0.1:1", T0, 1, T0 + 500, &pol), Err(HeartbeatReject::Stale));
+        let seen: i64 = s.conn.lock_safe().query_row("SELECT last_seen FROM mesh_edges WHERE id='edge-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(seen, T0);
+    }
+
+    #[test]
+    fn out_of_order_or_repeated_sequence_is_rejected_and_changes_nothing_983() {
+        let (s, sk, pol) = (store(), signing_key(3), HeartbeatPolicy::default());
+        hb2(&s, &sk, "10.0.0.2:1", T0, 10, T0, &pol).unwrap();
+        assert_eq!(hb2(&s, &sk, "10.0.0.1:1", T0, 9, T0, &pol), Err(HeartbeatReject::Replay), "older seq, fresh ts");
+        assert_eq!(hb2(&s, &sk, "10.0.0.1:1", T0, 10, T0, &pol), Err(HeartbeatReject::Replay), "equal seq");
+        assert_eq!(peer_of(&s), "10.0.0.2:1", "a reordered older heartbeat must not roll the address back");
+    }
+
+    #[test]
+    fn freshness_window_boundaries_are_inclusive_and_symmetric_983() {
+        let sk = signing_key(3);
+        for skew in [120i64, 1, 3600] {
+            let pol = HeartbeatPolicy { skew_secs: skew, refuse_v1: false };
+            let s = store();
+            let mut seq = 0u64;
+            let mut go = |ts: i64| {
+                seq += 1;
+                hb2(&s, &sk, "10.0.0.1:1", ts, seq, T0, &pol)
+            };
+            assert_eq!(go(T0 + skew), Ok(()), "exactly +window");
+            assert_eq!(go(T0 - skew), Ok(()), "exactly -window");
+            assert_eq!(go(T0 + skew + 1), Err(HeartbeatReject::Stale), "+window+1");
+            assert_eq!(go(T0 - skew - 1), Err(HeartbeatReject::Stale), "-window-1");
+        }
+        // Hostile extremes must be a clean refusal, not an overflow panic.
+        let (s, pol) = (store(), HeartbeatPolicy::default());
+        assert_eq!(hb2(&s, &sk, "a", i64::MIN, 1, T0, &pol), Err(HeartbeatReject::Stale));
+        assert_eq!(hb2(&s, &sk, "a", i64::MAX, 1, T0, &pol), Err(HeartbeatReject::Stale));
+    }
+
+    #[test]
+    fn v2_signature_binds_ts_seq_peer_addr_and_is_not_a_v1_signature_983() {
+        let (s, sk, pol) = (store(), signing_key(3), HeartbeatPolicy::default());
+        let pk = pk_of(&sk);
+        let sig = sig_v2(&sk, "edge-1", "10.0.0.1:1", T0, 1);
+        let tampered = |addr: &str, ts: i64, seq: u64| {
+            s.heartbeat_checked("edge-1", addr, HeartbeatProof::V2 { pubkey: &pk, sig: &sig, ts, seq }, T0, &pol).unwrap()
+        };
+        assert_eq!(tampered("10.0.0.1:1", T0 + 1, 1), Err(HeartbeatReject::Proof), "fresh ts on an old signature");
+        assert_eq!(tampered("10.0.0.1:1", T0, 2), Err(HeartbeatReject::Proof), "bumped seq on an old signature");
+        assert_eq!(tampered("6.6.6.6:1", T0, 1), Err(HeartbeatReject::Proof), "other peer_addr");
+        // A v1 signature over (id, peer_addr) presented as v2 must not verify.
+        let v1sig = sk.sign(&edge_heartbeat_signing_bytes("edge-1", "10.0.0.1:1")).to_bytes();
+        let r = s.heartbeat_checked("edge-1", "10.0.0.1:1", HeartbeatProof::V2 { pubkey: &pk, sig: &v1sig, ts: T0, seq: 1 }, T0, &pol).unwrap();
+        assert_eq!(r, Err(HeartbeatReject::Proof));
+    }
+
+    #[test]
+    fn other_key_is_rejected_for_a_v2_bound_id_983() {
+        let (s, pol) = (store(), HeartbeatPolicy::default());
+        hb2(&s, &signing_key(3), "10.0.0.1:1", T0, 1, T0, &pol).unwrap();
+        assert_eq!(hb2(&s, &signing_key(4), "6.6.6.6:1", T0, 2, T0, &pol), Err(HeartbeatReject::Proof));
+        assert_eq!(peer_of(&s), "10.0.0.1:1");
+    }
+
+    #[test]
+    fn v1_is_accepted_by_default_and_refused_with_the_switch_983() {
+        let sk = signing_key(3);
+        let s = store();
+        assert_eq!(hb1(&s, &sk, "10.0.0.1:1", T0, &HeartbeatPolicy::default()), Ok(()), "default: transition, v1 accepted");
+        let strict = HeartbeatPolicy { skew_secs: 120, refuse_v1: true };
+        assert_eq!(hb1(&s, &sk, "10.0.0.1:1", T0 + 30, &strict), Err(HeartbeatReject::V1Refused));
+        // The switch covers signed v1 only: unsigned heartbeats of an unbound id (what every
+        // deployed edge and the CP's own boot self-heartbeat send) stay accepted.
+        let s2 = store();
+        assert_eq!(s2.heartbeat_checked("edge-9", "x", HeartbeatProof::None, T0, &strict).unwrap(), Ok(()));
+        // v2 is unaffected by the switch.
+        assert_eq!(hb2(&s, &sk, "10.0.0.1:1", T0, 1, T0, &strict), Ok(()));
+    }
+
+    #[test]
+    fn v1_can_never_roll_back_state_set_by_a_newer_v2_even_without_the_switch_983() {
+        let (s, sk, pol) = (store(), signing_key(3), HeartbeatPolicy::default());
+        hb1(&s, &sk, "10.0.0.1:1", T0, &pol).unwrap(); // legacy-bound
+        hb2(&s, &sk, "10.0.0.2:1", T0 + 30, 1, T0 + 30, &pol).unwrap(); // edge upgraded, relocated
+        assert_eq!(hb1(&s, &sk, "10.0.0.1:1", T0 + 31, &pol), Err(HeartbeatReject::V1AfterV2), "captured old v1 body");
+        assert_eq!(peer_of(&s), "10.0.0.2:1");
+        // Unsigned is already refused for a bound id (#287); still true.
+        assert!(!s.heartbeat("edge-1", "6.6.6.6:1", None, T0 + 32).unwrap());
+    }
+
+    #[test]
+    fn a_v1_bound_id_upgrades_to_v2_with_the_same_key_983() {
+        let (s, sk, pol) = (store(), signing_key(3), HeartbeatPolicy::default());
+        hb1(&s, &sk, "10.0.0.1:1", T0, &pol).unwrap();
+        assert_eq!(hb2(&s, &sk, "10.0.0.1:1", T0 + 30, 1, T0 + 30, &pol), Ok(()), "same key, first v2 for this id");
+        // A different key never gets in via v2 either.
+        assert_eq!(hb2(&s, &signing_key(4), "10.0.0.1:1", T0 + 31, 2, T0 + 31, &pol), Err(HeartbeatReject::Proof));
+    }
+
+    #[test]
+    fn rebind_also_clears_the_sequence_so_a_new_edge_identity_can_start_over_983() {
+        let (s, pol) = (store(), HeartbeatPolicy::default());
+        hb2(&s, &signing_key(3), "10.0.0.1:1", T0, 1_000_000, T0, &pol).unwrap();
+        assert!(s.rebind("edge-1").unwrap());
+        assert_eq!(hb2(&s, &signing_key(4), "10.0.0.1:1", T0 + 1, 1, T0 + 1, &pol), Ok(()), "low seq, new key, after rebind");
+    }
+
+    #[test]
+    fn hb_seq_column_is_added_to_a_pre_983_database_983() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE mesh_edges (id TEXT PRIMARY KEY, peer_addr TEXT NOT NULL, last_seen INTEGER NOT NULL, pubkey TEXT);
+                            INSERT INTO mesh_edges VALUES ('edge-1','10.0.0.1:1',5,NULL);").unwrap();
+        let s = SqliteEdgeMesh::from_connection(conn).unwrap();
+        assert_eq!(hb2(&s, &signing_key(3), "10.0.0.1:1", T0, 1, T0, &HeartbeatPolicy::default()), Ok(()));
+    }
+
+    fn const_now() -> i64 {
+        T0
+    }
+
+    fn router_983(refuse_v1: bool) -> (Router, Arc<SqliteEdgeMesh>) {
+        let st = store();
+        let app = edge_mesh_router_configured(st.clone(), None, None, HeartbeatPolicy { skew_secs: 120, refuse_v1 }, const_now);
+        (app, st)
+    }
+
+    async fn post_hb(app: &Router, json: String) -> StatusCode {
+        app.clone()
+            .oneshot(Request::post("/internal/edges/heartbeat").header("content-type", "application/json").body(Body::from(json)).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn v2_json(sk: &SigningKey, addr: &str, ts: i64, seq: u64) -> String {
+        format!(
+            r#"{{"id":"edge-1","peer_addr":"{addr}","proof_v2":{{"pubkey":"{}","ts":{ts},"seq":{seq},"signature":"{}"}}}}"#,
+            hex_encode(&pk_of(sk)),
+            hex_encode(&sig_v2(sk, "edge-1", addr, ts, seq)),
+        )
+    }
+
+    #[tokio::test]
+    async fn heartbeat_endpoint_v2_accepts_fresh_and_refuses_replay_stale_and_malformed_983() {
+        let (app, _st) = router_983(false);
+        let sk = signing_key(3);
+        assert_eq!(post_hb(&app, v2_json(&sk, "10.0.0.1:1", T0, 1)).await, StatusCode::OK);
+        assert_eq!(post_hb(&app, v2_json(&sk, "10.0.0.1:1", T0, 1)).await, StatusCode::FORBIDDEN, "exact replay");
+        assert_eq!(post_hb(&app, v2_json(&sk, "10.0.0.1:1", T0 - 3600, 2)).await, StatusCode::FORBIDDEN, "stale ts");
+        assert_eq!(post_hb(&app, v2_json(&sk, "10.0.0.1:1", T0 + 1, 2)).await, StatusCode::OK);
+        let bad = r#"{"id":"edge-1","peer_addr":"x","proof_v2":{"pubkey":"zz","ts":1,"seq":1,"signature":"zz"}}"#.to_string();
+        assert_eq!(post_hb(&app, bad).await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_endpoint_keeps_legacy_bodies_working_and_the_switch_refuses_only_signed_v1_983() {
+        let sk = signing_key(3);
+        let (pk_hex, sig_hex) = sign_heartbeat(&sk, "edge-1", "10.0.0.1:1");
+        let v1 = format!(r#"{{"id":"edge-1","peer_addr":"10.0.0.1:1","pubkey":"{pk_hex}","signature":"{sig_hex}"}}"#);
+        let unsigned = r#"{"id":"edge-2","peer_addr":"10.0.0.2:1"}"#.to_string();
+        let (open, _) = router_983(false);
+        assert_eq!(post_hb(&open, unsigned.clone()).await, StatusCode::OK);
+        assert_eq!(post_hb(&open, v1.clone()).await, StatusCode::OK, "v1 accepted by default");
+        let (strict, _) = router_983(true);
+        assert_eq!(post_hb(&strict, unsigned).await, StatusCode::OK, "unsigned unbound id unaffected by the switch");
+        assert_eq!(post_hb(&strict, v1).await, StatusCode::FORBIDDEN, "signed v1 refused with the switch");
+    }
+
+    #[tokio::test]
+    async fn dual_body_is_verified_as_v2_by_a_current_cp_and_v1_fields_are_ignored_983() {
+        // What an edge in `dual` mode sends: v1 pair + proof_v2. A current CP must apply the
+        // freshness rules (replay refused) even though a valid v1 pair is present.
+        let (app, _st) = router_983(false);
+        let sk = signing_key(3);
+        let (pk_hex, sig_hex) = sign_heartbeat(&sk, "edge-1", "10.0.0.1:1");
+        let dual = format!(
+            r#"{{"id":"edge-1","peer_addr":"10.0.0.1:1","pubkey":"{pk_hex}","signature":"{sig_hex}","proof_v2":{{"pubkey":"{pk_hex}","ts":{T0},"seq":1,"signature":"{}"}}}}"#,
+            hex_encode(&sig_v2(&sk, "edge-1", "10.0.0.1:1", T0, 1)),
+        );
+        assert_eq!(post_hb(&app, dual.clone()).await, StatusCode::OK);
+        assert_eq!(post_hb(&app, dual).await, StatusCode::FORBIDDEN, "replay of the dual body is refused");
     }
 }
