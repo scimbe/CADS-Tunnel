@@ -14,8 +14,11 @@ data:
   KC_HOSTNAME: "https://auth.ct-portal.example.com"
   # Substituted into the ct-portal client's redirect URIs (#310). REPLACE.
   PORTAL_PUBLIC_URL: "https://ct-portal.example.com"
-  # The edge front door terminates TLS and forwards plain HTTP (L4 proxy, no
-  # X-Forwarded-*), same as compose.
+  # The edge front door terminates TLS and forwards plain HTTP (L4 proxy: it neither
+  # sets nor strips X-Forwarded-*). Do NOT add KC_PROXY_HEADERS here: with this
+  # topology a client could then spoof the scheme/host. compose.sso.yml sets it behind
+  # an HTTP hop (`keycloak-proxy`) that overwrites those headers; this component has no
+  # such hop yet, so its login cookies are still issued without `Secure`.
   KC_HTTP_ENABLED: "true"
   KC_HOSTNAME_STRICT: "false"
   KC_HEALTH_ENABLED: "true"

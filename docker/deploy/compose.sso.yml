@@ -87,6 +87,16 @@
 # still works the same way here because the edge is a raw L4/TCP proxy (no
 # X-Forwarded-* rewriting either way), so nothing about the hostname/HTTPS story
 # actually differs between dev and production mode for this deployment shape.
+#
+# Cookie hardening (Secure flag): the edge terminates TLS and then copies bytes, so
+# Keycloak saw plain HTTP and issued AUTH_SESSION_ID, KC_RESTART and
+# KC_AUTH_SESSION_HASH WITHOUT `Secure` (measured against the live host and a test
+# stack; KC_HOSTNAME alone does not change that -- the cookie decision follows the
+# request scheme). Setting KC_PROXY_HEADERS=xforwarded alone would be WORSE: the edge
+# does not set X-Forwarded-Proto and does not strip it either, so Keycloak would believe
+# whatever a client sends. Hence `keycloak-proxy` below: a tiny HTTP-aware hop between
+# the edge and Keycloak that drops every client-sent forwarding header and sets the
+# trusted ones itself. Keycloak is reached ONLY through it.
 name: ct-selfhost
 
 services:
@@ -170,10 +180,17 @@ services:
       KC_DB_PASSWORD: "${KC_DB_PASSWORD:?set KC_DB_PASSWORD in .env -- Keycloak's real production Postgres backend, no default}"
       # Pin the realm issuer to the public front-door URL (https://auth.<zone>) so
       # the token's `iss` matches what the control-plane validates and what the
-      # browser reached. The edge is an L4 (TCP) reverse proxy — it does not set
-      # X-Forwarded-* — so KC_HOSTNAME pinned to the https URL is what makes
-      # Keycloak emit https URLs; no KC_PROXY_HEADERS needed.
+      # browser reached. KC_HOSTNAME pinned to the https URL is what makes Keycloak
+      # emit https URLs (and ignores a client-chosen Host / X-Forwarded-Host).
       KC_HOSTNAME: "${KEYCLOAK_PUBLIC_URL:?set KEYCLOAK_PUBLIC_URL=https://<AUTH_PUBLIC_HOST>}"
+      # Trust X-Forwarded-* -- from `keycloak-proxy` ONLY. The edge in front of it is
+      # an L4 pipe and would pass client-sent X-Forwarded-* straight through, so this
+      # is safe exactly because nothing but keycloak-proxy (which overwrites/strips
+      # them) may reach keycloak:8080: it is not published, and keycloak-proxy is the
+      # only upstream the edge is configured with. Effect: the three login cookies get
+      # `Secure` (and SameSite=None, which Keycloak pairs with it). Never set this on
+      # a Keycloak that the edge (or any other raw TCP path) reaches directly.
+      KC_PROXY_HEADERS: "xforwarded"
       # #49: identity-brokering credentials the realm import substitutes into the
       # google/github/gitlab providers via ${env.KC_*}. Empty by default — set the
       # ones you want active in .env (each needs an OAuth app on that platform).
@@ -235,7 +252,8 @@ services:
       # chmod -R a+rX keycloak/themes keycloak/ct-demo-realm.json (umask 077 -> unreadable).
       - ./keycloak/themes:/opt/keycloak/themes:ro
     # #48: NO published port — Keycloak is reached only through the edge :443 front
-    # door (auth.<zone>) and internally as keycloak:8080. Nothing to open on the host.
+    # door (auth.<zone>), which now goes via keycloak-proxy:8080 (see below), and
+    # internally as keycloak:8080. Nothing to open on the host.
     expose:
       - "8080"
     restart: unless-stopped
@@ -248,13 +266,54 @@ services:
       retries: 10
       start_period: 30s
 
+  # HTTP-aware hop between the edge and Keycloak (see the "Cookie hardening" note in
+  # the header). Plain Caddy, pinned, no ports, no access log (OIDC `code`/`state` ride
+  # in query strings). Config: keycloak/Caddyfile.auth-hop -- it drops every
+  # client-sent Forwarded/X-Forwarded-* header and sets Proto=https, Port=443,
+  # Host=AUTH_PUBLIC_HOST itself; X-Forwarded-For becomes the edge's address (the edge
+  # does not pass the client IP on, same as before this hop existed).
+  # NOTE the edge resolves CT_EDGE_AUTH_ADDR ONCE at start: after recreating this
+  # service, recreate/restart the edge too (it needs recreating for this change anyway).
+  keycloak-proxy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /data:uid=65532,gid=65532
+      - /config:uid=65532,gid=65532
+    mem_limit: 64m
+    cpus: 0.25
+    environment:
+      AUTH_PUBLIC_HOST: "${AUTH_PUBLIC_HOST:?set AUTH_PUBLIC_HOST=auth.<zone>}"
+    volumes:
+      # Runs as uid 65532: the file must be world-readable on the host (a checkout with
+      # umask 077 makes it unreadable): chmod a+r keycloak/Caddyfile.auth-hop
+      - ./keycloak/Caddyfile.auth-hop:/etc/caddy/Caddyfile:ro
+    expose:
+      - "8080"
+    depends_on:
+      keycloak:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      # :8081 answers "ok" itself (no upstream involved, not reachable from the edge's route).
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:8081/ | grep -q ok"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
   # #48: add the Auth (Keycloak) route to the edge's :443 front door — terminate
-  # TLS for auth.<zone> with a BYO cert and reverse-proxy to keycloak:8080. Assumes
-  # the front door + Portal routing are already enabled on the edge (see the header).
+  # TLS for auth.<zone> with a BYO cert and reverse-proxy to keycloak-proxy:8080 (which
+  # forwards to keycloak:8080 with trusted X-Forwarded-*). Assumes the front door +
+  # Portal routing are already enabled on the edge (see the header).
   edge:
     environment:
       CT_EDGE_AUTH_HOST: "${AUTH_PUBLIC_HOST:?set AUTH_PUBLIC_HOST=auth.<zone>}"
-      CT_EDGE_AUTH_ADDR: "keycloak:8080"
+      CT_EDGE_AUTH_ADDR: "keycloak-proxy:8080"
       CT_EDGE_AUTH_CERT: "/certs/auth/fullchain.pem"
       CT_EDGE_AUTH_KEY: "/certs/auth/privkey.pem"
     volumes:
@@ -263,6 +322,8 @@ services:
       - "${AUTH_CERT_DIR:?set AUTH_CERT_DIR=<host dir with auth fullchain.pem+privkey.pem>}:/certs/auth:ro"
     depends_on:
       keycloak:
+        condition: service_healthy
+      keycloak-proxy:
         condition: service_healthy
 
   # Merge the OIDC env onto the base control-plane service (#42 KC3). CT_OIDC_ISSUER

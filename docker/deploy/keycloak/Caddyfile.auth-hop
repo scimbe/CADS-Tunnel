@@ -1,0 +1,34 @@
+# HTTP-aware hop between the edge front door and Keycloak (compose.sso.yml,
+# service `keycloak-proxy`). The edge terminates TLS and then copies bytes: it neither
+# sets nor strips X-Forwarded-*. Keycloak runs with KC_PROXY_HEADERS=xforwarded, so
+# THIS file is what keeps those headers trustworthy: nothing a client sent may reach
+# Keycloak, and the values Keycloak acts on are set here.
+{
+	admin off
+	auto_https off
+	# `trusted_proxies` is deliberately NOT set: every peer (the edge included, which
+	# relays client headers verbatim) is untrusted, so Caddy replaces X-Forwarded-For
+	# with the peer address and discards other client-sent X-Forwarded-* values.
+}
+
+:8080 {
+	# No `log` directive on purpose: no access log. OIDC `code` and `state` travel in
+	# query strings and must not be written to disk.
+	reverse_proxy keycloak:8080 {
+		# Not X-Forwarded-*, but equivalent and honoured by some stacks: drop outright.
+		header_up -Forwarded
+		header_up -X-Forwarded-Server
+		header_up -X-Forwarded-Prefix
+		# TLS was terminated by the edge, so this hop itself sees plain HTTP and would
+		# otherwise announce "http". The public side is always https.
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Port 443
+		# Pin, do not echo: a client-chosen Host must not become the forwarded host.
+		header_up X-Forwarded-Host {$AUTH_PUBLIC_HOST}
+	}
+}
+
+# Liveness for the container healthcheck only; separate port, not routed by the edge.
+:8081 {
+	respond "ok" 200
+}
