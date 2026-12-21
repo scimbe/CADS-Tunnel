@@ -2,13 +2,14 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::noise::{client_noise_exchange, client_noise_exchange_with_payload};
 use ct_common::noise::{
     client_handshake_for, direct_handshake_payload, frame, noise_pump, read_frame, read_frame_into,
 };
-use ct_common::pow::{assemble_request, solve, Challenge};
+use ct_common::pow::{assemble_request, solve_cancellable, Challenge};
 use ct_common::sync::MutexExt as _;
 use ct_common::{Capability, RoutingToken};
 use quinn::{Connection, Endpoint};
@@ -32,12 +33,31 @@ fn install_crypto_provider() {
 /// runtime keeps servicing other tasks meanwhile, then we assemble the wire form via
 /// `pow::assemble_request` (the shared layout, no duplication). Used by every client
 /// rendezvous path in place of the sync `build_request`.
+///
+/// #932: dropping the returned future (a `tokio::time::timeout` firing on the setup deadline,
+/// a cancelled forward connection) used to abandon the await but not the solve -- blocking
+/// tasks are not cancelled by it, so a solve for an Edge-supplied difficulty up to
+/// [`ct_common::pow::MAX_CLIENT_SOLVABLE_DIFFICULTY`] kept burning a core and a blocking-pool
+/// thread for minutes after the attempt had already failed. The solve now polls a cancel flag
+/// (`pow::solve_cancellable`) that this future's drop guard sets, however the future ends.
 pub(crate) async fn build_request_blocking(challenge: &Challenge, token: &RoutingToken) -> Result<Vec<u8>, BoxError> {
+    /// Sets the solver's cancel flag when the awaiting future is dropped or completes.
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     let challenge = challenge.clone();
     let solve_token = token.clone();
-    let solution = tokio::task::spawn_blocking(move || solve(&challenge, &solve_token))
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(cancel.clone());
+    let solution = tokio::task::spawn_blocking(move || solve_cancellable(&challenge, &solve_token, &cancel))
         .await
-        .expect("pow solve task panicked")?;
+        .expect("pow solve task panicked")?
+        // Only the drop guard sets the flag, and it cannot run while this future is still awaiting.
+        .ok_or("pow solve cancelled")?;
     Ok(assemble_request(solution, token))
 }
 
@@ -978,6 +998,34 @@ mod tests {
              (an inline solve would have starved the single async worker)"
         );
         ticker.abort();
+    }
+
+    /// #932: when the setup deadline fires while the PoW solve is running, the solve itself must
+    /// stop -- not just the await. A runtime limited to ONE blocking thread makes that visible: if
+    /// the abandoned solve (difficulty 32, ~2^32 hashes, minutes) still held the thread, a trivial
+    /// `spawn_blocking` job queued afterwards could never start.
+    #[test]
+    fn pow_solve_is_cancelled_when_the_setup_deadline_fires_932() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let outcome = rt.block_on(async {
+            let token = RoutingToken([0xA5; 32]);
+            let challenge = Challenge { nonce: [0x42; 16], difficulty: ct_common::pow::MAX_CLIENT_SOLVABLE_DIFFICULTY };
+            let timed_out = tokio::time::timeout(Duration::from_millis(200), build_request_blocking(&challenge, &token))
+                .await
+                .is_err();
+            assert!(timed_out, "a difficulty-32 solve cannot finish inside 200ms");
+            // The only blocking thread must become free again soon after the deadline.
+            tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| ()))
+                .await
+                .is_ok()
+        });
+        // Do not wait for a still-running (pre-fix) solver when the runtime is dropped.
+        rt.shutdown_background();
+        assert!(outcome, "the abandoned PoW solve kept the blocking thread busy after the deadline");
     }
 
     /// issue #2 regression: when the edge accepts the QUIC connection but never
