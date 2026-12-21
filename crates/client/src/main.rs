@@ -18,7 +18,7 @@ use ct_client::ladder::{
 };
 use ct_client::transport::{
     client_forward, client_tunnel_auto, client_tunnel_noise_tcp_timed, client_tunnel_noise_timed,
-    dial_edge_timed, dial_rung, load_cert, new_client_endpoint, udp_selftest, EdgeConn,
+    dial_edge_timed, dial_rung, load_cert, new_client_endpoint_for, udp_selftest, EdgeConn,
     DEFAULT_STREAM_SETUP_DEADLINE,
 };
 use ct_common::noise::generate_static_keypair;
@@ -536,7 +536,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // #368: one shared QUIC endpoint for every Quic rung this ladder attempt
     // races (#367 can genuinely dial more than one concurrently) instead of
     // each rung binding its own throwaway UDP socket.
-    let quic_endpoint = new_client_endpoint()?;
+    let quic_endpoint = new_client_endpoint_for(edge_addr)?;
     let picked = connect_via_ladder(&mut cache, &netsig, &ladder, |rung| {
         let cert = cert_for_dial.clone();
         let quic_endpoint = &quic_endpoint;
