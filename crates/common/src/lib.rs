@@ -53,6 +53,8 @@ pub mod crew;
 /// the legacy `noise::noise_pump`.
 pub mod day;
 pub mod delivery;
+/// #983: edge-mesh heartbeat signing preimages (v1 and the fresh v2), shared by edge and control plane.
+pub mod edge_heartbeat;
 pub mod fallback_framing;
 pub mod hex;
 /// #936: once-per-caller deprecation notices for the token-in-URL request forms.

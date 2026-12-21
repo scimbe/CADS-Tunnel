@@ -91,6 +91,128 @@ struct RehydratePair {
 struct HeartbeatReq<'a> {
     id: &'a str,
     peer_addr: &'a str,
+    /// #287 v1 proof (no freshness) -- only in [`SignMode::Dual`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+    /// #983 v2 proof (signed `ts` + `seq`). A control plane that predates #983 ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof_v2: Option<ProofV2>,
+}
+
+#[derive(Serialize)]
+struct ProofV2 {
+    pubkey: String,
+    ts: i64,
+    seq: u64,
+    signature: String,
+}
+
+/// #983: whether and how the edge signs its mesh heartbeat (`CT_EDGE_HEARTBEAT_SIGN`).
+/// Default `Off` = byte-identical to the unsigned heartbeat every deployed edge sends, so
+/// upgrading the edge binary changes nothing until an operator opts in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignMode {
+    Off,
+    /// v2 proof AND the legacy v1 proof in one body: a control plane that predates #983
+    /// verifies the v1 pair, a current one verifies v2 and ignores v1. Use while any control
+    /// plane (or a rollback target) may still be old.
+    Dual,
+    /// v2 proof only. Use once every control plane that sees this edge is #983+.
+    V2,
+}
+
+impl SignMode {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "0" | "false" | "no" => Some(Self::Off),
+            "dual" | "1" | "on" | "true" => Some(Self::Dual),
+            "v2" => Some(Self::V2),
+            _ => None,
+        }
+    }
+}
+
+/// #983: the edge's heartbeat identity (ed25519 seed persisted in a file, so the TOFU bind
+/// at the control plane survives a restart) plus the monotonic sequence counter.
+pub struct HeartbeatSigner {
+    sk: ed25519_dalek::SigningKey,
+    mode: SignMode,
+    last_seq: u64,
+}
+
+impl HeartbeatSigner {
+    pub fn new(seed: [u8; 32], mode: SignMode) -> Self {
+        Self { sk: ed25519_dalek::SigningKey::from_bytes(&seed), mode, last_seq: 0 }
+    }
+
+    /// Load the 32-byte seed (64 hex) from `path`, creating it (mode 0600, random) if the
+    /// file does not exist. An ephemeral key would be useless: the control plane binds the
+    /// first key it sees to this edge id, so a key lost on restart locks the edge out until
+    /// an operator runs `rebind`.
+    pub fn load_or_create(path: &str, mode: SignMode) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(txt) => {
+                let seed = hex_decode_32(txt.trim()).ok_or_else(|| format!("{path}: not a 64-hex ed25519 seed"))?;
+                Ok(Self::new(seed, mode))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let seed: [u8; 32] = rand::random();
+                write_secret_file(path, &hex(&seed)).map_err(|e| format!("{path}: cannot create: {e}"))?;
+                Ok(Self::new(seed, mode))
+            }
+            Err(e) => Err(format!("{path}: {e}")),
+        }
+    }
+
+    /// Next sequence number: strictly greater than every one issued by this process and
+    /// seeded from the clock (ms), so it also exceeds everything an earlier process issued
+    /// (a counter restarting at 0 would be refused as a replay until the CP row is rebound).
+    fn next_seq(&mut self, now_ms: u64) -> u64 {
+        self.last_seq = now_ms.max(self.last_seq.saturating_add(1));
+        self.last_seq
+    }
+}
+
+fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(content.as_bytes())
+}
+
+/// Build the heartbeat JSON body. Pure (clock passed in) so it is testable without a socket.
+fn heartbeat_body(id: &str, peer_addr: &str, signer: Option<&mut HeartbeatSigner>, now_ms: u64) -> serde_json::Value {
+    use ed25519_dalek::Signer;
+    let req = match signer {
+        Some(s) if s.mode != SignMode::Off => {
+            let pk = hex(s.sk.verifying_key().as_bytes());
+            let ts = (now_ms / 1000) as i64;
+            let seq = s.next_seq(now_ms);
+            let sig2 = s.sk.sign(&ct_common::edge_heartbeat::signing_bytes_v2(id, peer_addr, ts, seq));
+            let (v1_pk, v1_sig) = if s.mode == SignMode::Dual {
+                let sig1 = s.sk.sign(&ct_common::edge_heartbeat::signing_bytes_v1(id, peer_addr));
+                (Some(pk.clone()), Some(hex(&sig1.to_bytes())))
+            } else {
+                (None, None)
+            };
+            HeartbeatReq {
+                id,
+                peer_addr,
+                pubkey: v1_pk,
+                signature: v1_sig,
+                proof_v2: Some(ProofV2 { pubkey: pk, ts, seq, signature: hex(&sig2.to_bytes()) }),
+            }
+        }
+        _ => HeartbeatReq { id, peer_addr, pubkey: None, signature: None, proof_v2: None },
+    };
+    serde_json::to_value(req).unwrap_or(serde_json::Value::Null)
 }
 
 /// A resolved `(routing_token, hostname)` pair to replay locally, or a token
@@ -212,13 +334,28 @@ pub async fn fetch_revoked_tokens(cp_url: &str, admin_token: &[u8; 32]) -> Revoc
 /// mesh registry. Fail-soft: a failure is silent (no panic, no log spam on a
 /// tight retry loop) — the next heartbeat tick tries again.
 pub async fn heartbeat(cp_url: &str, admin_token: &[u8; 32], id: &str, peer_addr: &str) {
+    heartbeat_signed(cp_url, admin_token, id, peer_addr, None).await;
+}
+
+/// [`heartbeat`] with the optional #983 signer. Still fail-soft, but a non-2xx answer is
+/// logged: a skewed clock or a refused proof otherwise silently de-registers a signing edge
+/// (its `last_seen` goes stale and lookups stop resolving to it).
+pub async fn heartbeat_signed(cp_url: &str, admin_token: &[u8; 32], id: &str, peer_addr: &str, signer: Option<&mut HeartbeatSigner>) {
     let url = format!("{}/internal/edges/heartbeat", cp_url.trim_end_matches('/'));
-    let _ = SHARED_CLIENT
-        .post(&url)
-        .header("x-ct-admin-token", hex(admin_token))
-        .json(&HeartbeatReq { id, peer_addr })
-        .send()
-        .await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let signing = signer.as_ref().is_some_and(|s| s.mode != SignMode::Off);
+    let body = heartbeat_body(id, peer_addr, signer, now_ms);
+    match SHARED_CLIENT.post(&url).header("x-ct-admin-token", hex(admin_token)).json(&body).send().await {
+        Ok(r) if signing && !r.status().is_success() => {
+            let status = r.status();
+            let why = r.text().await.unwrap_or_default();
+            eprintln!("ct-edge: signed mesh heartbeat refused by the control plane ({status}): {why}");
+        }
+        _ => {}
+    }
 }
 
 #[derive(Deserialize)]
@@ -543,5 +680,102 @@ mod tests {
         assert!(!is_insecure_cp_url("http://127.0.0.1:8090"), "loopback IPv4 is exempt");
         assert!(!is_insecure_cp_url("http://localhost:8090"), "loopback hostname is exempt");
         assert!(!is_insecure_cp_url("http://[::1]:8090"), "loopback IPv6 is exempt");
+    }
+
+    // #983: signed heartbeat.
+
+    #[test]
+    fn unsigned_body_is_byte_identical_to_the_pre_983_body() {
+        let mut off = HeartbeatSigner::new([1u8; 32], SignMode::Off);
+        assert_eq!(heartbeat_body("e", "a:1", Some(&mut off), 5_000), serde_json::json!({"id":"e","peer_addr":"a:1"}));
+        assert_eq!(heartbeat_body("e", "a:1", None, 5_000), serde_json::json!({"id":"e","peer_addr":"a:1"}));
+    }
+
+    #[test]
+    fn dual_carries_v1_and_v2_and_v2_only_carries_just_v2() {
+        let mut d = HeartbeatSigner::new([1u8; 32], SignMode::Dual);
+        let b = heartbeat_body("e", "a:1", Some(&mut d), 5_000_123);
+        assert!(b["pubkey"].is_string() && b["signature"].is_string(), "legacy pair for an old CP");
+        assert_eq!(b["proof_v2"]["ts"], 5_000);
+        assert_eq!(b["proof_v2"]["seq"], 5_000_123);
+        let mut v = HeartbeatSigner::new([1u8; 32], SignMode::V2);
+        let b = heartbeat_body("e", "a:1", Some(&mut v), 5_000_123);
+        assert!(b.get("pubkey").is_none() && b.get("signature").is_none());
+        assert!(b["proof_v2"]["signature"].is_string());
+    }
+
+    #[test]
+    fn sequence_is_strictly_increasing_even_within_one_millisecond_and_across_a_clock_step_back() {
+        let mut s = HeartbeatSigner::new([1u8; 32], SignMode::V2);
+        let a = s.next_seq(1_000);
+        let b = s.next_seq(1_000);
+        let c = s.next_seq(900);
+        assert!(a < b && b < c, "{a} {b} {c}");
+        // A restarted process seeds from the clock, so it is ahead of everything issued before.
+        let mut s2 = HeartbeatSigner::new([1u8; 32], SignMode::V2);
+        assert!(s2.next_seq(2_000) > c);
+    }
+
+    #[test]
+    fn key_file_is_created_0600_and_reloaded_to_the_same_identity() {
+        let dir = std::env::temp_dir().join(format!("ct-hb-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hb.key");
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        let a = HeartbeatSigner::load_or_create(path, SignMode::V2).unwrap();
+        let b = HeartbeatSigner::load_or_create(path, SignMode::V2).unwrap();
+        assert_eq!(a.sk.to_bytes(), b.sk.to_bytes(), "a restart keeps the identity the CP bound");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(path, "not hex").unwrap();
+        assert!(HeartbeatSigner::load_or_create(path, SignMode::V2).is_err(), "a corrupt file is an error, never a silent new identity");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_mode_parses_the_documented_values() {
+        assert_eq!(SignMode::parse(""), Some(SignMode::Off));
+        assert_eq!(SignMode::parse("OFF"), Some(SignMode::Off));
+        assert_eq!(SignMode::parse("dual"), Some(SignMode::Dual));
+        assert_eq!(SignMode::parse("v2"), Some(SignMode::V2));
+        assert_eq!(SignMode::parse("v3"), None);
+    }
+
+    /// Edge client <-> the REAL control-plane router over loopback (not a mock): signed
+    /// heartbeats are accepted, a captured one replayed is refused, and `last_seen` is only
+    /// moved by the fresh ones.
+    #[tokio::test]
+    async fn signed_heartbeats_against_the_real_control_plane_and_a_replay_983() {
+        use ct_control_plane::edge_mesh::{edge_mesh_router_configured, HeartbeatPolicy, SqliteEdgeMesh};
+        let secret = [0x42u8; 32];
+        fn wall() -> i64 {
+            ct_common::time::now_secs_i64()
+        }
+        for mode in [SignMode::V2, SignMode::Dual] {
+            let store = Arc::new(SqliteEdgeMesh::open_in_memory().unwrap());
+            let app = edge_mesh_router_configured(store.clone(), Some(secret), None, HeartbeatPolicy::default(), wall);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let id = format!("edge-{mode:?}");
+            let mut signer = HeartbeatSigner::new([9u8; 32], mode);
+            heartbeat_signed(&base, &secret, &id, "10.0.0.1:4437", Some(&mut signer)).await;
+            heartbeat_signed(&base, &secret, &id, "10.0.0.1:4437", Some(&mut signer)).await;
+            assert_eq!(store.assign_edge("nobody", wall() - 5).unwrap(), id, "{mode:?}: signed heartbeats accepted, edge is live");
+
+            // Capture one more body and send it twice by hand: the second is a replay.
+            let body = heartbeat_body(&id, "10.0.0.1:4437", Some(&mut signer), wall() as u64 * 1000);
+            let post = || async {
+                SHARED_CLIENT.post(format!("{base}/internal/edges/heartbeat")).header("x-ct-admin-token", hex(&secret)).json(&body).send().await.unwrap().status().as_u16()
+            };
+            assert_eq!(post().await, 200);
+            assert_eq!(post().await, 403, "{mode:?}: replayed body refused");
+        }
     }
 }

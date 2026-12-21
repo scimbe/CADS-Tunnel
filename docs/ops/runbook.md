@@ -1033,6 +1033,43 @@ Nothing changes in Keycloak or in the session format for it: the subject has bee
 | `CT_EDGE_AUDIT_LOG_PATH` | — (off) | #603: enables the durable, host-only connection-source audit log (`crates/edge/src/audit_log.rs`) at the given SQLite file path — e.g. `/shared/conn-audit.sqlite3`, inside the already-persisted `shared` volume. Purely evidentiary (timestamp, source IP, transport, routing token/channel — see privacy policy §9), not a network-reachable interface. Unset (the shipped default) leaves every accept path's audit-log call a true no-op |
 | `CT_EDGE_AUDIT_LOG_RETENTION_SECS` | `604800` (7 days) | how long `CT_EDGE_AUDIT_LOG_PATH` rows are kept before the hourly retention sweep deletes them. Only meaningful when the path above is set |
 
+### Signed edge heartbeat with freshness (#983)
+
+The mesh heartbeat (`POST /internal/edges/heartbeat`, every 30 s) can carry an ed25519 proof. Until #983 that proof
+(`v1`) signed only `id` and `peer_addr`, so a captured body stayed valid forever: it could refresh `last_seen` of a dead
+edge (defeating the #285 liveness gate) or put a relocated edge's old `peer_addr` back. `v2` signs a timestamp and a
+sequence number as well, under a new domain tag (`ct-edge-mesh-heartbeat-v2`). The control plane accepts a `v2`
+heartbeat only if `|ts - now| <= skew` **and** `seq` is greater than the last accepted `seq` of that edge id.
+
+| variable | side | default | meaning |
+|---|---|---|---|
+| `CT_EDGE_HEARTBEAT_SIGN` | edge | `off` | `off` = the unsigned heartbeat every edge sent before (byte-identical). `dual` = `v2` proof **plus** the legacy `v1` pair in one body. `v2` = `v2` proof only. Anything else logs and stays unsigned |
+| `CT_EDGE_HEARTBEAT_KEY_FILE` | edge | — | required for `dual`/`v2`: a **persistent** file holding the 32-byte ed25519 seed as 64 hex; created `0600` on first start. Keep it on a volume that survives a container recreate: the control plane binds the first key it sees to the edge id, so a lost key locks that id out until `rebind` (below) |
+| `CT_CP_EDGE_HEARTBEAT_SKEW_SECS` | control plane | `120` | freshness window for `v2`, inclusive, clamped to 1–3600. Edge and control plane clocks must agree within it (NTP) |
+| `CT_CP_EDGE_HEARTBEAT_REFUSE_V1` | control plane | off | `1` refuses **signed v1** heartbeats (HTTP 403). Unsigned heartbeats of ids with no bound key are not affected (every edge without `CT_EDGE_HEARTBEAT_SIGN` and the control plane's own boot self-heartbeat send exactly those) |
+
+Rules that hold regardless of the switches: once an id has completed one `v2` heartbeat, `v1` for that id is refused
+(no downgrade, a captured old `v1` body cannot roll back state set by a newer `v2`); `POST /internal/edges/:id/rebind`
+clears the bound key **and** the sequence.
+
+**Rollout (order does not matter, because the default accepts everything old):**
+
+1. Deploy the edge and the control plane with the new binaries, signing still `off`. Nothing changes on the wire.
+2. Control plane first or edge first, either works with `dual`: an old control plane ignores the unknown `proof_v2`
+   field and verifies the `v1` pair; a new one verifies `v2` and ignores the `v1` pair. Set `CT_EDGE_HEARTBEAT_KEY_FILE` +
+   `CT_EDGE_HEARTBEAT_SIGN=dual` per edge. A `v2`-only edge against a not-yet-upgraded control plane is accepted but
+   **unprotected** (the old control plane reads it as unsigned and binds nothing).
+3. Check the control plane log: `v1` heartbeats are logged as `deprecated v1 proof`. When none remain, optionally set
+   `CT_CP_EDGE_HEARTBEAT_REFUSE_V1=1`, and switch edges to `v2` once no control plane that sees them can be rolled back.
+
+**Rollback:** the bound key lives in `mesh_edges.pubkey`, which an old control plane also reads. A `dual` edge keeps
+working against it (it verifies the `v1` pair). A `v2`-only edge does not: set `CT_EDGE_HEARTBEAT_SIGN=off` **and** call
+`rebind` for that id, or go back to `dual`. The new column `mesh_edges.hb_seq` is additive and ignored by old binaries.
+
+**Symptoms.** `ct-edge: signed mesh heartbeat refused by the control plane (403): ... freshness window` = clock skew
+between edge and control plane (fix NTP; the edge's `last_seen` goes stale meanwhile, so lookups stop resolving to it).
+`... sequence is not newer` after an edge host's clock was **set back** past its last heartbeat = `rebind` that id.
+
 **Reading a mesh-relay failure (#549).** Once `CT_EDGE_MESH_RELAY_ENABLED` is on, a browser
 request for a peer-owned hostname can fail in two ways that look identical from the browser
 (both are a 000) but have opposite causes. The edge log distinguishes them, and each is bounded

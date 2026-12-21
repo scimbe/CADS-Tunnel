@@ -4557,11 +4557,40 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                     });
                 }
                 let hstate_cp_url = cp_url.clone();
+                // #983: opt-in signed heartbeat (CT_EDGE_HEARTBEAT_SIGN=off|dual|v2, default
+                // off = the unsigned heartbeat every deployed edge sends). Fail-soft: a bad
+                // setting or key file falls back to unsigned and says so.
+                let mut hb_signer = match std::env::var("CT_EDGE_HEARTBEAT_SIGN") {
+                    Ok(v) => match crate::edge_mesh_client::SignMode::parse(&v) {
+                        Some(crate::edge_mesh_client::SignMode::Off) => None,
+                        Some(mode) => match std::env::var("CT_EDGE_HEARTBEAT_KEY_FILE").ok().filter(|p| !p.is_empty()) {
+                            Some(path) => match crate::edge_mesh_client::HeartbeatSigner::load_or_create(&path, mode) {
+                                Ok(s) => {
+                                    eprintln!("ct-edge: signed mesh heartbeat enabled ({mode:?}, key file {path})");
+                                    Some(s)
+                                }
+                                Err(e) => {
+                                    eprintln!("ct-edge: CT_EDGE_HEARTBEAT_SIGN set but the key is unusable ({e}); heartbeats stay UNSIGNED");
+                                    None
+                                }
+                            },
+                            None => {
+                                eprintln!("ct-edge: CT_EDGE_HEARTBEAT_SIGN needs CT_EDGE_HEARTBEAT_KEY_FILE (a persistent key file); heartbeats stay UNSIGNED");
+                                None
+                            }
+                        },
+                        None => {
+                            eprintln!("ct-edge: CT_EDGE_HEARTBEAT_SIGN={v:?} is not off|dual|v2; heartbeats stay UNSIGNED");
+                            None
+                        }
+                    },
+                    Err(_) => None,
+                };
                 tokio::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_secs(30));
                     loop {
                         interval.tick().await;
-                        crate::edge_mesh_client::heartbeat(&hstate_cp_url, &tok, &edge_id, &peer_addr).await;
+                        crate::edge_mesh_client::heartbeat_signed(&hstate_cp_url, &tok, &edge_id, &peer_addr, hb_signer.as_mut()).await;
                     }
                 });
             }
