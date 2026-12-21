@@ -96,7 +96,13 @@ services:
   # Separate named volume from `keycloak_data` (which still holds the migrated-away
   # H2 file as a rollback artifact, not actively read once this is live).
   keycloak-postgres:
-    image: postgres:16-alpine
+    # Pinned base (tag@digest) without gosu, run as postgres (uid 70) directly --
+    # see keycloak-postgres.Dockerfile. Was the floating postgres:16-alpine, which on
+    # core stayed at whatever 16.x was pulled first (16.14, with a CRITICAL in gosu).
+    build:
+      context: .
+      dockerfile: keycloak-postgres.Dockerfile
+    image: ct-keycloak-postgres:16.16-1
     environment:
       POSTGRES_DB: keycloak
       POSTGRES_USER: keycloak

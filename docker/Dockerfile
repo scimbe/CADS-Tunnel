@@ -51,7 +51,7 @@
 # no separate pre-build step required. A SEPARATE stage (not folded into `builder` below) so
 # BuildKit can build it in parallel and cache it independently of the much-larger native
 # workspace compile. The version comes from CT_AGENT_RELEASE; nothing to bump here.
-FROM rust:1-slim-bookworm AS wasm-builder
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS wasm-builder
 # Default comes from the repo-root CT_AGENT_RELEASE file; --build-arg CT_AGENT_REF=... overrides.
 ARG CT_AGENT_REF=
 # #965: local-experiment-only opt-out for the pin check below, for a CT_AGENT_REF/
@@ -96,7 +96,7 @@ RUN ref="${CT_AGENT_REF:-$(tr -d '[:space:]' < /pin/CT_AGENT_RELEASE)}" \
          echo "ct-agent $ref is $actual, Cargo.lock pins $locked -- tag moved?" >&2; exit 1; \
        fi
 
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS builder
 # CT_FEATURES: the cargo features of the workspace build. Empty (the default) is the build
 # every image had before ct-wrap: no libcrux, the dependency graph of main, an edge that
 # answers a join v2 with `len-oob`, a control plane without the routes and tables of the
@@ -126,7 +126,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Shared non-root setup both runtime stages below apply identically -- kept as one
 # place so the uid/gid convention (#305) can never drift between them.
-FROM debian:bookworm-slim AS runtime-base
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
 RUN groupadd -g 65532 ctuser && useradd -u 65532 -g 65532 -M -s /usr/sbin/nologin ctuser
 COPY --from=builder /build/bin/ct-edge /usr/local/bin/ct-edge
 COPY --from=builder /build/bin/ct-client /usr/local/bin/ct-client
