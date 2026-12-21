@@ -70,7 +70,7 @@ services:
       CT_EDGE_ADMIN_UI_HOST: "${ADMIN_UI_PUBLIC_HOST:?set ADMIN_UI_PUBLIC_HOST=admin.<zone>}"
       # Decision 5: the SAME backend as Portal (control-plane:8090) -- no new
       # container. Fixed, not read from .env, mirroring CT_EDGE_AUTH_ADDR's own
-      # hardcoded "keycloak:8080" in compose.sso.yml -- this never varies
+      # hardcoded "keycloak-proxy:8080" in compose.sso.yml -- this never varies
       # per-deployment the way a public hostname does.
       CT_EDGE_ADMIN_UI_ADDR: "control-plane:8090"
       CT_EDGE_ADMIN_UI_CERT: "/certs/admin-ui/fullchain.pem"

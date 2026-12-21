@@ -46,6 +46,36 @@ and from the control-plane container.
 `auth.<zone>`'s DNS at the edge, and get a BYO cert for it the same way as the
 Portal's (deSEC DNS-01).
 
+### Between the edge and Keycloak: `keycloak-proxy` (login cookies are `Secure`)
+
+The edge terminates TLS for `auth.<zone>` and then copies bytes; it does not parse
+HTTP, so it neither sets nor strips `X-Forwarded-*`. Keycloak therefore saw plain
+HTTP and issued `AUTH_SESSION_ID`, `KC_RESTART` and `KC_AUTH_SESSION_HASH` without
+the `Secure` flag, and `KC_HOSTNAME` alone does not change that (the cookie decision
+follows the request scheme). `KC_PROXY_HEADERS=xforwarded` fixes it but trusts
+whatever the client sends, which here is a spoofable scheme/host/client address. So
+`compose.sso.yml` runs a small Caddy (`keycloak-proxy`, config
+`docker/deploy/keycloak/Caddyfile.auth-hop`) that drops every client-sent
+`Forwarded`/`X-Forwarded-*` header and sets `Proto=https`, `Port=443`,
+`Host=AUTH_PUBLIC_HOST` itself. The edge's `CT_EDGE_AUTH_ADDR` points at
+`keycloak-proxy:8080`; nothing but this hop may reach `keycloak:8080`.
+
+- `X-Forwarded-For` seen by Keycloak is the edge's container address, as before: the
+  edge does not hand the client IP on, so per-IP features (brute-force detection by
+  IP, login-event IPs) still do not see real client addresses.
+- The hop runs as uid 65532: `chmod a+r docker/deploy/keycloak/Caddyfile.auth-hop` after a checkout with a restrictive umask.
+- No access log on the hop (OIDC `code`/`state` are in query strings).
+- The edge resolves `CT_EDGE_AUTH_ADDR` once at start: after recreating
+  `keycloak-proxy`, recreate the edge as well.
+- Verify on a running deployment: `curl -sD- -o /dev/null 'https://auth.<zone>/realms/ct-demo/protocol/openid-connect/auth?client_id=ct-portal&redirect_uri=<portal>/portal/callback&response_type=code&scope=openid'`
+  must show `Secure` on all three `Set-Cookie` lines (with `SameSite=None`, which
+  Keycloak pairs with `Secure`).
+- Realm `sslRequired`: `ct-demo-realm.json` sets `external`; the import is
+  `IGNORE_EXISTING`, so the file does not change an already imported realm. Check the
+  running value with `kcadm.sh get realms/ct-demo --fields sslRequired` (and the same for
+  `master`). Because Keycloak sees only private addresses, `external` does not enforce
+  anything here; HTTP is unreachable from outside anyway (the edge's :80 only redirects).
+
 ## `.env` keys (add to `docker/deploy/.env`)
 
 ```dotenv
