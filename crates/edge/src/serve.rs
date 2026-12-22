@@ -250,7 +250,7 @@ async fn open_agent_stream_with(
     state: &EdgeState<Connection>,
     token: &RoutingToken,
     timeout: Duration,
-) -> Result<(SendStream, RecvStream), BoxError> {
+) -> Result<(SendStream, RecvStream, crate::shutdown::StreamGuard), BoxError> {
     let mut th_buf = [0u8; 8];
     let th = token_hex(token, &mut th_buf);
     let agents = state.routes(token);
@@ -272,13 +272,17 @@ async fn open_agent_stream_with(
             "route token={th} -> hit (agent {}/{total}); opening relay stream",
             i + 1
         ));
+        // #1192: count this stream as in flight on the agent's connection BEFORE opening
+        // it, so a shutdown drain never closes the connection under a request that is
+        // being set up. The guard travels with the streams and ends with the relay.
+        let inflight = crate::shutdown::agent_registry().begin_stream(&agent_conn);
         match tokio::time::timeout(timeout, agent_conn.open_bi()).await {
             Ok(Ok(streams)) => {
                 edge_trace(format_args!("open_bi token={th} agent {}/{total} -> ok", i + 1));
                 if i > 0 {
                     state.note_failover(); // served by a non-primary agent (#10 O2)
                 }
-                return Ok(streams);
+                return Ok((streams.0, streams.1, inflight));
             }
             Ok(Err(e)) => {
                 edge_trace(format_args!("open_bi token={th} agent {}/{total} -> err: {e}", i + 1));
@@ -300,7 +304,7 @@ async fn open_agent_stream_with(
 async fn open_agent_stream(
     state: &EdgeState<Connection>,
     token: &RoutingToken,
-) -> Result<(SendStream, RecvStream), BoxError> {
+) -> Result<(SendStream, RecvStream, crate::shutdown::StreamGuard), BoxError> {
     open_agent_stream_with(state, token, RELAY_OPEN_BI_TIMEOUT).await
 }
 
@@ -336,7 +340,7 @@ pub async fn route_and_relay(
     client_send: SendStream,
     client_recv: RecvStream,
 ) -> Result<(), BoxError> {
-    let (agent_send, agent_recv) = open_agent_stream(state, token).await?;
+    let (agent_send, agent_recv, _inflight) = open_agent_stream(state, token).await?;
     let mut th_buf = [0u8; 8];
     // #554: race the copy against this token's revocation. Dropping the registration is
     // not enough on its own -- an already-spliced relay consults nothing and kept carrying
@@ -490,7 +494,7 @@ where
         Err(back) => back, // no live parked slot (#505); fall through to QUIC
     };
     match open_agent_stream(state, &token).await {
-        Ok((agent_send, agent_recv)) => {
+        Ok((agent_send, agent_recv, _inflight)) => {
             // The buffered ClientHello replays from the Prepend wrapper on first
             // read, so the browser<->origin TLS handshake completes end-to-end.
             let mut agent = join(agent_recv, agent_send);
@@ -596,7 +600,7 @@ where
         Err(back) => back, // no live parked slot (#505); fall through to QUIC
     };
     match open_agent_stream(state, &token).await {
-        Ok((agent_send, agent_recv)) => {
+        Ok((agent_send, agent_recv, _inflight)) => {
             let mut agent = join(agent_recv, agent_send);
             let (a, b) = until_revoked(state, &token, relay(&mut stream, &mut agent)).await?; // #554
             state.note_relay(&token, a, b, crate::state::RelayKind::Browser);
@@ -2419,7 +2423,7 @@ pub async fn serve_connection(
                     // Raced (the parked agent was consumed between check and
                     // deliver) → relay this client to a QUIC agent instead.
                     Err(mut client) => {
-                        let (agent_send, agent_recv) = open_agent_stream(state, &token).await?;
+                        let (agent_send, agent_recv, _inflight) = open_agent_stream(state, &token).await?;
                         let mut agent = join(agent_recv, agent_send);
                         let (a, b) = until_revoked(state, &token, relay(&mut client, &mut agent)).await?; // #554
                         state.note_relay(&token, a, b, crate::state::RelayKind::DataPlane);
@@ -2428,7 +2432,7 @@ pub async fn serve_connection(
                 }
             }
             match open_agent_stream(state, &token).await {
-                Ok((agent_send, agent_recv)) => {
+                Ok((agent_send, agent_recv, _inflight)) => {
                     let mut th_buf = [0u8; 8];
                     // #554: this is the QUIC data plane -- a ct-client talking to its agent --
                     // and it was the ONE token-carrying relay the guard never covered. The
@@ -3530,7 +3534,7 @@ where
             match state.deliver_to_tcp_agent_draining(&token, Box::new(stream)) {
                 Ok(()) => Ok(()),
                 Err(stream) => match open_agent_stream(state, &token).await {
-                    Ok((agent_send, agent_recv)) => {
+                    Ok((agent_send, agent_recv, _inflight)) => {
                         let mut stream = stream;
                         let mut agent = join(agent_recv, agent_send);
                         let (a, b) = until_revoked(state, &token, relay(&mut stream, &mut agent)).await?; // #554
@@ -3623,7 +3627,7 @@ where
             match state.deliver_to_tcp_agent_draining(&token, Box::new(stream)) {
                 Ok(()) => Ok(()),
                 Err(stream) => match open_agent_stream(state, &token).await {
-                    Ok((agent_send, agent_recv)) => {
+                    Ok((agent_send, agent_recv, _inflight)) => {
                         let mut stream = stream;
                         let mut agent = join(agent_recv, agent_send);
                         let (a, b) = until_revoked(state, &token, relay(&mut stream, &mut agent)).await?; // #554
@@ -5441,11 +5445,11 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
             biased;
             _ = shutdown.cancelled() => {
                 eprintln!("ct-edge: QUIC front door stopping new accepts (shutdown)");
-                // #1192: tell every connected agent at once (QUIC CONNECTION_CLOSE with
-                // the defined application code) that this is a restart, so agents
-                // reconnect fast instead of timing out. Agent tunnels never drain, so
-                // this also releases their connection permits for the wait below.
-                crate::shutdown::announce_restart(&endpoint);
+                // #1192: close every agent connection that carries no stream right away
+                // (QUIC CONNECTION_CLOSE, application code 4001 = edge restarting), so
+                // idle agents reconnect fast; busy ones finish their requests within the
+                // drain deadline below and are closed when their last stream ends.
+                crate::shutdown::begin_agent_drain();
                 break;
             }
             accepted = endpoint.accept() => match accepted {
@@ -5474,6 +5478,9 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                 let mut nonce = [0u8; 16];
                 rand::rngs::OsRng.fill_bytes(&mut nonce);
                 let challenge = Challenge { nonce, difficulty };
+                // #1192: tracked for the shutdown drain (idle connections are closed at
+                // once with the restart code, busy ones when their last stream ends).
+                let _tracked = crate::shutdown::agent_registry().register(&conn);
                 let registered = serve_agent_connection(&conn, &state, &challenge).await;
                 // A failed admission (no stream in time, bad role/PoW, revoked token, a
                 // relay that errored) must not leave the connection parked here: the
@@ -5523,7 +5530,9 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
             ws_channel_cap.clone(),
             channel_broker_cap.clone(),
         ];
-        let still_open = crate::shutdown::wait_for_drain(&caps, grace).await;
+        // #1192: at the end of the deadline (or once drained) every remaining agent
+        // connection is closed with the restart code, and the frames are flushed.
+        let still_open = crate::shutdown::finish_drain(&endpoint, &caps, grace).await;
         if still_open == 0 {
             eprintln!("ct-edge: shutdown drain complete -- every in-flight connection finished cleanly");
         } else {
@@ -5533,11 +5542,6 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                 grace.as_secs()
             );
         }
-    }
-    // #1192: make sure the CONNECTION_CLOSE frames announced above have left the socket
-    // (bounded) before the process exits.
-    if shutdown.is_cancelled() {
-        crate::shutdown::flush_restart_close(&endpoint).await;
     }
     // #400: explicit, not merely incidental to scope end -- this is the precise point the
     // relay/rendezvous channel-broker pairers' extra keep-alive references (see
@@ -11784,21 +11788,22 @@ mod tests {
         assert!(start < front_door, "and it does so before, not inside, the CT_FRONT_DOOR arm");
     }
 
-    /// #1192: the SIGTERM path of the QUIC accept loop must announce the restart to the
-    /// connected agents (defined close code) BEFORE it leaves the loop, and the exit path
-    /// must flush those frames. Source-level pin, like the re-check test above: `run_edge`
-    /// cannot be driven by a real signal in a unit test.
+    /// #1192: the SIGTERM path of the QUIC accept loop starts the agent drain (idle
+    /// connections closed at once) BEFORE it leaves the loop, and the end of the drain
+    /// deadline closes the rest. Source-level pin; the real-signal test lives in
+    /// crates/edge/tests/sigterm_agent_close_1192.rs.
     #[test]
-    fn run_edge_announces_the_restart_to_agents_on_shutdown_1192() {
+    fn run_edge_wires_the_agent_drain_on_shutdown_1192() {
         let src = include_str!("serve.rs");
         let prod = src.split("\n#[cfg(test)]\n").next().unwrap();
         let run_edge = &prod[prod.find("pub async fn run_edge(").expect("run_edge")..];
         let stop = run_edge.find("QUIC front door stopping new accepts (shutdown)").expect("the shutdown branch");
-        let announce = run_edge.find("crate::shutdown::announce_restart(&endpoint)").expect("announce_restart is called");
+        let begin = run_edge.find("crate::shutdown::begin_agent_drain()").expect("begin_agent_drain is called");
         let brk = stop + run_edge[stop..].find("break;").expect("the branch leaves the loop");
-        assert!(stop < announce && announce < brk, "announce_restart sits in the shutdown branch, before `break`");
-        let flush = run_edge.find("crate::shutdown::flush_restart_close(&endpoint)").expect("the close is flushed");
-        assert!(flush > brk, "the flush happens after the accept loop");
+        assert!(stop < begin && begin < brk, "begin_agent_drain sits in the shutdown branch, before `break`");
+        let fin = run_edge.find("crate::shutdown::finish_drain(&endpoint").expect("the deadline close is wired");
+        assert!(fin > brk, "the deadline close happens after the accept loop");
+        assert!(run_edge.contains("crate::shutdown::agent_registry().register(&conn)"), "agent connections are registered");
     }
 
     #[test]
