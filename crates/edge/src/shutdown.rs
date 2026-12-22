@@ -20,6 +20,7 @@
 //! returns — a stuck/never-finishing connection can therefore never hang shutdown
 //! past the grace bound; it is force-closed when the process exits.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::state::ConnectionCap;
@@ -100,6 +101,189 @@ impl ShutdownController {
     }
 }
 
+/// QUIC **application** error code the edge puts into the CONNECTION_CLOSE it sends to
+/// every connected agent when it shuts down on SIGTERM/Ctrl-C (#1192). It means:
+/// "this edge is restarting on purpose and will be back shortly -- reconnect now".
+///
+/// Contract for agents (ct-agent): on `ApplicationClosed` with this code, drop the
+/// exponential backoff and retry at a short fixed interval (about 1 s, jittered) for
+/// about two minutes before falling back to the normal backoff. Any other close, and a
+/// plain idle timeout, keeps meaning "unknown cause", exactly as before: an agent that
+/// does not know the code simply sees a closed connection, so this is backward
+/// compatible. Existing codes stay as they were (`0` = admission failed / key repinned
+/// / agent key policy). Documented in docs/ops/runbook.md ("Edge restart").
+pub const EDGE_RESTARTING_CLOSE_CODE: u32 = 4001;
+
+/// Human-readable reason carried with [`EDGE_RESTARTING_CLOSE_CODE`] (informational;
+/// agents must key on the code).
+pub const EDGE_RESTARTING_CLOSE_REASON: &[u8] = b"edge restarting";
+
+/// How long [`flush_restart_close`] waits for the CONNECTION_CLOSE packets to leave the
+/// socket before the process is allowed to exit.
+const RESTART_CLOSE_FLUSH: Duration = Duration::from_secs(2);
+
+/// Close every connection of `endpoint` with [`EDGE_RESTARTING_CLOSE_CODE`] and stop it
+/// accepting. This is the END of the drain deadline (see [`finish_drain`]); during the
+/// drain only connections without an in-flight stream are closed ([`begin_agent_drain`]).
+pub fn announce_restart(endpoint: &quinn::Endpoint) {
+    endpoint.close(EDGE_RESTARTING_CLOSE_CODE.into(), EDGE_RESTARTING_CLOSE_REASON);
+}
+
+/// Give the CONNECTION_CLOSE frames queued by [`announce_restart`] a bounded moment to be
+/// sent. Without it the runtime can be dropped right after the drain wait, before the
+/// endpoint driver wrote them, and agents are back to waiting for an idle timeout.
+pub async fn flush_restart_close(endpoint: &quinn::Endpoint) {
+    let _ = tokio::time::timeout(RESTART_CLOSE_FLUSH, endpoint.wait_idle()).await;
+}
+
+/// Bookkeeping of the agent QUIC connections and the streams the edge has open on them
+/// (one stream per relayed client request), for the shutdown drain (#1192).
+///
+/// Shutdown order: (1) stop accepting, (2) [`AgentConnRegistry::begin_drain`] closes every
+/// connection that carries no stream with the restart code at once, (3) connections that
+/// still carry streams finish within the existing drain deadline and are closed the moment
+/// their last stream ends, (4) [`finish_drain`] closes whatever is left at the deadline.
+#[derive(Default)]
+pub struct AgentConnRegistry {
+    inner: std::sync::Mutex<RegistryInner>,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    draining: bool,
+    conns: std::collections::HashMap<usize, Slot>,
+}
+
+struct Slot {
+    conn: quinn::Connection,
+    in_flight: usize,
+}
+
+fn close_for_restart(conn: &quinn::Connection) {
+    conn.close(EDGE_RESTARTING_CLOSE_CODE.into(), EDGE_RESTARTING_CLOSE_REASON);
+}
+
+impl AgentConnRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Track `conn` until the returned guard is dropped. A connection that arrives after
+    /// the drain began has no streams, so it is closed at once.
+    pub fn register(self: &Arc<Self>, conn: &quinn::Connection) -> ConnGuard {
+        let id = conn.stable_id();
+        let mut g = self.lock();
+        if g.draining {
+            close_for_restart(conn);
+        }
+        g.conns.insert(id, Slot { conn: conn.clone(), in_flight: 0 });
+        ConnGuard { reg: self.clone(), id }
+    }
+
+    /// Count one edge-opened stream on `conn` as in flight until the guard is dropped.
+    /// For a connection that is not tracked (not an agent connection) the guard is inert.
+    pub fn begin_stream(self: &Arc<Self>, conn: &quinn::Connection) -> StreamGuard {
+        let id = conn.stable_id();
+        match self.lock().conns.get_mut(&id) {
+            Some(slot) => {
+                slot.in_flight += 1;
+                StreamGuard(Some((self.clone(), id)))
+            }
+            None => StreamGuard(None),
+        }
+    }
+
+    /// Start the drain: close every tracked connection with no in-flight stream now and
+    /// every connection whose last stream ends later. Returns how many were closed now.
+    pub fn begin_drain(&self) -> usize {
+        let mut g = self.lock();
+        g.draining = true;
+        let mut n = 0;
+        for slot in g.conns.values().filter(|s| s.in_flight == 0) {
+            close_for_restart(&slot.conn);
+            n += 1;
+        }
+        n
+    }
+
+    /// Connections still carrying at least one stream.
+    pub fn busy(&self) -> usize {
+        self.lock().conns.values().filter(|s| s.in_flight > 0).count()
+    }
+}
+
+/// Keeps a connection tracked in the [`AgentConnRegistry`]; dropping it forgets the connection.
+pub struct ConnGuard {
+    reg: Arc<AgentConnRegistry>,
+    id: usize,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.reg.lock().conns.remove(&self.id);
+    }
+}
+
+/// One in-flight stream on an agent connection. When the last one ends during a drain, the
+/// connection is closed with the restart code.
+pub struct StreamGuard(Option<(Arc<AgentConnRegistry>, usize)>);
+
+impl std::fmt::Debug for StreamGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamGuard")
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let Some((reg, id)) = self.0.take() else { return };
+        let mut g = reg.lock();
+        let draining = g.draining;
+        if let Some(slot) = g.conns.get_mut(&id) {
+            slot.in_flight = slot.in_flight.saturating_sub(1);
+            if draining && slot.in_flight == 0 {
+                close_for_restart(&slot.conn);
+            }
+        }
+    }
+}
+
+/// The process-wide registry used by `run_edge` and the relay paths.
+pub fn agent_registry() -> &'static Arc<AgentConnRegistry> {
+    static REG: std::sync::OnceLock<Arc<AgentConnRegistry>> = std::sync::OnceLock::new();
+    REG.get_or_init(AgentConnRegistry::new)
+}
+
+/// Shutdown step 2 on the process-wide registry; see [`AgentConnRegistry::begin_drain`].
+pub fn begin_agent_drain() {
+    let (closed, busy) = {
+        let r = agent_registry();
+        (r.begin_drain(), r.busy())
+    };
+    eprintln!(
+        "ct-edge: agent drain (#1192): {closed} idle agent connection(s) closed with code \
+         {EDGE_RESTARTING_CLOSE_CODE}, {busy} with in-flight streams get until the drain deadline"
+    );
+}
+
+/// Steps 3 and 4: wait for the caps to drain (bounded by `grace`), then close every
+/// connection still open on `endpoint` with the restart code and flush the frames.
+/// Returns what [`wait_for_drain`] returned (connections still counted at the deadline).
+pub(crate) async fn finish_drain(
+    endpoint: &quinn::Endpoint,
+    caps: &[Option<ConnectionCap>],
+    grace: Duration,
+) -> usize {
+    let still_open = wait_for_drain(caps, grace).await;
+    announce_restart(endpoint);
+    flush_restart_close(endpoint).await;
+    still_open
+}
+
 /// Waits until every cap in `caps` reports zero connections in use (fully drained),
 /// or `grace` elapses first — whichever comes first (#400's bounded-wait requirement,
 /// "a stuck connection can't hang shutdown forever"). Returns the number of
@@ -144,6 +328,131 @@ pub(crate) async fn wait_for_drain(caps: &[Option<ConnectionCap>], grace: Durati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connected pair: (edge-side connection, agent-side connection, edge endpoint, agent endpoint).
+    async fn pair() -> (quinn::Connection, quinn::Connection, quinn::Endpoint, quinn::Endpoint) {
+        use crate::transport::{build_client_endpoint, build_server_endpoint_with_cert};
+        let (server, cert) = build_server_endpoint_with_cert().unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = build_client_endpoint(cert).unwrap();
+        let accept = {
+            let server = server.clone();
+            tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() })
+        };
+        let agent = client.connect(addr, "localhost").unwrap().await.unwrap();
+        (accept.await.unwrap(), agent, server, client)
+    }
+
+    fn assert_restart_close(e: quinn::ConnectionError) {
+        match e {
+            quinn::ConnectionError::ApplicationClosed(c) => {
+                assert_eq!(u64::from(c.error_code), u64::from(EDGE_RESTARTING_CLOSE_CODE));
+                assert_eq!(&c.reason[..], EDGE_RESTARTING_CLOSE_REASON);
+            }
+            other => panic!("expected ApplicationClosed({EDGE_RESTARTING_CLOSE_CODE}), got {other:?}"),
+        }
+    }
+
+    /// #1192 (a): an agent connection without an in-flight stream gets 4001 immediately.
+    #[tokio::test]
+    async fn idle_agent_connection_gets_the_restart_code_immediately_1192() {
+        let (edge_conn, agent, _srv, _cli) = pair().await;
+        let reg = AgentConnRegistry::new();
+        let _tracked = reg.register(&edge_conn);
+        let started = tokio::time::Instant::now();
+        assert_eq!(reg.begin_drain(), 1);
+        let seen = tokio::time::timeout(Duration::from_secs(3), agent.closed())
+            .await
+            .expect("an idle agent must see the close promptly, not after an idle timeout");
+        assert_restart_close(seen);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// #1192 (b): a connection with an active stream is NOT closed by the drain start; its
+    /// request completes, and only then does the agent get 4001.
+    #[tokio::test]
+    async fn busy_agent_connection_finishes_its_request_then_gets_the_restart_code_1192() {
+        let (edge_conn, agent, _srv, _cli) = pair().await;
+        let reg = AgentConnRegistry::new();
+        let _tracked = reg.register(&edge_conn);
+
+        // The agent answers one request: read "ping", wait for the go signal, reply "pong".
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let agent_task = {
+            let agent = agent.clone();
+            tokio::spawn(async move {
+                let (mut send, mut recv) = agent.accept_bi().await.unwrap();
+                let req = recv.read_to_end(16).await.unwrap();
+                assert_eq!(req, b"ping");
+                go_rx.await.unwrap();
+                send.write_all(b"pong").await.unwrap();
+                send.finish().unwrap();
+                // keep the stream alive until the edge has read the answer
+                let _ = send.stopped().await;
+            })
+        };
+        let inflight = reg.begin_stream(&edge_conn);
+        let (mut esend, mut erecv) = edge_conn.open_bi().await.unwrap();
+        esend.write_all(b"ping").await.unwrap();
+        esend.finish().unwrap();
+
+        assert_eq!(reg.begin_drain(), 0, "a connection with a stream in flight is not closed");
+        assert_eq!(reg.busy(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), agent.closed()).await.is_err(),
+            "the busy connection must stay open while its request is in flight"
+        );
+
+        go_tx.send(()).unwrap();
+        let answer = erecv.read_to_end(16).await.expect("the request finishes during the drain");
+        assert_eq!(answer, b"pong");
+        drop(inflight); // the relay ended: last stream gone -> closed now
+        let seen = tokio::time::timeout(Duration::from_secs(3), agent.closed())
+            .await
+            .expect("after its last stream the connection is closed with the restart code");
+        assert_restart_close(seen);
+        let _ = agent_task.await;
+    }
+
+    /// #1192 (c): a stream that never ends is cut at the drain deadline, not later, and the
+    /// agent still learns the restart code.
+    #[tokio::test]
+    async fn the_drain_deadline_is_honoured_and_closes_what_is_left_1192() {
+        let (edge_conn, agent, server, _cli) = pair().await;
+        let reg = AgentConnRegistry::new();
+        let _tracked = reg.register(&edge_conn);
+        let _stuck = reg.begin_stream(&edge_conn); // a request that never finishes
+        let cap = ConnectionCap::new(4);
+        let _permit = cap.try_admit().expect("permit"); // the connection still counted open
+        reg.begin_drain();
+
+        let started = tokio::time::Instant::now();
+        let still_open = finish_drain(&server, &[Some(cap)], Duration::from_millis(600)).await;
+        let took = started.elapsed();
+        assert_eq!(still_open, 1, "the stuck connection is still counted at the deadline");
+        assert!(took >= Duration::from_millis(550), "must wait for the deadline: {took:?}");
+        assert!(took < Duration::from_secs(4), "and not much longer: {took:?}");
+        let seen = tokio::time::timeout(Duration::from_secs(3), agent.closed()).await.expect("closed at the deadline");
+        assert_restart_close(seen);
+    }
+
+    /// #1192: a connection that arrives after the drain began has no streams and is closed.
+    #[tokio::test]
+    async fn a_connection_registered_during_the_drain_is_closed_1192() {
+        let (edge_conn, agent, _srv, _cli) = pair().await;
+        let reg = AgentConnRegistry::new();
+        reg.begin_drain();
+        let _tracked = reg.register(&edge_conn);
+        assert_restart_close(tokio::time::timeout(Duration::from_secs(3), agent.closed()).await.unwrap());
+    }
+
+    /// #1192: the code must stay distinct from the pre-existing application close
+    /// code (0), so an agent can tell "edge restarting" from "you were refused".
+    #[test]
+    fn restart_close_code_is_distinct_from_existing_codes_1192() {
+        assert_ne!(EDGE_RESTARTING_CLOSE_CODE, 0);
+        assert!(quinn::VarInt::from_u32(EDGE_RESTARTING_CLOSE_CODE).into_inner() < (1 << 62));
+    }
 
     #[tokio::test]
     async fn shutdown_signal_never_does_not_resolve() {
