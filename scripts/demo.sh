@@ -96,7 +96,7 @@ for _ in $(seq 1 30); do [ -s "$CAP" ] && break; sleep 0.5; done
 ok "Agent onboarded and registered on the edge (${EDGE})."
 
 # 4. A client reaches the private origin THROUGH the tunnel — visible content + timing.
-MODE_NOTE="QUIC"; [ -n "${CT_CLIENT_FORCE_TCP:-}" ] && MODE_NOTE="TCP fallback"
+MODE_NOTE="QUIC"; case "${CT_CLIENT_FORCE_TCP:-}" in 1|true|yes|on) MODE_NOTE="TCP fallback" ;; esac
 step "A client sends \"${SECRET}\" through the tunnel (path: ${MODE_NOTE}) …"
 START=$(date +%s%3N)
 OUT="$(CT_CLIENT_CAPABILITY="$CAP" CT_CLIENT_EDGE_CERT="$EDGE_CERT" CT_CLIENT_PAYLOAD="$SECRET" \

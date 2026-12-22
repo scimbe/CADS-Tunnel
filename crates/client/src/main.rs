@@ -228,6 +228,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // #489: validated once, up front -- an unrecognized value is a real startup error,
     // not a silent fall-through to the default mode.
     let client_mode = parse_client_mode()?;
+    // #905: a boolean flag, not "is the variable set" (CT_CLIENT_FORCE_TCP=0 used to force TCP).
+    let force_tcp = ct_client::envflag::env_flag("CT_CLIENT_FORCE_TCP")?;
     // Which end-to-end suite the tunnel opens with (profile mesh-pq). Validated up front as
     // well: a mistyped value must never end in a classic tunnel.
     let e2e = parse_client_e2e()?;
@@ -541,7 +543,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // every blocked rung. CT_CLIENT_FORCE_TCP keeps only the TLS-TCP rungs.
     // #74: the primary rungs use the port from the capability's edge_addr, so an
     // edge on a non-4433 port (e.g. the self-host stack on :4434) is reachable.
-    let force_tcp = std::env::var("CT_CLIENT_FORCE_TCP").is_ok();
     let edge_port = edge_addr.port();
     let ladder = filtered_ladder(force_tcp, edge_port);
     let netsig = network_signature().await;
