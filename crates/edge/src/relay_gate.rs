@@ -601,6 +601,62 @@ mod tests {
         assert_eq!(b_to_a, 12);
     }
 
+    /// #1038: the two splice directions are independent. `b`'s peer never reads, so the
+    /// a->b write stalls (bounded only by `idle`) -- the b->a reply, and the half-close
+    /// that follows it, must still reach `a`'s peer long before that bound, instead of
+    /// waiting behind the blocked write in the same select branch body.
+    #[tokio::test(start_paused = true)]
+    async fn copy_bidirectional_with_idle_timeout_delivers_the_reverse_direction_while_one_write_is_stalled_1038() {
+        const IDLE: Duration = Duration::from_secs(60);
+        let (mut a, mut a_peer) = tokio::io::duplex(1 << 16);
+        // Tiny transport nobody reads from: any a->b payload beyond a few bytes blocks.
+        let (mut b, mut b_peer) = tokio::io::duplex(16);
+
+        let relay_task = tokio::spawn(async move { copy_bidirectional_with_idle_timeout(&mut a, &mut b, IDLE).await });
+
+        // a->b: a payload far larger than `b`'s transport -> the forward write stalls.
+        a_peer.write_all(&vec![b'u'; 4096]).await.unwrap();
+        // b->a: the reply plus the origin's FIN.
+        b_peer.write_all(b"pong").await.unwrap();
+        b_peer.shutdown().await.unwrap();
+
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), a_peer.read_to_end(&mut reply))
+            .await
+            .expect("#1038: the reverse direction must not wait behind the blocked forward write")
+            .unwrap();
+        assert_eq!(reply, b"pong", "reply delivered and the half-close propagated to a");
+        relay_task.abort();
+    }
+
+    /// #1038: byte accounting survives the split -- both directions are counted
+    /// after their successful flush, including while the other one is stalled.
+    #[tokio::test(start_paused = true)]
+    async fn copy_bidirectional_with_idle_timeout_counts_both_directions_after_a_stalled_forward_1038() {
+        const IDLE: Duration = Duration::from_secs(60);
+        let (a, mut a_peer) = tokio::io::duplex(1 << 16);
+        let (b, mut b_peer) = tokio::io::duplex(16);
+        let relay_task = tokio::spawn(async move {
+            let (mut a, mut b) = (a, b);
+            copy_bidirectional_with_idle_timeout(&mut a, &mut b, IDLE).await
+        });
+
+        a_peer.write_all(&vec![b'u'; 4096]).await.unwrap();
+        b_peer.write_all(b"pong").await.unwrap();
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), a_peer.read_exact(&mut got))
+            .await
+            .expect("#1038: reverse direction flows while the forward write is stalled")
+            .unwrap();
+        // Now unstall the forward direction and finish both sides.
+        let mut sink = vec![0u8; 4096];
+        b_peer.read_exact(&mut sink).await.unwrap();
+        a_peer.shutdown().await.unwrap();
+        b_peer.shutdown().await.unwrap();
+        let (a_to_b, b_to_a) = relay_task.await.unwrap().expect("both directions end cleanly");
+        assert_eq!((a_to_b, b_to_a), (4096, 4));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn serve_relay_gate_tls_accept_times_out_on_a_silent_peer_422() {
         // #422: a peer that opens the connection but never sends a ClientHello must not
