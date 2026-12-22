@@ -142,7 +142,7 @@ document.addEventListener('click', async (ev) => {
 });
 </script>"#;
 
-pub(super) fn agents_html(
+fn agents_html(
     identities: &[(ClaimedIdentity, GrantState)],
     owned: &[ChannelId],
     email: Option<&str>,
