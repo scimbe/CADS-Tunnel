@@ -25,6 +25,8 @@
 //!   CT_DIRECT_CERT        quic server cert (der) (default /shared/quic-echo-cert.der)
 //!   CT_CLIENT_ITERATIONS  round-trips to measure (default 30)
 //!   CT_CLIENT_PAYLOAD     bytes to echo          (default hello-direct)
+//!   CT_BENCH_MODE         unset/empty = latency bench; throughput | bulk = bulk-transfer
+//!                         throughput bench. Anything else is a startup error (#905).
 //!   CT_BENCH_DELAY/LOSS/RATE  condition labels for the CSV row (blank = none)
 
 use std::net::SocketAddr;
@@ -150,8 +152,31 @@ async fn quic_once(
     }
 }
 
+/// #905: what `CT_BENCH_MODE` selects. A misspelt value used to fall through to the latency
+/// bench and print well-formed `RESULT` rows for the wrong measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchMode {
+    Latency,
+    Throughput,
+}
+
+/// `None` and the empty string (the compose files pass `CT_BENCH_MODE: "${BENCH_MODE:-}"`, i.e.
+/// "" when unset) keep the default latency bench; unknown values are rejected.
+fn parse_bench_mode_value(raw: Option<&str>) -> Result<BenchMode, String> {
+    match raw {
+        None | Some("") => Ok(BenchMode::Latency),
+        Some("throughput") | Some("bulk") => Ok(BenchMode::Throughput),
+        Some(other) => Err(format!(
+            "unrecognized CT_BENCH_MODE={other:?} -- expected one of \"throughput\", \"bulk\", \
+             or unset/empty for the default latency bench"
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    // Before anything else: a typo must not cost a cert wait and must never reach a measurement.
+    let bench_mode = parse_bench_mode_value(std::env::var("CT_BENCH_MODE").ok().as_deref())?;
     let proto = std::env::var("CT_DIRECT_PROTO").unwrap_or_else(|_| "tcp".to_string());
     let target: SocketAddr = std::env::var("CT_DIRECT_TARGET")
         .unwrap_or_else(|_| "10.5.0.3:8080".to_string())
@@ -191,10 +216,7 @@ async fn main() -> Result<(), BoxError> {
     // (delay,loss,rate,bytes,secs,mbps,mib_s) in the same format the tunnel
     // throughput bench prints — the direct QUIC-vs-TCP bandwidth comparison the
     // rate-limited sweep diffs against. Selected by CT_BENCH_MODE=throughput|bulk.
-    if matches!(
-        std::env::var("CT_BENCH_MODE").as_deref(),
-        Ok("throughput") | Ok("bulk")
-    ) {
+    if bench_mode == BenchMode::Throughput {
         let bytes: usize = std::env::var("CT_BENCH_BYTES")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -251,6 +273,27 @@ async fn main() -> Result<(), BoxError> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn bench_mode_parsing_is_strict_but_keeps_the_default() {
+        assert_eq!(parse_bench_mode_value(None), Ok(BenchMode::Latency));
+        assert_eq!(parse_bench_mode_value(Some("")), Ok(BenchMode::Latency));
+        assert_eq!(
+            parse_bench_mode_value(Some("throughput")),
+            Ok(BenchMode::Throughput)
+        );
+        assert_eq!(
+            parse_bench_mode_value(Some("bulk")),
+            Ok(BenchMode::Throughput)
+        );
+        for bad in ["thruput", "Throughput", "stream", "udp", " bulk", "latency"] {
+            let e = parse_bench_mode_value(Some(bad)).unwrap_err();
+            assert!(
+                e.contains("CT_BENCH_MODE") && e.contains("throughput") && e.contains("bulk"),
+                "{e}"
+            );
+        }
+    }
 
     /// #619: a peer that keeps sending past the cap and never closes must not make
     /// `tcp_once` read without bound -- the `.take(cap)` read hits the cap, `got`
