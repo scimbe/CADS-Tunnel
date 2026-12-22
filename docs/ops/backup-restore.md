@@ -25,6 +25,15 @@ einen einzelnen Commit: verschluesselte Daten lassen sich nicht delta-komprimier
 eine wachsende Historie wuerde das Repository jede Nacht um einen vollen Snapshot
 vergroessern. Die aufbewahrten Snapshots *sind* die Historie.
 
+Die Container-Schritte (SQLite-`.backup`, Volume-tar, Verify-Sonden, Restore) laufen
+im Hilfs-Image aus `scripts/lib-backup-image.sh`, das per Digest gepinnt ist und
+sqlite3 schon enthaelt (#1029). Zur Laufzeit wird nichts installiert, die Container
+laufen mit `--network none`; der naechtliche Lauf braucht also keinen Paketspiegel.
+**Einmalig pro Host** (auch auf einem frisch aufgebauten): `docker pull` des dort
+eingetragenen Image -- sonst scheitert der erste Lauf am Pull. Digest wechseln:
+Zeile in `lib-backup-image.sh` ersetzen; `scripts/check-pinned-images.py` lehnt einen
+Tag ohne Digest und jeden Paketinstall im Backup-Pfad ab.
+
 ## Wiederherstellung
 
 ```

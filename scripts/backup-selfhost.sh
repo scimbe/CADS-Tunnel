@@ -37,6 +37,9 @@ KEEP="${CADS_BACKUP_KEEP:-7}"          # snapshots retained in the repo
 PUSH=1
 [ "${1:-}" = "--no-push" ] && PUSH=0
 
+# shellcheck source=./lib-backup-image.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
+
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "FEHLER: $*"; exit 1; }
 
@@ -65,8 +68,8 @@ docker exec ct-selfhost-keycloak-postgres-1 pg_dump -U keycloak -d keycloak --fo
 # --- Control-plane: SQLite with WAL. `.backup` takes a consistent snapshot of a
 # database that is being written to; copying the .db file alone would miss the WAL.
 log "Control-Plane-Datenbank sichern"
-docker run --rm -v ct-selfhost_cpdata:/d -v "$STAGE":/out alpine sh -c \
-  'apk add -q sqlite && sqlite3 /d/control-plane.db ".backup /out/control-plane.db"' \
+backup_helper_run -v ct-selfhost_cpdata:/d -v "$STAGE":/out "$BACKUP_HELPER_IMAGE" -c \
+  'sqlite3 /d/control-plane.db ".backup /out/control-plane.db"' \
   || die "sqlite-Backup fehlgeschlagen"
 
 # --- Volumes that hold identity/state. Deliberately enumerated rather than
@@ -82,8 +85,8 @@ for v in ct-selfhost_shared ct-selfhost_keycloak_data \
     # war groesser als alle echten Daten dieses Volumes zusammen. Am 16.08.
     # halbierte sich die Snapshot-Groesse, nachdem der Cache geleert wurde:
     # eine Schwankung, die wie ein Backup-Fehler aussieht und keiner war.
-    docker run --rm -v "$v":/d -v "$STAGE/volumes":/out alpine \
-      tar czf "/out/$v.tar.gz" --exclude='./tmp' --exclude='./tmp/*' -C /d . \
+    backup_helper_run -v "$v":/d -v "$STAGE/volumes":/out "$BACKUP_HELPER_IMAGE" -c \
+      "tar czf /out/$v.tar.gz --exclude='./tmp' --exclude='./tmp/*' -C /d ." \
       || die "tar für $v fehlgeschlagen"
   else
     log "Volume $v fehlt — übersprungen"

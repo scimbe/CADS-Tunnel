@@ -24,6 +24,8 @@ set -euo pipefail
 
 # shellcheck source=./lib-backup.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
+# shellcheck source=./lib-backup-image.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
 
 REPO="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
 PASSFILE="${CADS_BACKUP_PASSFILE:-/home/becke/.config/cads-backup/passphrase}"
@@ -113,8 +115,8 @@ if [ -z "${ALARM:-}" ]; then
   # diesem Betrieb legitim auf 1 (die Hostnamen-Ansprueche liegen in
   # `mesh_ownership`), und eine Schwelle auf der falschen Tabelle waere ein
   # Dauerfehlalarm oder, schlimmer, ein Dauer-Freispruch.
-  OUT=$(docker run --rm -v "$WORK/control-plane.db":/d.db:ro alpine sh -c \
-        'apk add -q sqlite && sqlite3 /d.db "pragma integrity_check; select count(*) from mesh_ownership; select count(*) from channels; select count(*) from accounts;"' 2>"$WORK/sq.err" || true)
+  OUT=$(backup_helper_run -v "$WORK/control-plane.db":/d.db:ro "$BACKUP_HELPER_IMAGE" -c \
+        'sqlite3 /d.db "pragma integrity_check; select count(*) from mesh_ownership; select count(*) from channels; select count(*) from accounts;"' 2>"$WORK/sq.err" || true)
   if ! printf '%s' "$OUT" | grep -q "^ok"; then
     fail "Die Control-Plane-Datenbank im Snapshot ($STAMP) besteht die Integritaetspruefung nicht: $(printf '%s' "$OUT" | head -c 200)$(tr -d '\n' < "$WORK/sq.err" | head -c 120)."
   else
@@ -126,8 +128,8 @@ if [ -z "${ALARM:-}" ]; then
     # "fehlend" galten. Beim ersten Probelauf genau so passiert: ein Fehlalarm aus
     # dem Zitieren, nicht aus den Daten. Die Sonde darf nicht daran scheitern, wie
     # sie geschrieben ist.
-    TABLES=$(docker run --rm -v "$WORK/control-plane.db":/d.db:ro alpine sh -c \
-        'apk add -q sqlite && sqlite3 /d.db .tables' 2>/dev/null || true)
+    TABLES=$(backup_helper_run -v "$WORK/control-plane.db":/d.db:ro "$BACKUP_HELPER_IMAGE" -c \
+        'sqlite3 /d.db .tables' 2>/dev/null || true)
     CORE_MISSING=""
     for t in tunnels mesh_ownership channels accounts join_tokens; do
       printf '%s\n' $TABLES | grep -qx "$t" || CORE_MISSING="$CORE_MISSING $t"
