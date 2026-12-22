@@ -12,14 +12,48 @@
 # test (it needs NET_ADMIN); it is the repo's Docker-only-emulation analog of the hermetic
 # gate for the one thing that gate structurally cannot exercise — a real NAT traversal.
 #
-# Run:
+# Run (default scenario: the topology proof above):
 #   docker run --rm --privileged -v "$PWD":/w -w /w rust:1-slim bash scripts/nat-lab.sh
+#
+# Scenarios (NAT_LAB_SCENARIO, default `default` = everything above, unchanged):
+#   NAT_LAB_SCENARIO=symmetric   #863: a REAL channel pair (ct-agent channel, brokered through
+#     ct-edge's relay, CT_CHANNEL_DIRECT_UPGRADE=1) behind two NAT routers; control phase with
+#     endpoint-independent mapping (the upgrade must succeed), then SNAT --random-fully =
+#     symmetric NAT (the pair must stay on the relay and keep moving data). The mapping is
+#     asserted per phase. Details + what it does and does not prove: scripts/nat-lab-symmetric.sh.
+#     Needs binaries this script does not build (the agent lives in scimbe/ct-agent; ct-agent
+#     tag = CT_AGENT_RELEASE):
+#       NAT_LAB_BIN_DIR=<dir with ct-edge + ct-control-plane>  CT_AGENT_BIN=<ct-agent binary>
+#     docker run --rm --privileged -v "$PWD":/w -w /w \
+#       -v <target-dir>/release:/bins:ro -v <agent-target>/release/ct-agent:/ct-agent:ro \
+#       -e NAT_LAB_SCENARIO=symmetric -e NAT_LAB_BIN_DIR=/bins -e CT_AGENT_BIN=/ct-agent \
+#       rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a \
+#       bash scripts/nat-lab.sh
 set -euo pipefail
 
+NAT_LAB_SCENARIO="${NAT_LAB_SCENARIO:-default}"
+case "$NAT_LAB_SCENARIO" in
+  default|symmetric) ;;
+  *) echo "nat-lab: unknown NAT_LAB_SCENARIO='${NAT_LAB_SCENARIO}' (default|symmetric)" >&2; exit 2 ;;
+esac
+
 # --- deps (iproute2 + iptables + ping); installed on demand in the slim image ----------
-if ! command -v ip >/dev/null || ! command -v iptables >/dev/null || ! command -v ping >/dev/null || ! command -v socat >/dev/null; then
+need_pkgs=0
+pkgs="iproute2 iptables iputils-ping socat"
+for c in ip iptables ping socat; do command -v "$c" >/dev/null || need_pkgs=1; done
+if [ "$NAT_LAB_SCENARIO" = symmetric ]; then
+  pkgs="$pkgs python3 curl openssl"
+  for c in python3 curl openssl; do command -v "$c" >/dev/null || need_pkgs=1; done
+fi
+if [ "$need_pkgs" = 1 ]; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 iptables iputils-ping socat >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $pkgs >/dev/null
+fi
+
+if [ "$NAT_LAB_SCENARIO" = symmetric ]; then
+  # shellcheck source=scripts/nat-lab-symmetric.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/nat-lab-symmetric.sh"
+  exit $?
 fi
 
 RELAY_PUB=203.0.113.1
