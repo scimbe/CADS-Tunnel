@@ -36,6 +36,18 @@
 //! 8 s backoff, then logged as `failed` on the tunnel card. The "Test" button sends a
 //! single-attempt `tunnel.test` with the same headers.
 //!
+//! **Redelivery (#1023).** The state transition is persisted even when its delivery failed
+//! (otherwise a broken receiver would be hammered every tick), so a receiver that was down for
+//! longer than the in-tick retries used to lose that `tunnel.down`/`tunnel.up` for good. The failed
+//! event is now marked for redelivery and sent again, byte-for-byte the same event (same
+//! `event`/`since`, a fresh `sent_at`/timestamp/signature), on later ticks: 1 minute, then 5, then
+//! 15 minutes after each failure, one attempt each, at most three redeliveries -- after the third
+//! failure it is given up (the `failed` rows stay on the card). A redelivery spends the owner's
+//! hourly budget like any delivery and, when that is spent, simply waits for the next tick. It is
+//! dropped as soon as the alert's state moves on (the next transition supersedes it), the alert is
+//! edited, or it succeeds. A receiver may therefore see the same event more than once, with
+//! different `sent_at`; it should treat `(event, tunnel_id, since)` as the idempotency key.
+//!
 //! # Semantics
 //!
 //! `up` = the edge's `GET /admin/tunnel-status/:token` reports `connected` OR its
@@ -63,7 +75,7 @@ use crate::audit_log::SqliteAuditLog;
 use crate::payment_provider::WebhookVerifier;
 use crate::webhook_guard::{check_url, GuardedResolver, WebhookPolicy};
 use crate::portal::{escape, SessionClaims};
-use crate::storage::{AlertDelivery, AlertRow, AlertUpsert, SqliteTunnelStore, TunnelAlert};
+use crate::storage::{AlertDelivery, AlertRetry, AlertRow, AlertUpsert, SqliteTunnelStore, TunnelAlert};
 
 /// How often the loop evaluates every enabled alert.
 pub const ALERT_TICK: Duration = Duration::from_secs(60);
@@ -74,7 +86,16 @@ pub const MAX_DELIVERIES_PER_HOUR: i64 = 20;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Attempts per delivery inside one tick (the loop), and the waits between them.
 const LOOP_ATTEMPTS: usize = 3;
+#[cfg(not(test))]
 const BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
+/// Tests wait a few milliseconds, not ten seconds, between in-tick attempts.
+#[cfg(test)]
+const BACKOFF: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(5)];
+/// #1023: when a failed transition delivery is tried again on a later tick, measured from the
+/// failure that scheduled it: the first redelivery after the first delay, the second after the
+/// second (counted from the first redelivery's failure), and so on. Its length is also the
+/// maximum number of redeliveries; a failure of the last one gives the event up.
+const REDELIVERY_DELAYS: [i64; 3] = [60, 5 * 60, 15 * 60];
 /// How many alerts one tick probes/delivers at the same time (#937). Bounded so a mass
 /// outage cannot open an unbounded number of sockets, wide enough that a handful of dead
 /// receivers cannot hold the rest back.
@@ -536,6 +557,8 @@ pub(crate) async fn evaluate_one(
         None => {
             if up && a.state != "up" {
                 write_state(store, row, "up", now);
+            } else if let Some(retry) = &row.retry {
+                redeliver(store, http, row, retry, now).await;
             }
         }
         Some(event) => {
@@ -561,7 +584,10 @@ pub(crate) async fn evaluate_one(
                 AlertEvent::Up => "up",
                 AlertEvent::Test => a.state.as_str(),
             };
-            write_state(store, row, new_state, since);
+            // #1023: a failed transition stays marked for redelivery on a later tick; the state
+            // change retires whatever was pending for the old state (and a success needs none).
+            let retry = (!outcome.ok && event != AlertEvent::Test).then(|| (event.wire(), 0, now + REDELIVERY_DELAYS[0]));
+            write_state_and_retry(store, row, new_state, since, retry);
             eprintln!(
                 "ct-cp: alerts: {} for tunnel {} -> {} : {} ({})",
                 event.wire(),
@@ -576,13 +602,89 @@ pub(crate) async fn evaluate_one(
 
 /// Persist a decision taken against `row`, only if the alert is still that row (#980).
 fn write_state(store: &SqliteTunnelStore, row: &AlertRow, state: &str, since: i64) {
-    match store.set_alert_state_if_unchanged(row, state, since) {
+    write_state_and_retry(store, row, state, since, None);
+}
+
+/// [`write_state`] that also writes the redelivery marker (#1023) in the same compare-and-set.
+fn write_state_and_retry(
+    store: &SqliteTunnelStore,
+    row: &AlertRow,
+    state: &str,
+    since: i64,
+    retry: Option<(&str, i64, i64)>,
+) {
+    match store.set_alert_state_and_retry_if_unchanged(row, state, since, retry) {
         Ok(true) => {}
         Ok(false) => eprintln!(
             "ct-cp: alerts: tunnel {} was edited or removed meanwhile, state left for the next tick",
             row.alert.tunnel_id
         ),
         Err(e) => eprintln!("ct-cp: alerts: writing state for tunnel {} failed: {e}", row.alert.tunnel_id),
+    }
+}
+
+/// One redelivery attempt of a failed transition event (#1023), called from [`evaluate_one`] when
+/// the alert's state did not change this tick and `row` carries a marker. Not yet due: nothing.
+/// Due: the same budget slot, signing and [`DELIVERY_BUDGET`] cap as a first delivery, but a single
+/// attempt (the later ticks replace the in-tick backoff). The marker is then cleared on success,
+/// advanced to the next delay on failure, or cleared for good after the last one -- every write a
+/// compare-and-set against `row`, so an edit made meanwhile wins (#980).
+async fn redeliver(store: &SqliteTunnelStore, http: &WebhookClient, row: &AlertRow, retry: &AlertRetry, now: i64) {
+    if now < retry.next_at {
+        return;
+    }
+    let a = &row.alert;
+    let event = match (retry.event.as_str(), a.state.as_str()) {
+        ("tunnel.down", "down") => AlertEvent::Down,
+        ("tunnel.up", "up") => AlertEvent::Up,
+        // A marker that no longer fits the state (cannot happen through the store's own writes) is
+        // dropped rather than sent: announcing an event the alert is not in would be wrong.
+        _ => {
+            clear_retry(store, row);
+            return;
+        }
+    };
+    // The budget is spent like for any delivery; when it is gone the marker stays and the next
+    // tick asks again (one `skipped` row per streak, as for a first delivery).
+    let Some(slot) = reserve_slot(store, &a.subject, &a.tunnel_id, event, now) else {
+        record_skipped_once(store, row, event, now);
+        return;
+    };
+    let payload = AlertPayload::new(event, row, a.state_since, unix_now());
+    let outcome = match tokio::time::timeout(DELIVERY_BUDGET, deliver(http, &a.webhook_url, &row.secret_hex, &payload, 1)).await {
+        Ok(o) => o,
+        Err(_) => DeliveryOutcome { ok: false, detail: "failed: delivery timed out".to_string() },
+    };
+    settle_slot(store, &a.tunnel_id, slot, now, &outcome);
+    let done = retry.attempts + 1;
+    let next = if outcome.ok {
+        None
+    } else {
+        REDELIVERY_DELAYS.get(done as usize).map(|delay| (event.wire(), done, now + delay))
+    };
+    match store.set_alert_retry_if_unchanged(row, next) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "ct-cp: alerts: tunnel {} was edited or removed meanwhile, redelivery marker left alone",
+            a.tunnel_id
+        ),
+        Err(e) => eprintln!("ct-cp: alerts: writing the redelivery marker for tunnel {} failed: {e}", a.tunnel_id),
+    }
+    eprintln!(
+        "ct-cp: alerts: redelivery {done}/{} of {} for tunnel {} -> {} : {} ({}){}",
+        REDELIVERY_DELAYS.len(),
+        event.wire(),
+        a.tunnel_id,
+        url_host_for_log(&a.webhook_url),
+        outcome.status(),
+        outcome.detail,
+        if !outcome.ok && next.is_none() { ", giving up" } else { "" }
+    );
+}
+
+fn clear_retry(store: &SqliteTunnelStore, row: &AlertRow) {
+    if let Err(e) = store.set_alert_retry_if_unchanged(row, None) {
+        eprintln!("ct-cp: alerts: clearing the redelivery marker for tunnel {} failed: {e}", row.alert.tunnel_id);
     }
 }
 
@@ -1414,6 +1516,210 @@ mod tests {
         evaluate_one(&store, &http, &listed, false, 2_000).await;
         assert_eq!(new_seen.lock().unwrap().len(), 1);
         assert!(old_seen.lock().unwrap().is_empty());
+    }
+
+    // ----- #1023 redelivery -----
+
+    /// A receiver that answers 503 until `healthy` is set; records every POST.
+    async fn mock_webhook_flaky(healthy: Arc<AtomicBool>) -> (String, Received) {
+        let received: Received = Arc::new(Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let app = Router::new().route(
+            "/hook",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let (sink, healthy) = (sink.clone(), healthy.clone());
+                async move {
+                    let ts: u64 = headers.get("x-ct-timestamp").unwrap().to_str().unwrap().parse().unwrap();
+                    let sig = headers.get("x-ct-signature").unwrap().to_str().unwrap().to_string();
+                    sink.lock().unwrap().push((ts, sig, body.to_vec()));
+                    if healthy.load(Ordering::SeqCst) {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/hook"), received)
+    }
+
+    fn pending(store: &SqliteTunnelStore) -> Option<AlertRetry> {
+        store.all_enabled_alerts().unwrap().remove(0).retry
+    }
+
+    #[tokio::test]
+    async fn a_failed_down_is_redelivered_on_later_ticks_with_bounded_backoff_1023() {
+        let healthy = Arc::new(AtomicBool::new(false));
+        let (hook_url, received) = mock_webhook_flaky(healthy.clone()).await;
+        let probe = mock_edge(Arc::new(AtomicBool::new(false))).await;
+        let (store, id) = store_with_tunnel();
+        let secret = match store.upsert_alert("alice", &id, &hook_url, 60, 0).unwrap() {
+            Some(AlertUpsert::Created { secret_hex }) => secret_hex,
+            other => panic!("{other:?}"),
+        };
+        let http = test_client().unwrap();
+        let posts = || received.lock().unwrap().len();
+
+        // The down fires with its three in-tick attempts, fails, and is marked for redelivery.
+        tick(&store, Some(&probe), &http, 1_000).await;
+        assert_eq!(posts(), LOOP_ATTEMPTS);
+        let a = store.alert_for("alice", &id).unwrap().unwrap();
+        assert_eq!((a.state.as_str(), a.last_delivery_status.as_deref()), ("down", Some("failed")), "state persisted");
+        assert_eq!(pending(&store), Some(AlertRetry { event: "tunnel.down".into(), attempts: 0, next_at: 1_060 }));
+
+        // Not due yet: quiet.
+        tick(&store, Some(&probe), &http, 1_030).await;
+        assert_eq!(posts(), LOOP_ATTEMPTS, "no hammering before the first delay");
+
+        // Redelivery 1 after 1 min (one attempt), fails; next after 5 min.
+        tick(&store, Some(&probe), &http, 1_060).await;
+        assert_eq!(posts(), LOOP_ATTEMPTS + 1);
+        assert_eq!(pending(&store), Some(AlertRetry { event: "tunnel.down".into(), attempts: 1, next_at: 1_360 }));
+        tick(&store, Some(&probe), &http, 1_359).await;
+        assert_eq!(posts(), LOOP_ATTEMPTS + 1);
+
+        // The receiver is back: redelivery 2 succeeds and clears the marker.
+        healthy.store(true, Ordering::SeqCst);
+        tick(&store, Some(&probe), &http, 1_360).await;
+        assert_eq!(posts(), LOOP_ATTEMPTS + 2);
+        assert_eq!(pending(&store), None, "delivered -> nothing pending");
+        tick(&store, Some(&probe), &http, 5_000).await;
+        tick(&store, Some(&probe), &http, 9_000).await;
+        assert_eq!(posts(), LOOP_ATTEMPTS + 2, "and nothing more is ever sent for it");
+
+        // The redelivered event is the same one, freshly signed.
+        let got = received.lock().unwrap();
+        let (first, last) = (verify_received(&secret, &got[0]), verify_received(&secret, got.last().unwrap()));
+        assert_eq!((last.event.as_str(), last.since, last.tunnel_id.as_str()), (first.event.as_str(), first.since, id.as_str()));
+        assert_eq!(last.event, "tunnel.down");
+        drop(got);
+        let a = store.alert_for("alice", &id).unwrap().unwrap();
+        assert_eq!((a.last_delivery_status.as_deref(), a.failures), (Some("ok"), 0), "the streak ends with the success");
+    }
+
+    #[tokio::test]
+    async fn redelivery_gives_up_after_three_tries_1023() {
+        let (hook_url, received) = mock_webhook_flaky(Arc::new(AtomicBool::new(false))).await;
+        let probe = mock_edge(Arc::new(AtomicBool::new(false))).await;
+        let (store, id) = store_with_tunnel();
+        store.upsert_alert("alice", &id, &hook_url, 60, 0).unwrap();
+        let http = test_client().unwrap();
+        tick(&store, Some(&probe), &http, 1_000).await; // down, 3 attempts
+        tick(&store, Some(&probe), &http, 1_060).await; // redelivery 1 (+60 s)
+        tick(&store, Some(&probe), &http, 1_360).await; // redelivery 2 (+300 s)
+        assert!(pending(&store).is_some());
+        tick(&store, Some(&probe), &http, 2_260).await; // redelivery 3 (+900 s) -- the last
+        assert_eq!(received.lock().unwrap().len(), LOOP_ATTEMPTS + 3);
+        assert_eq!(pending(&store), None, "given up after the third redelivery");
+        for t in [3_000, 10_000, 100_000] {
+            tick(&store, Some(&probe), &http, t).await;
+        }
+        assert_eq!(received.lock().unwrap().len(), LOOP_ATTEMPTS + 3, "no fourth redelivery, ever");
+        assert_eq!(store.alert_for("alice", &id).unwrap().unwrap().state, "down", "the state itself is untouched");
+    }
+
+    #[tokio::test]
+    async fn a_redelivery_spends_the_hourly_budget_and_waits_when_it_is_gone_1023() {
+        let (hook_url, received) = mock_webhook_flaky(Arc::new(AtomicBool::new(false))).await;
+        let probe = mock_edge(Arc::new(AtomicBool::new(false))).await;
+        let (store, id) = store_with_tunnel();
+        store.upsert_alert("alice", &id, &hook_url, 60, 0).unwrap();
+        let http = test_client().unwrap();
+        // 18 deliveries already used this hour: the failing down takes the 19th, one redelivery the 20th.
+        for i in 0..(MAX_DELIVERIES_PER_HOUR - 2) {
+            store.record_delivery(&id, 990 + i, "tunnel.test", "ok", None).unwrap();
+        }
+        tick(&store, Some(&probe), &http, 1_000).await;
+        assert_eq!(received.lock().unwrap().len(), LOOP_ATTEMPTS);
+        tick(&store, Some(&probe), &http, 1_060).await; // redelivery 1 takes the last slot
+        assert_eq!(received.lock().unwrap().len(), LOOP_ATTEMPTS + 1);
+        assert_eq!(store.delivery_count_since("alice", 1_060 - 3600).unwrap(), MAX_DELIVERIES_PER_HOUR);
+        // Budget gone: the next redelivery is due at 1360 but waits (marker kept, nothing sent).
+        tick(&store, Some(&probe), &http, 1_360).await;
+        assert_eq!(received.lock().unwrap().len(), LOOP_ATTEMPTS + 1, "no send beyond the budget");
+        assert_eq!(pending(&store).map(|r| r.attempts), Some(1), "the marker waits for the window to free");
+        // Once the hour has passed it goes out.
+        tick(&store, Some(&probe), &http, 5_000).await;
+        assert_eq!(received.lock().unwrap().len(), LOOP_ATTEMPTS + 2);
+    }
+
+    #[tokio::test]
+    async fn recovery_and_edits_retire_a_pending_redelivery_1023() {
+        let healthy = Arc::new(AtomicBool::new(false));
+        let (hook_url, received) = mock_webhook_flaky(healthy.clone()).await;
+        let connected = Arc::new(AtomicBool::new(false));
+        let probe = mock_edge(connected.clone()).await;
+        let (store, id) = store_with_tunnel();
+        store.upsert_alert("alice", &id, &hook_url, 60, 0).unwrap();
+        let http = test_client().unwrap();
+        tick(&store, Some(&probe), &http, 1_000).await; // down fails
+        assert!(pending(&store).is_some());
+
+        // The tunnel comes back and the receiver too: the transition to up supersedes the stale down.
+        connected.store(true, Ordering::SeqCst);
+        healthy.store(true, Ordering::SeqCst);
+        tick(&store, Some(&probe), &http, 1_010).await;
+        assert_eq!(pending(&store), None);
+        let events: Vec<String> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice::<AlertPayload>(&r.2).unwrap().event)
+            .collect();
+        assert_eq!(events, ["tunnel.down", "tunnel.down", "tunnel.down", "tunnel.up"], "no down redelivery after the up");
+        tick(&store, Some(&probe), &http, 9_000).await;
+        assert_eq!(received.lock().unwrap().len(), 4);
+
+        // An edit of the alert drops a pending marker with the rest of the old state.
+        healthy.store(false, Ordering::SeqCst);
+        connected.store(false, Ordering::SeqCst);
+        tick(&store, Some(&probe), &http, 10_000).await; // down (since 9_000: last seen up) fails again
+        assert!(pending(&store).is_some());
+        store.upsert_alert("alice", &id, &hook_url, 120, 10_001).unwrap();
+        assert_eq!(pending(&store), None, "an edit clears the marker");
+    }
+
+    /// The marker columns are additive: a database file written before #1023 gains them in place.
+    #[test]
+    fn opening_a_pre_1023_database_adds_the_redelivery_columns_in_place() {
+        let path = std::env::temp_dir().join(format!("ct_alerts_1023_{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tunnel_alerts (
+                     tunnel_id TEXT PRIMARY KEY, subject TEXT NOT NULL, webhook_url TEXT NOT NULL,
+                     secret_hex TEXT NOT NULL, threshold_secs INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                     state TEXT NOT NULL DEFAULT 'unknown', state_since INTEGER NOT NULL, last_seen_hint INTEGER,
+                     last_delivery_at INTEGER, last_delivery_status TEXT, failures INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO tunnel_alerts (tunnel_id, subject, webhook_url, secret_hex, threshold_secs, state_since, created_at)
+                 VALUES ('t1', 'alice', 'https://example.org/h', 'aa', 60, 0, 0);",
+            )
+            .unwrap();
+        }
+        let store = SqliteTunnelStore::open(path.to_str().unwrap()).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(tunnel_alerts)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for c in ["retry_event", "retry_attempts", "retry_next_at"] {
+            assert!(cols.iter().any(|x| x == c), "{c} added: {cols:?}");
+        }
+        let (attempts, event): (i64, Option<String>) = conn
+            .query_row("SELECT retry_attempts, retry_event FROM tunnel_alerts WHERE tunnel_id = 't1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((attempts, event), (0, None), "the existing row is untouched, nothing pending");
+        let _ = std::fs::remove_file(&path);
     }
 
     // ----- portal routes -----
