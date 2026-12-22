@@ -6142,6 +6142,16 @@ pub struct SqliteChannelStore {
     readers: Option<r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>>,
 }
 
+/// #859: one portal-claimed channel identity of a subject -- public data only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedIdentity {
+    pub channel: ChannelId,
+    pub holder: [u8; 32],
+    pub claimed_at: u64,
+    pub noise_pubkey: Option<[u8; 32]>,
+    pub grant_hex: Option<String>,
+}
+
 /// #514: how a grant deposit attempt resolved -- the two refusals need different
 /// HTTP answers (403 vs. 404), so a bare bool won't do.
 #[derive(Debug, PartialEq, Eq)]
@@ -7556,6 +7566,45 @@ impl SqliteChannelStore {
             }
         }
         Ok(out)
+    }
+
+    /// #859: every identity `subject`'s own portal claims produced, across ALL channels,
+    /// with its PUBLIC data only (holder key, Noise public key, claim time, and the
+    /// owner-deposited signed grant if any). Strictly keyed on the caller's subject -- the
+    /// cross-channel counterpart of [`deposited_grants_for_subject`](Self::deposited_grants_for_subject).
+    /// No private key can be in here: the platform never receives one.
+    pub fn claimed_identities_for_subject(&self, subject: &str) -> rusqlite::Result<Vec<ClaimedIdentity>> {
+        let conn = self.writer.lock_safe();
+        let mut stmt = conn.prepare(
+            "SELECT s.channel, s.holder, s.claimed_at, m.noise_pubkey, d.grant_hex \
+             FROM channel_member_subjects s \
+             LEFT JOIN channel_members m ON m.channel = s.channel AND m.holder = s.holder \
+             LEFT JOIN channel_grant_deposits d ON d.channel = s.channel AND d.holder = s.holder \
+             WHERE s.subject = ?1 ORDER BY s.claimed_at DESC, s.channel, s.holder",
+        )?;
+        let rows = stmt
+            .query_map(params![subject], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(c, h, at, n, g)| {
+                Some(ClaimedIdentity {
+                    channel: ChannelId(<[u8; 32]>::try_from(c.as_slice()).ok()?),
+                    holder: <[u8; 32]>::try_from(h.as_slice()).ok()?,
+                    claimed_at: at.max(0) as u64,
+                    noise_pubkey: n.and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok()),
+                    grant_hex: g,
+                })
+            })
+            .collect())
     }
 
     pub fn channels_for_email(&self, email: &str) -> rusqlite::Result<Vec<(ChannelId, Option<u64>)>> {
