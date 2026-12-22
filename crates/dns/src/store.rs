@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long a persisted challenge value is kept across a restart (and across any
@@ -77,10 +77,23 @@ fn prune_stale(txt: &mut HashMap<String, Vec<Entry>>, now: u64) {
 /// A `Mutex` made every read exclusive too, serializing concurrent queries behind
 /// each other for no reason -- a burst of resolver retries/parallel TCP queries
 /// all wait on the same lock even though none of them are mutating anything.
+///
+/// #953: the map lock is never held across disk I/O. Persistence is ordered by a
+/// separate `persist_gate` instead (see [`AcmeDnsStore::mutate`]): a mutation takes the
+/// gate, changes the map and serializes it under the write lock (in-memory work only),
+/// releases the write lock, and only then does create/write/fsync/rename/dir-fsync while
+/// still holding the gate. So a stalled disk delays the *writers* queued behind the gate
+/// and nothing else -- `txt()` on the `:53` path only ever waits for the in-memory step.
 #[derive(Default)]
 pub struct AcmeDnsStore {
     txt: RwLock<HashMap<String, Vec<Entry>>>,
     persist_path: Option<PathBuf>,
+    /// Serializes mutate+snapshot+write so snapshots reach the disk in mutation order
+    /// (#460) without the map lock being involved in the I/O.
+    persist_gate: Mutex<()>,
+    /// Test-only: runs inside the file write, standing in for a stalled fsync.
+    #[cfg(test)]
+    write_stall: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl AcmeDnsStore {
@@ -110,7 +123,7 @@ impl AcmeDnsStore {
         // A cleanup that never arrived must not serve a token forever just because
         // the process restarted while it was still on disk.
         prune_stale(&mut txt, now_secs());
-        let store = Self { txt: RwLock::new(txt), persist_path: Some(path) };
+        let store = Self { txt: RwLock::new(txt), persist_path: Some(path), ..Self::default() };
         // Prove the path is actually writable now, at startup, rather than silently
         // discovering it on the first real publish deep into an issuance attempt.
         store.persist()?;
@@ -149,26 +162,28 @@ impl AcmeDnsStore {
         }
     }
 
-    /// Write `txt` (a snapshot already taken by the caller, under whatever lock
-    /// the caller is holding) to `persist_path`, if set. Atomic: write to a
+    /// Serialize the map for persistence. Pure in-memory work, so callers may run it under
+    /// the map lock.
+    fn snapshot(&self, txt: &HashMap<String, Vec<Entry>>) -> Option<std::io::Result<Vec<u8>>> {
+        self.persist_path.as_ref()?;
+        Some(serde_json::to_vec(txt).map_err(std::io::Error::from))
+    }
+
+    /// Write an already-serialized snapshot to `persist_path`. Atomic: write to a
     /// sibling temp file, `fsync` it, then rename over the real path -- an OS-level
     /// atomic replace, so a crash mid-write can never leave a torn/partial file.
     ///
-    /// #460: takes the map by reference rather than snapshotting it itself, so
-    /// [`add_txt`](Self::add_txt)/[`set_txt`](Self::set_txt)/[`clear`](Self::clear)
-    /// can call this while STILL holding their own write guard -- mutate and
-    /// persist become one critical section, with no window for a second
-    /// concurrent mutator's write lock (acquired after the first releases it,
-    /// before the first gets around to snapshotting) to interleave such that an
-    /// earlier, now-stale snapshot is the last one written to disk, silently
-    /// dropping the later mutation from the recovery file even though in-memory
-    /// state has both.
-    fn persist_locked(&self, txt: &HashMap<String, Vec<Entry>>) -> std::io::Result<()> {
+    /// #953: touches no map lock; callers hold only `persist_gate` (or nothing, at
+    /// startup), so a slow `fsync` cannot block `txt()` readers.
+    fn write_file(&self, json: &[u8]) -> std::io::Result<()> {
         let Some(path) = &self.persist_path else { return Ok(()) };
-        let json = serde_json::to_vec(txt)?;
+        #[cfg(test)]
+        if let Some(stall) = self.write_stall.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            stall();
+        }
         let tmp_path = path.with_extension("tmp");
         let mut tmp = std::fs::File::create(&tmp_path)?;
-        tmp.write_all(&json)?;
+        tmp.write_all(json)?;
         tmp.sync_all()?;
         std::fs::rename(&tmp_path, path)?;
         // #460: the rename above is atomic (a crash mid-write leaves either the
@@ -188,66 +203,77 @@ impl AcmeDnsStore {
         Ok(())
     }
 
-    /// [`persist_locked`](Self::persist_locked) using a fresh read-lock snapshot --
-    /// only for [`open`](Self::open)'s one-time startup write-check, which has no
-    /// write guard of its own to reuse.
+    /// Persist the current map -- only for [`open`](Self::open)'s one-time startup
+    /// write-check.
     fn persist(&self) -> std::io::Result<()> {
-        self.persist_locked(&self.read())
+        let _order = self.persist_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.snapshot(&self.read()) {
+            Some(json) => self.write_file(&json?),
+            None => Ok(()),
+        }
     }
 
-    /// Publish a TXT value for `name` (ACME may need two challenges live at once,
-    /// so values accumulate). Names are matched case-insensitively.
+    /// Apply `change` to the map and persist the result (#460 ordering, #953 locking).
     ///
-    /// #460: synchronous disk I/O (create/write/fsync/rename/dir-fsync) runs while
-    /// this call still holds the store's write lock -- see
-    /// [`persist_locked`](Self::persist_locked). Callers on an async runtime (the
-    /// mutation API, [`crate::provider::Dns01Provider::SelfHosted`]) must invoke
-    /// this via `tokio::task::spawn_blocking` rather than directly from an async
-    /// fn, so a slow/contended disk stalls a blocking-pool thread instead of a
-    /// Tokio worker that also serves the public DNS responder.
-    pub fn add_txt(&self, name: &str, value: &str) {
-        let result = {
+    /// Under `persist_gate` the change and the snapshot happen inside one write-lock
+    /// critical section -- so a snapshot always reflects exactly the mutations before it,
+    /// and two mutators can never write their snapshots to disk out of order -- but the
+    /// write lock is released BEFORE any file I/O. Readers wait for the in-memory step
+    /// only. The file write still completes before this returns, so the caller (the
+    /// mutation API) keeps acknowledging only durable records.
+    fn mutate(&self, change: impl FnOnce(&mut HashMap<String, Vec<Entry>>)) {
+        let _order = self.persist_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let json = {
             let mut guard = self.write();
-            let now = now_secs();
-            prune_stale(&mut guard, now);
-            guard.entry(name.to_ascii_lowercase()).or_default().push(Entry { value: value.to_string(), published_at: now });
-            self.persist_locked(&guard)
+            change(&mut guard);
+            self.snapshot(&guard)
         };
         // Fail-soft: the in-memory map (already updated above) stays authoritative
         // for this process's lifetime regardless of persist succeeding -- a
         // transient write failure (e.g. disk full) must not block issuance, only
         // risk this particular restart's recovery. Surfaced so an operator sees it.
+        let result = match json {
+            Some(json) => json.and_then(|j| self.write_file(&j)),
+            None => Ok(()),
+        };
         if let Err(e) = result {
             eprintln!("ct-dns: WARNING -- failed to persist ACME challenge store: {e}");
         }
     }
 
-    /// Replace all TXT values for `name` with a single value. See #460 note on
+    /// Publish a TXT value for `name` (ACME may need two challenges live at once,
+    /// so values accumulate). Names are matched case-insensitively.
+    ///
+    /// #460/#953: the mutation is persisted (create/write/fsync/rename/dir-fsync) before
+    /// this returns, but never while the map lock is held -- see [`Self::mutate`].
+    /// Callers on an async runtime (the mutation API,
+    /// [`crate::provider::Dns01Provider::SelfHosted`]) should still invoke this via
+    /// `tokio::task::spawn_blocking`, so a slow disk occupies a blocking-pool thread
+    /// rather than a Tokio worker.
+    pub fn add_txt(&self, name: &str, value: &str) {
+        self.mutate(|map| {
+            let now = now_secs();
+            prune_stale(map, now);
+            map.entry(name.to_ascii_lowercase()).or_default().push(Entry { value: value.to_string(), published_at: now });
+        });
+    }
+
+    /// Replace all TXT values for `name` with a single value. See the #460/#953 note on
     /// [`add_txt`](Self::add_txt).
     pub fn set_txt(&self, name: &str, value: &str) {
-        let result = {
-            let mut guard = self.write();
+        self.mutate(|map| {
             let now = now_secs();
-            prune_stale(&mut guard, now);
-            guard.insert(name.to_ascii_lowercase(), vec![Entry { value: value.to_string(), published_at: now }]);
-            self.persist_locked(&guard)
-        };
-        if let Err(e) = result {
-            eprintln!("ct-dns: WARNING -- failed to persist ACME challenge store: {e}");
-        }
+            prune_stale(map, now);
+            map.insert(name.to_ascii_lowercase(), vec![Entry { value: value.to_string(), published_at: now }]);
+        });
     }
 
-    /// Remove all TXT values for `name` (challenge cleanup). See #460 note on
+    /// Remove all TXT values for `name` (challenge cleanup). See the #460/#953 note on
     /// [`add_txt`](Self::add_txt).
     pub fn clear(&self, name: &str) {
-        let result = {
-            let mut guard = self.write();
-            guard.remove(&name.to_ascii_lowercase());
-            self.persist_locked(&guard)
-        };
-        if let Err(e) = result {
-            eprintln!("ct-dns: WARNING -- failed to persist ACME challenge store: {e}");
-        }
+        self.mutate(|map| {
+            map.remove(&name.to_ascii_lowercase());
+        });
     }
 
     /// The TXT values currently published for `name` (empty if none).
@@ -475,7 +501,7 @@ mod tests {
 
     #[test]
     fn persist_fsyncs_the_parent_directory_and_a_normal_write_still_round_trips_460() {
-        // #460: persist_locked now does one extra real filesystem operation after
+        // #460: the file write now does one extra real filesystem operation after
         // the atomic rename -- opening the parent directory and fsync'ing it, so
         // the directory entry pointing at the renamed file is itself durable, not
         // just the file's own contents. A real crash mid-write isn't something a
@@ -491,6 +517,53 @@ mod tests {
         }
         let reopened = AcmeDnsStore::open(&path).unwrap();
         assert_eq!(reopened.txt("_acme-challenge.host.test"), vec!["tok".to_string()]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stalled_disk_write_does_not_block_dns_lookups_953() {
+        // #953: set_txt/add_txt/clear used to hold the map's write lock across the whole
+        // create/write/fsync/rename sequence, so every `txt()` on the :53 path waited for the
+        // disk. Stand in for a stalled fsync: the file write parks until released.
+        let path = temp_store_path("stalled-writer");
+        let s = std::sync::Arc::new(AcmeDnsStore::open(&path).unwrap());
+        s.set_txt("_acme-challenge.old.test", "old");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        *s.write_stall.lock().unwrap() = Some(std::sync::Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+
+        let writer = {
+            let s = s.clone();
+            std::thread::spawn(move || s.set_txt("_acme-challenge.new.test", "new"))
+        };
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the writer reached the (stalled) disk write");
+
+        // The lookups run on their own thread so a regression fails by timeout, not by hanging the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                tx.send((s.txt("_acme-challenge.old.test"), s.txt("_acme-challenge.new.test"))).unwrap();
+            })
+        };
+        let (old, new) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("txt() must answer while a disk write is stalled -- the map lock is not held across I/O");
+        assert_eq!(old, vec!["old".to_string()]);
+        assert_eq!(new, vec!["new".to_string()], "the in-memory map is already authoritative");
+        reader.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        *s.write_stall.lock().unwrap() = None;
+        drop(s);
+        let reopened = AcmeDnsStore::open(&path).unwrap();
+        assert_eq!(reopened.txt("_acme-challenge.new.test"), vec!["new".to_string()], "and it still reached the disk");
         let _ = std::fs::remove_file(&path);
     }
 
