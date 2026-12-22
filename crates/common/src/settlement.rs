@@ -780,6 +780,19 @@ impl Escrow {
         Ok(())
     }
 
+    /// Undo the most recent [`lock`](Self::lock) of `match_ref` (balance and nonce restored, id not
+    /// marked settled). Only for [`CapacityEscrow`]'s rollback; private so no caller can use it to
+    /// skip the #928 settled-id bookkeeping.
+    fn cancel_lock(&mut self, match_ref: &[u8; 32]) {
+        if let Some(rec) = self.held.remove(match_ref) {
+            let bal = self.balance(&rec.from);
+            self.balances.insert(rec.from, bal.saturating_add(rec.amount));
+            if let Some(n) = self.nonces.get_mut(&rec.from) {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
+
     /// Enumerate the `match_ref`s of every hold whose deadline has passed at `now` and that hasn't been
     /// released yet (#151 — the missing reconciliation primitive). A reconciliation loop calls this to
     /// **discover** which holds are refundable without having to track every `match_ref` it ever locked
@@ -805,6 +818,123 @@ impl Escrow {
             .into_iter()
             .filter(|match_ref| self.refund(match_ref, now).is_ok())
             .collect()
+    }
+}
+
+/// Why a [`CapacityEscrow`] operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapacityEscrowError {
+    /// No live hold or booking for this `match_ref` on the offer (never committed, released, or the
+    /// hold ran out first). Nothing was locked.
+    NotHeld { match_ref: [u8; 32] },
+    /// The hold's `to` is not the offer's provider.
+    ProviderMismatch,
+    /// The escrow ledger refused the operation (see [`EscrowError`]); nothing changed.
+    Escrow(EscrowError),
+}
+
+/// **Escrow and offer capacity as one unit** (#1239). Since #966/#1237 an offer hold ends after
+/// `min(bid expiry, 10 min)`; [`crate::channel::OfferCommitments::settle`] was never called, so a buyer
+/// who had already locked escrow could still lose the capacity to a second buyer. This type is the single
+/// place that sees both events, so they cannot drift apart:
+///
+/// - [`lock`](Self::lock) locks escrow **and** settles the hold in one `&mut self` call. The hold is
+///   checked live *before* any money moves; the lock (the only fallible step after that) runs second and
+///   `settle` third, with the same `now` and no interleaving, so it cannot fail. The states "paid but not
+///   held" and "held for ever but unpaid" are therefore both unreachable. Settling first would risk the
+///   latter (a failed lock leaves a permanent unpaid booking); locking without the pre-check would
+///   risk the former (escrow locked after the hold expired).
+/// - [`release`](Self::release), [`refund`](Self::refund) and [`refund_expired`](Self::refund_expired)
+///   free the capacity only when the escrow op itself succeeded, so replaying a receipt or a refund
+///   frees nothing a second time (the escrow's own `UnknownHold` stops it first).
+///
+/// The #928 replay protection stays inside [`Escrow`] and is not bypassed: this type only adds calls.
+#[derive(Debug, Default)]
+pub struct CapacityEscrow {
+    escrow: Escrow,
+    commitments: crate::channel::OfferCommitments,
+    /// `match_ref` -> offer it books capacity on, for every currently locked escrow.
+    booked: BTreeMap<[u8; 32], crate::channel::CapacityOffer>,
+}
+
+impl CapacityEscrow {
+    pub fn new(genesis: BTreeMap<Account, Amount>) -> Self {
+        CapacityEscrow { escrow: Escrow::new(genesis), commitments: Default::default(), booked: BTreeMap::new() }
+    }
+
+    pub fn escrow(&self) -> &Escrow {
+        &self.escrow
+    }
+
+    pub fn commitments(&self) -> &crate::channel::OfferCommitments {
+        &self.commitments
+    }
+
+    /// Reserve capacity for a cleared match (a short-lived hold, see [`crate::channel::OfferCommitments::commit`]).
+    pub fn commit(
+        &mut self,
+        offer: &crate::channel::CapacityOffer,
+        match_ref: [u8; 32],
+        units: u64,
+        bid_expires_at: u64,
+        now: u64,
+    ) -> bool {
+        self.commitments.commit(offer, match_ref, units, bid_expires_at, now)
+    }
+
+    /// Lock the buyer's escrow for a held match and turn the hold into a firm booking, atomically.
+    /// Idempotent in effect: a second lock for the same `match_ref` is refused by the escrow
+    /// ([`EscrowError::DuplicateHold`]) and changes nothing.
+    pub fn lock(
+        &mut self,
+        offer: &crate::channel::CapacityOffer,
+        hold: &Hold,
+        now: u64,
+    ) -> Result<(), CapacityEscrowError> {
+        if hold.to != offer.holder_pubkey {
+            return Err(CapacityEscrowError::ProviderMismatch);
+        }
+        if !self.commitments.is_held(offer, &hold.match_ref, now) {
+            return Err(CapacityEscrowError::NotHeld { match_ref: hold.match_ref });
+        }
+        self.escrow.lock(hold, now).map_err(CapacityEscrowError::Escrow)?;
+        if !self.commitments.settle(offer, &hold.match_ref, now) {
+            // Unreachable (checked live above, same `now`, exclusive access); undo the lock rather
+            // than ever leave money locked for capacity that is not held.
+            self.escrow.cancel_lock(&hold.match_ref);
+            return Err(CapacityEscrowError::NotHeld { match_ref: hold.match_ref });
+        }
+        self.booked.insert(hold.match_ref, offer.clone());
+        Ok(())
+    }
+
+    /// Pay the provider on a co-signed receipt and free the booking's capacity (once).
+    pub fn release(&mut self, receipt: &UsageReceipt, now: u64) -> Result<(), CapacityEscrowError> {
+        self.escrow.release(receipt).map_err(CapacityEscrowError::Escrow)?;
+        self.free(&receipt.match_ref, now);
+        Ok(())
+    }
+
+    /// Refund an expired hold to the buyer and free the booking's capacity (once).
+    pub fn refund(&mut self, match_ref: &[u8; 32], now: u64) -> Result<(), CapacityEscrowError> {
+        self.escrow.refund(match_ref, now).map_err(CapacityEscrowError::Escrow)?;
+        self.free(match_ref, now);
+        Ok(())
+    }
+
+    /// Refund every expired escrow ([`Escrow::refund_expired`]) and free each one's capacity.
+    pub fn refund_expired(&mut self, now: u64) -> Vec<[u8; 32]> {
+        let refs = self.escrow.refund_expired(now);
+        for r in &refs {
+            self.free(r, now);
+        }
+        refs
+    }
+
+    fn free(&mut self, match_ref: &[u8; 32], now: u64) {
+        if let Some(offer) = self.booked.remove(match_ref) {
+            self.commitments.end_booking(&offer, match_ref, now);
+        }
     }
 }
 
@@ -1761,5 +1891,109 @@ mod tests {
             "a block carrying a forged transfer is rejected"
         );
         assert_eq!(fresh.height(), 0, "no bad block was ever committed to the replica");
+    }
+
+    // ---- #1239: escrow lock settles the offer hold; release/refund free the capacity once ----
+
+    fn cap_offer(provider: &SigningKey, units: u64) -> crate::channel::CapacityOffer {
+        crate::channel::CapacityOffer::sign_new(
+            provider, crate::channel::CapacityKind::CloudApiQuota, vec!["m".into()], units, 100, "c".into(), 1_000, 90_000,
+        )
+    }
+
+    /// Everything the capacity tests share: 100 units, buyer A (funded), buyer B, a manual clock `t0`.
+    struct CapFixture {
+        ce: CapacityEscrow,
+        offer: crate::channel::CapacityOffer,
+        provider: SigningKey,
+        buyer_a: SigningKey,
+        t0: u64,
+    }
+
+    fn cap_fixture() -> CapFixture {
+        let provider = key(2);
+        let buyer_a = key(1);
+        let buyer_b = key(3);
+        let ce = CapacityEscrow::new(BTreeMap::from([(acct(&buyer_a), 1_000), (acct(&buyer_b), 1_000)]));
+        CapFixture { ce, offer: cap_offer(&provider, 100), provider, buyer_a, t0: 1_000 }
+    }
+
+    const MA: [u8; 32] = [0xA1; 32];
+    const MB: [u8; 32] = [0xB2; 32];
+
+    #[test]
+    fn locked_escrow_keeps_the_hold_past_600s_and_blocks_overbooking_1239() {
+        let CapFixture { mut ce, offer, provider, buyer_a, t0 } = cap_fixture();
+        assert!(ce.commit(&offer, MA, 100, 80_000, t0));
+        let hold = Hold::sign_new(&buyer_a, acct(&provider), 40, MA, 0, t0 + 50_000);
+        ce.lock(&offer, &hold, t0 + 10).expect("escrow locks on a live hold");
+        // Far beyond the 600 s hold TTL: still booked, a second buyer cannot take the capacity.
+        let late = t0 + OFFER_HOLD_TTL_SECS_TEST * 3;
+        assert_eq!(ce.commitments().remaining(&offer, late), 0, "settled booking does not expire");
+        assert!(!ce.commit(&offer, MB, 100, 80_000, late), "second buyer cannot overbook");
+    }
+
+    const OFFER_HOLD_TTL_SECS_TEST: u64 = crate::channel::OFFER_HOLD_TTL_SECS + 1;
+
+    #[test]
+    fn refund_and_release_free_capacity_exactly_once_even_when_replayed_1239() {
+        // Refund path.
+        let CapFixture { mut ce, offer, provider, buyer_a, t0 } = cap_fixture();
+        assert!(ce.commit(&offer, MA, 60, 80_000, t0));
+        let hold = Hold::sign_new(&buyer_a, acct(&provider), 40, MA, 0, t0 + 1_000);
+        ce.lock(&offer, &hold, t0).unwrap();
+        assert_eq!(ce.commitments().remaining(&offer, t0 + 1), 40);
+        assert!(matches!(ce.refund(&MA, t0 + 10), Err(CapacityEscrowError::Escrow(EscrowError::NotYetExpired { .. }))));
+        assert_eq!(ce.commitments().remaining(&offer, t0 + 10), 40, "no refund before expiry: still booked");
+        ce.refund(&MA, t0 + 1_000).expect("refund after escrow expiry");
+        assert_eq!(ce.escrow().balance(&acct(&buyer_a)), 1_000, "buyer got the money back");
+        assert_eq!(ce.commitments().remaining(&offer, t0 + 1_000), 100, "capacity returned");
+        // Another buyer books the freed units; a replayed refund must not free them again.
+        assert!(ce.commit(&offer, MB, 60, 80_000, t0 + 1_001));
+        assert!(ce.refund(&MA, t0 + 1_002).is_err(), "replayed refund is refused");
+        assert!(ce.refund_expired(t0 + 1_002).is_empty());
+        assert_eq!(ce.commitments().remaining(&offer, t0 + 1_002), 40, "second buyer's 60 still counted once");
+        // The identical bid cannot take a fresh hold after its booking ended.
+        assert!(!ce.commit(&offer, MA, 60, 80_000, t0 + 1_003));
+
+        // Release path (+ replayed receipt).
+        let CapFixture { mut ce, offer, provider, buyer_a, t0 } = cap_fixture();
+        assert!(ce.commit(&offer, MA, 60, 80_000, t0));
+        ce.lock(&offer, &Hold::sign_new(&buyer_a, acct(&provider), 40, MA, 0, t0 + 1_000), t0).unwrap();
+        let receipt = crate::channel::UsageReceipt::co_sign(
+            &provider, &buyer_a, crate::channel::CapacityKind::CloudApiQuota, "m".into(), 60, MA, t0 + 5,
+        );
+        ce.release(&receipt, t0 + 6).expect("receipt releases");
+        assert_eq!(ce.commitments().remaining(&offer, t0 + 6), 100);
+        assert!(ce.commit(&offer, MB, 100, 80_000, t0 + 7), "freed units are bookable");
+        assert!(ce.release(&receipt, t0 + 8).is_err(), "replayed receipt refused");
+        assert_eq!(ce.commitments().remaining(&offer, t0 + 8), 0, "replay did not free capacity a second time");
+    }
+
+    #[test]
+    fn escrow_expiry_sweep_frees_capacity_once_1239() {
+        let CapFixture { mut ce, offer, provider, buyer_a, t0 } = cap_fixture();
+        assert!(ce.commit(&offer, MA, 100, 80_000, t0));
+        ce.lock(&offer, &Hold::sign_new(&buyer_a, acct(&provider), 40, MA, 0, t0 + 700), t0).unwrap();
+        assert_eq!(ce.refund_expired(t0 + 700), vec![MA]);
+        assert_eq!(ce.commitments().remaining(&offer, t0 + 700), 100);
+        assert!(ce.refund_expired(t0 + 701).is_empty());
+    }
+
+    #[test]
+    fn escrow_locked_after_the_hold_expired_is_refused_and_nothing_moves_1239() {
+        let CapFixture { mut ce, offer, provider, buyer_a, t0 } = cap_fixture();
+        assert!(ce.commit(&offer, MA, 100, 80_000, t0));
+        let late = t0 + OFFER_HOLD_TTL_SECS_TEST;
+        // Another buyer takes the freed capacity first.
+        assert!(ce.commit(&offer, MB, 100, 80_000, late));
+        let hold = Hold::sign_new(&buyer_a, acct(&provider), 40, MA, 0, late + 1_000);
+        assert_eq!(ce.lock(&offer, &hold, late), Err(CapacityEscrowError::NotHeld { match_ref: MA }));
+        assert_eq!(ce.escrow().balance(&acct(&buyer_a)), 1_000, "buyer paid nothing");
+        assert_eq!(ce.escrow().held_amount(&MA), 0);
+        assert_eq!(ce.commitments().committed(&offer, late), 100, "capacity counted once, for the other buyer");
+        // A wrong provider is refused too, before anything moves.
+        let bad = Hold::sign_new(&buyer_a, acct(&key(9)), 40, MB, 0, late + 1_000);
+        assert_eq!(ce.lock(&offer, &bad, late), Err(CapacityEscrowError::ProviderMismatch));
     }
 }
