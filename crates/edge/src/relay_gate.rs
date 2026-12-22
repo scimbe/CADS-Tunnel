@@ -616,6 +616,9 @@ mod tests {
 
         // a->b: a payload far larger than `b`'s transport -> the forward write stalls.
         a_peer.write_all(&vec![b'u'; 4096]).await.unwrap();
+        // Let the relay pick that read up and park in the blocked forward write
+        // (deterministic ordering: the unbiased select could otherwise serve b first).
+        tokio::time::sleep(Duration::from_secs(1)).await;
         // b->a: the reply plus the origin's FIN.
         b_peer.write_all(b"pong").await.unwrap();
         b_peer.shutdown().await.unwrap();
@@ -642,6 +645,8 @@ mod tests {
         });
 
         a_peer.write_all(&vec![b'u'; 4096]).await.unwrap();
+        // Park the relay in the blocked forward write first (deterministic ordering).
+        tokio::time::sleep(Duration::from_secs(1)).await;
         b_peer.write_all(b"pong").await.unwrap();
         let mut got = [0u8; 4];
         tokio::time::timeout(Duration::from_secs(5), a_peer.read_exact(&mut got))
