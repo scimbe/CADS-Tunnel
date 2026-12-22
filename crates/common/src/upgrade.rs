@@ -463,6 +463,15 @@ where
 /// only AFTER `Ready` is exchanged** — the responder replies `Ready` on reachability, not on a
 /// completed handshake — so the two sides handshake concurrently and neither blocks the other.
 ///
+/// **#972 one-shot contract**: the session runners here (`run_upgradable_session_initiator*`,
+/// `run_upgradable_session_responder*`) make at most ONE upgrade attempt per relay session, at
+/// the `now` they are given; after a failed attempt the session stays on the relay for its whole
+/// lifetime and the coordinator parks. They never retry. A caller that wants periodic retries
+/// composes [`crate::noise::noise_pump_multiplexed`] with [`drive_initiator_upgrade`] /
+/// [`drive_responder_upgrade`] itself and calls the driver again with a fresh clock reading
+/// whenever [`UpgradeCoordinator::should_attempt`] says so (the coordinator's backoff does the
+/// spacing). That loop belongs to the caller (`scimbe/ct-agent`), not to this crate.
+///
 /// **#480 note**: `accept_and_establish` here takes no arguments — kept for source
 /// compatibility with this crate's real, live cross-repo caller (`scimbe/ct-agent`'s
 /// `channel_run.rs`/`p2p.rs`, both pinned by git rev — a workspace path-dependency rebuilds
