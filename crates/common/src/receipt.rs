@@ -21,6 +21,20 @@
 //! over an interval is evidence only together with the surrounding receipts' `seq`
 //! contiguity, which this verifier does check.
 //!
+//! **Per-tunnel exports and hash stubs (#939).** The chain is per *edge*: one `seq` counter and
+//! one head for every tunnel the edge serves, so the receipts of a single tunnel alone have seq
+//! gaps and `prev_hash` values pointing at other tunnels' receipts. A per-tunnel export therefore
+//! carries, in place of every other tunnel's receipt, a [`ReceiptStub`] -- only that receipt's
+//! `seq`, `prev_hash`, `hash` and `sig`, never its kind, timestamp, token hash, payload or
+//! `edge_id` -- and [`verify_entries`] checks the whole interleaved chain: seq contiguity, every
+//! link, and for a stub that the edge really signed its `hash`. What a stub does NOT let the
+//! verifier do is recompute that hash, so it cannot tell *whose* receipt a stub stands for: an
+//! exporter could present one of the owner's own receipts as a stub, and the verifier would still
+//! see a contiguous, edge-signed chain. The guarantee for the owner is therefore "every receipt
+//! shown is genuine and in place, and the chain around them is unbroken and edge-signed", not
+//! "nothing was withheld"; completeness of the owner's own receipts additionally needs the stub
+//! count to match what the edge reports. A full export (no stubs) is exactly as before.
+//!
 //! The routing token itself never appears in a receipt (it is a bearer credential):
 //! `routing_token_hash` is SHA-256 over the raw 32 token bytes, which lets a holder of
 //! the token match its own receipts without the receipt disclosing it.
@@ -83,6 +97,98 @@ pub struct Receipt {
     pub hash: String,
     /// ed25519 signature (hex, 128 chars) over the 32 raw bytes of `hash`.
     pub sig: String,
+}
+
+/// A hash stub (#939): what a per-tunnel export carries instead of ANOTHER tunnel's receipt.
+/// Just enough to keep the edge-wide chain verifiable -- position, link, the hash the next entry
+/// links to, and the edge's signature over that hash -- and nothing about the receipt's content.
+///
+/// JSON form (one export line): `{"stub":true,"seq":n,"prev_hash":"..","hash":"..","sig":".."}`;
+/// the `stub` marker is what tells it apart from a [`Receipt`] line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptStub {
+    pub seq: u64,
+    pub prev_hash: String,
+    pub hash: String,
+    pub sig: String,
+}
+
+impl ReceiptStub {
+    /// The stub of `r`: drops everything but the chain-linkage fields.
+    pub fn of(r: &Receipt) -> Self {
+        Self { seq: r.seq, prev_hash: r.prev_hash.clone(), hash: r.hash.clone(), sig: r.sig.clone() }
+    }
+}
+
+impl Serialize for ReceiptStub {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            stub: bool,
+            seq: u64,
+            prev_hash: &'a str,
+            hash: &'a str,
+            sig: &'a str,
+        }
+        Wire { stub: true, seq: self.seq, prev_hash: &self.prev_hash, hash: &self.hash, sig: &self.sig }
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReceiptStub {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            stub: bool,
+            seq: u64,
+            prev_hash: String,
+            hash: String,
+            sig: String,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        if !w.stub {
+            return Err(serde::de::Error::custom("`stub` must be true"));
+        }
+        Ok(Self { seq: w.seq, prev_hash: w.prev_hash, hash: w.hash, sig: w.sig })
+    }
+}
+
+/// One position of the edge-wide chain in a per-tunnel export: the tunnel's own full receipt, or
+/// the [`ReceiptStub`] of another tunnel's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainEntry {
+    Receipt(Receipt),
+    Stub(ReceiptStub),
+}
+
+impl ChainEntry {
+    pub fn seq(&self) -> u64 {
+        match self {
+            ChainEntry::Receipt(r) => r.seq,
+            ChainEntry::Stub(s) => s.seq,
+        }
+    }
+}
+
+impl Serialize for ChainEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ChainEntry::Receipt(r) => r.serialize(serializer),
+            ChainEntry::Stub(s) => s.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChainEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
+        if v.get("stub").is_some() {
+            ReceiptStub::deserialize(v).map(ChainEntry::Stub).map_err(serde::de::Error::custom)
+        } else {
+            Receipt::deserialize(v).map(ChainEntry::Receipt).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 /// The first line of a receipts export (`GET /portal/tunnels/:id/receipts.jsonl`):
@@ -157,12 +263,18 @@ impl std::error::Error for VerifyError {}
 /// What a verified chain attests, aggregated for a human summary.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VerifiedSummary {
-    /// Receipts verified (0 for an empty input, which is `Ok`).
+    /// Full receipts verified (0 for an empty input, which is `Ok`). Hash stubs are counted in
+    /// [`stubs`](Self::stubs), not here.
     pub count: usize,
-    /// `edge_id` shared by every receipt (`None` when empty).
+    /// Hash stubs (#939) of other tunnels' receipts that were checked for linkage and the edge's
+    /// signature; always 0 for a chain without stubs.
+    pub stubs: usize,
+    /// `edge_id` shared by every full receipt (`None` when there is none: stubs carry no `edge_id`).
     pub edge_id: Option<String>,
+    /// `seq` of the first / last chain entry, stubs included.
     pub first_seq: Option<u64>,
     pub last_seq: Option<u64>,
+    /// Timestamps of the first / last FULL receipt (a stub has none).
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
     /// The first receipt's `prev_hash` -- what a preceding export's `last_hash` must
@@ -197,18 +309,55 @@ pub fn verify_chain_anchored(
     pubkey: &[u8; 32],
     anchor: Option<&str>,
 ) -> Result<VerifiedSummary, VerifyError> {
+    verify_refs(receipts.iter().map(EntryRef::Full), pubkey, anchor)
+}
+
+/// [`verify_chain_anchored`] over a per-tunnel export that may interleave hash stubs (#939) with
+/// the tunnel's own receipts. Every entry is checked for seq contiguity and `prev_hash` linkage;
+/// a full receipt additionally for its content hash, signature and `edge_id`, a stub for the
+/// edge's signature over its `hash` (it has no content to recompute that from). An input without
+/// stubs verifies exactly as [`verify_chain_anchored`] does.
+pub fn verify_entries(
+    entries: &[ChainEntry],
+    pubkey: &[u8; 32],
+    anchor: Option<&str>,
+) -> Result<VerifiedSummary, VerifyError> {
+    verify_refs(
+        entries.iter().map(|e| match e {
+            ChainEntry::Receipt(r) => EntryRef::Full(r),
+            ChainEntry::Stub(s) => EntryRef::Stub(s),
+        }),
+        pubkey,
+        anchor,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum EntryRef<'a> {
+    Full(&'a Receipt),
+    Stub(&'a ReceiptStub),
+}
+
+fn verify_refs<'a>(
+    entries: impl Iterator<Item = EntryRef<'a>>,
+    pubkey: &[u8; 32],
+    anchor: Option<&str>,
+) -> Result<VerifiedSummary, VerifyError> {
     let key = VerifyingKey::from_bytes(pubkey).map_err(|_| VerifyError::BadPubkey)?;
     let mut summary = VerifiedSummary::default();
     let mut prev: Option<(u64, String)> = None;
-    for r in receipts {
-        let seq = r.seq;
-        if hex_decode(&r.prev_hash).filter(|b| b.len() == 32).is_none() {
+    for entry in entries {
+        let (seq, prev_hash_hex, hash_hex, sig_hex) = match entry {
+            EntryRef::Full(r) => (r.seq, &r.prev_hash, &r.hash, &r.sig),
+            EntryRef::Stub(s) => (s.seq, &s.prev_hash, &s.hash, &s.sig),
+        };
+        if hex_decode(prev_hash_hex).filter(|b| b.len() == 32).is_none() {
             return Err(VerifyError::Malformed { seq, field: "prev_hash" });
         }
-        let Some(hash_bytes) = hex_decode(&r.hash).filter(|b| b.len() == 32) else {
+        let Some(hash_bytes) = hex_decode(hash_hex).filter(|b| b.len() == 32) else {
             return Err(VerifyError::Malformed { seq, field: "hash" });
         };
-        let Some(sig_bytes) = hex_decode(&r.sig).filter(|b| b.len() == 64) else {
+        let Some(sig_bytes) = hex_decode(sig_hex).filter(|b| b.len() == 64) else {
             return Err(VerifyError::Malformed { seq, field: "sig" });
         };
         // Linkage first: a broken chain is the more specific finding than a receipt
@@ -219,11 +368,8 @@ pub fn verify_chain_anchored(
                 if seq != expected {
                     return Err(VerifyError::SeqGap { seq, expected });
                 }
-                if r.prev_hash != *prev_hash {
+                if *prev_hash_hex != *prev_hash {
                     return Err(VerifyError::BrokenLink { seq });
-                }
-                if summary.edge_id.as_deref() != Some(r.edge_id.as_str()) {
-                    return Err(VerifyError::EdgeIdMismatch { seq });
                 }
             }
             None => {
@@ -233,30 +379,41 @@ pub fn verify_chain_anchored(
                     None => None,
                 };
                 if let Some(required) = required {
-                    if !r.prev_hash.eq_ignore_ascii_case(required) {
+                    if !prev_hash_hex.eq_ignore_ascii_case(required) {
                         return Err(VerifyError::BrokenLink { seq });
                     }
                 }
-                summary.edge_id = Some(r.edge_id.clone());
                 summary.first_seq = Some(seq);
-                summary.first_ts = Some(r.ts);
-                summary.first_prev_hash = Some(r.prev_hash.clone());
-                summary.from_genesis = seq == 1 && r.prev_hash.eq_ignore_ascii_case(GENESIS_PREV_HASH);
+                summary.first_prev_hash = Some(prev_hash_hex.clone());
+                summary.from_genesis = seq == 1 && prev_hash_hex.eq_ignore_ascii_case(GENESIS_PREV_HASH);
             }
         }
-        if content_hash(r) != hash_bytes.as_slice() {
-            return Err(VerifyError::HashMismatch { seq });
+        if let EntryRef::Full(r) = entry {
+            match summary.edge_id.as_deref() {
+                Some(e) if e != r.edge_id => return Err(VerifyError::EdgeIdMismatch { seq }),
+                Some(_) => {}
+                None => summary.edge_id = Some(r.edge_id.clone()),
+            }
+            if content_hash(r) != hash_bytes.as_slice() {
+                return Err(VerifyError::HashMismatch { seq });
+            }
         }
         let sig = Signature::from_slice(&sig_bytes).map_err(|_| VerifyError::Malformed { seq, field: "sig" })?;
         if key.verify(&hash_bytes, &sig).is_err() {
             return Err(VerifyError::BadSignature { seq });
         }
-        tally(&mut summary, r);
-        summary.count += 1;
+        match entry {
+            EntryRef::Full(r) => {
+                tally(&mut summary, r);
+                summary.count += 1;
+                summary.first_ts.get_or_insert(r.ts);
+                summary.last_ts = Some(r.ts);
+            }
+            EntryRef::Stub(_) => summary.stubs += 1,
+        }
         summary.last_seq = Some(seq);
-        summary.last_ts = Some(r.ts);
-        summary.last_hash = Some(r.hash.clone());
-        prev = Some((seq, r.hash.clone()));
+        summary.last_hash = Some(hash_hex.clone());
+        prev = Some((seq, hash_hex.clone()));
     }
     Ok(summary)
 }
@@ -404,7 +561,19 @@ fn write_canonical(v: &Value, out: &mut String) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedExport {
     pub header: ExportHeader,
+    /// The tunnel's own full receipts, in order -- stubs left out. Equal to the whole chain for
+    /// an export without stubs; verify with [`verify_entries`] over [`entries`](Self::entries)
+    /// whenever [`has_stubs`](Self::has_stubs).
     pub receipts: Vec<Receipt>,
+    /// Every line after the header in order, hash stubs (#939) included.
+    pub entries: Vec<ChainEntry>,
+}
+
+impl ParsedExport {
+    /// Whether the export carries hash stubs of other tunnels' receipts.
+    pub fn has_stubs(&self) -> bool {
+        self.entries.iter().any(|e| matches!(e, ChainEntry::Stub(_)))
+    }
 }
 
 /// Why an export file could not be parsed. `line` is 1-based.
@@ -435,12 +604,16 @@ pub fn parse_jsonl(text: &str) -> Result<ParsedExport, ParseError> {
     let (_, header_line) = lines.next().ok_or(ParseError::Empty)?;
     let header: ExportHeader = serde_json::from_str(header_line).map_err(|e| ParseError::BadHeader(e.to_string()))?;
     let mut receipts = Vec::new();
+    let mut entries = Vec::new();
     for (idx, line) in lines {
-        let r: Receipt =
+        let e: ChainEntry =
             serde_json::from_str(line).map_err(|e| ParseError::BadReceipt { line: idx + 1, error: e.to_string() })?;
-        receipts.push(r);
+        if let ChainEntry::Receipt(r) = &e {
+            receipts.push(r.clone());
+        }
+        entries.push(e);
     }
-    Ok(ParsedExport { header, receipts })
+    Ok(ParsedExport { header, receipts, entries })
 }
 
 /// Render an export: the header line, then one receipt per line, `\n`-terminated.
@@ -449,6 +622,18 @@ pub fn to_jsonl(header: &ExportHeader, receipts: &[Receipt]) -> String {
     out.push('\n');
     for r in receipts {
         out.push_str(&serde_json::to_string(r).unwrap_or_default());
+        out.push('\n');
+    }
+    out
+}
+
+/// [`to_jsonl`] for a per-tunnel export that interleaves hash stubs (#939) with the tunnel's
+/// receipts. Without stubs the output is byte-identical to [`to_jsonl`]'s.
+pub fn to_jsonl_entries(header: &ExportHeader, entries: &[ChainEntry]) -> String {
+    let mut out = serde_json::to_string(header).unwrap_or_default();
+    out.push('\n');
+    for e in entries {
+        out.push_str(&serde_json::to_string(e).unwrap_or_default());
         out.push('\n');
     }
     out
@@ -720,5 +905,144 @@ mod tests {
         // Blank lines are tolerated.
         let spaced = text.replace('\n', "\n\n");
         assert_eq!(parse_jsonl(&spaced).unwrap().receipts.len(), 5);
+    }
+
+    /// A five-receipt edge chain interleaving two tunnels: A, B, B, A, B (seq 1..=5).
+    fn interleaved_chain() -> (Vec<Receipt>, String, String) {
+        let s = signer();
+        let (a, b) = (routing_token_hash(&[0xAAu8; 32]), routing_token_hash(&[0xBBu8; 32]));
+        let mut out: Vec<Receipt> = Vec::new();
+        let mut prev = GENESIS_PREV_HASH.to_string();
+        for (i, tok) in [&a, &b, &b, &a, &b].into_iter().enumerate() {
+            let r = s.sign(
+                i as u64 + 1,
+                &prev,
+                1_000 + i as i64,
+                KIND_SESSION_OPEN,
+                tok,
+                serde_json::json!({ "connected_at": 1_000 + i as i64, "transport": "quic" }),
+            );
+            prev = r.hash.clone();
+            out.push(r);
+        }
+        (out, a, b)
+    }
+
+    /// The per-tunnel export of tunnel `own`: its receipts in full, everyone else's as stubs.
+    fn export_for(chain: &[Receipt], own: &str) -> Vec<ChainEntry> {
+        chain
+            .iter()
+            .map(|r| {
+                if r.routing_token_hash == own {
+                    ChainEntry::Receipt(r.clone())
+                } else {
+                    ChainEntry::Stub(ReceiptStub::of(r))
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_per_tunnel_export_with_stubs_verifies_where_the_bare_receipts_cannot_939() {
+        let (chain, a, b) = interleaved_chain();
+        // The bug: tunnel A's receipts alone (seq 1 and 4) have a gap -- verify_chain rejects them.
+        let own: Vec<Receipt> = chain.iter().filter(|r| r.routing_token_hash == a).cloned().collect();
+        assert_eq!(verify_chain(&own, &pubkey()).unwrap_err(), VerifyError::SeqGap { seq: 4, expected: 2 });
+
+        // The fix: stubs for B's receipts make the same export verify end to end.
+        let entries = export_for(&chain, &a);
+        let sum = verify_entries(&entries, &pubkey(), None).expect("export with stubs verifies");
+        assert_eq!((sum.count, sum.stubs), (2, 3));
+        assert!(sum.from_genesis);
+        assert_eq!((sum.first_seq, sum.last_seq), (Some(1), Some(5)));
+        assert_eq!((sum.first_ts, sum.last_ts), (Some(1_000), Some(1_003)));
+        assert_eq!(sum.sessions_opened, 2, "only the owner's own receipts are tallied");
+        assert_eq!(sum.last_hash.as_deref(), Some(chain[4].hash.as_str()));
+        // The other tunnel's export verifies the same way, with the roles swapped.
+        let sum_b = verify_entries(&export_for(&chain, &b), &pubkey(), None).unwrap();
+        assert_eq!((sum_b.count, sum_b.stubs), (3, 2));
+
+        // A tail starting at a stub anchors to the previous export's last hash.
+        let tail = &entries[1..];
+        assert!(verify_entries(tail, &pubkey(), Some(&chain[0].hash)).is_ok());
+        assert_eq!(
+            verify_entries(tail, &pubkey(), Some(GENESIS_PREV_HASH)).unwrap_err(),
+            VerifyError::BrokenLink { seq: 2 }
+        );
+    }
+
+    #[test]
+    fn a_stub_reveals_nothing_but_position_link_hash_and_signature_939() {
+        let (chain, a, _) = interleaved_chain();
+        let ChainEntry::Stub(stub) = export_for(&chain, &a).remove(1) else { panic!("seq 2 is B's") };
+        let line = serde_json::to_string(&stub).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["hash", "prev_hash", "seq", "sig", "stub"]);
+        let secrets: [&str; 4] = [&chain[1].routing_token_hash, "session_open", "quic", "edge-test"];
+        for secret in secrets {
+            assert!(!line.contains(secret), "stub line must not carry {secret}");
+        }
+    }
+
+    #[test]
+    fn tampering_with_a_stub_or_dropping_one_is_detected_939() {
+        let (chain, a, _) = interleaved_chain();
+        // A stub whose hash was swapped: the edge never signed that hash.
+        let mut entries = export_for(&chain, &a);
+        if let ChainEntry::Stub(s) = &mut entries[1] {
+            s.hash = hex_encode(&[0x11u8; 32]);
+        }
+        assert_eq!(verify_entries(&entries, &pubkey(), None).unwrap_err(), VerifyError::BadSignature { seq: 2 });
+        // A stub that lost its link to the entry before it.
+        let mut entries = export_for(&chain, &a);
+        if let ChainEntry::Stub(s) = &mut entries[2] {
+            s.prev_hash = hex_encode(&[0x22u8; 32]);
+        }
+        assert_eq!(verify_entries(&entries, &pubkey(), None).unwrap_err(), VerifyError::BrokenLink { seq: 3 });
+        // A dropped stub is a seq gap, like a dropped receipt.
+        let mut entries = export_for(&chain, &a);
+        entries.remove(2);
+        assert_eq!(
+            verify_entries(&entries, &pubkey(), None).unwrap_err(),
+            VerifyError::SeqGap { seq: 4, expected: 3 }
+        );
+        // A tampered full receipt between stubs is still caught by its content hash.
+        let mut entries = export_for(&chain, &a);
+        if let ChainEntry::Receipt(r) = &mut entries[3] {
+            r.payload["transport"] = Value::from("tcp-fallback");
+        }
+        assert_eq!(verify_entries(&entries, &pubkey(), None).unwrap_err(), VerifyError::HashMismatch { seq: 4 });
+        // Stubs signed by another key do not verify under the edge's.
+        let other = ReceiptSigner::from_seed(&[0x01u8; 32], EDGE_ID).pubkey_bytes();
+        assert_eq!(
+            verify_entries(&export_for(&chain, &a), &other, None).unwrap_err(),
+            VerifyError::BadSignature { seq: 1 }
+        );
+    }
+
+    #[test]
+    fn exports_with_stubs_round_trip_and_a_full_export_is_unchanged_939() {
+        let (chain, a, _) = interleaved_chain();
+        let header = ExportHeader { pubkey: signer().pubkey_hex(), edge_id: EDGE_ID.into(), tunnel: Some("a".into()) };
+        let entries = export_for(&chain, &a);
+        let text = to_jsonl_entries(&header, &entries);
+        let parsed = parse_jsonl(&text).unwrap();
+        assert_eq!(parsed.entries, entries);
+        assert!(parsed.has_stubs());
+        assert_eq!(parsed.receipts.len(), 2, "receipts holds the owner's full receipts only");
+        assert!(verify_entries(&parsed.entries, &pubkey_from_hex(&parsed.header.pubkey).unwrap(), None).is_ok());
+
+        // Without stubs the new writer is byte-identical to the old one and parses as before.
+        let full: Vec<ChainEntry> = sample_chain().into_iter().map(ChainEntry::Receipt).collect();
+        assert_eq!(to_jsonl_entries(&header, &full), to_jsonl(&header, &sample_chain()));
+        let parsed = parse_jsonl(&sample_jsonl()).unwrap();
+        assert!(!parsed.has_stubs());
+        assert_eq!(parsed.entries.len(), parsed.receipts.len());
+
+        // A line that claims to be a stub but is malformed is reported at its line.
+        let bad = text.replacen("\"stub\":true", "\"stub\":false", 1);
+        assert!(matches!(parse_jsonl(&bad).unwrap_err(), ParseError::BadReceipt { line: 3, .. }));
     }
 }

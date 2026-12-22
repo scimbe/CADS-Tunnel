@@ -24,7 +24,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use ct_common::receipt::{parse_jsonl, pubkey_from_hex, verify_chain_anchored, VerifiedSummary, GENESIS_PREV_HASH};
+use ct_common::receipt::{parse_jsonl, pubkey_from_hex, verify_entries, ChainEntry, VerifiedSummary, GENESIS_PREV_HASH};
 
 const USAGE: &str = "usage: verify_receipts <receipts.jsonl> [--pubkey <64 hex>] [--anchor <64 hex>]";
 
@@ -107,7 +107,9 @@ fn run(args: &[String], out: &mut dyn Write) -> u8 {
         }
     }
 
-    let result = verify_chain_anchored(&export.receipts, &pubkey, anchor);
+    // #939: a per-tunnel export may interleave hash stubs of other tunnels' receipts; an export
+    // without any verifies exactly as before.
+    let result = verify_entries(&export.entries, &pubkey, anchor);
     let _ = writeln!(out, "file:      {}", opts.file);
     let _ = writeln!(out, "edge_id:   {}", export.header.edge_id);
     if let Some(t) = &export.header.tunnel {
@@ -124,7 +126,7 @@ fn run(args: &[String], out: &mut dyn Write) -> u8 {
             // Everything before the failing seq verified; say how much that was.
             let verified_before = e
                 .seq()
-                .and_then(|failing| export.receipts.iter().position(|r| r.seq == failing))
+                .and_then(|failing| export.entries.iter().position(|e: &ChainEntry| e.seq() == failing))
                 .unwrap_or(0);
             let _ = writeln!(out, "verified:  {verified_before} receipt(s) before the failure");
             match e.seq() {
@@ -152,6 +154,9 @@ fn print_summary(out: &mut dyn Write, s: &VerifiedSummary, anchor: Option<&str>)
         None => "mid-chain (prev_hash of the first receipt not checked; pass --anchor)",
     };
     let _ = writeln!(out, "receipts:  {} (seq {first}..{last}, {start})", s.count);
+    if s.stubs > 0 {
+        let _ = writeln!(out, "stubs:     {} hash stub(s) of other tunnels' receipts (linkage and edge signature checked)", s.stubs);
+    }
     if let Some((a, b)) = s.first_ts.zip(s.last_ts) {
         let _ = writeln!(out, "span:      {} .. {} ({} s)", iso_utc(a), iso_utc(b), b.saturating_sub(a));
     }
@@ -264,6 +269,37 @@ mod tests {
         assert!(out.contains("FAILED at seq 1") && out.contains("prev_hash"), "{out}");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&gapped);
+    }
+
+    /// #939: a per-tunnel export that interleaves hash stubs verifies, and a corrupted stub is
+    /// named by its seq.
+    #[test]
+    fn verify_receipts_accepts_hash_stubs_and_rejects_a_corrupted_one_939() {
+        use ct_common::receipt::test_support::{sample_chain, EDGE_ID};
+        use ct_common::receipt::{to_jsonl_entries, ExportHeader, ReceiptStub};
+        let header = ExportHeader { pubkey: signer().pubkey_hex(), edge_id: EDGE_ID.into(), tunnel: Some("demo".into()) };
+        // Positions 2 and 4 stand in for another tunnel's receipts.
+        let mut entries: Vec<ChainEntry> = sample_chain()
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| if i == 1 || i == 3 { ChainEntry::Stub(ReceiptStub::of(&r)) } else { ChainEntry::Receipt(r) })
+            .collect();
+        let path = temp_file(&to_jsonl_entries(&header, &entries));
+        let (code, out) = run_capturing(&[&path]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("receipts: OK (3 verified)"), "{out}");
+        assert!(out.contains("seq 1..5, from genesis"), "{out}");
+        assert!(out.contains("2 hash stub(s)"), "{out}");
+        let _ = std::fs::remove_file(&path);
+
+        if let ChainEntry::Stub(st) = &mut entries[3] {
+            st.hash = "11".repeat(32);
+        }
+        let path = temp_file(&to_jsonl_entries(&header, &entries));
+        let (code, out) = run_capturing(&[&path]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("FAILED at seq 4") && out.contains("signature"), "{out}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

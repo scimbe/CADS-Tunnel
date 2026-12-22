@@ -12,7 +12,7 @@
 
 use super::*;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
-use ct_common::receipt::{to_jsonl, ExportHeader, Receipt};
+use ct_common::receipt::{to_jsonl_entries, ChainEntry, ExportHeader, Receipt};
 
 /// Receipts asked of the edge per export -- the edge route's own page cap
 /// (`crates/edge/src/admin.rs`). A longer chain is exported in pages: the file's last
@@ -34,6 +34,20 @@ struct EdgeReceiptsPage {
     edge_id: String,
     #[serde(default)]
     receipts: Vec<Receipt>,
+    /// #939: the edge-wide chain with hash stubs for other tunnels' receipts, answered to
+    /// `stubs=1`. Absent from an edge that predates it -- the page is then the own-receipts-only
+    /// `receipts`, exactly the export this module wrote before.
+    #[serde(default)]
+    entries: Option<Vec<ChainEntry>>,
+}
+
+impl EdgeReceiptsPage {
+    fn into_entries(self) -> (String, String, Vec<ChainEntry>) {
+        let entries = self
+            .entries
+            .unwrap_or_else(|| self.receipts.into_iter().map(ChainEntry::Receipt).collect());
+        (self.pubkey, self.edge_id, entries)
+    }
 }
 
 /// The routes this module owns; merged into the portal API router by its builder.
@@ -66,8 +80,9 @@ async fn tunnel_receipts_jsonl(
         Ok(page) => page,
         Err(why) => return (StatusCode::BAD_GATEWAY, why).into_response(),
     };
-    let header = ExportHeader { pubkey: page.pubkey, edge_id: page.edge_id, tunnel: Some(tunnel.name.clone()) };
-    let body = to_jsonl(&header, &page.receipts);
+    let (pubkey, edge_id, entries) = page.into_entries();
+    let header = ExportHeader { pubkey, edge_id, tunnel: Some(tunnel.name.clone()) };
+    let body = to_jsonl_entries(&header, &entries);
     // `tunnel.id` is this deployment's own hex id (owner-scoped lookup above), so it is
     // safe inside a quoted filename.
     let filename = match q.since {
@@ -94,7 +109,9 @@ async fn edge_receipts(st: &ApiState, routing_token_hex: &str, since: Option<u64
     // #936: token in the `x-ct-routing-token` header, not the URL. No URL-form fallback: this
     // route answers 404 itself when receipts are disabled, so a 404 is ambiguous with an old
     // edge (which the 404 branch below already reports as "does not support them yet").
-    let mut query = vec![("limit", EXPORT_LIMIT.to_string())];
+    // #939: `stubs=1` -- an edge serving several tunnels then answers with hash stubs for the
+    // other tunnels' receipts, so the export verifies on its own; an older edge ignores it.
+    let mut query = vec![("limit", EXPORT_LIMIT.to_string()), ("stubs", "1".to_string())];
     if let Some(since) = since {
         query.push(("since", since.to_string()));
     }
@@ -291,14 +308,57 @@ mod tests {
 
         let (token_hex, query) = asked.lock().unwrap().clone().expect("the edge was asked");
         assert_eq!(token_hex, t.routing_token, "asked about this tunnel's routing token");
-        assert_eq!(query.as_deref(), Some("limit=1000"), "no `since` -> from the oldest retained");
+        assert_eq!(query.as_deref(), Some("limit=1000&stubs=1"), "no `since` -> from the oldest retained; stubs asked for (#939)");
 
         // `since` passes through as the edge's exclusive cursor and names the file.
         let (status, headers, _) =
             get(&app, &format!("/portal/tunnels/{}/receipts.jsonl?since=3", t.id), Some("alice")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(asked.lock().unwrap().clone().unwrap().1.as_deref(), Some("limit=1000&since=3"));
+        assert_eq!(asked.lock().unwrap().clone().unwrap().1.as_deref(), Some("limit=1000&stubs=1&since=3"));
         assert!(headers[CONTENT_DISPOSITION].to_str().unwrap().contains("-since-3.jsonl"));
+    }
+
+    /// #939: an edge that answers `stubs=1` with `entries` yields an export that interleaves hash
+    /// stubs, which verifies on its own and carries nothing of the other tunnel; an older edge's
+    /// `receipts`-only reply (the other tests' mock) still exports exactly as before.
+    #[tokio::test]
+    async fn receipts_export_interleaves_hash_stubs_from_the_edges_entries_939() {
+        let s = signer();
+        let mine = receipt::routing_token_hash(&[0x5Au8; 32]);
+        let other = receipt::routing_token_hash(&[0x5Bu8; 32]);
+        let r1 = s.sign(1, receipt::GENESIS_PREV_HASH, 10, receipt::KIND_SESSION_OPEN, &mine, serde_json::json!({ "connected_at": 10, "transport": "quic" }));
+        let r2 = s.sign(2, &r1.hash, 11, receipt::KIND_SESSION_OPEN, &other, serde_json::json!({ "connected_at": 11, "transport": "quic" }));
+        let r3 = s.sign(3, &r2.hash, 12, receipt::KIND_SESSION_CLOSE, &mine, serde_json::json!({ "bytes_in": 1, "bytes_out": 2, "connected_at": 10, "disconnected_at": 12, "reason": "removed" }));
+        let entries = vec![
+            receipt::ChainEntry::Receipt(r1),
+            receipt::ChainEntry::Stub(receipt::ReceiptStub::of(&r2)),
+            receipt::ChainEntry::Receipt(r3),
+        ];
+        let body_json = serde_json::json!({
+            "pubkey": s.pubkey_hex(), "edge_id": "edge-78", "receipts": [], "entries": entries,
+        });
+        let mock = Router::new().route(
+            "/internal/tunnel/receipts",
+            axum::routing::get(move || {
+                let body_json = body_json.clone();
+                async move { Json(body_json) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let (app, tunnels) = app_with_edge(Some(format!("http://{addr}")));
+        let t = tunnels.create("alice", "web", None).unwrap().created().expect("created");
+
+        let (status, _, body) = get(&app, &format!("/portal/tunnels/{}/receipts.jsonl", t.id), Some("alice")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.lines().count(), 4, "header + 2 receipts + 1 stub:\n{body}");
+        assert!(!body.contains(&other), "nothing of the other tunnel but its stub");
+        let parsed = receipt::parse_jsonl(&body).expect("well-formed export");
+        assert!(parsed.has_stubs());
+        let key = receipt::pubkey_from_hex(&parsed.header.pubkey).unwrap();
+        let sum = receipt::verify_entries(&parsed.entries, &key, None).expect("verifies offline, from genesis");
+        assert_eq!((sum.count, sum.stubs, sum.from_genesis), (2, 1, true));
     }
 
     #[tokio::test]

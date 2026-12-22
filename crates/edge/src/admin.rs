@@ -894,6 +894,12 @@ struct TunnelReceiptsQuery {
     /// absent -> [`RECEIPTS_DEFAULT_LIMIT`].
     #[serde(default)]
     limit: Option<usize>,
+    /// #939: `stubs=1` asks for the edge-wide chain as this tunnel sees it -- its receipts in full
+    /// and a hash stub for every position held by another tunnel -- in `entries` (`receipts` is
+    /// then empty), so the page verifies on its own. Absent -> the unchanged own-receipts-only
+    /// reply, which an older control plane keeps using.
+    #[serde(default)]
+    stubs: Option<u8>,
 }
 
 const RECEIPTS_DEFAULT_LIMIT: usize = 200;
@@ -904,8 +910,12 @@ struct TunnelReceiptsResp {
     /// The key the chain verifies under (same as [`receipts_pubkey`]'s).
     pubkey: String,
     edge_id: String,
-    /// Ascending by `seq`; empty for a token with no retained receipts.
+    /// Ascending by `seq`; empty for a token with no retained receipts. Always empty on a
+    /// `stubs=1` request, whose answer is in `entries`.
     receipts: Vec<ct_common::receipt::Receipt>,
+    /// #939: present only on a `stubs=1` request -- see [`TunnelReceiptsQuery::stubs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entries: Option<Vec<ct_common::receipt::ChainEntry>>,
 }
 
 /// `GET /internal/tunnel/receipts/:token_hex?since=<seq>&limit=<n>` (#782): the token's
@@ -970,17 +980,29 @@ async fn tunnel_receipts_inner(
     let since = q.since.unwrap_or(0);
     // #1037: up to `limit` (cap 1000) rows is a blocking SQLite read; move it off
     // the Tokio worker the same way `tunnel_history` does.
-    let receipts = tokio::task::spawn_blocking(move || history.receipts_for(&token_hash, since, limit))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|e| {
-            eprintln!("ct-edge: receipts read failed: {e} (#782)");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let with_stubs = q.stubs == Some(1);
+    let (receipts, entries) = tokio::task::spawn_blocking(move || {
+        if with_stubs {
+            history
+                .receipt_chain_for(&token_hash, since, limit)
+                .map(|e| (Vec::new(), Some(e)))
+        } else {
+            history
+                .receipts_for(&token_hash, since, limit)
+                .map(|r| (r, None))
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|e| {
+        eprintln!("ct-edge: receipts read failed: {e} (#782)");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(Json(TunnelReceiptsResp {
         pubkey,
         edge_id,
         receipts,
+        entries,
     }))
 }
 
@@ -1955,6 +1977,61 @@ mod tests {
             .status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    /// #939: `stubs=1` serves the edge-wide chain as the asked tunnel sees it; without it the
+    /// reply keeps its old shape (no `entries` key) so an older control plane is unaffected.
+    #[tokio::test]
+    async fn receipts_route_serves_hash_stubs_only_on_request_939() {
+        use crate::tunnel_history::{SqliteTunnelHistory, TRANSPORT_QUIC};
+        use ct_common::receipt::{self, ChainEntry, ReceiptSigner};
+
+        let state = Arc::new(EdgeState::<Connection>::new());
+        let secret = [0x83u8; 32];
+        state.set_admin_token(secret);
+        let secret_hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        let signer = ReceiptSigner::from_seed(&[0x83u8; 32], "edge-83");
+        let key = signer.pubkey_bytes();
+        let history = Arc::new(SqliteTunnelHistory::open_in_memory().unwrap().with_receipts(signer).unwrap());
+        state.set_tunnel_history(history.clone());
+        let (a, b) = (RoutingToken([0x7a; 32]), RoutingToken([0x7b; 32]));
+        let (ha, hb) = (
+            crate::tunnel_history::routing_token_hex(&a),
+            crate::tunnel_history::routing_token_hex(&b),
+        );
+        history.open_session(&ha, TRANSPORT_QUIC, 1_000).unwrap(); // seq 1
+        history.open_session(&hb, TRANSPORT_QUIC, 1_001).unwrap(); // seq 2
+        history.close_session(&ha, 1_002, "removed").unwrap(); // seq 3
+
+        let fetch = |query: &'static str| {
+            let app = admin_router(state.clone());
+            let req = Request::get(format!("/internal/tunnel/receipts/{ha}{query}"))
+                .header("x-ct-admin-token", secret_hex.clone())
+                .body(Body::empty())
+                .unwrap();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
+            }
+        };
+
+        // Without `stubs`: the old shape, own receipts only, no `entries` key.
+        let body = fetch("").await;
+        let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(raw.get("entries").is_none());
+        assert_eq!(raw["receipts"].as_array().unwrap().len(), 2);
+
+        // With `stubs=1`: `entries` carries the whole interleaved chain, verifiable on its own,
+        // and nothing of tunnel b but its stub.
+        let body = fetch("?stubs=1").await;
+        let parsed: TunnelReceiptsResp = serde_json::from_slice(&body).unwrap();
+        assert!(parsed.receipts.is_empty());
+        let entries = parsed.entries.expect("entries on stubs=1");
+        assert!(matches!(entries[1], ChainEntry::Stub(_)));
+        let sum = receipt::verify_entries(&entries, &key, None).expect("the page verifies without tunnel b's data");
+        assert_eq!((sum.count, sum.stubs), (2, 1));
+        assert!(!String::from_utf8_lossy(&body).contains(&receipt::routing_token_hash(&b.0)));
     }
 
     /// Same bug class as ct-agent#36: a 64-BYTE string containing a multi-byte UTF-8
