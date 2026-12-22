@@ -3144,6 +3144,12 @@ impl SqliteTunnelStore {
              CREATE INDEX IF NOT EXISTS idx_tunnel_alert_deliveries_tunnel_ts
                  ON tunnel_alert_deliveries (tunnel_id, ts);",
         )?;
+        // #1023: the pending-redelivery marker of a transition whose delivery failed -- additive,
+        // nullable/defaulted columns, so a database file written by an older binary upgrades in
+        // place and an older binary keeps working on a newer file (it ignores the columns).
+        ensure_column(&conn, "tunnel_alerts", "retry_event", "TEXT")?;
+        ensure_column(&conn, "tunnel_alerts", "retry_attempts", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "tunnel_alerts", "retry_next_at", "INTEGER")?;
         // ===== #777 dead-man alerts (end) =====
         // #781 (fleet view): the last successful bridge probe per tunnel -- the agent
         // version `bridge/status` reported and the readiness flags `bridge/config`
@@ -5656,6 +5662,20 @@ pub struct AlertRow {
     pub secret_hex: String,
     pub name: String,
     pub routing_token: String,
+    /// #1023: a state-transition delivery that failed and is waiting to be redelivered on a
+    /// later tick; `None` when nothing is pending.
+    pub retry: Option<AlertRetry>,
+}
+
+/// #1023: the pending redelivery of an alert's last transition event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertRetry {
+    /// `"tunnel.down"` | `"tunnel.up"` -- the event to send again (the same one that failed).
+    pub event: String,
+    /// Redeliveries already attempted on later ticks (0 right after the initial failure).
+    pub attempts: i64,
+    /// Unix seconds before which it is not tried again.
+    pub next_at: i64,
 }
 
 /// One `tunnel_alert_deliveries` row: what was sent (or refused) when, and how it went.
@@ -5728,7 +5748,8 @@ impl SqliteTunnelStore {
             Some(_) => {
                 tx.execute(
                     "UPDATE tunnel_alerts
-                     SET webhook_url = ?1, threshold_secs = ?2, enabled = 1, state = 'unknown', state_since = ?3
+                     SET webhook_url = ?1, threshold_secs = ?2, enabled = 1, state = 'unknown', state_since = ?3,
+                         retry_event = NULL, retry_attempts = 0, retry_next_at = NULL
                      WHERE tunnel_id = ?4 AND subject = ?5",
                     params![webhook_url, threshold_secs, now, tunnel_id, subject],
                 )?;
@@ -5797,11 +5818,17 @@ impl SqliteTunnelStore {
     }
 
     fn alert_row_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlertRow> {
+        let retry_event: Option<String> = r.get(15)?;
+        let retry_attempts: i64 = r.get(16)?;
+        let retry_next_at: Option<i64> = r.get(17)?;
         Ok(AlertRow {
             alert: Self::alert_from_row(r)?,
             secret_hex: r.get(12)?,
             name: r.get(13)?,
             routing_token: r.get(14)?,
+            retry: retry_event
+                .zip(retry_next_at)
+                .map(|(event, next_at)| AlertRetry { event, attempts: retry_attempts, next_at }),
         })
     }
 
@@ -5811,7 +5838,7 @@ impl SqliteTunnelStore {
         self.read()
             .query_row(
                 &format!(
-                    "SELECT {ALERT_COLUMNS}, a.secret_hex, t.name, t.routing_token
+                    "SELECT {ALERT_COLUMNS}, a.secret_hex, t.name, t.routing_token, a.retry_event, a.retry_attempts, a.retry_next_at
                      FROM tunnel_alerts a JOIN subject_tunnels t ON t.id = a.tunnel_id AND t.subject = a.subject
                      WHERE a.tunnel_id = ?1 AND a.subject = ?2"
                 ),
@@ -5826,7 +5853,7 @@ impl SqliteTunnelStore {
     pub fn all_enabled_alerts(&self) -> rusqlite::Result<Vec<AlertRow>> {
         let conn = self.read();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {ALERT_COLUMNS}, a.secret_hex, t.name, t.routing_token
+            "SELECT {ALERT_COLUMNS}, a.secret_hex, t.name, t.routing_token, a.retry_event, a.retry_attempts, a.retry_next_at
              FROM tunnel_alerts a JOIN subject_tunnels t ON t.id = a.tunnel_id AND t.subject = a.subject
              WHERE a.enabled = 1 ORDER BY a.tunnel_id"
         ))?;
@@ -5842,7 +5869,7 @@ impl SqliteTunnelStore {
         self.read()
             .query_row(
                 &format!(
-                    "SELECT {ALERT_COLUMNS}, a.secret_hex, t.name, t.routing_token
+                    "SELECT {ALERT_COLUMNS}, a.secret_hex, t.name, t.routing_token, a.retry_event, a.retry_attempts, a.retry_next_at
                      FROM tunnel_alerts a JOIN subject_tunnels t ON t.id = a.tunnel_id AND t.subject = a.subject
                      WHERE a.tunnel_id = ?1 AND a.enabled = 1"
                 ),
@@ -5858,12 +5885,53 @@ impl SqliteTunnelStore {
     /// changes the secret/creation time -- either makes this a no-op, so a decision taken
     /// against the old configuration can never overwrite the new one. `Ok(false)` = lost.
     pub fn set_alert_state_if_unchanged(&self, seen: &AlertRow, state: &str, since: i64) -> rusqlite::Result<bool> {
+        self.set_alert_state_and_retry_if_unchanged(seen, state, since, None)
+    }
+
+    /// [`set_alert_state_if_unchanged`](Self::set_alert_state_if_unchanged) that also writes the
+    /// pending-redelivery marker in the same statement (#1023): `retry = Some((event, attempts,
+    /// next_at))` marks `event` for redelivery, `None` clears any marker -- a state change always
+    /// retires what was pending for the old state.
+    pub fn set_alert_state_and_retry_if_unchanged(
+        &self,
+        seen: &AlertRow,
+        state: &str,
+        since: i64,
+        retry: Option<(&str, i64, i64)>,
+    ) -> rusqlite::Result<bool> {
         let a = &seen.alert;
+        let (ev, attempts, next_at) = match retry {
+            Some((e, n, t)) => (Some(e), n, Some(t)),
+            None => (None, 0, None),
+        };
         let n = self.writer.lock_safe().execute(
-            "UPDATE tunnel_alerts SET state = ?1, state_since = ?2
+            "UPDATE tunnel_alerts SET state = ?1, state_since = ?2,
+                 retry_event = ?9, retry_attempts = ?10, retry_next_at = ?11
              WHERE tunnel_id = ?3 AND enabled = 1 AND webhook_url = ?4 AND secret_hex = ?5
                AND state = ?6 AND state_since = ?7 AND created_at = ?8",
-            params![state, since, a.tunnel_id, a.webhook_url, seen.secret_hex, a.state, a.state_since, a.created_at],
+            params![state, since, a.tunnel_id, a.webhook_url, seen.secret_hex, a.state, a.state_since, a.created_at, ev, attempts, next_at],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Update only the pending-redelivery marker (state untouched) of the alert `seen` describes,
+    /// with the same compare-and-set guard as above (#1023). `None` clears it. `Ok(false)` = the
+    /// alert was edited or removed meanwhile; the marker is then left to whoever changed it.
+    pub fn set_alert_retry_if_unchanged(
+        &self,
+        seen: &AlertRow,
+        retry: Option<(&str, i64, i64)>,
+    ) -> rusqlite::Result<bool> {
+        let a = &seen.alert;
+        let (ev, attempts, next_at) = match retry {
+            Some((e, n, t)) => (Some(e), n, Some(t)),
+            None => (None, 0, None),
+        };
+        let n = self.writer.lock_safe().execute(
+            "UPDATE tunnel_alerts SET retry_event = ?1, retry_attempts = ?2, retry_next_at = ?3
+             WHERE tunnel_id = ?4 AND enabled = 1 AND webhook_url = ?5 AND secret_hex = ?6
+               AND state = ?7 AND state_since = ?8 AND created_at = ?9",
+            params![ev, attempts, next_at, a.tunnel_id, a.webhook_url, seen.secret_hex, a.state, a.state_since, a.created_at],
         )?;
         Ok(n > 0)
     }
