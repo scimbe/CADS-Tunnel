@@ -22,6 +22,8 @@ umask 077
 
 # shellcheck source=./lib-backup.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
+# shellcheck source=./lib-backup-image.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
 # shellcheck source=./lib-compose.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-compose.sh"
 
@@ -159,8 +161,8 @@ for f in "$WORK/state/volumes"/*.tar.gz; do
   [ -f "$f" ] || continue
   v=$(basename "$f" .tar.gz)
   docker volume create "$v" >/dev/null
-  docker run --rm -v "$v":/d -v "$(dirname "$f")":/in alpine \
-    sh -c "rm -rf /d/* /d/..?* 2>/dev/null; tar xzf /in/$(basename "$f") -C /d" || die "Volume $v"
+  backup_helper_run -v "$v":/d -v "$(dirname "$f")":/in "$BACKUP_HELPER_IMAGE" \
+    -c "rm -rf /d/* /d/..?* 2>/dev/null; tar xzf /in/$(basename "$f") -C /d" || die "Volume $v"
   log "  $v"
 done
 
@@ -172,8 +174,8 @@ log "Stack starten (baut die Images aus den Quellen)"
 
 log "Control-Plane-Datenbank zurückspielen"
 docker stop ct-selfhost-control-plane-1 >/dev/null
-docker run --rm -v ct-selfhost_cpdata:/d -v "$WORK/state":/in alpine \
-  sh -c 'rm -f /d/control-plane.db*; cp /in/control-plane.db /d/control-plane.db'
+backup_helper_run -v ct-selfhost_cpdata:/d -v "$WORK/state":/in "$BACKUP_HELPER_IMAGE" \
+  -c 'rm -f /d/control-plane.db*; cp /in/control-plane.db /d/control-plane.db'
 docker start ct-selfhost-control-plane-1 >/dev/null
 
 log "Keycloak-Datenbank zurückspielen"
