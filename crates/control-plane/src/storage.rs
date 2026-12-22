@@ -5834,6 +5834,40 @@ impl SqliteTunnelStore {
         rows.collect()
     }
 
+    /// The current delivery-path view of one enabled alert, looked up by tunnel id only --
+    /// the loop's re-read right before it decides and delivers (#980), because the owner
+    /// may have edited or removed the alert since the tick listed it. `None` when the alert
+    /// is gone, disabled, or its tunnel was revoked.
+    pub fn enabled_alert_row(&self, tunnel_id: &str) -> rusqlite::Result<Option<AlertRow>> {
+        self.read()
+            .query_row(
+                &format!(
+                    "SELECT {ALERT_COLUMNS}, a.secret_hex, t.name, t.routing_token
+                     FROM tunnel_alerts a JOIN subject_tunnels t ON t.id = a.tunnel_id AND t.subject = a.subject
+                     WHERE a.tunnel_id = ?1 AND a.enabled = 1"
+                ),
+                params![tunnel_id],
+                Self::alert_row_from_row,
+            )
+            .optional()
+    }
+
+    /// Compare-and-set variant of [`Self::set_alert_state`] (#980): writes only while the
+    /// alert is still exactly what `seen` describes (same URL, secret, state and state
+    /// start, still enabled). An owner's edit resets the state to `unknown`, a delete+create
+    /// changes the secret/creation time -- either makes this a no-op, so a decision taken
+    /// against the old configuration can never overwrite the new one. `Ok(false)` = lost.
+    pub fn set_alert_state_if_unchanged(&self, seen: &AlertRow, state: &str, since: i64) -> rusqlite::Result<bool> {
+        let a = &seen.alert;
+        let n = self.writer.lock_safe().execute(
+            "UPDATE tunnel_alerts SET state = ?1, state_since = ?2
+             WHERE tunnel_id = ?3 AND enabled = 1 AND webhook_url = ?4 AND secret_hex = ?5
+               AND state = ?6 AND state_since = ?7 AND created_at = ?8",
+            params![state, since, a.tunnel_id, a.webhook_url, seen.secret_hex, a.state, a.state_since, a.created_at],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Record an observed state transition (`"up"` / `"down"` / `"unknown"`) and when
     /// that state began. Not owner-scoped: only the loop calls it, on rows it read from
     /// [`Self::all_enabled_alerts`].
