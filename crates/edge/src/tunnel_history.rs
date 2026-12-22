@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ct_common::receipt::{self, Receipt, ReceiptSigner};
+use ct_common::receipt::{self, ChainEntry, Receipt, ReceiptSigner, ReceiptStub};
 use ct_common::sync::MutexExt;
 use ct_common::RoutingToken;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -118,6 +118,12 @@ pub struct HistorySummary {
 
 /// #782: the admin route's page cap for `receipts_for`.
 pub const RECEIPTS_MAX_LIMIT: usize = 1000;
+
+/// #939: how many chain rows (any tunnel's) one `receipt_chain_for` page may scan. Bounds the work
+/// and the response when another tunnel dominates the stretch of chain after `since`; a page that
+/// hits it ends there (possibly with no receipt of the asked token at all) and the caller resumes
+/// from its last `seq`.
+pub const RECEIPTS_CHAIN_SCAN_CAP: usize = 20_000;
 
 /// SQLite-backed per-tunnel session history. See the module doc for scope/rationale.
 pub struct SqliteTunnelHistory {
@@ -330,6 +336,83 @@ impl SqliteTunnelHistory {
             })
         })?;
         rows.collect()
+    }
+
+    /// #939: one page of the edge-wide chain as seen by ONE tunnel: that token's receipts in full
+    /// and, in every position between them held by another token, only a [`ReceiptStub`] -- so the
+    /// page verifies with `receipt::verify_entries` without disclosing any other tunnel's data.
+    /// (`receipts_for` returns the token's receipts alone, which cannot pass `verify_chain` as soon
+    /// as the edge serves a second tunnel.)
+    ///
+    /// Window: strictly after `since_seq`; with `since_seq == 0` it starts at the token's first
+    /// retained receipt (an unanchored export is mid-chain by definition, and leading stubs would
+    /// add nothing a verifier could use), with `since_seq > 0` at `since_seq + 1` so the first
+    /// entry still links to the previous page's last hash. It ends at the `limit`-th receipt of the
+    /// token (capped at [`RECEIPTS_MAX_LIMIT`]) -- or, when the chain ends first, at the token's last
+    /// receipt (trailing stubs are left for the next page) -- or after
+    /// [`RECEIPTS_CHAIN_SCAN_CAP`] rows, stubs included. Empty for an unknown token or when signing
+    /// is disabled.
+    pub fn receipt_chain_for(&self, token_hash: &str, since_seq: u64, limit: usize) -> rusqlite::Result<Vec<ChainEntry>> {
+        if self.receipts.is_none() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, RECEIPTS_MAX_LIMIT);
+        let conn = self.conn.lock_safe();
+        let mut after = clamp_i64(since_seq);
+        if since_seq == 0 {
+            let first: Option<i64> = conn.query_row(
+                "SELECT MIN(seq) FROM tunnel_receipts WHERE routing_token_hash = ?1",
+                params![token_hash],
+                |r| r.get(0),
+            )?;
+            match first {
+                Some(seq) => after = seq - 1,
+                None => return Ok(Vec::new()),
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT seq, prev_hash, ts, edge_id, kind, routing_token_hash, payload, hash, sig
+             FROM tunnel_receipts WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![after, clamp_i64(RECEIPTS_CHAIN_SCAN_CAP as u64)])?;
+        let mut out: Vec<ChainEntry> = Vec::new();
+        let (mut own, mut scanned) = (0usize, 0usize);
+        while let Some(r) = rows.next()? {
+            scanned += 1;
+            let routing_token_hash: String = r.get(5)?;
+            let mut receipt = Receipt {
+                seq: r.get::<_, i64>(0)?.max(0) as u64,
+                prev_hash: r.get(1)?,
+                ts: r.get(2)?,
+                edge_id: r.get(3)?,
+                kind: r.get(4)?,
+                routing_token_hash,
+                payload: serde_json::Value::Null,
+                hash: r.get(7)?,
+                sig: r.get(8)?,
+            };
+            if receipt.routing_token_hash == token_hash {
+                // Only this token's rows pay for the payload parse; the others never leave here.
+                let payload_text: String = r.get(6)?;
+                receipt.payload = serde_json::from_str(&payload_text).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+                })?;
+                out.push(ChainEntry::Receipt(receipt));
+                own += 1;
+                if own == limit {
+                    return Ok(out);
+                }
+            } else {
+                out.push(ChainEntry::Stub(ReceiptStub::of(&receipt)));
+            }
+        }
+        if scanned < RECEIPTS_CHAIN_SCAN_CAP {
+            // The chain ended: leave the trailing stubs for the next page.
+            while matches!(out.last(), Some(ChainEntry::Stub(_))) {
+                out.pop();
+            }
+        }
+        Ok(out)
     }
 
     /// #782: the hourly `bytes` snapshot -- one receipt per OPEN session whose
@@ -1237,6 +1320,52 @@ mod tests {
         all.extend(s.receipts_for(&token_hash(0x26), 0, 100).unwrap());
         all.sort_by_key(|r| r.seq);
         receipt::verify_chain(&all, &signer().pubkey_bytes()).unwrap();
+    }
+
+    /// #939: on an edge serving several tunnels, one tunnel's export must verify on its own. Its
+    /// bare receipts (`receipts_for`) have seq gaps and links into other tunnels' receipts;
+    /// `receipt_chain_for` fills those positions with stubs.
+    #[test]
+    fn a_tunnels_chain_export_verifies_on_its_own_with_stubs_for_the_others_939() {
+        let s = receipts_store();
+        let (a, b) = (hex(0x31), hex(0x32));
+        s.open_session(&a, TRANSPORT_QUIC, 100).unwrap(); // seq 1 (a)
+        s.open_session(&b, TRANSPORT_QUIC, 110).unwrap(); // seq 2 (b)
+        s.close_session(&b, 120, "removed").unwrap(); // seq 3 (b)
+        s.close_session(&a, 130, "removed").unwrap(); // seq 4 (a)
+        s.open_session(&b, TRANSPORT_QUIC, 140).unwrap(); // seq 5 (b)
+        let key = signer().pubkey_bytes();
+
+        // The bug as reported: the bare per-token list cannot verify.
+        let bare = s.receipts_for(&token_hash(0x31), 0, 100).unwrap();
+        assert!(receipt::verify_chain(&bare, &key).is_err(), "seq gap between a's two receipts");
+
+        // The fix: the same tunnel's export with stubs verifies, from genesis, with no other data.
+        let chain = s.receipt_chain_for(&token_hash(0x31), 0, 100).unwrap();
+        assert_eq!(chain.iter().map(ChainEntry::seq).collect::<Vec<_>>(), vec![1, 2, 3, 4], "ends at a's last receipt");
+        let sum = receipt::verify_entries(&chain, &key, None).expect("a's export verifies");
+        assert_eq!((sum.count, sum.stubs, sum.from_genesis), (2, 2, true));
+        let json = serde_json::to_string(&chain).unwrap();
+        assert!(!json.contains(&token_hash(0x32)), "no other tunnel's token hash in the export");
+
+        // b's export starts at b's own first receipt (seq 2) and verifies mid-chain.
+        let chain_b = s.receipt_chain_for(&token_hash(0x32), 0, 100).unwrap();
+        assert_eq!(chain_b.iter().map(ChainEntry::seq).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+        assert!(!receipt::verify_entries(&chain_b, &key, None).unwrap().from_genesis);
+
+        // Paging: limit 1 for a, then continue after its last seq -- the next page opens with the
+        // stubs between and anchors to the previous page's last hash.
+        let p1 = s.receipt_chain_for(&token_hash(0x31), 0, 1).unwrap();
+        assert_eq!(p1.iter().map(ChainEntry::seq).collect::<Vec<_>>(), vec![1]);
+        let sum1 = receipt::verify_entries(&p1, &key, None).unwrap();
+        let p2 = s.receipt_chain_for(&token_hash(0x31), 1, 1).unwrap();
+        assert_eq!(p2.iter().map(ChainEntry::seq).collect::<Vec<_>>(), vec![2, 3, 4]);
+        receipt::verify_entries(&p2, &key, sum1.last_hash.as_deref()).expect("page 2 anchors to page 1");
+        // Past a's last receipt there is nothing for a, trailing stubs included.
+        assert!(s.receipt_chain_for(&token_hash(0x31), 4, 10).unwrap().is_empty());
+        // Unknown token / receipts disabled.
+        assert!(s.receipt_chain_for(&token_hash(0x39), 0, 10).unwrap().is_empty());
+        assert!(store().receipt_chain_for(&token_hash(0x31), 0, 10).unwrap().is_empty());
     }
 
     #[test]
