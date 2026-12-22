@@ -9,7 +9,7 @@
 //! so it works over a QUIC stream in the live path and over an in-memory duplex
 //! in tests.
 
-use ct_common::noise::{client_handshake_for, frame, read_frame};
+use ct_common::noise::{client_handshake_for, frame, read_frame, NoiseTransport};
 use ct_common::Capability;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -59,6 +59,34 @@ where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
+    let mut session = client_noise_handshake(send, recv, client_private, cap, handshake_payload).await?;
+    session.exchange(send, recv, payload).await
+}
+
+/// A completed client-side Noise handshake that has not carried any application data yet.
+///
+/// #940: splitting the exchange at this point lets a caller that races two *setups* (direct
+/// versus relay) learn which one is usable, drop the other, and only then write the one-shot
+/// payload -- exactly once, on the winner. Until [`ClientNoiseSession::exchange`] runs, nothing
+/// the Origin could act on has been written to the stream: handshake messages 1 and 2 carry
+/// only the (empty or token) handshake payload.
+pub struct ClientNoiseSession {
+    transport: NoiseTransport,
+}
+
+/// Run the initiator handshake (message 1 out, message 2 in) and stop before any payload. The
+/// byte sequence on the wire is identical to the old combined exchange.
+pub async fn client_noise_handshake<S, R>(
+    send: &mut S,
+    recv: &mut R,
+    client_private: &[u8; 32],
+    cap: &Capability,
+    handshake_payload: &[u8],
+) -> Result<ClientNoiseSession, BoxError>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     let mut hs = client_handshake_for(client_private, cap)?;
     let mut buf = vec![0u8; 65535];
     let mut tmp = vec![0u8; 65535];
@@ -72,17 +100,30 @@ where
     let msg2 = read_frame(recv).await?;
     hs.read_message(&msg2, &mut tmp)?;
 
-    let mut transport = hs.into_transport_mode()?;
+    Ok(ClientNoiseSession { transport: hs.into_transport_mode()? })
+}
 
-    // -> encrypted payload
-    let n = transport.write_message(payload, &mut buf)?;
-    send.write_all(&frame(&buf[..n])).await?;
-    send.flush().await?;
+impl ClientNoiseSession {
+    /// Send `payload` encrypted and return the decrypted response -- the second half of the
+    /// old combined exchange.
+    pub async fn exchange<S, R>(&mut self, send: &mut S, recv: &mut R, payload: &[u8]) -> Result<Vec<u8>, BoxError>
+    where
+        S: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
+        let mut buf = vec![0u8; 65535];
+        let mut tmp = vec![0u8; 65535];
 
-    // <- encrypted response
-    let resp = read_frame(recv).await?;
-    let n = transport.read_message(&resp, &mut tmp)?;
-    Ok(tmp[..n].to_vec())
+        // -> encrypted payload
+        let n = self.transport.write_message(payload, &mut buf)?;
+        send.write_all(&frame(&buf[..n])).await?;
+        send.flush().await?;
+
+        // <- encrypted response
+        let resp = read_frame(recv).await?;
+        let n = self.transport.read_message(&resp, &mut tmp)?;
+        Ok(tmp[..n].to_vec())
+    }
 }
 
 #[cfg(test)]
