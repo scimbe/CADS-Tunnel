@@ -1877,4 +1877,78 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
         assert!(err.to_string().contains("no progress"), "names the stalled write: {err}");
     }
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_agent_progress_frames_keep_a_queued_ack_from_being_judged_dead() {
+        // #958 (first recommendation): the ack sits in-band behind a DATA backlog on a
+        // slow agent UPLINK while the browser drains fine. As long as the agent keeps
+        // delivering frames, the unanswered keepalive is queueing, not dead.
+        use ct_common::fallback_framing::{Frame, FrameReader, FrameWriter};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (agent_far, mut browser_far, mut relay) = spawn_framed_relay();
+        let (far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_reader = FrameReader::new(far_r);
+        let mut far_writer = FrameWriter::new(far_w);
+
+        assert!(matches!(far_reader.next().await.unwrap(), Some(Frame::Keepalive { counter: 0, .. })));
+        // ~60s of trickling DATA (every 5s), the ack still "in flight" behind it.
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            far_writer.data(b"chunk").await.unwrap();
+            far_writer.flush().await.unwrap();
+            let mut got = [0u8; 5];
+            browser_far.read_exact(&mut got).await.unwrap();
+            assert!(
+                !relay.is_finished(),
+                "a progressing agent must not be declared dead: {:?}",
+                (&mut relay).await
+            );
+        }
+        // The queued ack finally lands; the transfer ends cleanly.
+        far_writer.keepalive_ack(1_000).await.unwrap();
+        far_writer.fin().await.unwrap();
+        browser_far.shutdown().await.unwrap();
+        let (_fwd, rev) = tokio::time::timeout(Duration::from_secs(30), relay)
+            .await
+            .expect("terminates after both FINs")
+            .unwrap()
+            .expect("no dead verdict");
+        assert_eq!(rev, 12 * 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_the_suspension_ends_when_the_browser_drains_and_the_agent_stays_silent() {
+        // The #958 suspension must be temporary: after the browser drained, a silent
+        // agent is judged dead one bound (24s) after the reader resumed.
+        use ct_common::fallback_framing::{Frame, FrameReader, FrameWriter};
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let (agent_far, mut browser_far, relay) = spawn_framed_relay_capped(1 << 16, 16);
+        let (far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_reader = FrameReader::new(far_r);
+        let mut far_writer = FrameWriter::new(far_w);
+
+        assert!(matches!(far_reader.next().await.unwrap(), Some(Frame::Keepalive { counter: 0, .. })));
+        far_writer.data(&vec![7u8; 4096]).await.unwrap();
+        far_writer.flush().await.unwrap();
+        // Browser stalls for a minute, then drains; the agent never says another word.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut got = vec![0u8; 4096];
+        browser_far.read_exact(&mut got).await.unwrap();
+        let drained = tokio::time::Instant::now();
+
+        let err = tokio::time::timeout(Duration::from_secs(120), relay)
+            .await
+            .expect("the verdict must come once the browser stopped being the bottleneck")
+            .unwrap()
+            .expect_err("a silent agent is dead");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        let waited = drained.elapsed();
+        assert!(
+            waited >= Duration::from_secs(23) && waited <= Duration::from_secs(30),
+            "verdict ~24s after the drain, got {waited:?}"
+        );
+    }
 }
