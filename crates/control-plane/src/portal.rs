@@ -849,7 +849,17 @@ fn verify_session(key: &[u8], token: &str, now: u64) -> Option<String> {
 }
 
 /// [`verify_session`], also returning the session's verified email (#248-follow).
+/// Accepts a token signed under the current key or, during a rotation (#862), under the
+/// verify-only `CT_PORTAL_SESSION_KEY_PREVIOUS`.
 fn verify_session_full(key: &[u8], token: &str, now: u64) -> Option<SessionClaims> {
+    verify_session_full_with(key, crate::key_rotation::previous_session_key(), token, now)
+}
+
+fn verify_session_full_with(key: &[u8], previous: Option<&[u8]>, token: &str, now: u64) -> Option<SessionClaims> {
+    ct_common::rotation::verify_with_either(key, previous, |k| verify_session_one(k, token, now))
+}
+
+fn verify_session_one(key: &[u8], token: &str, now: u64) -> Option<SessionClaims> {
     let (payload, tag_hex) = token.rsplit_once('.')?;
     let mut parts = payload.splitn(3, ':');
     let sub_hex = parts.next()?;
@@ -1361,6 +1371,45 @@ mod tests {
     }
 
     const TEST_KEY: &[u8] = b"portal-test-session-key";
+
+    /// #862: rotation. The previous key is verify-only.
+    #[test]
+    fn rotated_session_key_current_and_previous_accepted_unrelated_rejected_862() {
+        const OLD: &[u8] = b"portal-old-session-key";
+        let now = 1_000_000u64;
+        let exp = now + SESSION_TTL_SECS;
+        let with_old = sign_session_with_email(OLD, "kc-old", Some("o@example.com"), exp);
+        let with_new = sign_session_with_email(TEST_KEY, "kc-new", None, exp);
+        let unrelated = sign_session_with_email(b"some-unrelated-key", "kc-evil", None, exp);
+
+        // current accepted; previous accepted; unrelated rejected
+        assert_eq!(verify_session_full_with(TEST_KEY, Some(OLD), &with_new, now).unwrap().subject, "kc-new");
+        let c = verify_session_full_with(TEST_KEY, Some(OLD), &with_old, now).expect("old cookie still valid");
+        assert_eq!((c.subject.as_str(), c.email.as_deref()), ("kc-old", Some("o@example.com")));
+        assert!(verify_session_full_with(TEST_KEY, Some(OLD), &unrelated, now).is_none());
+        // no previous configured: the old cookie is NOT accepted (behaviour as before rotation support)
+        assert!(verify_session_full_with(TEST_KEY, None, &with_old, now).is_none());
+        // expiry and tampering are still enforced under the previous key
+        assert!(verify_session_full_with(TEST_KEY, Some(OLD), &with_old, exp + 1).is_none());
+        let mut bad = with_old.clone();
+        let last = bad.pop().unwrap();
+        bad.push(if last == 'a' { 'b' } else { 'a' });
+        assert!(verify_session_full_with(TEST_KEY, Some(OLD), &bad, now).is_none());
+        // previous == current behaves as a single key
+        assert!(verify_session_full_with(TEST_KEY, Some(TEST_KEY), &with_new, now).is_some());
+        assert!(verify_session_full_with(TEST_KEY, Some(TEST_KEY), &with_old, now).is_none());
+    }
+
+    /// #862: the previous key never signs. Everything minted uses the current key, so it is
+    /// rejected by a verifier that only holds the previous key.
+    #[test]
+    fn a_session_minted_now_is_not_signed_with_the_previous_key_862() {
+        const OLD: &[u8] = b"portal-old-session-key";
+        let now = 1_000_000u64;
+        let minted = sign_session_with_email(TEST_KEY, "kc-new", None, now + SESSION_TTL_SECS);
+        assert!(verify_session_full_with(OLD, None, &minted, now).is_none(), "not signed with the previous key");
+        assert!(verify_session_full_with(TEST_KEY, None, &minted, now).is_some());
+    }
 
     /// An injected exchanger returning a fixed subject and no email.
     fn stub_exchanger(subject: &'static str) -> Exchanger {

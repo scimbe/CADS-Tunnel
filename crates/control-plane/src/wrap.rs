@@ -1617,7 +1617,24 @@ fn portal_pass_mac(
 }
 
 /// The channel a pass or cookie of `kind` opens for `subject`, if it is genuine and not expired.
+/// Accepts a pass signed under the current key or, during a rotation (#862), under the
+/// verify-only `CT_PORTAL_SESSION_KEY_PREVIOUS`.
 pub(crate) fn portal_pass_channel(session_key: &[u8], kind: char, token: &str, subject: &str, now: u64) -> Option<ChannelId> {
+    portal_pass_channel_with(session_key, crate::key_rotation::previous_session_key(), kind, token, subject, now)
+}
+
+fn portal_pass_channel_with(
+    session_key: &[u8],
+    previous: Option<&[u8]>,
+    kind: char,
+    token: &str,
+    subject: &str,
+    now: u64,
+) -> Option<ChannelId> {
+    ct_common::rotation::verify_with_either(session_key, previous, |k| portal_pass_channel_one(k, kind, token, subject, now))
+}
+
+fn portal_pass_channel_one(session_key: &[u8], kind: char, token: &str, subject: &str, now: u64) -> Option<ChannelId> {
     use hmac::Mac;
     let mut parts = token.split('.');
     let (k, channel_hex, expires_at, mac) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
@@ -2633,6 +2650,29 @@ mod tests {
     use tower::ServiceExt;
 
     const KEY: &[u8] = b"wrap-test-session-key";
+
+    /// #862: rotation. A portal pass / unlock cookie minted under the previous session key
+    /// is still accepted for verification; one minted now uses the current key only.
+    #[test]
+    fn rotated_portal_pass_current_and_previous_accepted_unrelated_rejected_862() {
+        const OLD: &[u8] = b"wrap-old-session-key";
+        let ch = ChannelId([7u8; 32]);
+        let exp = 2_000_000u64;
+        let now = 1_000_000u64;
+        let old = portal_pass_token(OLD, 'p', &ch, "sub", exp);
+        let new = portal_pass_token(KEY, 'p', &ch, "sub", exp);
+        let other = portal_pass_token(b"unrelated-key", 'p', &ch, "sub", exp);
+        let v = |k: &[u8], p: Option<&[u8]>, t: &str, kind: char, at: u64| portal_pass_channel_with(k, p, kind, t, "sub", at);
+
+        assert_eq!(v(KEY, Some(OLD), &new, 'p', now), Some(ch));
+        assert_eq!(v(KEY, Some(OLD), &old, 'p', now), Some(ch), "old pass still valid");
+        assert_eq!(v(KEY, Some(OLD), &other, 'p', now), None);
+        assert_eq!(v(KEY, None, &old, 'p', now), None, "no previous configured");
+        assert_eq!(v(KEY, Some(OLD), &old, 'p', exp), None, "expiry still enforced");
+        assert_eq!(v(KEY, Some(OLD), &old, 'c', now), None, "kind confusion still refused");
+        assert_eq!(v(KEY, Some(KEY), &old, 'p', now), None, "previous == current is just the current key");
+        assert_eq!(v(OLD, None, &new, 'p', now), None, "minted with the current key, not the previous");
+    }
 
     fn now() -> u64 {
         unix_now()

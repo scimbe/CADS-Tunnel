@@ -59,6 +59,14 @@ spec:
                 secretKeyRef:
                   name: ct-edge-admin-token
                   key: token
+            # #862: rotation only. The OLD token (Secret key `previous`), accepted for
+            # verification and never sent. Absent key = no rotation in progress (optional).
+            - name: CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: ct-edge-admin-token
+                  key: previous
+                  optional: true
           ports:
             - name: http
               containerPort: 8090

@@ -176,6 +176,8 @@ browser login. A follow-up should add a Keycloak k8s Deployment (mirroring
 | `CT_PAYMENT_WEBHOOK_SECRET` | control plane | provider webhook signing secret (unset ⇒ payment disabled) |
 | `CT_PADDLE_WEBHOOK_SECRET` | control plane | Paddle webhook signing secret for `POST /webhooks/paddle`. That path confirms **plan purchases only**: the transaction must contain the plan's `CT_PRICING_<TIER>_PADDLE_PRICE_ID` and the intent must carry exactly `CT_PRICING_<TIER>_CREDITS`, otherwise `422` (#818). Portal top-ups (`/portal/account/credits`) are confirmed via `/payment/webhook` (`CT_PAYMENT_WEBHOOK_SECRET`), never via Paddle. Don't change a tier's credits while checkouts for it are still open |
 | `CT_PORTAL_SESSION_KEY` | control plane | **HMAC key for the portal session cookie** (#294) — a *distinct* secret from the webhook one above, since that one is shared with an external payment provider; unset ⇒ a random key is generated at boot, so portal sessions just don't survive a restart until it's set |
+| `CT_PORTAL_SESSION_KEY_PREVIOUS` | control plane | #862: the OLD session key during a rotation, accepted for verifying existing cookies only, never used to sign. Unset/empty/equal to the current key = no rotation; set without `CT_PORTAL_SESSION_KEY` refuses startup. See "Rotating the shared secrets without downtime" |
+| `CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS` / `CT_EDGE_ADMIN_TOKEN_PREVIOUS` | control plane / edge | #862: the OLD 64-hex admin token during a rotation, accepted for verification only, never sent. Unset/empty/equal to the current token = no rotation; malformed, or set without a valid current token, refuses startup. Compose maps `CT_EDGE_ADMIN_TOKEN_PREVIOUS` onto both |
 | `CT_ADMIN_SUPER_EMAIL` | control plane | ADR-0025 — the one Google account allowed to reach the admin console and manage other admins. **Required, fail-closed**: the process refuses to start without it, same posture as `CT_EDGE_ADMIN_TOKEN` — unlike most vars in this table, there is no "unset ⇒ feature off" option here |
 | `CT_CP_UNAUTH_WRITE_PER_MIN` | control plane | **opt-in** per-IP rate cap on the unauthenticated DB-writer endpoints, bounding disk-DoS from a single address (#87); positive integer ⇒ on, unset ⇒ off |
 | `CT_CP_EDGE_ADMIN_TOKEN` | control plane | **required for multi-edge** 64-hex shared admin token. **Unset ⇒ the edge-mesh routes `/internal/edges/*` are not mounted at all (404) and the control plane logs `ERROR #934` at startup (#934)**; it gates the machine/operator writer endpoints (`/enroll/issue`, `/registry/register`, `POST /registry/agents`, `/accounts/open`, `/payment/intent`, `/billing/issue`, `/bootstrap/mint`) (#87/#90/#161); unset ⇒ those routes stay open (dev/back-compat). Reads, customer `/me/*`, and the portal are unaffected. The front-door overlay sets it from `CT_EDGE_ADMIN_TOKEN`, so the edge and control plane share one value |
@@ -453,6 +455,53 @@ capability (new origin, same token) both complete the tunnel. Verify with
 Update it in the provider dashboard and in `CT_PAYMENT_WEBHOOK_SECRET`, then
 restart the control plane. Expect brief webhook `401`s until both sides match;
 providers retry, and delivery is idempotent, so no credit is lost.
+
+### Rotating the shared secrets without downtime (#862)
+
+`CT_PORTAL_SESSION_KEY` (portal and gate session cookies, portal passes, unlock cookies) and
+`CT_EDGE_ADMIN_TOKEN` (the 64-hex edge<->control-plane credential) each have a separate `*_PREVIOUS`
+variable. The **current** value is used for everything new: signing cookies, and every token the
+control plane or an edge sends. The **previous** value is accepted for *verification only* and is never
+used to sign or send. Unset or empty `*_PREVIOUS` (the default) changes nothing; so does a previous value
+equal to the current one. A previous value that is malformed (an admin token must be 64 hex characters),
+or set while the current value is unset, **refuses startup** instead of being ignored. At startup a line
+`... _PREVIOUS is ACTIVE ...` is logged (never the value); treat it as a reminder to clear the variable.
+
+Where each one goes: compose maps `CT_EDGE_ADMIN_TOKEN_PREVIOUS` onto the edge's own variable and the
+control plane's `CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS`, like the current token. On Kubernetes the Secret
+`ct-edge-admin-token` takes an optional key `previous` (read by edge and control plane) and the SSO
+component's Secret `ct-portal-session-key` an optional key `previous`. `masque-proxy` uses its own
+`CT_MASQUE_PROXY_TOKEN`, not the admin token, and is unaffected.
+
+**Session key** (only the control plane holds it):
+
+1. Generate the new key (`openssl rand -hex 32`). Set `CT_PORTAL_SESSION_KEY_PREVIOUS=<old>` and
+   `CT_PORTAL_SESSION_KEY=<new>`; restart the control plane. Existing sessions stay valid; new ones are
+   signed with the new key.
+2. Wait at least the longest cookie lifetime (sessions and unlock cookies: 8 hours).
+3. Clear `CT_PORTAL_SESSION_KEY_PREVIOUS` and restart the control plane. Anyone still holding a cookie
+   from the old key logs in again.
+
+A login that is half-way through (the OIDC `state`/PKCE value) at the moment of a restart fails and has to
+be started again; those are tied to the current key only. With more than one control-plane replica, do
+step 1 in two rounds like the admin token below, or a replica that has not restarted yet rejects cookies
+the others signed with the new key.
+
+**Admin token** (edge and control plane authenticate to each other, in both directions). Rolling the pair
+with "previous = old, current = new" in one step leaves a window in which a restarted component sends the
+new token to one that does not know it yet. To avoid that, add the new token as *previous* first, so every
+component accepts it before anything sends it:
+
+1. Generate the new token (exactly 64 hex characters: `openssl rand -hex 32`). On the control plane and on **every** edge keep `CT_EDGE_ADMIN_TOKEN=<old>` and
+   set `CT_EDGE_ADMIN_TOKEN_PREVIOUS=<new>`. Roll them in any order.
+2. Swap: `CT_EDGE_ADMIN_TOKEN=<new>`, `CT_EDGE_ADMIN_TOKEN_PREVIOUS=<old>`, on the control plane and every
+   edge, again in any order. Everything now sends the new token; the old one is still accepted.
+3. Once every edge and the control plane run step 2 (check the `ACTIVE` line and edge heartbeats in the
+   control-plane log), clear `CT_EDGE_ADMIN_TOKEN_PREVIOUS` everywhere and roll once more.
+
+For a single-host stack where the control plane and the edge restart together, the one-step form is
+enough: `PREVIOUS=<old>`, `CURRENT=<new>`, restart both, clear `PREVIOUS` later. Do not leave a previous
+value in place longer than needed: while it is set, whoever holds the old secret is still accepted.
 
 ### Back up state
 Snapshot the control-plane database (the `cpdata` volume / PVC). It holds

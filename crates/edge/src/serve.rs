@@ -232,6 +232,22 @@ fn parse_admin_token_hex(s: &str) -> Option<[u8; 32]> {
     ct_common::hex::decode_32(s.trim())
 }
 
+/// #862 item 4: resolve `CT_EDGE_ADMIN_TOKEN_PREVIOUS` against `CT_EDGE_ADMIN_TOKEN` -- a
+/// 64-hex token this edge ACCEPTS for verification only while the control plane and the
+/// other edges are rolled onto the new one; it is never sent. `Ok(None)` when unset, empty
+/// or equal to the current token. Malformed, or set without a valid current token, is an
+/// `Err` and `run_edge` refuses to start (fail closed).
+fn edge_admin_token_previous_from_env() -> Result<Option<[u8; 32]>, String> {
+    let current = ct_common::rotation::read_env_opt("CT_EDGE_ADMIN_TOKEN")?;
+    let previous = ct_common::rotation::read_env_opt("CT_EDGE_ADMIN_TOKEN_PREVIOUS")?;
+    ct_common::rotation::previous_admin_token(
+        "CT_EDGE_ADMIN_TOKEN",
+        current.as_deref(),
+        "CT_EDGE_ADMIN_TOKEN_PREVIOUS",
+        previous.as_deref(),
+    )
+}
+
 /// Emit an Edge-side diagnostic line when `CT_EDGE_TRACE` is set. Off by default
 /// (no overhead / noise in production); enabled for a lockstep cross-host capture.
 fn edge_trace(args: std::fmt::Arguments<'_>) {
@@ -4358,6 +4374,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     let admin_token = std::env::var("CT_EDGE_ADMIN_TOKEN")
         .ok()
         .and_then(|s| parse_admin_token_hex(&s));
+    let admin_token_previous = edge_admin_token_previous_from_env()?;
     let decision = host_auth_startup_decision(
         std::env::var("CT_EDGE_REQUIRE_HOST_AUTH").ok().as_deref(),
         front_door_set,
@@ -4392,6 +4409,13 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     if let Some(tok) = admin_token {
         state.set_admin_token(tok);
         eprintln!("ct-edge: tunnel revocation enabled (CT_EDGE_ADMIN_TOKEN set)");
+        if let Some(prev) = admin_token_previous {
+            state.set_admin_token_previous(prev);
+            eprintln!(
+                "ct-edge: CT_EDGE_ADMIN_TOKEN_PREVIOUS is ACTIVE -- the previous admin token is still \
+                 accepted for verification (never sent); remove it once the control plane and every edge use the new one (#862)"
+            );
+        }
         // #27 RB4: serve the authenticated admin API (POST /admin/revoke/:token)
         // the control plane calls on a customer revoke — only when an admin
         // listener is configured, and bind it to a private interface in prod.
@@ -5558,6 +5582,30 @@ mod tests {
     use super::*;
     use crate::transport::{build_client_endpoint, build_server_endpoint_with_cert};
     use std::sync::Arc;
+
+    /// #862: the edge's startup resolution of the previous admin token is the shared
+    /// fail-closed rule, and `run_edge` propagates its error instead of dropping it.
+    #[test]
+    fn edge_previous_admin_token_resolution_and_startup_wiring_862() {
+        let cur = "11".repeat(32);
+        let prev = "22".repeat(32);
+        let rule = |c: Option<&str>, p: Option<&str>| {
+            ct_common::rotation::previous_admin_token("CT_EDGE_ADMIN_TOKEN", c, "CT_EDGE_ADMIN_TOKEN_PREVIOUS", p)
+        };
+        assert_eq!(rule(Some(&cur), None), Ok(None));
+        assert_eq!(rule(Some(&cur), Some("")), Ok(None));
+        assert_eq!(rule(Some(&cur), Some(&cur)), Ok(None));
+        assert_eq!(rule(Some(&cur), Some(&prev)), Ok(Some([0x22; 32])));
+        assert!(rule(Some(&cur), Some("zz")).is_err(), "malformed previous refuses to start");
+        assert!(rule(None, Some(&prev)).is_err(), "previous without a current refuses to start");
+        // run_edge must propagate the error with `?` (fail closed), and install the previous
+        // secret only behind the current one, via the verify-only setter.
+        let src = include_str!("serve.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod ").unwrap()];
+        let run_edge = &prod[prod.find("pub async fn run_edge(").unwrap()..];
+        assert!(run_edge.contains("let admin_token_previous = edge_admin_token_previous_from_env()?;"), "run_edge must `?` the resolution");
+        assert!(run_edge.contains("state.set_admin_token_previous(prev)"));
+    }
 
     #[test]
     fn parse_admin_token_hex_rejects_rather_than_panics_on_a_multi_byte_char_606() {

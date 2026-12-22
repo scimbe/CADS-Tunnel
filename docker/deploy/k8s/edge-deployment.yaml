@@ -81,6 +81,14 @@ spec:
                 secretKeyRef:
                   name: ct-edge-admin-token
                   key: token
+            # #862: rotation only. The OLD token, accepted for verification and never sent.
+            # Absent key = no rotation in progress (optional), the variable stays unset.
+            - name: CT_EDGE_ADMIN_TOKEN_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: ct-edge-admin-token
+                  key: previous
+                  optional: true
           ports:
             - name: quic
               containerPort: 4433

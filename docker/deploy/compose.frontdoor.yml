@@ -78,6 +78,8 @@ services:
       # hostnames may bind — required for the help.<zone> Browser-Plane demo and the
       # revoke push. The control plane authorizes via the admin API below.
       CT_EDGE_ADMIN_TOKEN: "${CT_EDGE_ADMIN_TOKEN:?set CT_EDGE_ADMIN_TOKEN=<64-hex, same on control-plane>}"
+      # #862: rotation only -- the OLD admin token, accepted for verification, never sent.
+      CT_EDGE_ADMIN_TOKEN_PREVIOUS: "${CT_EDGE_ADMIN_TOKEN_PREVIOUS:-}"
       CT_EDGE_REQUIRE_HOST_AUTH: "1"
       CT_EDGE_ADMIN_LISTEN: "0.0.0.0:9601"
     volumes:
@@ -120,6 +122,8 @@ services:
     environment:
       CT_CP_EDGE_ADMIN_URL: "http://edge:9601"
       CT_CP_EDGE_ADMIN_TOKEN: "${CT_EDGE_ADMIN_TOKEN:?set CT_EDGE_ADMIN_TOKEN=<64-hex, same on edge>}"
+      # #862: rotation only -- the OLD admin token, accepted for verification, never sent.
+      CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS: "${CT_EDGE_ADMIN_TOKEN_PREVIOUS:-}"
       # #68: the customer-facing install one-liner embeds this public base URL.
       # Reuse the front door's Portal host (no separate .env key) — without it the
       # one-liner defaults to https://localhost and is useless for a real customer.
