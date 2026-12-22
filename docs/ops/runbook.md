@@ -458,6 +458,11 @@ providers retry, and delivery is idempotent, so no credit is lost.
 Snapshot the control-plane database (the `cpdata` volume / PVC). It holds
 enrollment, the tunnel registry, and the credit ledger. Restores are a file copy.
 
+### Scaling and failover
+Redundant agents are availability, not load balancing; sharding by hostname and the
+manual active/passive control-plane failover are in
+[scaling-and-failover.md](scaling-and-failover.md).
+
 ### Audit dependencies
 `./scripts/security-audit.sh` — run before each release and on any `Cargo.lock`
 change; a non-zero exit means a new advisory affects a pinned crate.
