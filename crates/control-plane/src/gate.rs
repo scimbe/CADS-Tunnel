@@ -1268,7 +1268,17 @@ pub(crate) fn delegated_subject(key: &[u8], token: &str, host: &str, now: u64) -
     claims.subject.filter(|s| !s.is_empty())
 }
 
+/// Accepts a token signed under the current key or, during a rotation (#862), under the
+/// verify-only `CT_PORTAL_SESSION_KEY_PREVIOUS`. Signing only ever uses the current key.
 fn verify_gate_session(key: &[u8], token: &str, now: u64) -> Option<GateSessionClaims> {
+    verify_gate_session_with(key, crate::key_rotation::previous_session_key(), token, now)
+}
+
+fn verify_gate_session_with(key: &[u8], previous: Option<&[u8]>, token: &str, now: u64) -> Option<GateSessionClaims> {
+    ct_common::rotation::verify_with_either(key, previous, |k| verify_gate_session_one(k, token, now))
+}
+
+fn verify_gate_session_one(key: &[u8], token: &str, now: u64) -> Option<GateSessionClaims> {
     let (payload, tag_hex) = token.rsplit_once('.')?;
     let mut parts = payload.splitn(4, ':');
     let host_hex = parts.next()?;
@@ -1317,6 +1327,28 @@ mod tests {
     use tower::ServiceExt;
 
     const TEST_KEY: &[u8] = b"test-session-key";
+
+    /// #862: rotation. The previous session key is verify-only for gate sessions too.
+    #[test]
+    fn rotated_gate_session_current_and_previous_accepted_unrelated_rejected_862() {
+        const OLD: &[u8] = b"gate-old-session-key";
+        let now = 1_000_000u64;
+        let exp = now + 3600;
+        let old = sign_gate_session_for_subject(OLD, "a.example", "o@example.com", "sub-old", exp);
+        let new = sign_gate_session(TEST_KEY, "a.example", "n@example.com", exp);
+        let other = sign_gate_session(b"unrelated-key", "a.example", "x@example.com", exp);
+        let ok = |k: &[u8], p: Option<&[u8]>, t: &str, at: u64| verify_gate_session_with(k, p, t, at);
+
+        assert_eq!(ok(TEST_KEY, Some(OLD), &new, now).unwrap().email, "n@example.com");
+        let c = ok(TEST_KEY, Some(OLD), &old, now).expect("old gate session still valid");
+        assert_eq!((c.email.as_str(), c.subject.as_deref()), ("o@example.com", Some("sub-old")));
+        assert!(ok(TEST_KEY, Some(OLD), &other, now).is_none());
+        assert!(ok(TEST_KEY, None, &old, now).is_none(), "no previous configured");
+        assert!(ok(TEST_KEY, Some(OLD), &old, exp + 1).is_none(), "expiry still enforced");
+        assert!(ok(TEST_KEY, Some(TEST_KEY), &old, now).is_none(), "previous == current is just the current key");
+        // minted with the current key => not valid for a verifier that only knows the previous one
+        assert!(ok(OLD, None, &new, now).is_none());
+    }
 
     /// An OIDC `state` correctly bound to `target` (`host|return`), as
     /// `/gate/start` mints it, but with a fixed nonce so a test can put the same

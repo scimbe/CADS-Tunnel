@@ -21,6 +21,14 @@ spec:
                 secretKeyRef:
                   name: ct-portal-session-key
                   key: key
+            # #862: rotation only. The OLD key (Secret key `previous`), accepted for verifying
+            # existing cookies and never used to sign. Absent key = no rotation (optional).
+            - name: CT_PORTAL_SESSION_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: ct-portal-session-key
+                  key: previous
+                  optional: true
           volumeMounts:
             - name: auth-tls
               mountPath: /certs/auth

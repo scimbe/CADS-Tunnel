@@ -76,6 +76,9 @@ services:
       # compose.sso.yml should set a real one in .env: 64 random hex chars,
       # e.g. `openssl rand -hex 32`.
       CT_PORTAL_SESSION_KEY: "${CT_PORTAL_SESSION_KEY:-}"
+      # #862: rotation only -- the OLD key, accepted for verifying existing session cookies,
+      # never used to sign. Empty = no rotation in progress (see docs/ops/runbook.md).
+      CT_PORTAL_SESSION_KEY_PREVIOUS: "${CT_PORTAL_SESSION_KEY_PREVIOUS:-}"
       CT_CONTROL_PLANE_DB: "/data/control-plane.db"
       # Where the control plane reads the edge CA root to publish at /pki/ca
       # (#11). The edge writes it into the shared volume (CT_EDGE_CERT_OUT below);
@@ -94,6 +97,8 @@ services:
       # one secret (already required for the front door / tunnel revoke) also turns on
       # the Agent-Fabric channel broker end-to-end, with no extra step.
       CT_CP_EDGE_ADMIN_TOKEN: "${CT_EDGE_ADMIN_TOKEN:-}"
+      # #862: rotation only -- the OLD admin token, accepted for verification, never sent.
+      CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS: "${CT_EDGE_ADMIN_TOKEN_PREVIOUS:-}"
       # #214 follow-up (generic pipeline provisioning): GET /network-info reports these so a
       # generic ct-agent never hardcodes/guesses which port serves which purpose (the 4433-vs-
       # 4435/4436 mesh-edge-vs-channel-broker mixup). SAME shell vars the edge block below reads,
@@ -185,6 +190,8 @@ services:
       # tunnel (source <-> sink, #98/#99/#103).
       CT_EDGE_CP_URL: "http://control-plane:8090"
       CT_EDGE_ADMIN_TOKEN: "${CT_EDGE_ADMIN_TOKEN:-}"
+      # #862: rotation only -- the OLD admin token, accepted for verification, never sent.
+      CT_EDGE_ADMIN_TOKEN_PREVIOUS: "${CT_EDGE_ADMIN_TOKEN_PREVIOUS:-}"
       # The rendezvous/relay bind ports were previously hardcoded here while the port
       # PUBLISH mapping below already read EDGE_CHANNEL_PORT/EDGE_CHANNEL_RELAY_PORT from
       # .env — i.e. only the published (host-side) port was ever actually configurable,

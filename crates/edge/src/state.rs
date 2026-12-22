@@ -913,6 +913,9 @@ pub struct EdgeState<H> {
     /// Shared admin secret authenticating the control plane's `'R'` revoke op
     /// (#27 RB3). `None` = revocation disabled (no `CT_EDGE_ADMIN_TOKEN`).
     admin_token: Mutex<Option<[u8; 32]>>,
+    /// #862: the previous admin token during a rotation -- accepted for verification only
+    /// ([`Self::admin_revoke_ok`]), never sent. `None` outside a rotation window.
+    admin_token_previous: Mutex<Option<[u8; 32]>>,
     /// #603: durable connection-source audit log. `None` = disabled (no
     /// `CT_EDGE_AUDIT_LOG_PATH`), the default until step 6 wires the compose/env
     /// plumbing -- see `audit_log.rs`'s module doc for scope/rationale.
@@ -1207,6 +1210,7 @@ impl<H: Clone> EdgeState<H> {
             hosts_by_token: Mutex::new(HashMap::new()),
             revoked: RwLock::new(HashSet::new()),
             admin_token: Mutex::new(None),
+            admin_token_previous: Mutex::new(None),
             audit_log: Mutex::new(None),
             host_auth: RwLock::new(None),
             gelb_hosts: RwLock::new(HashSet::new()),
@@ -2681,6 +2685,12 @@ impl<H: Clone> EdgeState<H> {
         *self.admin_token.lock_safe() = Some(token);
     }
 
+    /// Configure the previous admin secret (#862), set from `CT_EDGE_ADMIN_TOKEN_PREVIOUS`
+    /// at startup. It is accepted by [`Self::admin_revoke_ok`] and by nothing that sends.
+    pub fn set_admin_token_previous(&self, token: [u8; 32]) {
+        *self.admin_token_previous.lock_safe() = Some(token);
+    }
+
     /// Configure the durable connection-source audit log (#603). `None` (the
     /// default) leaves every accept path's audit-log call a no-op -- set from
     /// `CT_EDGE_AUDIT_LOG_PATH` at startup once step 6 wires it.
@@ -2693,13 +2703,20 @@ impl<H: Clone> EdgeState<H> {
         self.audit_log.lock_safe().clone()
     }
 
-    /// Constant-time check that `auth` matches the configured admin secret.
-    /// Always `false` when no admin token is configured (revocation disabled).
+    /// Constant-time check that `auth` matches the configured admin secret, or -- during a
+    /// rotation (#862) -- the verify-only previous one. Both comparisons always run, so
+    /// timing does not reveal which of the two matched. Always `false` when no admin token
+    /// is configured (revocation disabled), whatever the previous slot holds.
     pub fn admin_revoke_ok(&self, auth: &[u8; 32]) -> bool {
-        match self.admin_token.lock_safe().as_ref() {
-            Some(expected) => ct_common::ct::eq(auth, expected),
+        let Some(expected) = *self.admin_token.lock_safe() else {
+            return false;
+        };
+        let by_current = ct_common::ct::eq(auth, &expected);
+        let by_previous = match *self.admin_token_previous.lock_safe() {
+            Some(prev) => ct_common::ct::eq(auth, &prev),
             None => false,
-        }
+        };
+        by_current | by_previous
     }
 
     /// Register an Agent tunnel unless its token has been revoked (#27 RB3).
@@ -3823,6 +3840,37 @@ mod tests {
         let mut wrong = secret;
         wrong[31] ^= 1;
         assert!(!state.admin_revoke_ok(&wrong), "wrong secret rejected");
+    }
+
+    #[test]
+    fn admin_revoke_ok_accepts_the_previous_secret_during_rotation_862() {
+        let state = EdgeState::<u32>::new();
+        let (current, previous, unrelated) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+        state.set_admin_token(current);
+        // no previous configured: the old secret is refused
+        assert!(!state.admin_revoke_ok(&previous));
+        state.set_admin_token_previous(previous);
+        assert!(state.admin_revoke_ok(&current), "current accepted");
+        assert!(state.admin_revoke_ok(&previous), "previous accepted");
+        assert!(!state.admin_revoke_ok(&unrelated), "unrelated rejected");
+        assert!(!state.admin_revoke_ok(&[0u8; 32]), "all-zero rejected");
+    }
+
+    #[test]
+    fn admin_revoke_ok_stays_disabled_without_a_current_secret_even_with_a_previous_862() {
+        let state = EdgeState::<u32>::new();
+        state.set_admin_token_previous([0x22u8; 32]);
+        assert!(!state.admin_revoke_ok(&[0x22u8; 32]), "revocation stays disabled without a current secret");
+    }
+
+    #[test]
+    fn admin_revoke_ok_with_previous_equal_to_current_behaves_as_before_862() {
+        let state = EdgeState::<u32>::new();
+        let s = [0x44u8; 32];
+        state.set_admin_token(s);
+        state.set_admin_token_previous(s);
+        assert!(state.admin_revoke_ok(&s));
+        assert!(!state.admin_revoke_ok(&[0x45u8; 32]));
     }
 
     #[test]

@@ -117,6 +117,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // this one value.
     let super_admin_email = ct_control_plane::admin_identity::super_admin_email_from_env()?;
     ct_control_plane::service::edge_admin_token_from_env()?;
+    // #862 item 4: a previous admin token, accepted for verification only while the edges
+    // are rolled onto the new one. Malformed, or set without a valid current token, refuses
+    // to start (fail closed) -- it is never silently ignored.
+    if let Some(prev) = ct_control_plane::key_rotation::admin_token_previous_from_env()? {
+        ct_control_plane::key_rotation::install_previous_admin_token(prev);
+        eprintln!(
+            "ct-control-plane: CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS is ACTIVE -- the previous admin token is \
+             still accepted for verification (never sent); remove it once every edge uses the new one"
+        );
+    }
     let admin_store = Arc::new(ct_control_plane::storage::SqliteAdminStore::open(&db)?);
     let admin_identity = Arc::new(ct_control_plane::admin_identity::AdminIdentity::new(
         admin_store,
@@ -308,6 +318,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // unguessable random key (same pattern as the webhook secret above) — the
     // portal simply forces a fresh login after every restart until it's set,
     // never a shared/guessable key.
+    // #862 item 4: validate the previous key BEFORE the current one is defaulted, so a previous
+    // key without a configured current key (which would otherwise become a random one) and an
+    // invalid previous value both refuse to start.
+    if let Some(prev) = ct_control_plane::key_rotation::session_key_previous_from_env()? {
+        ct_control_plane::key_rotation::install_previous_session_key(prev);
+        eprintln!(
+            "ct-control-plane: CT_PORTAL_SESSION_KEY_PREVIOUS is ACTIVE -- session cookies signed with the \
+             previous key are still accepted for verification (never used to sign); remove it once the \
+             session lifetime has passed since the rollout"
+        );
+    }
     let session_key = match std::env::var("CT_PORTAL_SESSION_KEY") {
         Ok(s) if !s.is_empty() => s.into_bytes(),
         _ => {

@@ -115,13 +115,20 @@ struct IssueResp {
 /// control-plane's write-authorization check has exactly one implementation and cannot drift (a
 /// header rename, an added audit line, a per-IP limit lands in one place, not four). Constant-time via
 /// [`ct_token_eq`]; a missing/malformed/wrong header is `false`.
+///
+/// #862: during a rotation the verify-only `CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS` is accepted too. Both
+/// comparisons always run (no short-circuit), so timing does not reveal which token matched.
 fn admin_token_ok(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
-    headers
-        .get("x-ct-admin-token")
-        .and_then(|v| v.to_str().ok())
-        .and_then(hex_decode_32)
-        .map(|got| ct_token_eq(&got, expected))
-        .unwrap_or(false)
+    admin_token_ok_with(headers, expected, crate::key_rotation::previous_admin_token())
+}
+
+fn admin_token_ok_with(headers: &HeaderMap, expected: &[u8; 32], previous: Option<&[u8; 32]>) -> bool {
+    let Some(got) = headers.get("x-ct-admin-token").and_then(|v| v.to_str().ok()).and_then(hex_decode_32) else {
+        return false;
+    };
+    let by_current = ct_token_eq(&got, expected);
+    let by_previous = previous.is_some_and(|p| ct_token_eq(&got, p));
+    by_current | by_previous
 }
 
 /// #186: the shared INLINE admin guard. `Ok(())` when no token is configured (dev/back-compat) OR the
@@ -7994,6 +8001,66 @@ mod tests {
         // Real valid hex still round-trips correctly (the fix must not reject legitimate input).
         let real = "ab".repeat(32);
         assert!(hex_decode_32(&real).is_some());
+    }
+
+    /// #862: rotation. The previous admin token is accepted for verification only.
+    #[test]
+    fn rotated_admin_token_current_and_previous_accepted_unrelated_rejected_862() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let (current, previous, unrelated) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+        let with = |t: &[u8; 32]| {
+            let mut h = HeaderMap::new();
+            h.insert("x-ct-admin-token", HeaderValue::from_str(&hex_encode(t)).unwrap());
+            h
+        };
+        assert!(admin_token_ok_with(&with(&current), &current, Some(&previous)), "current accepted");
+        assert!(admin_token_ok_with(&with(&previous), &current, Some(&previous)), "previous accepted");
+        assert!(!admin_token_ok_with(&with(&unrelated), &current, Some(&previous)), "unrelated rejected");
+        assert!(!admin_token_ok_with(&HeaderMap::new(), &current, Some(&previous)), "missing header rejected");
+        let mut malformed = HeaderMap::new();
+        malformed.insert("x-ct-admin-token", HeaderValue::from_static("not-hex"));
+        assert!(!admin_token_ok_with(&malformed, &current, Some(&previous)), "malformed header rejected");
+        // no previous configured: the old token is refused, behaviour as before rotation support
+        assert!(!admin_token_ok_with(&with(&previous), &current, None));
+        assert!(admin_token_ok_with(&with(&current), &current, None));
+        // previous == current is just the current token
+        assert!(admin_token_ok_with(&with(&current), &current, Some(&current)));
+        assert!(!admin_token_ok_with(&with(&previous), &current, Some(&current)));
+    }
+
+    /// #862: the previous secrets are only ever *consulted* by the verifiers -- never by
+    /// anything that signs or sends. A structural guard: in the production half of each file
+    /// every use of the accessors sits inside a verify function.
+    #[test]
+    fn previous_secrets_are_only_read_by_verify_functions_862() {
+        let files: [(&str, &str); 4] = [
+            ("portal.rs", include_str!("portal.rs")),
+            ("gate.rs", include_str!("gate.rs")),
+            ("wrap.rs", include_str!("wrap.rs")),
+            ("service.rs", include_str!("service.rs")),
+        ];
+        let accessors = [format!("{}{}", "previous_session_", "key()"), format!("{}{}", "previous_admin_", "token()")];
+        let mut seen = 0;
+        for (name, src) in files {
+            let cut = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "].iter().filter_map(|m| src.find(m)).min().unwrap();
+            let prod = &src[..cut];
+            for acc in &accessors {
+                let mut from = 0;
+                while let Some(i) = prod[from..].find(acc.as_str()) {
+                    let at = from + i;
+                    from = at + acc.len();
+                    let before = &prod[..at];
+                    let fn_line = before.rfind("fn ").map(|j| &before[j..]).unwrap();
+                    let fn_name: String = fn_line[3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                    assert!(
+                        fn_name.starts_with("verify_") || fn_name.starts_with("portal_pass_channel") || fn_name == "admin_token_ok",
+                        "{name}: previous secret read inside `{fn_name}`, which is not a verify path"
+                    );
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 4, "portal, gate, pass and admin-token verifiers -- no more, no fewer");
     }
 
     #[test]
