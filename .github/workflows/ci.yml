@@ -75,6 +75,9 @@ jobs:
         # deleted every retained snapshot. Local bare repos, no docker/gpg/network.
         run: bash scripts/backup-selfhost.test.sh
 
+      - name: edge-watch alarms before the edge leaf certificates expire (#1041)
+        run: bash scripts/edge-watch-cert.test.sh
+
       - name: authorize-pipeline.sh keeps the routing token out of URLs, has no side effect before the cert (#936, #904, #907)
         # The token is a bearer credential: a header on the token-less route, never the URL
         # path (every proxy/LB/access log would keep it). A curl shim records the call. Also:

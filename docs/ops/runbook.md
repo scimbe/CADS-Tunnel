@@ -1269,6 +1269,7 @@ Läuft per Cron alle 10 Minuten und meldet sich nur bei einer Störung — gepr�
 | Park-Gauge > 80 | #522: Leichen sammeln sich, TCP-Park-Reaper arbeitet nicht mehr |
 | `refused-111`-Signatur im Log (15-Minuten-Fenster) | #522: Auslieferung an einen toten Park |
 | Broker-Loop-Schlag älter als 60 s | Channel-Joins über diesen Transport bleiben stehen |
+| Restlaufzeit der Edge-Leaf-Zertifikate < 14 Tage (`CT_EDGE_CERT_MIN_DAYS`) oder abgelaufen | #1041: die 90-Tage-Leafs werden nur beim Start ausgestellt und im Prozess nicht rotiert; Gauge `ct_edge_leaf_cert_seconds_left` (negativ = abgelaufen). Abhilfe: Edge neu starten bzw. ausrollen — danach wieder ca. 90 Tage |
 | Ein kanonischer Hostname liefert nicht seinen erwarteten Code | verlorener Hostname-Anspruch (#502), Agent mit veralteter Edge-IP, fehlgeschlagene Rehydrierung |
 | Portal (`bunsenbrenner.org/`) oder Keycloak-**Realm** (`auth…/realms/ct-demo`) antwortet falsch | die beiden Kernadressen; der Realm-Pfad ist bewusst gewählt (siehe unten) |
 

@@ -21,6 +21,7 @@
 #                                         nur den Prozess, und die realen Ausfälle
 #                                         dieses Betriebs liessen den Edge gesund
 #                                         und die Tunnel tot)
+#   7. Restlaufzeit der Leaf-Zertifikate < 14 Tage (#1041, lib-edge-cert-watch.sh)
 #
 # Exit 0 = still, Exit 1 = Alarm (Mail + Logzeile).
 set -euo pipefail
@@ -36,6 +37,7 @@ BEAT_MAX_AGE="${CT_EDGE_BEAT_MAX_AGE:-60}"
 # Confirmed live in /var/tmp/cads-edge-watch/cron.log (2026-08-19 ~01:00Z run).
 SETTLE="${CT_WATCH_SETTLE_SECS:-90}"
 STATE_DIR="${CT_EDGE_WATCH_STATE:-/var/tmp/cads-edge-watch}"
+CERT_MIN_DAYS="${CT_EDGE_CERT_MIN_DAYS:-14}"   # #1041: Alarm, wenn die Edge-Leafs weniger Tage halten
 RENOTIFY_H="${CT_EDGE_RENOTIFY_H:-6}"     # gleiche Meldung höchstens alle N Stunden
 SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
 ENVFILE="$SRC/docker/deploy/.env"
@@ -44,6 +46,8 @@ TO="${CADS_RECOVERY_TO:-scimbe@gmail.com}"
 mkdir -p "$STATE_DIR"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 ALARMS=()
+# shellcheck source=./lib-edge-cert-watch.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-edge-cert-watch.sh"
 
 command -v docker >/dev/null || { log "FEHLER: docker fehlt -- der Waechter kann nichts pruefen"; exit 1; }
 
@@ -330,6 +334,12 @@ else
       fi
     done
   fi
+
+  # 3b. Restlaufzeit der Leaf-Zertifikate (#1041). Der Edge rotiert sie nicht im
+  #     Prozess; ohne diese Pruefung faellt ein ueber 90 Tage laufender Edge erst auf,
+  #     wenn alle Clients gleichzeitig abgewiesen werden.
+  CERT_ALARM=$(edge_cert_alarm "$MET" "$CERT_MIN_DAYS")
+  [ -z "$CERT_ALARM" ] || ALARMS+=("$CERT_ALARM")
 
   # 4. refused-111-Signatur (#522). Nur das jüngste Fenster ansehen: die Zeilen
   #    sind der Beleg fuer eine Auslieferung an einen toten Park.

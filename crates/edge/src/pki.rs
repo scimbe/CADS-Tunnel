@@ -7,6 +7,7 @@
 //! client re-pinning required.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use quinn::Endpoint;
@@ -272,9 +273,29 @@ impl Ca {
         let now = time::OffsetDateTime::now_utc();
         params.not_before = now;
         params.not_after = (now + time::Duration::days(Self::LEAF_VALIDITY_DAYS)).min(self.not_after);
+        let leaf_not_after = params.not_after.unix_timestamp();
         let leaf = params.signed_by(&leaf_key, &self.cert, &self.key)?;
+        // #1041: the leaves are baked into the acceptors for the life of the process
+        // (no in-process rotation yet), so the EARLIEST expiry handed out is the
+        // moment the edge starts presenting an expired certificate. Exposed as a gauge.
+        EARLIEST_LEAF_NOT_AFTER.fetch_min(leaf_not_after, Ordering::Relaxed);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         Ok((leaf.der().clone(), key))
+    }
+}
+
+/// Earliest `not_after` (unix seconds) of any leaf this process has issued via
+/// [`Ca::issue`]; `i64::MAX` = none yet. Process-global on purpose: the builders that
+/// bake a leaf into an acceptor are spread over serve.rs and the metrics endpoint has
+/// no handle on them (#1041).
+static EARLIEST_LEAF_NOT_AFTER: AtomicI64 = AtomicI64::new(i64::MAX);
+
+/// Earliest expiry (unix seconds) among the leaves issued by this process, or `None`
+/// if none was issued yet (e.g. an edge using only operator-supplied certificates).
+pub fn earliest_leaf_not_after_unix() -> Option<i64> {
+    match EARLIEST_LEAF_NOT_AFTER.load(Ordering::Relaxed) {
+        i64::MAX => None,
+        t => Some(t),
     }
 }
 
@@ -507,6 +528,20 @@ pub fn build_client_endpoint_trusting_ca(
 mod tests {
     use super::*;
     use crate::transport::accept_and_echo_one;
+
+    /// #1041: every leaf the process issues feeds the expiry gauge with the EARLIEST
+    /// `not_after`; a 90-day leaf must therefore show up as roughly 90 days.
+    #[test]
+    fn issued_leaf_feeds_the_expiry_gauge_1041() {
+        let ca = Ca::new("ct-edge-ca-1041").unwrap();
+        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        let _ = ca.issue(vec!["example.test".into()]).unwrap();
+        let na = earliest_leaf_not_after_unix().expect("issue() must record the expiry");
+        // Other tests issue leaves concurrently, all with the same 90-day validity: the
+        // minimum can only be at or after (earliest start + 90 d) and never beyond ours.
+        assert!(na >= before - 3600 + Ca::LEAF_VALIDITY_DAYS * 86_400, "{na} {before}");
+        assert!(na <= time::OffsetDateTime::now_utc().unix_timestamp() + Ca::LEAF_VALIDITY_DAYS * 86_400 + 5);
+    }
 
     #[test]
     fn persisted_ca_root_is_byte_stable_across_reloads_and_remints_on_key_rotation_496() {
