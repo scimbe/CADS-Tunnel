@@ -56,6 +56,7 @@ use std::time::Duration;
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::audit_log::SqliteAuditLog;
@@ -74,6 +75,14 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Attempts per delivery inside one tick (the loop), and the waits between them.
 const LOOP_ATTEMPTS: usize = 3;
 const BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
+/// How many alerts one tick probes/delivers at the same time (#937). Bounded so a mass
+/// outage cannot open an unbounded number of sockets, wide enough that a handful of dead
+/// receivers cannot hold the rest back.
+const ALERT_CONCURRENCY: usize = 16;
+/// Hard cap for one alert's whole delivery (all attempts and backoffs): three attempts of
+/// [`DELIVERY_TIMEOUT`] plus the backoffs, with slack. A receiver that cannot be given up
+/// on by the per-attempt timeout (a stuck resolver, say) still cannot hold a tick slot longer.
+const DELIVERY_BUDGET: Duration = Duration::from_secs(30);
 /// Threshold bounds as the portal form accepts them: 1 minute .. 7 days.
 const MIN_THRESHOLD_MINUTES: i64 = 1;
 const MAX_THRESHOLD_MINUTES: i64 = 7 * 24 * 60;
@@ -433,7 +442,10 @@ pub(crate) async fn run_alert_loop_with(
         }
         tokio::select! {
             _ = interval.tick() => {
-                tick(&store, probe.as_ref(), &http, unix_now()).await;
+                // A tick no longer starts new alerts once shutdown is signalled; those already
+                // in flight finish within DELIVERY_BUDGET, so their reserved slot and state
+                // are settled instead of being dropped half-way (which would re-deliver).
+                tick_with(&store, probe.as_ref(), &http, unix_now(), Some(&shutdown)).await;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() {
@@ -445,10 +457,24 @@ pub(crate) async fn run_alert_loop_with(
     eprintln!("ct-cp: alerts: loop stopped (shutdown)");
 }
 
-/// One evaluation pass over every enabled alert. Sequential per alert (a delivery's
-/// retries wait inside this call), which is what the loop's skip-missed-ticks policy
-/// is for. `now` is injected for the tests' deterministic thresholds.
+/// One evaluation pass over every enabled alert. Alerts are handled concurrently (at most
+/// [`ALERT_CONCURRENCY`] at a time, #937): one dead receiver's retries and backoffs occupy
+/// one slot, not the whole tick. Each alert is independent -- its own tunnel, its own
+/// receiver -- and the per-owner hourly budget is spent through the atomic
+/// [`reserve_slot`], so running them side by side cannot overspend it. `now` is injected
+/// for the tests' deterministic thresholds.
 pub(crate) async fn tick(store: &SqliteTunnelStore, probe: Option<&EdgeProbe>, http: &WebhookClient, now: i64) {
+    tick_with(store, probe, http, now, None).await;
+}
+
+/// [`tick`] that stops *starting* alerts once `shutdown` is `true` (the loop's own signal).
+pub(crate) async fn tick_with(
+    store: &SqliteTunnelStore,
+    probe: Option<&EdgeProbe>,
+    http: &WebhookClient,
+    now: i64,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
+) {
     let Some(probe) = probe else {
         return;
     };
@@ -459,25 +485,45 @@ pub(crate) async fn tick(store: &SqliteTunnelStore, probe: Option<&EdgeProbe>, h
             return;
         }
     };
-    for row in rows {
-        let Some(up) = probe.tunnel_up(&row.routing_token).await else {
-            continue;
-        };
-        evaluate_one(store, http, &row, up, now).await;
-    }
+    futures::stream::iter(rows)
+        .for_each_concurrent(ALERT_CONCURRENCY, |row| async move {
+            if shutdown.map(|s| *s.borrow()).unwrap_or(false) {
+                return;
+            }
+            let Some(up) = probe.tunnel_up(&row.routing_token).await else {
+                return;
+            };
+            evaluate_one(store, http, &row, up, now).await;
+        })
+        .await;
 }
 
 /// Fold one edge answer into one alert: persist the "seen up" hint, decide via
 /// [`next_transition`], deliver + log + transition. The transition is persisted even
 /// when the delivery failed -- otherwise a broken receiver would be hammered with the
 /// same event's three attempts every single tick.
+///
+/// `listed` is the row as the tick listed it, possibly long ago (#980): other alerts'
+/// probes and deliveries ran in between. The alert is therefore re-read right here and the
+/// decision and delivery use the *current* row (URL, secret, threshold, state); an alert
+/// that was deleted or disabled meanwhile is skipped. The state write after the delivery
+/// is a compare-and-set against that row, so an edit made *during* the delivery is never
+/// overwritten with the decision taken for the old configuration.
 pub(crate) async fn evaluate_one(
     store: &SqliteTunnelStore,
     http: &WebhookClient,
-    row: &AlertRow,
+    listed: &AlertRow,
     up: bool,
     now: i64,
 ) {
+    let row = &match store.enabled_alert_row(&listed.alert.tunnel_id) {
+        Ok(Some(fresh)) => fresh,
+        Ok(None) => return, // removed, disabled or its tunnel revoked since the tick listed it
+        Err(e) => {
+            eprintln!("ct-cp: alerts: re-reading alert for tunnel {} failed: {e}", listed.alert.tunnel_id);
+            return;
+        }
+    };
     let a = &row.alert;
     if up {
         if let Err(e) = store.touch_alert_seen(&a.tunnel_id, now) {
@@ -488,9 +534,7 @@ pub(crate) async fn evaluate_one(
     match next_transition(&a.state, up, reference, now, a.threshold_secs) {
         None => {
             if up && a.state != "up" {
-                if let Err(e) = store.set_alert_state(&a.tunnel_id, "up", now) {
-                    eprintln!("ct-cp: alerts: writing state for tunnel {} failed: {e}", a.tunnel_id);
-                }
+                write_state(store, row, "up", now);
             }
         }
         Some(event) => {
@@ -501,16 +545,22 @@ pub(crate) async fn evaluate_one(
                 return;
             };
             let payload = AlertPayload::new(event, row, since, unix_now());
-            let outcome = deliver(http, &a.webhook_url, &row.secret_hex, &payload, LOOP_ATTEMPTS).await;
+            let outcome = match tokio::time::timeout(
+                DELIVERY_BUDGET,
+                deliver(http, &a.webhook_url, &row.secret_hex, &payload, LOOP_ATTEMPTS),
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(_) => DeliveryOutcome { ok: false, detail: "failed: delivery timed out".to_string() },
+            };
             settle_slot(store, &a.tunnel_id, slot, now, &outcome);
             let new_state = match event {
                 AlertEvent::Down => "down",
                 AlertEvent::Up => "up",
                 AlertEvent::Test => a.state.as_str(),
             };
-            if let Err(e) = store.set_alert_state(&a.tunnel_id, new_state, since) {
-                eprintln!("ct-cp: alerts: writing state for tunnel {} failed: {e}", a.tunnel_id);
-            }
+            write_state(store, row, new_state, since);
             eprintln!(
                 "ct-cp: alerts: {} for tunnel {} -> {} : {} ({})",
                 event.wire(),
@@ -520,6 +570,18 @@ pub(crate) async fn evaluate_one(
                 outcome.detail
             );
         }
+    }
+}
+
+/// Persist a decision taken against `row`, only if the alert is still that row (#980).
+fn write_state(store: &SqliteTunnelStore, row: &AlertRow, state: &str, since: i64) {
+    match store.set_alert_state_if_unchanged(row, state, since) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "ct-cp: alerts: tunnel {} was edited or removed meanwhile, state left for the next tick",
+            row.alert.tunnel_id
+        ),
+        Err(e) => eprintln!("ct-cp: alerts: writing state for tunnel {} failed: {e}", row.alert.tunnel_id),
     }
 }
 
@@ -1239,6 +1301,118 @@ mod tests {
         assert!(!handle.is_finished(), "runs until told to stop");
         tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(2), handle).await.expect("stops promptly").unwrap();
+    }
+
+    // ----- concurrency and revalidation (#937, #980) -----
+
+    /// `n` tunnels of "alice", their alert ids sorted ascending (= the order
+    /// `all_enabled_alerts` returns them in).
+    fn store_with_tunnels(n: usize) -> (Arc<SqliteTunnelStore>, Vec<String>) {
+        let store = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+        let mut ids: Vec<String> = (0..n)
+            .map(|i| store.create("alice", &format!("web{i}"), None).unwrap().created().expect("no collision").id)
+            .collect();
+        ids.sort();
+        (store, ids)
+    }
+
+    #[tokio::test]
+    async fn one_slow_receiver_does_not_delay_the_other_alerts_937() {
+        // The slow receiver belongs to the alert listed FIRST, so a sequential tick would
+        // reach the fast one only after the slow delivery finished.
+        let (slow_url, slow_seen) = mock_webhook_delayed(2_000).await;
+        let (fast_url, fast_seen) = mock_webhook().await;
+        let (store, ids) = store_with_tunnels(2);
+        store.upsert_alert("alice", &ids[0], &slow_url, 60, 0).unwrap();
+        store.upsert_alert("alice", &ids[1], &fast_url, 60, 0).unwrap();
+        let probe = mock_edge(Arc::new(AtomicBool::new(false))).await;
+
+        let st = store.clone();
+        let tick_task = tokio::spawn(async move {
+            let http = test_client().unwrap();
+            tick(&st, Some(&probe), &http, 1_000).await;
+        });
+        tokio::time::timeout(Duration::from_millis(1_000), async {
+            while fast_seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the fast receiver is served while the slow one is still being waited on");
+        assert!(!tick_task.is_finished(), "the slow delivery is still in flight");
+        assert_eq!(slow_seen.lock().unwrap().len(), 1, "both deliveries started together");
+
+        tick_task.await.unwrap();
+        assert_eq!(store.alert_for("alice", &ids[0]).unwrap().unwrap().state, "down");
+        assert_eq!(store.alert_for("alice", &ids[1]).unwrap().unwrap().state, "down");
+    }
+
+    #[tokio::test]
+    async fn a_tick_after_shutdown_starts_no_new_alert_937() {
+        let (hook_url, seen) = mock_webhook().await;
+        let (store, id) = store_with_tunnel();
+        store.upsert_alert("alice", &id, &hook_url, 60, 0).unwrap();
+        let probe = mock_edge(Arc::new(AtomicBool::new(false))).await;
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        tick_with(&store, Some(&probe), &test_client().unwrap(), 1_000, Some(&rx)).await;
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(store.alert_for("alice", &id).unwrap().unwrap().state, "unknown");
+    }
+
+    #[tokio::test]
+    async fn an_alert_edited_during_its_delivery_keeps_its_fresh_state_980() {
+        let (old_url, old_seen) = mock_webhook_delayed(600).await;
+        let (new_url, new_seen) = mock_webhook().await;
+        let (store, id) = store_with_tunnel();
+        store.upsert_alert("alice", &id, &old_url, 60, 0).unwrap();
+        let probe = mock_edge(Arc::new(AtomicBool::new(false))).await;
+
+        let st = store.clone();
+        let tick_task = tokio::spawn(async move {
+            tick(&st, Some(&probe), &test_client().unwrap(), 1_000).await;
+        });
+        // Wait until the delivery to the old URL is under way, then the owner replaces it.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while old_seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        store.upsert_alert("alice", &id, &new_url, 60, 1_001).unwrap();
+        tick_task.await.unwrap();
+
+        // The stale "down" decision must not overwrite the reset: the new receiver has not
+        // been told anything yet, so the alert is still "unknown" ...
+        let a = store.alert_for("alice", &id).unwrap().unwrap();
+        assert_eq!((a.state.as_str(), a.state_since), ("unknown", 1_001));
+        assert!(new_seen.lock().unwrap().is_empty());
+        // ... and the next tick tells it.
+        tick(&store, Some(&mock_edge(Arc::new(AtomicBool::new(false))).await), &test_client().unwrap(), 1_100).await;
+        assert_eq!(new_seen.lock().unwrap().len(), 1, "the new receiver gets its tunnel.down");
+        assert_eq!(store.alert_for("alice", &id).unwrap().unwrap().state, "down");
+    }
+
+    #[tokio::test]
+    async fn a_listed_alert_that_was_replaced_or_removed_is_not_delivered_to_the_old_url_980() {
+        let (old_url, old_seen) = mock_webhook().await;
+        let (new_url, new_seen) = mock_webhook().await;
+        let (store, id) = store_with_tunnel();
+        store.upsert_alert("alice", &id, &old_url, 60, 0).unwrap();
+        let http = test_client().unwrap();
+        let listed = store.all_enabled_alerts().unwrap().remove(0);
+
+        // Replaced after the tick listed it: the delivery goes to the current URL.
+        store.upsert_alert("alice", &id, &new_url, 60, 500).unwrap();
+        evaluate_one(&store, &http, &listed, false, 1_000).await;
+        assert!(old_seen.lock().unwrap().is_empty(), "never the replaced URL");
+        assert_eq!(new_seen.lock().unwrap().len(), 1);
+
+        // Removed after listing: nothing is sent at all.
+        assert!(store.delete_alert("alice", &id).unwrap());
+        evaluate_one(&store, &http, &listed, false, 2_000).await;
+        assert_eq!(new_seen.lock().unwrap().len(), 1);
+        assert!(old_seen.lock().unwrap().is_empty());
     }
 
     // ----- portal routes -----
