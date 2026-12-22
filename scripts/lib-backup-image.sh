@@ -11,7 +11,7 @@
 # Fehlt der Tag auf einem Host (frisch aufgebaut), wird er hier einmal gebaut; nur
 # dieser Build braucht Netz (Basis-Image, Paketspiegel). Version anheben: Tag hier und
 # im Dockerfile gemeinsam aendern, danach scripts/backup-image.test.sh laufen lassen.
-BACKUP_HELPER_IMAGE="${CADS_BACKUP_HELPER_IMAGE:-ct-backup-helper:3.54.1-1}"
+BACKUP_HELPER_IMAGE="${CADS_BACKUP_HELPER_IMAGE:-ct-backup-helper:3.54.1-2}"
 BACKUP_HELPER_DOCKERFILE="${CADS_BACKUP_HELPER_DOCKERFILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/docker/deploy/backup-helper.Dockerfile}"
 
 # Baut das Hilfs-Image, falls es lokal fehlt. Ein Fehlschlag ist fatal und sagt, warum.

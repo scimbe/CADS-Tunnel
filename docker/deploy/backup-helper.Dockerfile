@@ -15,5 +15,8 @@
 # the tag in scripts/lib-backup-image.sh, run scripts/backup-image.test.sh.
 # tar is busybox's, part of the base image.
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
-RUN apk add --no-cache sqlite=3.54.1-r1 sqlite-libs=3.54.1-r1
+# busybox/busybox-binsh/ssl_client come with the base image; pinned here to the fixed
+# release because the base digest still ships 1.38.0-r9 (CVE-2026-124747, 3 HIGH).
+RUN apk add --no-cache sqlite=3.54.1-r1 sqlite-libs=3.54.1-r1 \
+      busybox=1.38.0-r13 busybox-binsh=1.38.0-r13 ssl_client=1.38.0-r13
 USER 65532:65532
