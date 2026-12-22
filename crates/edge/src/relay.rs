@@ -359,6 +359,307 @@ async fn maybe_deadline(d: Option<tokio::time::Instant>) {
     }
 }
 
+/// Shared liveness clock of [`framed_relay`]'s two legs (#958).
+///
+/// KeepaliveAcks travel IN-BAND behind the agent's DATA frames, and the reader
+/// leg can only decode them as fast as the BROWSER accepts the DATA ahead of
+/// them. While the reader is parked on a browser write (`stalled`) the edge is
+/// not listening to the agent at all, so an unanswered keepalive says nothing
+/// about the agent: the verdict is suspended, and when the reader resumes the
+/// outstanding keepalives get a fresh bound measured from `resumed_ms` (the
+/// ack may be the very next frame in the socket). Liveness is thereby judged
+/// on the agent-side signal only -- never on the browser's read pace.
+struct LivenessClock {
+    epoch: tokio::time::Instant,
+    stalled: std::sync::atomic::AtomicBool,
+    resumed_ms: std::sync::atomic::AtomicU64,
+    /// Last moment the agent delivered a DATA or KeepaliveAck frame (ms since
+    /// `epoch`): an ack queued behind a backlog on a slow agent UPLINK is
+    /// queueing, not dead, as long as the agent keeps delivering.
+    agent_progress_ms: std::sync::atomic::AtomicU64,
+    changed: tokio::sync::Notify,
+    /// Last moment the agent-bound transport accepted a byte or finished a
+    /// flush, in ms since `epoch` (#960 no-progress bound).
+    write_progress_ms: std::sync::atomic::AtomicU64,
+    /// Same for the browser-bound transport (no-progress bound on the reader leg).
+    browser_progress_ms: std::sync::atomic::AtomicU64,
+}
+
+impl LivenessClock {
+    fn new() -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+            stalled: std::sync::atomic::AtomicBool::new(false),
+            resumed_ms: std::sync::atomic::AtomicU64::new(0),
+            agent_progress_ms: std::sync::atomic::AtomicU64::new(0),
+            changed: tokio::sync::Notify::new(),
+            write_progress_ms: std::sync::atomic::AtomicU64::new(0),
+            browser_progress_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+    fn is_stalled(&self) -> bool {
+        self.stalled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn begin_stall(&self) {
+        self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_one();
+    }
+    fn end_stall(&self) {
+        self.resumed_ms.store(self.now_ms(), std::sync::atomic::Ordering::SeqCst);
+        self.stalled.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_one();
+    }
+    /// The agent just delivered a DATA or KeepaliveAck frame.
+    fn note_agent_progress(&self) {
+        // No wake-up needed: an early deadline firing re-judges against this stamp
+        // (`verdict_due`) and re-arms, so the hot DATA path stays free of wake-ups.
+        self.agent_progress_ms.store(self.now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Age of the oldest outstanding keepalive as the verdict sees it: never
+    /// older than the time since the reader last resumed, nor than the time
+    /// since the agent last delivered a frame (agent-side signals only).
+    fn effective_age_ms(&self, tracker: &KeepaliveTracker) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.now_ms();
+        let since = |stamp: &std::sync::atomic::AtomicU64| now.saturating_sub(stamp.load(SeqCst));
+        tracker
+            .oldest_outstanding_age_ms(now)
+            .map(|age| age.min(since(&self.resumed_ms)).min(since(&self.agent_progress_ms)))
+    }
+    /// `true` iff the dead-peer verdict is due: nothing suspends it and the
+    /// oldest outstanding keepalive is past the bound.
+    fn verdict_due(&self, tracker: &KeepaliveTracker) -> bool {
+        !self.is_stalled()
+            && self.effective_age_ms(tracker).is_some_and(|age| age >= FRAMED_KEEPALIVE_DEAD_AFTER_MS)
+    }
+    /// When the verdict becomes due (`None`: nothing outstanding, or suspended).
+    fn dead_deadline(&self, tracker: &KeepaliveTracker) -> Option<tokio::time::Instant> {
+        if self.is_stalled() {
+            return None;
+        }
+        self.effective_age_ms(tracker).map(|age| {
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(FRAMED_KEEPALIVE_DEAD_AFTER_MS.saturating_sub(age))
+        })
+    }
+    fn mark_write_progress(&self) {
+        self.write_progress_ms.store(self.now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+    fn mark_browser_progress(&self) {
+        self.browser_progress_ms.store(self.now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+    fn browser_stall_deadline(&self) -> tokio::time::Instant {
+        self.epoch
+            + std::time::Duration::from_millis(self.browser_progress_ms.load(std::sync::atomic::Ordering::SeqCst))
+            + KEEPALIVE_DEAD_AFTER
+    }
+    fn write_stall_deadline(&self) -> tokio::time::Instant {
+        self.epoch
+            + std::time::Duration::from_millis(self.write_progress_ms.load(std::sync::atomic::Ordering::SeqCst))
+            + KEEPALIVE_DEAD_AFTER
+    }
+}
+
+/// Run a browser-bound write, flagging the clock as stalled while (and only
+/// while) the transport makes the reader wait (#958). A write that completes on
+/// its first poll never touches the clock.
+///
+/// The suspended dead verdict is not a licence to park forever: the write must
+/// keep moving bytes. If the browser transport accepts no byte for
+/// [`KEEPALIVE_DEAD_AFTER`] (the mirror of [`bounded_write`]'s agent-side bound)
+/// the relay ends `TimedOut`; a slow browser that still accepts bytes is never
+/// cut, since every accepted byte restarts the window ([`ProgressWrite`]).
+async fn stall_aware<T>(
+    clock: &LivenessClock,
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    tokio::pin!(fut);
+    let stalled = AtomicBool::new(false);
+    // A fresh write starts its own no-progress window.
+    clock.mark_browser_progress();
+    let guarded = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(out) => std::task::Poll::Ready(out),
+        std::task::Poll::Pending => {
+            if !stalled.swap(true, SeqCst) {
+                clock.begin_stall();
+            }
+            std::task::Poll::Pending
+        }
+    });
+    tokio::pin!(guarded);
+    let out = loop {
+        tokio::select! {
+            biased;
+            r = &mut guarded => break r,
+            _ = tokio::time::sleep_until(clock.browser_stall_deadline()) => {
+                if tokio::time::Instant::now() >= clock.browser_stall_deadline() {
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "framed relay: browser-bound write made no progress for {}ms",
+                            KEEPALIVE_DEAD_AFTER.as_millis()
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+    if stalled.load(SeqCst) {
+        clock.end_stall();
+    }
+    out
+}
+
+/// The agent-bound write half, recording progress for the #960 no-progress
+/// bound: a transport that accepts no byte for [`KEEPALIVE_DEAD_AFTER`] while a
+/// frame write is pending is a dead path, tracked keepalive or not.
+struct ProgressWrite<'a, W> {
+    inner: W,
+    clock: &'a LivenessClock,
+    /// `true`: the browser-bound half; `false`: the agent-bound half.
+    browser: bool,
+}
+
+impl<W> ProgressWrite<'_, W> {
+    fn mark(&self) {
+        if self.browser {
+            self.clock.mark_browser_progress();
+        } else {
+            self.clock.mark_write_progress();
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWrite<'_, W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(r, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            self.mark();
+        }
+        r
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(r, std::task::Poll::Ready(Ok(()))) {
+            self.mark();
+        }
+        r
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The writer-owner leg's mutable liveness state, shared by the main select and
+/// the bounded write helper so a blocked write keeps the verdict machinery live.
+struct FwdState {
+    tracker: KeepaliveTracker,
+    peer_fin: bool,
+    events_open: bool,
+    last_fwd_data: tokio::time::Instant,
+    /// Latest peer keepalive counter still owed an echo. Cumulative acks make
+    /// "latest wins" exact; set instead of written while a write is in flight.
+    pending_ack: Option<u64>,
+}
+
+impl FwdState {
+    fn on_peer_fin(&mut self) {
+        // N2: the idle bound measures from the START of the post-peer-FIN phase
+        // (guarded so a duplicate PeerFin cannot extend it). Liveness ends at
+        // the peer's FIN (#528 review I3): a peer is not ACK-obliged after its
+        // own FIN, so outstanding counters would mature into a false verdict.
+        if !self.peer_fin {
+            self.last_fwd_data = tokio::time::Instant::now();
+        }
+        self.peer_fin = true;
+        self.tracker = KeepaliveTracker::new();
+    }
+    fn on_event(&mut self, ev: Option<FramedEvent>) {
+        match ev {
+            Some(FramedEvent::Ack(counter)) => {
+                self.pending_ack = Some(self.pending_ack.map_or(counter, |c| c.max(counter)));
+            }
+            Some(FramedEvent::AckSeen(counter)) => self.tracker.ack(counter),
+            Some(FramedEvent::PeerFin) => self.on_peer_fin(),
+            // Channel closed: the reader leg finished -- the implicit FIN.
+            None => {
+                self.events_open = false;
+                self.on_peer_fin();
+            }
+        }
+    }
+    /// A2: apply every already-delivered event, so a verdict is never judged
+    /// ahead of an ACK that is queued but not yet applied.
+    fn drain(&mut self, ev_rx: &mut tokio::sync::mpsc::Receiver<FramedEvent>) {
+        while let Ok(ev) = ev_rx.try_recv() {
+            self.on_event(Some(ev));
+        }
+    }
+}
+
+fn dead_peer_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("framed relay: peer dead -- oldest keepalive unacked for {FRAMED_KEEPALIVE_DEAD_AFTER_MS}ms"),
+    )
+}
+
+/// Run one agent-bound write while keeping the liveness machinery live (#960):
+/// events keep being applied to the tracker (an ACK that arrives while the write
+/// is blocked still settles its keepalive), the dead-peer deadline can fire, and
+/// a write that makes NO progress for [`KEEPALIVE_DEAD_AFTER`] ends the relay
+/// even with nothing tracked (continuous upload, or after the peer's FIN). The
+/// write future is dropped only on the `Err` return, so a frame is never torn
+/// and then continued.
+async fn bounded_write<T>(
+    write: impl std::future::Future<Output = std::io::Result<T>>,
+    st: &mut FwdState,
+    ev_rx: &mut tokio::sync::mpsc::Receiver<FramedEvent>,
+    clock: &LivenessClock,
+) -> std::io::Result<T> {
+    tokio::pin!(write);
+    // A fresh write starts its own no-progress window.
+    clock.mark_write_progress();
+    loop {
+        tokio::select! {
+            r = &mut write => return r.map_err(|e| relay_io_error(e, "browser->agent", "framed")),
+            ev = ev_rx.recv(), if st.events_open => st.on_event(ev),
+            _ = clock.changed.notified() => {}
+            _ = maybe_deadline(clock.dead_deadline(&st.tracker)) => {
+                st.drain(ev_rx);
+                if clock.verdict_due(&st.tracker) {
+                    return Err(dead_peer_error());
+                }
+            }
+            _ = tokio::time::sleep_until(clock.write_stall_deadline()) => {
+                if tokio::time::Instant::now() >= clock.write_stall_deadline() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "framed relay: agent-bound write made no progress for {}ms",
+                            KEEPALIVE_DEAD_AFTER.as_millis()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 /// Framed fallback relay for an `'F'`-registered TLS-TCP Agent (#528). Only the
 /// **edge<->agent** hop speaks the `ct_common::fallback_framing` codec; the
 /// browser side stays raw. `agent` is the parked Agent's fallback stream
@@ -386,6 +687,14 @@ async fn maybe_deadline(d: Option<tokio::time::Instant>) {
 /// - **Liveness.** Injected counters are tracked in the codec's
 ///   [`KeepaliveTracker`] (cumulative acks); the relay fails `TimedOut` when
 ///   the oldest outstanding exceeds [`FRAMED_KEEPALIVE_DEAD_AFTER_MS`] (24s).
+///   The verdict is judged on the agent-side signal only (#958): while the
+///   reader leg is parked on a browser write it is suspended, and after the
+///   reader resumes the outstanding keepalives get a fresh bound
+///   ([`LivenessClock`]). Every agent-bound write runs through
+///   [`bounded_write`] (#960), so a blocked write cannot starve the verdict, and
+///   a decoded DATA/KeepaliveAck frame counts as agent-side progress (a queued
+///   ack behind a backlog is not a dead agent); a write that accepts no byte for [`KEEPALIVE_DEAD_AFTER`] ends the relay
+///   `TimedOut` even with nothing tracked.
 ///   Liveness ends at the peer's FIN (tracker discarded -- a peer is not
 ///   ACK-obliged after its own FIN, so a verdict then would be a guaranteed
 ///   false positive); injection does NOT end -- post-peer-FIN keepalives keep
@@ -419,10 +728,12 @@ where
 {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    let clock = LivenessClock::new();
     let (agent_read, agent_write) = tokio::io::split(agent);
-    let (mut browser_read, mut browser_write) = tokio::io::split(browser);
+    let (mut browser_read, browser_write) = tokio::io::split(browser);
+    let mut browser_write = ProgressWrite { inner: browser_write, clock: &clock, browser: true };
     let mut reader = FrameReader::new(agent_read);
-    let mut writer = FrameWriter::new(agent_write);
+    let mut writer = FrameWriter::new(ProgressWrite { inner: agent_write, clock: &clock, browser: false });
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<FramedEvent>(8);
 
     // Shared byte counters (atomics, not `Cell`: the enclosing future must stay
@@ -437,6 +748,10 @@ where
     // kind) -- consuming trailing keepalives until then, per the contract. An
     // `ev_tx.send` failing means the writer leg already terminated (both FINs
     // passed); nothing is left to notify, so end cleanly.
+    //
+    // Every browser-bound write runs through `stall_aware` (#958): while the
+    // browser makes this leg wait, the agent is not being read, so the writer
+    // leg must not read the silence as a dead agent.
     let rev_leg = async {
         // Rebind the channel sender as a BODY-LOCAL: an async block's captured
         // upvars are dropped when the FUTURE is dropped, not when its body
@@ -456,22 +771,21 @@ where
                     // behavior as Frame::Fin (idempotent if it already ran),
                     // including the explicit PeerFin notification so the
                     // writer-owner learns of it promptly.
-                    let _ = browser_write.shutdown().await;
+                    let _ = stall_aware(&clock, browser_write.shutdown()).await;
                     let _ = ev_tx.send(FramedEvent::PeerFin).await;
                     return Ok::<(), std::io::Error>(());
                 }
                 Some(Frame::Data(payload)) => {
+                    clock.note_agent_progress();
                     // An empty DATA frame is a wire-legal no-op (never EOF);
                     // write_all(&[]) forwards nothing, exactly right.
                     rev_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                    browser_write
-                        .write_all(&payload)
-                        .await
-                        .map_err(|e| relay_io_error(e, "agent->browser", "framed"))?;
-                    browser_write
-                        .flush()
-                        .await
-                        .map_err(|e| relay_io_error(e, "agent->browser", "framed"))?;
+                    stall_aware(&clock, async {
+                        browser_write.write_all(&payload).await?;
+                        browser_write.flush().await
+                    })
+                    .await
+                    .map_err(|e| relay_io_error(e, "agent->browser", "framed"))?;
                 }
                 Some(Frame::Keepalive { counter, should_ack }) => {
                     // The reader evaluated the bounded-ACK rule already; a
@@ -486,6 +800,7 @@ where
                     }
                 }
                 Some(Frame::KeepaliveAck { counter }) => {
+                    clock.note_agent_progress();
                     // Same I4 reasoning: a dropped AckSeen is covered by the
                     // next cumulative ack well inside the verdict bound.
                     let _ = ev_tx.try_send(FramedEvent::AckSeen(counter));
@@ -493,7 +808,7 @@ where
                 Some(Frame::Fin) => {
                     // In-band data-EOF: half-close toward the browser; keep
                     // reading (trailing keepalives/acks are contract-legal).
-                    let _ = browser_write.shutdown().await;
+                    let _ = stall_aware(&clock, browser_write.shutdown()).await;
                     if ev_tx.send(FramedEvent::PeerFin).await.is_err() {
                         return Ok(());
                     }
@@ -502,105 +817,80 @@ where
         }
     };
 
-    // Browser -> agent: the one writer-owner. Every select arm here is
-    // cancel-safe (`read`, `recv`, timers); the frame writes run to completion
-    // inside the chosen arm's body, so a frame is never torn by arm selection.
+    // Browser -> agent: the one writer-owner. The select arms are cancel-safe
+    // (`read`, `recv`, timers); every frame write goes through `bounded_write`
+    // (#960), which keeps applying events and the dead-peer deadline while the
+    // write is blocked and only abandons the frame when returning the error.
     let fwd_leg = async {
         let mut buf = [0u8; 16 * 1024];
         let mut own_fin = false;
-        let mut peer_fin = false;
-        let mut events_open = true;
         let mut next_counter: u64 = 0;
-        let mut tracker = KeepaliveTracker::new();
-        let epoch = tokio::time::Instant::now();
-        let now_ms = |epoch: tokio::time::Instant| epoch.elapsed().as_millis() as u64;
+        let mut st = FwdState {
+            tracker: KeepaliveTracker::new(),
+            peer_fin: false,
+            events_open: true,
+            last_fwd_data: tokio::time::Instant::now(),
+            pending_ack: None,
+        };
         let mut last_send = tokio::time::Instant::now();
-        // The post-peer-FIN progress clock (#528 review N2): the moment of the
-        // last browser DATA write -- reset to "now" when the peer's FIN lands,
-        // so the N2 bound measures idleness WITHIN the post-peer-FIN phase.
-        // Distinct from `last_send` on purpose: keepalives/ACKs refresh the
-        // middlebox (last_send) but are NOT progress -- only DATA is.
-        let mut last_fwd_data = tokio::time::Instant::now();
+        // `st.last_fwd_data` is the post-peer-FIN progress clock (#528 review
+        // N2): the moment of the last browser DATA write -- reset to "now" when
+        // the peer's FIN lands, so the N2 bound measures idleness WITHIN the
+        // post-peer-FIN phase. Distinct from `last_send` on purpose:
+        // keepalives/ACKs refresh the middlebox (last_send) but are NOT
+        // progress -- only DATA is.
         loop {
-            if own_fin && peer_fin {
+            if own_fin && st.peer_fin {
                 // Termination rule: FIN has passed in both directions -- close
                 // promptly (close_notify, #229 class) instead of keeping a
                 // finished request's corpse alive with mutual pinging. A
                 // shutdown error is not a relay failure: the request completed.
-                let _ = writer.shutdown().await;
+                // Bounded too (#960): close_notify toward a path that stopped
+                // reading must not park the relay past the dead bound.
+                let _ = tokio::time::timeout(KEEPALIVE_DEAD_AFTER, writer.shutdown()).await;
                 return Ok::<(), std::io::Error>(());
             }
-            let dead_deadline = tracker.oldest_outstanding_age_ms(now_ms(epoch)).map(|age| {
-                tokio::time::Instant::now()
-                    + std::time::Duration::from_millis(FRAMED_KEEPALIVE_DEAD_AFTER_MS.saturating_sub(age))
-            });
+            // Echo the latest owed peer-keepalive counter (cumulative: the
+            // newest subsumes older ones). An ACK is real payload on the wire:
+            // it refreshes the middlebox like a keepalive, so it resets the
+            // injection timer too.
+            if let Some(counter) = st.pending_ack.take() {
+                bounded_write(writer.keepalive_ack(counter), &mut st, &mut ev_rx, &clock).await?;
+                last_send = tokio::time::Instant::now();
+                continue;
+            }
             tokio::select! {
                 read = browser_read.read(&mut buf), if !own_fin => {
                     let n = read.map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
                     if n == 0 {
                         // In-band half-close: the agent's reply (and the
                         // keepalives protecting it) can keep flowing.
-                        writer.fin().await.map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
+                        bounded_write(writer.fin(), &mut st, &mut ev_rx, &clock).await?;
                         own_fin = true;
                     } else {
                         fwd_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        writer.data(&buf[..n]).await.map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
-                        last_fwd_data = tokio::time::Instant::now();
+                        bounded_write(writer.data(&buf[..n]), &mut st, &mut ev_rx, &clock).await?;
+                        st.last_fwd_data = tokio::time::Instant::now();
                         if n < buf.len() {
                             // #338 short-read heuristic (the codec contract's
                             // caller duty): a short read marks a likely message
                             // boundary the far side is waiting on.
-                            writer.flush().await.map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
+                            bounded_write(writer.flush(), &mut st, &mut ev_rx, &clock).await?;
                         }
                     }
                     last_send = tokio::time::Instant::now();
                 }
-                ev = ev_rx.recv(), if events_open => match ev {
-                    Some(FramedEvent::Ack(counter)) => {
-                        writer
-                            .keepalive_ack(counter)
-                            .await
-                            .map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
-                        // An ACK is real payload on the wire: it refreshes the
-                        // middlebox exactly like a keepalive would, so it resets
-                        // the injection timer too.
-                        last_send = tokio::time::Instant::now();
-                    }
-                    Some(FramedEvent::AckSeen(counter)) => tracker.ack(counter),
-                    Some(FramedEvent::PeerFin) => {
-                        // N2: the idle bound measures from the START of the
-                        // post-peer-FIN phase (or the last DATA within it) --
-                        // guarded so a duplicate PeerFin (explicit FIN followed
-                        // by the clean-EOF notification) cannot extend it.
-                        if !peer_fin {
-                            last_fwd_data = tokio::time::Instant::now();
-                        }
-                        peer_fin = true;
-                        // Liveness ends at the peer's FIN (codec contract,
-                        // #528 review I3): a peer is not ACK-obliged after its
-                        // own FIN, so counters still outstanding at this
-                        // moment would mature into a guaranteed-false dead
-                        // verdict over a healthy half-closed peer at t=24s.
-                        // Injection continues (see the timer arm) -- only the
-                        // verdict ends here.
-                        tracker = KeepaliveTracker::new();
-                    }
-                    // The reader leg finished: the agent's clean EOF, i.e. the
-                    // contract's IMPLICIT FIN (e.g. a TLS close_notify ending
-                    // instead of an explicit FIN frame). Same path as the
-                    // explicit one; this leg keeps pumping browser->agent
-                    // toward its own natural end -- and the agent's write
-                    // direction is gone, so pending acks can never arrive:
-                    // clear the tracker so the dead verdict cannot misfire.
-                    None => {
-                        events_open = false;
-                        if !peer_fin {
-                            last_fwd_data = tokio::time::Instant::now();
-                        }
-                        peer_fin = true;
-                        tracker = KeepaliveTracker::new();
-                    }
-                },
+                // The reader leg finished (`None`): the agent's clean EOF, i.e.
+                // the contract's IMPLICIT FIN (e.g. a TLS close_notify ending
+                // instead of an explicit FIN frame). Same path as the explicit
+                // one; this leg keeps pumping browser->agent toward its own
+                // natural end -- and the agent's write direction is gone, so
+                // pending acks can never arrive: `on_event` clears the tracker
+                // so the dead verdict cannot misfire.
+                ev = ev_rx.recv(), if st.events_open => st.on_event(ev),
+                // The reader leg started/finished waiting on the browser: the
+                // verdict deadline changed, recompute it.
+                _ = clock.changed.notified() => {}
                 _ = tokio::time::sleep_until(last_send + KEEPALIVE_INTERVAL) => {
                     // Inject on own send-silence until FIN has passed BOTH ways
                     // (the loop-top check ends this leg then). Before the
@@ -617,13 +907,13 @@ where
                     // untracked send away.
                     let counter = next_counter;
                     next_counter += 1;
-                    if !peer_fin {
-                        tracker.sent(counter, now_ms(epoch));
+                    if !st.peer_fin {
+                        st.tracker.sent(counter, clock.now_ms());
                     }
-                    writer.keepalive(counter).await.map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
+                    bounded_write(writer.keepalive(counter), &mut st, &mut ev_rx, &clock).await?;
                     last_send = tokio::time::Instant::now();
                 }
-                _ = tokio::time::sleep_until(last_fwd_data + POST_PEER_FIN_IDLE_BOUND), if peer_fin && !own_fin => {
+                _ = tokio::time::sleep_until(st.last_fwd_data + POST_PEER_FIN_IDLE_BOUND), if st.peer_fin && !own_fin => {
                     // #528 review N2: the post-peer-FIN progress-idle bound.
                     // The peer has FINed, and this direction has written no
                     // DATA for the whole bound -- only the untracked keepalives
@@ -641,10 +931,10 @@ where
                     // comment's own warning). A browser read racing this arm in
                     // the unbiased select does not falsify it either: at firing
                     // time "no DATA written for the whole bound" is a fact.
-                    writer.fin().await.map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
+                    bounded_write(writer.fin(), &mut st, &mut ev_rx, &clock).await?;
                     own_fin = true;
                 }
-                _ = maybe_deadline(dead_deadline) => {
+                _ = maybe_deadline(clock.dead_deadline(&st.tracker)) => {
                     // A2 (both-sided review find): this select is deliberately
                     // unbiased, so the deadline arm can win over a
                     // simultaneously-ready `recv` -- i.e. over an ACK that is
@@ -654,42 +944,12 @@ where
                     // draining would be provably always-true: one arm body per
                     // iteration, and the deadline arithmetic guarantees
                     // age == DEAD_AFTER at firing time -- it would document a
-                    // safeguard that does not exist.)
-                    loop {
-                        match ev_rx.try_recv() {
-                            Ok(FramedEvent::Ack(counter)) => {
-                                writer
-                                    .keepalive_ack(counter)
-                                    .await
-                                    .map_err(|e| relay_io_error(e, "browser->agent", "framed"))?;
-                                last_send = tokio::time::Instant::now();
-                            }
-                            Ok(FramedEvent::AckSeen(counter)) => tracker.ack(counter),
-                            Ok(FramedEvent::PeerFin) => {
-                                if !peer_fin {
-                                    last_fwd_data = tokio::time::Instant::now();
-                                }
-                                peer_fin = true;
-                                tracker = KeepaliveTracker::new();
-                            }
-                            // Empty or Disconnected: nothing more is queued
-                            // (a Disconnected channel is the implicit-FIN path;
-                            // its tracker clearing happens via the recv arm or
-                            // already cleared the deadline above).
-                            Err(_) => break,
-                        }
-                    }
-                    if tracker
-                        .oldest_outstanding_age_ms(now_ms(epoch))
-                        .is_some_and(|age| age >= FRAMED_KEEPALIVE_DEAD_AFTER_MS)
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!(
-                                "framed relay: peer dead -- oldest keepalive unacked for \
-                                 {FRAMED_KEEPALIVE_DEAD_AFTER_MS}ms"
-                            ),
-                        ));
+                    // safeguard that does not exist.) A queued peer keepalive
+                    // only sets `pending_ack`; its echo is written at the loop
+                    // top.
+                    st.drain(&mut ev_rx);
+                    if clock.verdict_due(&st.tracker) {
+                        return Err(dead_peer_error());
                     }
                     // A queued cumulative ACK (or PeerFin) settled the oldest
                     // counter in time -- no verdict, keep relaying.
@@ -1560,5 +1820,239 @@ mod tests {
         let (fwd, rev) = relay.await.unwrap().unwrap();
         assert_eq!(fwd, 0);
         assert_eq!(rev, b"late reply".len() as u64);
+    }
+    /// Like [`spawn_framed_relay`], with explicit duplex capacities so a test can
+    /// make either side's transport back-pressure after a handful of bytes.
+    #[allow(clippy::type_complexity)]
+    fn spawn_framed_relay_capped(
+        agent_cap: usize,
+        browser_cap: usize,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<std::io::Result<(u64, u64)>>,
+    ) {
+        let (agent_edge, agent_far) = tokio::io::duplex(agent_cap);
+        let (browser_edge, browser_far) = tokio::io::duplex(browser_cap);
+        let relay = tokio::spawn(async move {
+            let mut agent_edge = agent_edge;
+            let mut browser_edge = browser_edge;
+            framed_relay(&mut agent_edge, &mut browser_edge).await
+        });
+        (agent_far, browser_far, relay)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_a_slow_browser_does_not_make_a_healthy_agent_dead() {
+        // #958: the agent's KeepaliveAck queues in-band BEHIND a DATA backlog the
+        // reader leg can only deliver as fast as the browser reads. A browser that
+        // stalls longer than the dead bound must not turn that into a dead-peer
+        // verdict -- the agent did answer; the edge just could not read the ack.
+        use ct_common::fallback_framing::{Frame, FrameReader, FrameWriter};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Tiny browser transport: the DATA payload below back-pressures at once. The
+        // browser is SLOW but moving (16 bytes every 10s, ~80s in total): it keeps
+        // making progress, so it is never cut and the agent is never judged dead.
+        let (agent_far, mut browser_far, mut relay) = spawn_framed_relay_capped(1 << 16, 16);
+        let (far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_reader = FrameReader::new(far_r);
+        let mut far_writer = FrameWriter::new(far_w);
+
+        // The edge injects its first tracked keepalive after one cadence of silence.
+        assert!(
+            matches!(far_reader.next().await.unwrap(), Some(Frame::Keepalive { counter: 0, .. })),
+            "the first injected keepalive"
+        );
+        // The agent answers -- but a download backlog sits in front of the ack.
+        let backlog: Vec<u8> = (0..128u32).map(|i| i as u8).collect();
+        far_writer.data(&backlog).await.unwrap();
+        far_writer.keepalive_ack(0).await.unwrap();
+        far_writer.flush().await.unwrap();
+
+        // Far longer than the 24s dead bound in total, yet always moving.
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert!(
+                !relay.is_finished(),
+                "a live agent must not be declared dead, nor a moving browser cut, because the BROWSER is slow: {:?}",
+                (&mut relay).await
+            );
+            let mut chunk = [0u8; 16];
+            browser_far.read_exact(&mut chunk).await.unwrap();
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, backlog);
+        // Everything outstanding is answered (cumulative), then both sides FIN.
+        far_writer.keepalive_ack(1_000).await.unwrap();
+        far_writer.fin().await.unwrap();
+        browser_far.shutdown().await.unwrap();
+        let (_fwd, rev) = tokio::time::timeout(Duration::from_secs(30), relay)
+            .await
+            .expect("the relay terminates after both FINs")
+            .unwrap()
+            .expect("no dead verdict for a healthy agent");
+        assert_eq!(rev, backlog.len() as u64);
+    }
+
+    /// Shared body of the #960 tests: the agent never reads, so every agent-bound
+    /// write back-pressures. Returns the relay's verdict (bounded by a paused-time
+    /// outer timeout, so a regression FAILS instead of hanging).
+    async fn blocked_agent_write_verdict(
+        outstanding_keepalive: bool,
+        peer_fin_first: bool,
+    ) -> std::io::Result<(u64, u64)> {
+        use ct_common::fallback_framing::FrameWriter;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        // 64-byte agent transport that nobody drains.
+        let (agent_far, mut browser_far, relay) = spawn_framed_relay_capped(64, 1 << 16);
+        let (_far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_writer = FrameWriter::new(far_w);
+        if peer_fin_first {
+            far_writer.fin().await.unwrap();
+        }
+        if outstanding_keepalive {
+            // One cadence of silence: the edge injects (and tracks) keepalive 0
+            // into the buffer the agent never reads.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        // A browser upload larger than the transport can ever take.
+        browser_far.write_all(&vec![0xA5u8; 4096]).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(120), relay)
+            .await
+            .expect("#960: the dead-peer verdict must fire while an agent-bound write is blocked")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_960_blocked_write_with_outstanding_keepalive_still_gets_the_verdict() {
+        let err = blocked_agent_write_verdict(true, false).await.expect_err("dead verdict");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("keepalive unacked"), "names the keepalive verdict: {err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_960_blocked_write_without_outstanding_keepalive_is_bounded() {
+        // Continuous upload keeps `last_send` fresh, so nothing is tracked -- the
+        // write itself must be bounded by "no byte accepted for the dead bound".
+        let err = blocked_agent_write_verdict(false, false).await.expect_err("no-progress verdict");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("no progress"), "names the stalled write: {err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_960_blocked_write_after_peer_fin_is_bounded() {
+        // After the peer's FIN the tracker is cleared (liveness ends), but a write
+        // that cannot make progress must still end the relay.
+        let err = blocked_agent_write_verdict(false, true).await.expect_err("no-progress verdict");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("no progress"), "names the stalled write: {err}");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_agent_progress_frames_keep_a_queued_ack_from_being_judged_dead() {
+        // #958 (first recommendation): the ack sits in-band behind a DATA backlog on a
+        // slow agent UPLINK while the browser drains fine. As long as the agent keeps
+        // delivering frames, the unanswered keepalive is queueing, not dead.
+        use ct_common::fallback_framing::{Frame, FrameReader, FrameWriter};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (agent_far, mut browser_far, mut relay) = spawn_framed_relay();
+        let (far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_reader = FrameReader::new(far_r);
+        let mut far_writer = FrameWriter::new(far_w);
+
+        assert!(matches!(far_reader.next().await.unwrap(), Some(Frame::Keepalive { counter: 0, .. })));
+        // ~60s of trickling DATA (every 5s), the ack still "in flight" behind it.
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            far_writer.data(b"chunk").await.unwrap();
+            far_writer.flush().await.unwrap();
+            let mut got = [0u8; 5];
+            browser_far.read_exact(&mut got).await.unwrap();
+            assert!(
+                !relay.is_finished(),
+                "a progressing agent must not be declared dead: {:?}",
+                (&mut relay).await
+            );
+        }
+        // The queued ack finally lands; the transfer ends cleanly.
+        far_writer.keepalive_ack(1_000).await.unwrap();
+        far_writer.fin().await.unwrap();
+        browser_far.shutdown().await.unwrap();
+        let (_fwd, rev) = tokio::time::timeout(Duration::from_secs(30), relay)
+            .await
+            .expect("terminates after both FINs")
+            .unwrap()
+            .expect("no dead verdict");
+        assert_eq!(rev, 12 * 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_the_suspension_ends_when_the_browser_drains_and_the_agent_stays_silent() {
+        // The #958 suspension must be temporary: after the browser drained, a silent
+        // agent is judged dead one bound (24s) after the reader resumed.
+        use ct_common::fallback_framing::{Frame, FrameReader, FrameWriter};
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let (agent_far, mut browser_far, relay) = spawn_framed_relay_capped(1 << 16, 16);
+        let (far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_reader = FrameReader::new(far_r);
+        let mut far_writer = FrameWriter::new(far_w);
+
+        assert!(matches!(far_reader.next().await.unwrap(), Some(Frame::Keepalive { counter: 0, .. })));
+        far_writer.data(&vec![7u8; 4096]).await.unwrap();
+        far_writer.flush().await.unwrap();
+        // Browser stalls (within its own 24s no-progress bound), then drains; the agent
+        // never says another word.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut got = vec![0u8; 4096];
+        browser_far.read_exact(&mut got).await.unwrap();
+        let drained = tokio::time::Instant::now();
+
+        let err = tokio::time::timeout(Duration::from_secs(120), relay)
+            .await
+            .expect("the verdict must come once the browser stopped being the bottleneck")
+            .unwrap()
+            .expect_err("a silent agent is dead");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        let waited = drained.elapsed();
+        assert!(
+            waited >= Duration::from_secs(23) && waited <= Duration::from_secs(30),
+            "verdict ~24s after the drain, got {waited:?}"
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_a_browser_that_never_reads_is_cut_after_the_no_progress_bound() {
+        // The #958 suspension of the dead verdict holds only while bytes keep moving:
+        // a browser that accepts nothing for 24s ends the relay (resource exhaustion).
+        use ct_common::fallback_framing::{FrameWriter, KEEPALIVE_DEAD_AFTER};
+        use std::time::Duration;
+
+        let (agent_far, _browser_far, relay) = spawn_framed_relay_capped(1 << 16, 16);
+        let (_far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_writer = FrameWriter::new(far_w);
+        far_writer.data(&vec![1u8; 4096]).await.unwrap();
+        far_writer.flush().await.unwrap();
+        let start = tokio::time::Instant::now();
+
+        let err = tokio::time::timeout(Duration::from_secs(120), relay)
+            .await
+            .expect("a browser that never reads must not hold the relay open")
+            .unwrap()
+            .expect_err("closed with an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("browser-bound write made no progress"), "{err}");
+        let waited = start.elapsed();
+        assert!(
+            waited >= KEEPALIVE_DEAD_AFTER - Duration::from_secs(1) && waited <= KEEPALIVE_DEAD_AFTER + Duration::from_secs(2),
+            "cut about 24s after the last accepted byte, got {waited:?}"
+        );
     }
 }
