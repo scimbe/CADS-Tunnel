@@ -49,6 +49,9 @@ jobs:
         # with critical CVEs for weeks. Our own images take a required ${CT_TESTBED_TAG:?...}.
         run: python3 scripts/check-pinned-images.py
 
+      - name: apply-realm-trustemail.sh is idempotent and follows the realm file (#857)
+        run: bash scripts/apply-realm-trustemail.test.sh
+
       - name: No unpinned remote execution; acme.sh pinned by version + sha256 (#933)
         # The control plane ran `curl get.acme.sh | sh` (later a mutable tag) next to the zone-wide
         # deSEC token. The guard fails on any download piped into a shell/interpreter, a Dockerfile
