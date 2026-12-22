@@ -463,6 +463,7 @@ pub(crate) async fn run_alert_loop_with(
 /// receiver -- and the per-owner hourly budget is spent through the atomic
 /// [`reserve_slot`], so running them side by side cannot overspend it. `now` is injected
 /// for the tests' deterministic thresholds.
+#[cfg(test)]
 pub(crate) async fn tick(store: &SqliteTunnelStore, probe: Option<&EdgeProbe>, http: &WebhookClient, now: i64) {
     tick_with(store, probe, http, now, None).await;
 }
