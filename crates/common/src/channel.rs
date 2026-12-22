@@ -2589,6 +2589,70 @@ pub fn match_offer(offer: &CapacityOffer, bid: &CapacityBid, now: UnixSeconds) -
     })
 }
 
+/// How long a cleared match may hold offer capacity without being settled (#966): the hold ends at
+/// `min(the winning bid's own expiry, hold start + this)`. Ten minutes is ample for a buyer to lock
+/// escrow, and short enough that a buyer who never pays frees the capacity for everyone else.
+pub const OFFER_HOLD_TTL_SECS: u64 = 600;
+
+/// Upper bound on remembered released `match_ref`s per offer (see [`OfferCommitments`]); past it the
+/// entry closest to forgetting is dropped first.
+const MAX_RELEASED_TRACKED: usize = 4096;
+
+/// One offer's books: live holds, settled bookings, and the refs whose hold already ended.
+#[derive(Debug, Default)]
+struct OfferBook {
+    /// `match_ref` -> hold. A [`Hold`](OfferHold) with `expires_at == None` is settled (permanent).
+    holds: std::collections::BTreeMap<[u8; 32], OfferHold>,
+    /// `match_ref` -> the winning bid's own expiry, for every hold that was released or expired. It
+    /// is what makes release idempotent and stops the identical signed bid from taking a fresh hold
+    /// (and so keeping the capacity locked forever by replaying it every [`OFFER_HOLD_TTL_SECS`]);
+    /// forgotten once that bid has expired anyway.
+    released: std::collections::BTreeMap<[u8; 32], UnixSeconds>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OfferHold {
+    units: u64,
+    /// `None` once settled.
+    expires_at: Option<UnixSeconds>,
+    bid_expires_at: UnixSeconds,
+}
+
+impl OfferHold {
+    fn live(&self, now: UnixSeconds) -> bool {
+        self.expires_at.map_or(true, |exp| exp > now)
+    }
+}
+
+impl OfferBook {
+    /// Move every hold that has run out into `released` (and forget released refs whose bid expired).
+    fn sweep(&mut self, now: UnixSeconds) {
+        let expired: Vec<[u8; 32]> = self.holds.iter().filter(|(_, h)| !h.live(now)).map(|(r, _)| *r).collect();
+        for r in expired {
+            if let Some(h) = self.holds.remove(&r) {
+                self.note_released(r, h.bid_expires_at);
+            }
+        }
+        self.released.retain(|_, bid_exp| *bid_exp > now);
+    }
+
+    fn note_released(&mut self, match_ref: [u8; 32], bid_expires_at: UnixSeconds) {
+        self.released.insert(match_ref, bid_expires_at);
+        while self.released.len() > MAX_RELEASED_TRACKED {
+            // Past the bound: forget the ref whose bid expires soonest (the least useful to keep).
+            if let Some(oldest) = self.released.iter().min_by_key(|(_, exp)| **exp).map(|(r, _)| *r) {
+                self.released.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn live_total(&self, now: UnixSeconds) -> u64 {
+        self.holds.values().filter(|h| h.live(now)).fold(0u64, |acc, h| acc.saturating_add(h.units))
+    }
+}
+
 /// **Cumulative per-offer capacity accounting** (#158): [`match_offer`] is a stateless *preview* — it
 /// checks `offer.units_available >= bid.units` but has no memory of units already committed to prior
 /// matches, so on its own the same 1000-unit offer could clear unlimited full-capacity bids
@@ -2596,9 +2660,24 @@ pub fn match_offer(offer: &CapacityOffer, bid: &CapacityBid, now: UnixSeconds) -
 /// escrow/match bookkeeping lives): after a preview clears, [`commit`](Self::commit) atomically checks
 /// remaining capacity and reserves the units, so an offer can never be booked beyond `units_available`.
 /// Keyed by the offer's signature, which uniquely identifies it.
+///
+/// **Holds are bounded (#966).** A reservation is keyed by the match's deterministic `match_ref` and
+/// lasts `min(the winning bid's expiry, `[`OFFER_HOLD_TTL_SECS`]` from the commit)`. Without that, one
+/// authenticated peer could book an offer's whole capacity with a single bid, never lock escrow, and
+/// keep every other buyer out until the process restarted. What follows from the keying:
+///
+/// - **commit is idempotent** — the identical signed bid recomputes the same `match_ref`, so a replay
+///   while its hold is live is a no-op success: no second reservation, and the expiry is not extended.
+/// - **release is idempotent** — [`release`](Self::release) (and the automatic expiry sweep) frees a
+///   hold's units exactly once; releasing again changes nothing. A released `match_ref` is remembered
+///   until its bid expires, so the same bid cannot take a fresh hold: a buyer who missed the window
+///   signs a new bid.
+/// - **a late [`settle`](Self::settle) after the release cannot double-count** — it is refused and
+///   changes nothing (the capacity may already belong to another match), whereas settling a live hold
+///   turns it into a permanent booking that counts once, however often it is settled.
 #[derive(Debug, Default)]
 pub struct OfferCommitments {
-    committed: std::collections::BTreeMap<[u8; 64], u64>,
+    by_offer: std::collections::BTreeMap<[u8; 64], OfferBook>,
 }
 
 impl OfferCommitments {
@@ -2606,28 +2685,89 @@ impl OfferCommitments {
         Self::default()
     }
 
-    /// Units already committed against `offer`.
-    pub fn committed(&self, offer: &CapacityOffer) -> u64 {
-        self.committed.get(&offer.signature).copied().unwrap_or(0)
+    /// Units committed against `offer` as of `now`: live holds plus settled bookings. A hold whose
+    /// time has run out no longer counts, whether or not the sweep has removed it yet.
+    pub fn committed(&self, offer: &CapacityOffer, now: UnixSeconds) -> u64 {
+        self.by_offer.get(&offer.signature).map_or(0, |b| b.live_total(now))
     }
 
-    /// Units still available on `offer` (`units_available - committed`, saturating).
-    pub fn remaining(&self, offer: &CapacityOffer) -> u64 {
-        offer.units_available.saturating_sub(self.committed(offer))
+    /// Units still available on `offer` (`units_available - committed`, saturating) as of `now`.
+    pub fn remaining(&self, offer: &CapacityOffer, now: UnixSeconds) -> u64 {
+        offer.units_available.saturating_sub(self.committed(offer, now))
     }
 
-    /// **Reserve `units` against `offer`**, returning `true` (and recording them) iff the cumulative
-    /// total would not exceed `offer.units_available`, else `false` with no change. This is the check
-    /// that prevents double-booking: the Nth bid fails once prior matches have consumed the capacity.
-    /// `checked_add` so a huge `units` can't wrap the tally.
-    pub fn commit(&mut self, offer: &CapacityOffer, units: u64) -> bool {
-        let already = self.committed(offer);
-        match already.checked_add(units) {
+    /// **Reserve `units` against `offer` for the match `match_ref`**, returning `true` (and recording
+    /// the hold) iff the cumulative live total would not exceed `offer.units_available`, else `false`
+    /// with no change. This is the check that prevents double-booking: the Nth bid fails once prior
+    /// *live* matches have consumed the capacity. `checked_add` so a huge `units` can't wrap the tally.
+    ///
+    /// The hold ends at `min(bid_expires_at, now + `[`OFFER_HOLD_TTL_SECS`]`)`. A `match_ref` that
+    /// already holds capacity is an idempotent success when `units` agree (and `false` when they do
+    /// not — the units are part of `match_ref`'s preimage, so a mismatch is not a replay); one whose
+    /// hold has already ended is refused (see the type docs).
+    pub fn commit(
+        &mut self,
+        offer: &CapacityOffer,
+        match_ref: [u8; 32],
+        units: u64,
+        bid_expires_at: UnixSeconds,
+        now: UnixSeconds,
+    ) -> bool {
+        let book = self.by_offer.entry(offer.signature).or_default();
+        book.sweep(now);
+        if let Some(existing) = book.holds.get(&match_ref) {
+            return existing.units == units;
+        }
+        if book.released.contains_key(&match_ref) {
+            return false;
+        }
+        let hold_end = bid_expires_at.min(now.saturating_add(OFFER_HOLD_TTL_SECS));
+        if hold_end <= now {
+            return false; // already expired: nothing to reserve
+        }
+        match book.live_total(now).checked_add(units) {
             Some(total) if total <= offer.units_available => {
-                self.committed.insert(offer.signature, total);
+                book.holds.insert(
+                    match_ref,
+                    OfferHold { units, expires_at: Some(hold_end), bid_expires_at },
+                );
                 true
             }
             _ => false,
+        }
+    }
+
+    /// **Release** the hold for `match_ref` (the buyer withdrew, escrow failed, ...), freeing its
+    /// units. Returns `true` iff a live, unsettled hold was released; releasing again, releasing an
+    /// unknown ref, or releasing a settled booking is a no-op returning `false`. Idempotent.
+    pub fn release(&mut self, offer: &CapacityOffer, match_ref: &[u8; 32], now: UnixSeconds) -> bool {
+        let Some(book) = self.by_offer.get_mut(&offer.signature) else { return false };
+        book.sweep(now);
+        match book.holds.get(match_ref) {
+            Some(h) if h.expires_at.is_some() => {
+                let bid_exp = h.bid_expires_at;
+                book.holds.remove(match_ref);
+                book.note_released(*match_ref, bid_exp);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// **Settle** `match_ref` (its escrow was locked): turn the live hold into a permanent booking
+    /// that no longer expires. Returns `true` when the match is now (or already was) settled, and
+    /// counts exactly once either way. Returns `false`, changing nothing, when there is no live hold
+    /// to settle — never held, released, or expired: a *late* settle must not re-add units whose
+    /// capacity was already freed (and may have been re-booked by another match).
+    pub fn settle(&mut self, offer: &CapacityOffer, match_ref: &[u8; 32], now: UnixSeconds) -> bool {
+        let Some(book) = self.by_offer.get_mut(&offer.signature) else { return false };
+        book.sweep(now);
+        match book.holds.get_mut(match_ref) {
+            Some(h) => {
+                h.expires_at = None;
+                true
+            }
+            None => false,
         }
     }
 }
@@ -5085,30 +5225,115 @@ mod tests {
         let offer = CapacityOffer::sign_new(
             &seller, CapacityKind::CloudApiQuota, vec!["m".into()], 1_000, 100, "c".into(), 1_000, 9_000,
         );
+        let (now, bid_exp) = (1_000, 9_000);
+        let m = |n: u8| [n; 32]; // a distinct match_ref per logically-distinct bid
         let mut book = OfferCommitments::new();
-        assert_eq!(book.remaining(&offer), 1_000, "nothing committed yet");
+        assert_eq!(book.remaining(&offer, now), 1_000, "nothing committed yet");
 
         // First full-capacity commit succeeds; a second one can't double-book.
-        assert!(book.commit(&offer, 1_000), "the first 1000-unit match commits");
-        assert_eq!(book.remaining(&offer), 0, "the offer is now fully committed");
-        assert!(!book.commit(&offer, 1), "a second bid can't exceed advertised capacity (#158 fixed)");
+        assert!(book.commit(&offer, m(1), 1_000, bid_exp, now), "the first 1000-unit match commits");
+        assert_eq!(book.remaining(&offer, now), 0, "the offer is now fully committed");
+        assert!(!book.commit(&offer, m(2), 1, bid_exp, now), "a second bid can't exceed advertised capacity (#158 fixed)");
 
         // Partials fill exactly to capacity, never past it.
         let mut book2 = OfferCommitments::new();
-        assert!(book2.commit(&offer, 600), "600 of 1000 commits");
-        assert!(!book2.commit(&offer, 500), "500 more would oversell (only 400 left)");
-        assert_eq!(book2.remaining(&offer), 400);
-        assert!(book2.commit(&offer, 400), "400 fills it exactly");
-        assert!(!book2.commit(&offer, 1), "and not one unit more");
+        assert!(book2.commit(&offer, m(3), 600, bid_exp, now), "600 of 1000 commits");
+        assert!(!book2.commit(&offer, m(4), 500, bid_exp, now), "500 more would oversell (only 400 left)");
+        assert_eq!(book2.remaining(&offer, now), 400);
+        assert!(book2.commit(&offer, m(5), 400, bid_exp, now), "400 fills it exactly");
+        assert!(!book2.commit(&offer, m(6), 1, bid_exp, now), "and not one unit more");
 
         // A different offer (different signature) has its own budget.
         let offer_b = CapacityOffer::sign_new(
             &seller, CapacityKind::CloudApiQuota, vec!["m".into()], 500, 100, "c".into(), 1_000, 9_000,
         );
-        assert_eq!(book.remaining(&offer_b), 500, "a distinct offer is tracked separately");
-        assert!(book.commit(&offer_b, 500), "and has its own full capacity");
+        assert_eq!(book.remaining(&offer_b, now), 500, "a distinct offer is tracked separately");
+        assert!(book.commit(&offer_b, m(7), 500, bid_exp, now), "and has its own full capacity");
 
         // A huge units value can't wrap the tally.
-        assert!(!OfferCommitments::new().commit(&offer, u64::MAX), "an overflowing commit is refused");
+        assert!(!OfferCommitments::new().commit(&offer, m(8), u64::MAX, bid_exp, now), "an overflowing commit is refused");
     }
+
+    fn commitments_offer(units: u64) -> CapacityOffer {
+        use ed25519_dalek::SigningKey;
+        CapacityOffer::sign_new(
+            &SigningKey::from_bytes(&[0x52u8; 32]), CapacityKind::CloudApiQuota, vec!["m".into()], units, 100, "c".into(), 1_000, 90_000,
+        )
+    }
+
+    #[test]
+    fn offer_hold_lasts_min_of_bid_expiry_and_ten_minutes_966() {
+        let offer = commitments_offer(1_000);
+        let mut book = OfferCommitments::new();
+        // A long-lived bid (1 h): the ten-minute cap binds.
+        assert!(book.commit(&offer, [1; 32], 1_000, 1_000 + 3_600, 1_000));
+        assert_eq!(book.remaining(&offer, 1_000 + OFFER_HOLD_TTL_SECS - 1), 0, "still held just before the cap");
+        assert_eq!(book.remaining(&offer, 1_000 + OFFER_HOLD_TTL_SECS), 1_000, "released at the cap, bid still valid");
+        // A short-lived bid (30 s): its own expiry binds.
+        let mut book = OfferCommitments::new();
+        assert!(book.commit(&offer, [2; 32], 1_000, 1_030, 1_000));
+        assert_eq!(book.remaining(&offer, 1_029), 0);
+        assert_eq!(book.remaining(&offer, 1_030), 1_000, "released at the bid's own expiry");
+        // An already-expired bid reserves nothing.
+        assert!(!OfferCommitments::new().commit(&offer, [3; 32], 1, 1_000, 1_000));
+    }
+
+    #[test]
+    fn a_never_escrowed_hold_frees_the_capacity_for_the_next_buyer_966() {
+        let offer = commitments_offer(100);
+        let mut book = OfferCommitments::new();
+        assert!(book.commit(&offer, [0xAA; 32], 100, 80_000, 1_000), "one peer books everything and never pays");
+        assert!(!book.commit(&offer, [0xBB; 32], 100, 80_000, 1_100), "locked out while the hold is live");
+        assert!(
+            book.commit(&offer, [0xBB; 32], 100, 80_000, 1_000 + OFFER_HOLD_TTL_SECS),
+            "the next buyer books it once the unpaid hold ran out"
+        );
+    }
+
+    #[test]
+    fn commit_is_idempotent_on_match_ref_and_a_replay_does_not_extend_the_hold_966() {
+        let offer = commitments_offer(1_000);
+        let mut book = OfferCommitments::new();
+        assert!(book.commit(&offer, [7; 32], 600, 80_000, 1_000));
+        assert!(book.commit(&offer, [7; 32], 600, 80_000, 1_300), "the identical bid again: no-op success");
+        assert_eq!(book.remaining(&offer, 1_300), 400, "capacity is consumed once, not twice");
+        assert!(!book.commit(&offer, [7; 32], 601, 80_000, 1_300), "same ref, different units is not a replay");
+        // The replay at t=1300 did not push the hold's end out to 1300 + TTL.
+        assert_eq!(book.remaining(&offer, 1_000 + OFFER_HOLD_TTL_SECS), 1_000, "released on the ORIGINAL schedule");
+        // ...and replaying the same bid after its hold ended cannot take a fresh hold.
+        assert!(!book.commit(&offer, [7; 32], 600, 80_000, 1_000 + OFFER_HOLD_TTL_SECS + 5));
+        assert_eq!(book.remaining(&offer, 1_000 + OFFER_HOLD_TTL_SECS + 5), 1_000);
+    }
+
+    #[test]
+    fn release_is_idempotent_and_a_late_settle_does_not_double_count_966() {
+        let offer = commitments_offer(100);
+        let mut book = OfferCommitments::new();
+        let now = 1_000;
+        assert!(book.commit(&offer, [1; 32], 60, 80_000, now));
+        assert!(book.release(&offer, &[1; 32], now + 1), "first release frees the units");
+        assert!(!book.release(&offer, &[1; 32], now + 2), "releasing again is a no-op");
+        assert!(!book.release(&offer, &[9; 32], now + 2), "releasing an unknown ref is a no-op");
+        assert_eq!(book.remaining(&offer, now + 2), 100, "freed exactly once");
+
+        // The freed capacity goes to another match...
+        assert!(book.commit(&offer, [2; 32], 100, 80_000, now + 3));
+        // ...so a LATE settle of the released match must not add its 60 units back on top.
+        assert!(!book.settle(&offer, &[1; 32], now + 4), "late settle after release is refused");
+        assert_eq!(book.committed(&offer, now + 4), 100, "no double count: still just the second match");
+
+        // Settling a live hold makes it permanent, counted once however often it is settled.
+        assert!(book.settle(&offer, &[2; 32], now + 5));
+        assert!(book.settle(&offer, &[2; 32], now + 6), "settling twice is idempotent");
+        assert!(!book.release(&offer, &[2; 32], now + 7), "a settled booking is not releasable");
+        assert_eq!(book.remaining(&offer, now + 100_000), 0, "settled capacity never expires");
+        assert_eq!(book.committed(&offer, now + 100_000), 100);
+
+        // A hold that expired by the clock counts as released for settle too, swept or not.
+        let mut book = OfferCommitments::new();
+        assert!(book.commit(&offer, [3; 32], 50, 80_000, now));
+        assert!(!book.settle(&offer, &[3; 32], now + OFFER_HOLD_TTL_SECS + 1), "settle after the hold expired");
+        assert_eq!(book.committed(&offer, now + OFFER_HOLD_TTL_SECS + 1), 0);
+    }
+
 }

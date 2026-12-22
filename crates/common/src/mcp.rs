@@ -385,15 +385,17 @@ pub fn register_auction_tools(
             }
             match crate::channel::match_offer(&offer, &bid, now) {
                 Some(m) => {
-                    // #158: reserve the matched units against the offer's running capacity; refuse the
-                    // match if the offer is already fully booked, so it can't be oversold.
+                    // #158/#966: reserve the matched units against the offer's running capacity for
+                    // min(the bid's expiry, 10 minutes) -- keyed by match_ref, so the identical bid
+                    // again is idempotent -- and refuse the match if the offer is already fully
+                    // (live-)booked, so it can't be oversold, nor held forever by a buyer who never pays.
                     if !commitments
                         .lock()
                         .map_err(|_| "auction commitments lock poisoned")?
-                        .commit(&offer, m.units)
+                        .commit(&offer, m.match_ref, m.units, bid.expires_at, now)
                     {
                         return Err(
-                            "offer capacity already committed to prior matches — not enough units remain"
+                            "offer capacity already committed to prior matches (or this bid's hold expired) — not enough units remain"
                                 .to_string(),
                         );
                     }
@@ -1185,6 +1187,44 @@ mod tests {
         let second = call_bid(&reg, 2, 0x61, &mk_bid(0x61));
         let err = second.error.expect("the offer can't be double-booked");
         assert!(err.message.contains("capacity"), "the error names the exhausted capacity: {}", err.message);
+    }
+
+    #[test]
+    fn auction_bid_hold_ends_after_ten_minutes_so_an_unpaid_bid_cannot_lock_the_offer_966() {
+        // #966: one authenticated peer books the offer's whole capacity with a single bid and never
+        // pays. The hold ends at min(bid expiry, 10 min), after which another buyer's bid clears; the
+        // first buyer cannot take it back by replaying the identical bid.
+        use crate::channel::{CapacityBid, CapacityKind, CapacityOffer};
+        use ed25519_dalek::SigningKey;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let seller = SigningKey::from_bytes(&[0x51u8; 32]);
+        let offer = CapacityOffer::sign_new(
+            &seller, CapacityKind::CloudApiQuota, vec!["m".into()], 100, 10, "c".into(), 1_000, 9_000,
+        );
+        let clock = std::sync::Arc::new(AtomicU64::new(1_000));
+        let c = clock.clone();
+        let mut reg = default_registry();
+        register_auction_tools(&mut reg, offer, move || c.load(Ordering::SeqCst), 1_000, 1);
+        let mk_bid = |seed: u8| {
+            CapacityBid::sign_new(
+                &SigningKey::from_bytes(&[seed; 32]), CapacityKind::CloudApiQuota, "m".into(), 100, 50, 1_000, 9_000,
+            )
+        };
+        let call_bid = |reg: &ToolRegistry, id: i64, seed: u8, b: &CapacityBid| {
+            call_as(reg, Some([seed; 32]), json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "auction/bid", "arguments": { "bid": serde_json::to_value(b).unwrap() } } }))
+        };
+        let (squatter_bid, buyer_bid) = (mk_bid(0x60), mk_bid(0x61));
+        assert!(call_bid(&reg, 1, 0x60, &squatter_bid).result.is_some(), "the squatter books everything");
+        assert!(call_bid(&reg, 2, 0x60, &squatter_bid).result.is_some(), "replaying it while held is an idempotent no-op");
+        assert!(call_bid(&reg, 3, 0x61, &buyer_bid).error.is_some(), "locked out while the hold is live");
+
+        clock.store(1_000 + crate::channel::OFFER_HOLD_TTL_SECS, Ordering::SeqCst);
+        assert!(call_bid(&reg, 4, 0x61, &buyer_bid).result.is_some(), "the unpaid hold ended: the next buyer clears");
+        assert!(
+            call_bid(&reg, 5, 0x60, &squatter_bid).error.is_some(),
+            "and the squatter's identical bid cannot take a fresh hold"
+        );
     }
 
     #[test]
