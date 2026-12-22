@@ -5441,6 +5441,11 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
             biased;
             _ = shutdown.cancelled() => {
                 eprintln!("ct-edge: QUIC front door stopping new accepts (shutdown)");
+                // #1192: tell every connected agent at once (QUIC CONNECTION_CLOSE with
+                // the defined application code) that this is a restart, so agents
+                // reconnect fast instead of timing out. Agent tunnels never drain, so
+                // this also releases their connection permits for the wait below.
+                crate::shutdown::announce_restart(&endpoint);
                 break;
             }
             accepted = endpoint.accept() => match accepted {
@@ -5528,6 +5533,11 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                 grace.as_secs()
             );
         }
+    }
+    // #1192: make sure the CONNECTION_CLOSE frames announced above have left the socket
+    // (bounded) before the process exits.
+    if shutdown.is_cancelled() {
+        crate::shutdown::flush_restart_close(&endpoint).await;
     }
     // #400: explicit, not merely incidental to scope end -- this is the precise point the
     // relay/rendezvous channel-broker pairers' extra keep-alive references (see
@@ -11772,6 +11782,23 @@ mod tests {
             .find("\n    start_membership_recheck_from_env();\n")
             .expect("run_edge starts the membership re-check at its top level (4 spaces: no enclosing condition)");
         assert!(start < front_door, "and it does so before, not inside, the CT_FRONT_DOOR arm");
+    }
+
+    /// #1192: the SIGTERM path of the QUIC accept loop must announce the restart to the
+    /// connected agents (defined close code) BEFORE it leaves the loop, and the exit path
+    /// must flush those frames. Source-level pin, like the re-check test above: `run_edge`
+    /// cannot be driven by a real signal in a unit test.
+    #[test]
+    fn run_edge_announces_the_restart_to_agents_on_shutdown_1192() {
+        let src = include_str!("serve.rs");
+        let prod = src.split("\n#[cfg(test)]\n").next().unwrap();
+        let run_edge = &prod[prod.find("pub async fn run_edge(").expect("run_edge")..];
+        let stop = run_edge.find("QUIC front door stopping new accepts (shutdown)").expect("the shutdown branch");
+        let announce = run_edge.find("crate::shutdown::announce_restart(&endpoint)").expect("announce_restart is called");
+        let brk = stop + run_edge[stop..].find("break;").expect("the branch leaves the loop");
+        assert!(stop < announce && announce < brk, "announce_restart sits in the shutdown branch, before `break`");
+        let flush = run_edge.find("crate::shutdown::flush_restart_close(&endpoint)").expect("the close is flushed");
+        assert!(flush > brk, "the flush happens after the accept loop");
     }
 
     #[test]

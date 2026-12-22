@@ -100,6 +100,44 @@ impl ShutdownController {
     }
 }
 
+/// QUIC **application** error code the edge puts into the CONNECTION_CLOSE it sends to
+/// every connected agent when it shuts down on SIGTERM/Ctrl-C (#1192). It means:
+/// "this edge is restarting on purpose and will be back shortly -- reconnect now".
+///
+/// Contract for agents (ct-agent): on `ApplicationClosed` with this code, drop the
+/// exponential backoff and retry at a short fixed interval (about 1 s, jittered) for
+/// about two minutes before falling back to the normal backoff. Any other close, and a
+/// plain idle timeout, keeps meaning "unknown cause", exactly as before: an agent that
+/// does not know the code simply sees a closed connection, so this is backward
+/// compatible. Existing codes stay as they were (`0` = admission failed / key repinned
+/// / agent key policy). Documented in docs/ops/runbook.md ("Edge restart").
+pub const EDGE_RESTARTING_CLOSE_CODE: u32 = 4001;
+
+/// Human-readable reason carried with [`EDGE_RESTARTING_CLOSE_CODE`] (informational;
+/// agents must key on the code).
+pub const EDGE_RESTARTING_CLOSE_REASON: &[u8] = b"edge restarting";
+
+/// How long [`flush_restart_close`] waits for the CONNECTION_CLOSE packets to leave the
+/// socket before the process is allowed to exit.
+const RESTART_CLOSE_FLUSH: Duration = Duration::from_secs(2);
+
+/// Tell every agent connected to `endpoint` that the edge is restarting: closes all of
+/// the endpoint's connections at once with [`EDGE_RESTARTING_CLOSE_CODE`] and stops it
+/// accepting. Called the moment SIGTERM is observed -- agent tunnels are long-lived and
+/// never "drain", so waiting for them only delays the restart by the full grace period
+/// (#1192, analysis in #1191); closing them also frees their connection-cap permits so
+/// the drain wait below returns as soon as the remaining client streams are done.
+pub fn announce_restart(endpoint: &quinn::Endpoint) {
+    endpoint.close(EDGE_RESTARTING_CLOSE_CODE.into(), EDGE_RESTARTING_CLOSE_REASON);
+}
+
+/// Give the CONNECTION_CLOSE frames queued by [`announce_restart`] a bounded moment to be
+/// sent. Without it the runtime can be dropped right after the drain wait, before the
+/// endpoint driver wrote them, and agents are back to waiting for an idle timeout.
+pub async fn flush_restart_close(endpoint: &quinn::Endpoint) {
+    let _ = tokio::time::timeout(RESTART_CLOSE_FLUSH, endpoint.wait_idle()).await;
+}
+
 /// Waits until every cap in `caps` reports zero connections in use (fully drained),
 /// or `grace` elapses first — whichever comes first (#400's bounded-wait requirement,
 /// "a stuck connection can't hang shutdown forever"). Returns the number of
@@ -144,6 +182,47 @@ pub(crate) async fn wait_for_drain(caps: &[Option<ConnectionCap>], grace: Durati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1192: an agent connected to the edge's QUIC endpoint learns of a restart through
+    /// a dedicated application close code, not by running into an idle timeout.
+    #[tokio::test]
+    async fn announce_restart_closes_connected_agents_with_the_defined_code_1192() {
+        use crate::transport::{build_client_endpoint, build_server_endpoint_with_cert};
+        let (server, cert) = build_server_endpoint_with_cert().unwrap();
+        let addr = server.local_addr().unwrap();
+        let client = build_client_endpoint(cert).unwrap();
+
+        let accept = {
+            let server = server.clone();
+            tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() })
+        };
+        let agent = client.connect(addr, "localhost").unwrap().await.unwrap();
+        let _edge_side = accept.await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        announce_restart(&server);
+        flush_restart_close(&server).await;
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), agent.closed())
+            .await
+            .expect("the agent must see the close promptly, not after an idle timeout");
+        match seen {
+            quinn::ConnectionError::ApplicationClosed(c) => {
+                assert_eq!(u64::from(c.error_code), u64::from(EDGE_RESTARTING_CLOSE_CODE));
+                assert_eq!(&c.reason[..], EDGE_RESTARTING_CLOSE_REASON);
+            }
+            other => panic!("expected ApplicationClosed({EDGE_RESTARTING_CLOSE_CODE}), got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "close is immediate: {:?}", started.elapsed());
+    }
+
+    /// #1192: the code must stay distinct from the pre-existing application close
+    /// code (0), so an agent can tell "edge restarting" from "you were refused".
+    #[test]
+    fn restart_close_code_is_distinct_from_existing_codes_1192() {
+        assert_ne!(EDGE_RESTARTING_CLOSE_CODE, 0);
+        assert!(quinn::VarInt::from_u32(EDGE_RESTARTING_CLOSE_CODE).into_inner() < (1 << 62));
+    }
 
     #[tokio::test]
     async fn shutdown_signal_never_does_not_resolve() {

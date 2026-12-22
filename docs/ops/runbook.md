@@ -942,6 +942,14 @@ restarts, re-running `run-demo.sh` for help — are gone. What remains:
    (200/302 expected within ~30 s as agents reconnect). Pre-v0.4.7 agent binaries are the one
    remaining exception — they cache the edge container IP and never recover (ct-agent#16);
    none should remain deployed.
+   **Edge restart signal (#1192):** on SIGTERM the edge closes every QUIC agent connection at
+   once with QUIC application error code **4001** (reason `edge restarting`) instead of
+   letting them time out; agents that know the code can retry quickly (ct-agent: fixed ~1 s
+   jittered retries for ~2 minutes, then normal backoff). Agents that do not know it see a
+   closed connection as before. Because agent tunnels no longer sit in the drain wait, a
+   restart no longer waits the full `CT_EDGE_SHUTDOWN_GRACE_SECS` for them; requests that were
+   in flight through an agent at that moment are cut. TLS-TCP fallback agents are not
+   covered (their parked connections close with the process).
 3. **The CA is byte-stable** across redeploys ([#496] fixed): cert + notAfter persist beside
    the key, `/pki/ca` hashes identically. Announce redeploys to channel operators anyway:
    in-flight sessions drop and their serve loops re-admit (sub-second on ≥ v0.4.16).
