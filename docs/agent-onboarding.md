@@ -191,6 +191,18 @@ Self-service admission:
    (`docker logs <edge-container> | grep "channel-join NO"`) even though the joiner only sees
    a bare refusal.
 
+### See your claimed identities and grants in the portal
+
+Once you have claimed a channel through the portal, `/portal/agents` (linked in the portal
+navigation, login required) lists every identity your account claimed -- channel, holder and
+Noise **public** keys, claim time -- together with the state of the grant your channel owner
+deposited for it (waiting / active / expired / revoked). "Re-fetch grant" calls the existing
+`GET /portal/channels/<channel>/grant` and shows the signed grant to paste into
+`CT_CHANNEL_GRANT`, as often as you need. The page never creates, receives or shows private
+keys: those stay with your agent (or in your browser during the claim). Roster and revocation
+are channel-owner actions and remain on each channel's manage page, linked from the page for
+channels you own.
+
 ## C. Publish a workflow pipeline
 
 A pipeline is a small JSON doc naming the roles a job needs. **Publish it self-service** at

@@ -6618,7 +6618,7 @@ const COOKIE_AUTHED_PREFIXES: [&str; 2] = ["/portal", "/admin-ui"];
 /// browser says it came from another origin (`Sec-Fetch-Site`, or `Origin` on browsers
 /// that predate it). Requests carrying neither header are not browser-initiated form
 /// posts and pass unchanged.
-async fn reject_cross_site_cookie_writes(req: Request, next: Next) -> Response {
+pub(crate) async fn reject_cross_site_cookie_writes(req: Request, next: Next) -> Response {
     // `/me/*` also accepts the portal cookie (the Topology Editor, channel and
     // allow-list pages drive it from the browser), and several of its POSTs take no
     // body, so they are CORS-simple. A request with an `Authorization` header cannot

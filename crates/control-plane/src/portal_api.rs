@@ -38,6 +38,8 @@ mod share;
 /// #782: signed forensic receipts -- the owner-scoped `receipts.jsonl` export, fetched
 /// from the edge and verifiable offline; see `portal_api/receipts.rs`.
 mod receipts;
+/// #859: `GET /portal/agents` -- display and re-fetch of the account's agent identities and grants.
+mod agents;
 
 /// #297: map a storage/DB error to a generic 500 instead of leaking `e`'s `Display`
 /// (SQLite internals — constraint/table/column names, schema state) to the caller.
@@ -7463,7 +7465,7 @@ pub(crate) fn page(title: &str, body: &str, email: Option<&str>) -> String {
  details[open] summary{{margin-bottom:.4rem}}
 </style></head><body>
 <div class="card">
-<nav><div class="nav-links"><a href="/portal/account">Account</a><a href="/portal/tunnels">Tunnels</a><a href="/portal/usage">Usage</a><a href="/portal/fleet">Fleet</a><a href="/portal/channels">Channels</a>{services_link}<a href="/portal/topologies">Topologies</a><a href="/portal/agent-bridges">Agent bridges</a></div><div class="nav-account">{signed_in_as}<a class="nav-signout" href="/portal/logout">Sign out</a></div></nav>
+<nav><div class="nav-links"><a href="/portal/account">Account</a><a href="/portal/tunnels">Tunnels</a><a href="/portal/usage">Usage</a><a href="/portal/fleet">Fleet</a><a href="/portal/channels">Channels</a><a href="/portal/agents">Agents</a>{services_link}<a href="/portal/topologies">Topologies</a><a href="/portal/agent-bridges">Agent bridges</a></div><div class="nav-account">{signed_in_as}<a class="nav-signout" href="/portal/logout">Sign out</a></div></nav>
 {body}
 </div>
 <script>
@@ -7745,6 +7747,7 @@ pub fn channel_claim_router(
 ) -> Router {
     Router::new()
         .route("/portal/channels", get(channels_page))
+        .route("/portal/agents", get(agents::agents_page))
         .route("/portal/channels/new", get(new_channel_page).post(new_channel_submit))
         .route("/portal/channels/:channel/manage", get(manage_channel_page))
         .route("/portal/channels/:channel/manage/search-agents", get(manage_search_agents))
