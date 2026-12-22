@@ -390,23 +390,48 @@ impl PipelineSpec {
         // `TextGeneration` — could both be won by one cheapest offer, silently "filling" a role
         // whose distinct provider is actually offline and breaking the "not enough online → error"
         // guarantee. With it, N same-typed roles genuinely need N distinct online providers.
+        //
+        // #961: exclusivity alone made a purely greedy walk wrong — a provider that qualifies for
+        // several roles could be consumed by an earlier role although another provider could have
+        // filled it, failing a convene that has a valid assignment (role A: TextGeneration, role B:
+        // SafetyCheck; X offers both, Y only TextGeneration; A must take Y so B can take X). So
+        // first ask whether ANY complete assignment exists (a bipartite matching, Kuhn's augmenting
+        // paths; the sets are small). If none does, the convene fails exactly as the greedy walk
+        // always reported it. If one does, each role takes the policy's first choice *that still
+        // leaves the remaining roles fillable*, so the result is complete, deterministic, and
+        // identical to the greedy result whenever greedy would have succeeded.
+        if !Self::can_fill(&self.roles, valid, &[]) {
+            return Err(self.greedy_failure(valid, &policy_for, &scratch));
+        }
         let mut assigned: Vec<[u8; 32]> = Vec::with_capacity(self.roles.len());
-        for role in &self.roles {
+        for (i, role) in self.roles.iter().enumerate() {
             // Eligibility is policy-independent: already-valid + declares the service + enough
             // units + not already assigned this convene. The policy only ranks whoever survives.
-            let qualifying: Vec<&CapacityOffer> = valid
+            let mut qualifying: Vec<&CapacityOffer> = valid
                 .iter()
                 .copied()
-                .filter(|o| {
-                    o.services.contains(&role.service)
-                        && o.units_available >= role.units
-                        && !assigned.contains(&o.holder_pubkey)
-                })
+                .filter(|o| Self::offer_fits(o, role) && !assigned.contains(&o.holder_pubkey))
                 .collect();
-            if qualifying.is_empty() {
-                return Err(PipelineError::UnfilledRole { service: role.service.clone() });
-            }
-            let o = policy_for(role).pick(&role.tag, &qualifying, &mut scratch);
+            let rest = &self.roles[i + 1..];
+            let (o, decided) = loop {
+                if qualifying.is_empty() {
+                    // Unreachable while the invariant "roles[i..] stay fillable" holds; fail
+                    // closed rather than panic if it ever does not.
+                    return Err(PipelineError::UnfilledRole { service: role.service.clone() });
+                }
+                // `pick` advances the policy's state, so it runs on a trial copy that is only
+                // adopted for the candidate that is actually kept.
+                let mut trial = scratch.clone();
+                let o = policy_for(role).pick(&role.tag, &qualifying, &mut trial);
+                let mut taken = assigned.clone();
+                taken.push(o.holder_pubkey);
+                if Self::can_fill(rest, valid, &taken) {
+                    break (o, trial);
+                }
+                let skip = o.holder_pubkey;
+                qualifying.retain(|c| c.holder_pubkey != skip);
+            };
+            scratch = decided;
             assigned.push(o.holder_pubkey);
             assignments.push(RoleAssignment {
                 service: role.service.clone(),
@@ -417,6 +442,80 @@ impl PipelineSpec {
         }
         *state = scratch;
         Ok(assignments)
+    }
+
+    /// Whether `offer` can serve `role` at all (declares the service, enough units); the
+    /// per-convene exclusivity is applied by the callers.
+    fn offer_fits(offer: &CapacityOffer, role: &RequiredRole) -> bool {
+        offer.services.contains(&role.service) && offer.units_available >= role.units
+    }
+
+    /// Whether every role in `roles` can get its own distinct provider among `valid`,
+    /// leaving out the holders in `taken` (#961). Maximum bipartite matching by augmenting
+    /// paths (Kuhn); vertices are holders, so several offers of one holder count once.
+    fn can_fill(roles: &[RequiredRole], valid: &[&CapacityOffer], taken: &[[u8; 32]]) -> bool {
+        let mut holders: Vec<[u8; 32]> =
+            valid.iter().map(|o| o.holder_pubkey).filter(|h| !taken.contains(h)).collect();
+        holders.sort_unstable();
+        holders.dedup();
+        let adjacent: Vec<Vec<usize>> = roles
+            .iter()
+            .map(|role| {
+                let mut ok: Vec<usize> = valid
+                    .iter()
+                    .filter(|o| Self::offer_fits(o, role))
+                    .filter_map(|o| holders.binary_search(&o.holder_pubkey).ok())
+                    .collect();
+                ok.sort_unstable();
+                ok.dedup();
+                ok
+            })
+            .collect();
+        fn augment(r: usize, adjacent: &[Vec<usize>], owner: &mut [Option<usize>], seen: &mut [bool]) -> bool {
+            for &h in &adjacent[r] {
+                if seen[h] {
+                    continue;
+                }
+                seen[h] = true;
+                let free = match owner[h] {
+                    None => true,
+                    Some(prev) => augment(prev, adjacent, owner, seen),
+                };
+                if free {
+                    owner[h] = Some(r);
+                    return true;
+                }
+            }
+            false
+        }
+        let mut owner: Vec<Option<usize>> = vec![None; holders.len()];
+        (0..roles.len()).all(|r| augment(r, &adjacent, &mut owner, &mut vec![false; holders.len()]))
+    }
+
+    /// The error a convene with NO complete assignment reports: the first role (in declaration
+    /// order) left without a provider when the policy picks greedily -- unchanged from before
+    /// #961 so callers keep seeing the same `UnfilledRole`.
+    fn greedy_failure(
+        &self,
+        valid: &[&CapacityOffer],
+        policy_for: &impl Fn(&RequiredRole) -> SelectionPolicy,
+        state: &SelectionState,
+    ) -> PipelineError {
+        let mut scratch = state.clone();
+        let mut assigned: Vec<[u8; 32]> = Vec::with_capacity(self.roles.len());
+        for role in &self.roles {
+            let qualifying: Vec<&CapacityOffer> = valid
+                .iter()
+                .copied()
+                .filter(|o| Self::offer_fits(o, role) && !assigned.contains(&o.holder_pubkey))
+                .collect();
+            if qualifying.is_empty() {
+                return PipelineError::UnfilledRole { service: role.service.clone() };
+            }
+            assigned.push(policy_for(role).pick(&role.tag, &qualifying, &mut scratch).holder_pubkey);
+        }
+        // Greedy success implies a complete assignment exists, so this is not reachable.
+        PipelineError::UnfilledRole { service: self.roles[0].service.clone() }
     }
 
     /// The **browser-facing auction view** of a real clear (#180): run
@@ -1191,6 +1290,55 @@ mod tests {
 
         assert_eq!(result, Err(PipelineError::UnfilledRole { service: TextGeneration }), "art has no provider left");
         assert_eq!(state, SelectionState::default(), "a failed convene must leave state exactly as it found it");
+    }
+
+    fn role(service: ServiceType, tag: &str) -> RequiredRole {
+        RequiredRole { service, units: 1, tag: tag.into(), selection_policy: None }
+    }
+    fn spec_of(roles: Vec<RequiredRole>) -> PipelineSpec {
+        PipelineSpec { id: "p".into(), roles, operator_pubkey_hex: None, selection_policy: SelectionPolicy::LowestFloor }
+    }
+
+    #[test]
+    fn a_provider_that_fits_two_roles_is_not_consumed_by_the_wrong_one_961() {
+        // The issue's example: X offers both services cheaply, Y only TextGeneration. Greedy gave
+        // X to the first role (A) and stranded B; the only valid assignment is A=Y, B=X.
+        let x = offer(1, vec![TextGeneration, SafetyCheck], 20, 10, 1000);
+        let y = offer(2, vec![TextGeneration], 20, 50, 1000);
+        let a_then_b = spec_of(vec![role(TextGeneration, "a"), role(SafetyCheck, "b")]);
+        let got = a_then_b.convene(&[x.clone(), y.clone()], 100).expect("a complete assignment exists");
+        assert_eq!((got[0].provider, got[1].provider), (holder(2), holder(1)));
+        // Independent of role order and of offer arrival order.
+        let b_then_a = spec_of(vec![role(SafetyCheck, "b"), role(TextGeneration, "a")]);
+        let got = b_then_a.convene(&[y.clone(), x.clone()], 100).expect("still fillable");
+        assert_eq!((got[0].provider, got[1].provider), (holder(1), holder(2)));
+        assert_eq!(a_then_b.convene(&[y, x], 100).unwrap()[0].provider, holder(2), "deterministic");
+    }
+
+    #[test]
+    fn a_longer_augmenting_chain_is_found_and_only_the_kept_choices_advance_the_state_961() {
+        // R1 TextGeneration {X cheap, W}, R2 SafetyCheck {X cheap, Y}, R3 CodeGeneration {Y}.
+        // Greedy: R1=X, R2=Y, R3 stranded. Valid: R1=W, R2=X, R3=Y -- a chain of two re-assignments.
+        let x = offer(1, vec![TextGeneration, SafetyCheck], 20, 1, 1000);
+        let y = offer(2, vec![SafetyCheck, CodeGeneration], 20, 2, 1000);
+        let w = offer(3, vec![TextGeneration], 20, 5, 1000);
+        let spec = spec_of(vec![role(TextGeneration, "r1"), role(SafetyCheck, "r2"), role(CodeGeneration, "r3")]);
+        let mut state = SelectionState::default();
+        let got = spec
+            .convene_with_policy(&[x, y, w], 100, SelectionPolicy::LeastCalls, &mut state)
+            .expect("fillable");
+        assert_eq!(got.iter().map(|a| a.provider).collect::<Vec<_>>(), vec![holder(3), holder(1), holder(2)]);
+        // Trial picks that were rejected must not have been counted.
+        assert_eq!(state.served_counts.values().sum::<u64>(), 3);
+        assert_eq!(state.served_counts.len(), 3);
+    }
+
+    #[test]
+    fn a_role_set_with_no_complete_assignment_still_reports_the_first_greedy_gap_961() {
+        // Only X can serve either role: no assignment exists; same error as before the fix.
+        let x = offer(1, vec![TextGeneration, SafetyCheck], 20, 10, 1000);
+        let spec = spec_of(vec![role(TextGeneration, "a"), role(SafetyCheck, "b")]);
+        assert_eq!(spec.convene(&[x], 100), Err(PipelineError::UnfilledRole { service: SafetyCheck }));
     }
 
     #[test]
