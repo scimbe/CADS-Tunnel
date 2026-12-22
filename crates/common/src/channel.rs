@@ -2754,6 +2754,32 @@ impl OfferCommitments {
         }
     }
 
+    /// Whether `match_ref` currently holds capacity on `offer` as of `now` -- a live hold or a settled
+    /// booking. Read-only; lets a caller check before it takes an irreversible step (e.g. locking escrow).
+    pub fn is_held(&self, offer: &CapacityOffer, match_ref: &[u8; 32], now: UnixSeconds) -> bool {
+        self.by_offer
+            .get(&offer.signature)
+            .and_then(|b| b.holds.get(match_ref))
+            .is_some_and(|h| h.live(now))
+    }
+
+    /// **End a booking** for `match_ref` whether it is still a live hold or already settled (#1239: the
+    /// escrow behind a settled booking was released or refunded). Frees the units exactly once and
+    /// remembers the ref like [`release`](Self::release), so the identical signed bid cannot take a
+    /// fresh hold. Returns `true` iff capacity was freed; a repeat, an unknown ref, or an already
+    /// expired hold changes nothing and returns `false`.
+    pub fn end_booking(&mut self, offer: &CapacityOffer, match_ref: &[u8; 32], now: UnixSeconds) -> bool {
+        let Some(book) = self.by_offer.get_mut(&offer.signature) else { return false };
+        book.sweep(now);
+        match book.holds.remove(match_ref) {
+            Some(h) => {
+                book.note_released(*match_ref, h.bid_expires_at);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// **Settle** `match_ref` (its escrow was locked): turn the live hold into a permanent booking
     /// that no longer expires. Returns `true` when the match is now (or already was) settled, and
     /// counts exactly once either way. Returns `false`, changing nothing, when there is no live hold
