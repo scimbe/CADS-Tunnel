@@ -23,7 +23,7 @@
 //!   CT_DIRECT_PROTO       tcp | quic            (default tcp)
 //!   CT_DIRECT_TARGET      host:port to dial     (default 10.5.0.3:8080)
 //!   CT_DIRECT_CERT        quic server cert (der) (default /shared/quic-echo-cert.der)
-//!   CT_CLIENT_ITERATIONS  round-trips to measure (default 30)
+//!   CT_CLIENT_ITERATIONS  round-trips to measure (default 30; unparsable or 0 is an error)
 //!   CT_CLIENT_PAYLOAD     bytes to echo          (default hello-direct)
 //!   CT_BENCH_MODE         unset/empty = latency bench; throughput | bulk = bulk-transfer
 //!                         throughput bench. Anything else is a startup error (#905).
@@ -181,10 +181,11 @@ async fn main() -> Result<(), BoxError> {
     let target: SocketAddr = std::env::var("CT_DIRECT_TARGET")
         .unwrap_or_else(|_| "10.5.0.3:8080".to_string())
         .parse()?;
-    let iterations: usize = std::env::var("CT_CLIENT_ITERATIONS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
+    let iterations = ct_client::envflag::parse_positive(
+        "CT_CLIENT_ITERATIONS",
+        std::env::var("CT_CLIENT_ITERATIONS").ok().as_deref(),
+        30,
+    )?;
     let payload = std::env::var("CT_CLIENT_PAYLOAD").unwrap_or_else(|_| "hello-direct".to_string());
     let payload = payload.as_bytes();
 
