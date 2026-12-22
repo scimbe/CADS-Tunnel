@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::noise::{client_noise_exchange, client_noise_exchange_with_payload};
+use crate::noise::{
+    client_noise_exchange, client_noise_exchange_with_payload, client_noise_handshake, ClientNoiseSession,
+};
 use ct_common::noise::{
     client_handshake_for, direct_handshake_payload, frame, noise_pump, read_frame, read_frame_into,
 };
@@ -194,6 +196,21 @@ pub async fn client_tunnel_noise(
     client_private: &[u8; 32],
     payload: &[u8],
 ) -> Result<Vec<u8>, BoxError> {
+    let (mut send, mut recv) = relay_rendezvous(conn, token).await?;
+
+    // The stream is now bridged to the Agent; run Noise over it.
+    let response = client_noise_exchange(&mut send, &mut recv, client_private, cap, payload).await?;
+    send.finish()?;
+    Ok(response)
+}
+
+/// The PoW-gated `'C'` rendezvous on a fresh bi-stream of `conn`: after it the stream is
+/// bridged to the Agent and the caller runs Noise over it. Shared by [`client_tunnel_noise`]
+/// and the split-setup relay path of [`client_tunnel_p2p_or_relay`] (#940).
+async fn relay_rendezvous(
+    conn: &Connection,
+    token: &RoutingToken,
+) -> Result<(quinn::SendStream, quinn::RecvStream), BoxError> {
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(b"C").await?;
 
@@ -205,11 +222,7 @@ pub async fn client_tunnel_noise(
     };
     let req = build_request_blocking(&challenge, token).await?;
     send.write_all(&req).await?;
-
-    // The stream is now bridged to the Agent; run Noise over it.
-    let response = client_noise_exchange(&mut send, &mut recv, client_private, cap, payload).await?;
-    send.finish()?;
-    Ok(response)
+    Ok((send, recv))
 }
 
 /// Connect to the Edge's TCP+TLS fallback at `addr`, trusting `edge_cert`
@@ -744,6 +757,15 @@ const DIRECT_HEAD_START: Duration = Duration::from_millis(75);
 /// [`DIRECT_HEAD_START`] before the relay attempt is even started, so a fast
 /// direct connect still wins outright without ever touching `edge_conn`.
 ///
+/// #940: only the connection **setup** is raced (direct connect + Noise handshake versus relay
+/// rendezvous + Noise handshake). The one-shot `payload` is written exactly once, on the winning
+/// path, after the losing setup has been dropped -- so an Origin can never receive it twice, which
+/// matters for any non-idempotent payload. Before this, each side ran a whole request/response
+/// exchange, and a direct path slower than [`DIRECT_HEAD_START`] let both write the payload before
+/// either response came back; dropping the loser does not undo a request the Agent already
+/// forwarded. On the wire nothing changes: the same handshake and payload frames, in the same
+/// order, on whichever path wins.
+///
 /// Real correctness properties preserved, not just perf: if the relay
 /// resolves first with a SUCCESS, that is the outcome. #913: a relay that
 /// resolves first with an ERROR is not terminal while the direct attempt is
@@ -778,51 +800,141 @@ pub async fn client_tunnel_p2p_or_relay(
         return Ok((false, resp));
     };
 
-    // #913: the direct attempt is bounded as a whole -- connect AND Noise exchange -- by the
-    // same `timeout` the relay gets (`client_tunnel_direct` has no deadline of its own, and
-    // `client_direct_connect` only bounds the connect), so keeping it alive after a relay
-    // failure (below) can never outlast the overall setup deadline.
-    let direct_fut = std::pin::pin!(async {
-        match tokio::time::timeout(timeout, async {
-            let conn = client_direct_connect(candidate, cert, timeout).await?;
-            let resp = client_tunnel_direct(&conn, token, cap, client_private, payload).await;
-            conn.close(0u32.into(), b"done");
-            resp
-        })
-        .await
-        {
+    // #940: only connection SETUP is raced -- direct connect + Noise handshake versus relay
+    // rendezvous + Noise handshake. Neither side has written the payload when it resolves, so
+    // dropping the loser cannot leave a request the Origin already acted on. The payload goes out
+    // exactly once, on the winning path, after the loser's future (and with it its connection or
+    // stream) has been dropped. Boxed, not `pin!`ned: `pin!` would keep a "dropped" loser alive on
+    // this frame until the function returns, i.e. past the payload write.
+    //
+    // #913: the direct setup is bounded as a whole -- connect AND handshake -- by the same
+    // `timeout` the relay gets, so keeping it alive after a relay failure (below) can never
+    // outlast the overall setup deadline.
+    let direct_fut = Box::pin(async {
+        match tokio::time::timeout(timeout, direct_setup(candidate, cert, token, cap, client_private, timeout)).await {
             Ok(r) => r,
             Err(_) => Err(tunnel_timeout_error(timeout)),
         }
     });
-    let relay_fut = std::pin::pin!(async {
+    let relay_fut = Box::pin(async {
         tokio::time::sleep(DIRECT_HEAD_START).await;
-        relay_attempt(edge_conn, token, cap, client_private, payload, timeout).await
+        match tokio::time::timeout(timeout, relay_setup(edge_conn, token, cap, client_private)).await {
+            Ok(r) => r,
+            Err(_) => Err(tunnel_timeout_error(timeout)),
+        }
     });
 
-    match futures_util::future::select(direct_fut, relay_fut).await {
-        futures_util::future::Either::Left((Ok(resp), _relay_dropped)) => Ok((true, resp)),
-        futures_util::future::Either::Left((Err(_), relay_fut)) => {
-            // Direct failed -- fall back to relay, same as before #374. The
-            // relay attempt may already be in flight (its own head start may
-            // have already elapsed); keep polling THIS future, don't restart.
-            let resp = relay_fut.await?;
-            Ok((false, resp))
+    let (used_direct, path) = match futures_util::future::select(direct_fut, relay_fut).await {
+        futures_util::future::Either::Left((Ok(path), relay_loser)) => {
+            drop(relay_loser);
+            (true, path)
         }
-        futures_util::future::Either::Right((Ok(resp), _direct_dropped)) => Ok((false, resp)),
+        futures_util::future::Either::Left((Err(_), relay_fut)) => {
+            // Direct failed -- fall back to relay, same as before #374. The relay setup may
+            // already be in flight (its own head start may have already elapsed); keep polling
+            // THIS future, don't restart.
+            (false, relay_fut.await?)
+        }
+        futures_util::future::Either::Right((Ok(path), direct_loser)) => {
+            drop(direct_loser);
+            (false, path)
+        }
         futures_util::future::Either::Right((Err(relay_err), direct_fut)) => {
-            // #913: the relay failed while the direct attempt is still in flight. Before #374
+            // #913: the relay failed while the direct setup is still in flight. Before #374
             // the relay was only tried after direct had failed, so a relay error never
             // pre-empted a direct path that was still viable (e.g. the agent's edge
             // registration is gone but its direct listener is alive). Keep waiting for the
             // SAME direct future -- it is already bounded by `timeout` above -- and only
             // surface the relay error if direct fails too.
             match direct_fut.await {
-                Ok(resp) => Ok((true, resp)),
-                Err(direct_err) => Err(format!("relay failed: {relay_err}; direct failed: {direct_err}").into()),
+                Ok(path) => (true, path),
+                Err(direct_err) => {
+                    return Err(format!("relay failed: {relay_err}; direct failed: {direct_err}").into())
+                }
             }
         }
+    };
+
+    // Exactly one path is left. Send the payload once on it; bounded by `timeout` like the
+    // setup was (the payload phase is the part the old whole-exchange deadline also covered).
+    let resp = match tokio::time::timeout(timeout, path.send_payload(payload)).await {
+        Ok(r) => r?,
+        Err(_) => return Err(tunnel_timeout_error(timeout)),
+    };
+    Ok((used_direct, resp))
+}
+
+/// A tunnel path whose setup has completed (rendezvous/connect and Noise handshake done) but
+/// that has not carried any payload yet (#940).
+struct EstablishedPath {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    session: ClientNoiseSession,
+    /// The direct connection this path owns, closed after the exchange. `None` for the relay
+    /// path, which rides the caller's `edge_conn`.
+    direct_conn: Option<Connection>,
+}
+
+impl EstablishedPath {
+    async fn send_payload(mut self, payload: &[u8]) -> Result<Vec<u8>, BoxError> {
+        let result = self.session.exchange(&mut self.send, &mut self.recv, payload).await;
+        let _ = self.send.finish();
+        if let Some(conn) = &self.direct_conn {
+            conn.close(0u32.into(), b"done");
+        }
+        result
     }
+}
+
+impl Drop for EstablishedPath {
+    fn drop(&mut self) {
+        // A path that is dropped without `send_payload` (cannot happen for the winner) carries
+        // no payload; tear its transport down rather than leaving it to idle out.
+        if let Some(conn) = &self.direct_conn {
+            conn.close(0u32.into(), b"unused");
+        }
+    }
+}
+
+/// Direct path setup (#940): QUIC connect to the Agent's candidate plus the Noise handshake with
+/// the tunnel token in message 1 (see [`client_tunnel_direct`]); no payload is written.
+async fn direct_setup(
+    candidate: SocketAddr,
+    cert: CertificateDer<'static>,
+    token: &RoutingToken,
+    cap: &Capability,
+    client_private: &[u8; 32],
+    timeout: Duration,
+) -> Result<EstablishedPath, BoxError> {
+    let conn = client_direct_connect(candidate, cert, timeout).await?;
+    let (mut send, mut recv) = match conn.open_bi().await {
+        Ok(s) => s,
+        Err(e) => {
+            conn.close(0u32.into(), b"failed");
+            return Err(e.into());
+        }
+    };
+    let hs_payload = direct_handshake_payload(token);
+    match client_noise_handshake(&mut send, &mut recv, client_private, cap, &hs_payload).await {
+        Ok(session) => Ok(EstablishedPath { send, recv, session, direct_conn: Some(conn) }),
+        Err(e) => {
+            conn.close(0u32.into(), b"failed");
+            Err(e)
+        }
+    }
+}
+
+/// Relay path setup (#940): PoW-gated rendezvous through the Edge plus the Noise handshake
+/// (empty message-1 payload, as on every relayed entry point); no payload is written.
+async fn relay_setup(
+    edge_conn: &Connection,
+    token: &RoutingToken,
+    cap: &Capability,
+    client_private: &[u8; 32],
+) -> Result<EstablishedPath, BoxError> {
+    let (mut send, mut recv) = relay_rendezvous(edge_conn, token).await?;
+    let session = client_noise_handshake(&mut send, &mut recv, client_private, cap, &[]).await?;
+    Ok(EstablishedPath { send, recv, session, direct_conn: None })
 }
 
 /// PoW-gated rendezvous + Noise tunnel through the Edge relay -- the shared
@@ -1795,6 +1907,107 @@ mod tests {
         assert_eq!(resp, b"direct-wins");
         let _agent_conn = agent.await.unwrap();
         edge.abort();
+    }
+
+    /// #940: a slow direct path must not let BOTH paths deliver the one-shot payload. The direct
+    /// agent finishes its handshake at ~100 ms but answers the payload only after 300 ms; the relay
+    /// (started 75 ms in) finishes its setup at ~225 ms. Before the fix both sides had written the
+    /// payload by then (each ran a whole exchange) and the Origin side of each counted one; now the
+    /// direct setup wins, the relay setup is dropped before it can write, and exactly one payload
+    /// is delivered in total.
+    #[tokio::test]
+    async fn p2p_or_relay_delivers_the_payload_exactly_once_940() {
+        use std::sync::atomic::AtomicUsize;
+
+        let token = RoutingToken([0xE9u8; 32]);
+        let origin_kp = generate_static_keypair();
+        let client_kp = generate_static_keypair();
+        let cap = Capability {
+            token: token.clone(),
+            origin: OriginIdentity(origin_kp.public),
+            edge_addr: "127.0.0.1:4433".into(),
+        };
+        let delivered = Arc::new(AtomicUsize::new(0));
+
+        // Origin responder over any (recv, send) pair: handshake (optionally delayed), then count
+        // the payload frame, then answer it after `answer_after`.
+        async fn origin_side(
+            mut recv: quinn::RecvStream,
+            mut send: quinn::SendStream,
+            origin_priv: [u8; 32],
+            handshake_delay: Duration,
+            answer_after: Duration,
+            delivered: Arc<AtomicUsize>,
+        ) {
+            let mut hs = origin_handshake(&origin_priv).unwrap();
+            let mut buf = vec![0u8; 65535];
+            let mut tmp = vec![0u8; 65535];
+            let Ok(m1) = read_frame(&mut recv).await else { return };
+            hs.read_message(&m1, &mut tmp).unwrap();
+            tokio::time::sleep(handshake_delay).await;
+            let n = hs.write_message(&[], &mut buf).unwrap();
+            if send.write_all(&frame(&buf[..n])).await.is_err() {
+                return;
+            }
+            let mut transport = hs.into_transport_mode().unwrap();
+            let Ok(ct) = read_frame(&mut recv).await else { return };
+            delivered.fetch_add(1, Ordering::SeqCst);
+            let n = transport.read_message(&ct, &mut tmp).unwrap();
+            let request = tmp[..n].to_vec();
+            tokio::time::sleep(answer_after).await;
+            let n = transport.write_message(&request, &mut buf).unwrap();
+            let _ = send.write_all(&frame(&buf[..n])).await;
+            let _ = send.finish();
+        }
+
+        // Direct agent: handshake after 100 ms, answers the payload after 300 ms.
+        let (agent_ep, agent_cert) = build_server_endpoint_with_cert().expect("agent direct listener");
+        let agent_addr = agent_ep.local_addr().expect("addr");
+        let (origin_priv, d1) = (origin_kp.private, delivered.clone());
+        let agent = tokio::spawn(async move {
+            let conn = agent_ep.accept().await.unwrap().await.unwrap();
+            let (send, recv) = conn.accept_bi().await.unwrap();
+            origin_side(recv, send, origin_priv, Duration::from_millis(100), Duration::from_millis(300), d1).await;
+            conn
+        });
+
+        // Relay edge + agent: challenge (difficulty 0), then the setup only completes ~150 ms later.
+        let (edge_ep, edge_cert) = build_server_endpoint_with_cert().expect("edge");
+        let edge_addr = edge_ep.local_addr().expect("addr");
+        let (origin_priv, d2) = (origin_kp.private, delivered.clone());
+        let edge = tokio::spawn(async move {
+            let conn = edge_ep.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut c = [0u8; 1];
+            recv.read_exact(&mut c).await.unwrap();
+            let mut chal = [0x22u8; 17];
+            chal[16] = 0;
+            send.write_all(&chal).await.unwrap();
+            let mut req = [0u8; 40];
+            recv.read_exact(&mut req).await.unwrap();
+            origin_side(recv, send, origin_priv, Duration::from_millis(150), Duration::ZERO, d2).await;
+            conn
+        });
+        let edge_conn = dial_edge(edge_addr, edge_cert).await.expect("edge dial");
+
+        let (used_direct, resp) = client_tunnel_p2p_or_relay(
+            &edge_conn,
+            &token,
+            &cap,
+            &client_kp.private,
+            b"one-shot",
+            Some((agent_addr, agent_cert)),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("tunnel");
+        assert!(used_direct, "the direct setup finished first and carries the payload");
+        assert_eq!(resp, b"one-shot");
+        // Give a (wrongly) still-live relay path time to land its payload before counting.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(delivered.load(Ordering::SeqCst), 1, "the payload reached the Origin exactly once");
+        edge.abort();
+        agent.abort();
     }
 
     /// #913: when relay AND direct fail, the error names both; and the overall `timeout` still

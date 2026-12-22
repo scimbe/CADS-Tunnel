@@ -122,6 +122,11 @@ pub fn origin_handshake_any(
     None
 }
 
+/// The post-handshake transport state of a Noise session (re-exported so a crate that
+/// only needs to hold one -- `ct-client`'s split setup/payload API (#940) -- does not need its
+/// own `snow` dependency).
+pub type NoiseTransport = snow::TransportState;
+
 /// Build a Client (initiator) handshake that pins the Origin Identity carried
 /// by `cap` (P3.4). The Client imports a Capability out of band, then uses its
 /// Origin Identity as the handshake's pinned remote static key.
