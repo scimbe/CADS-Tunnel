@@ -1800,7 +1800,9 @@ mod tests {
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Tiny browser transport: the DATA payload below back-pressures at once.
+        // Tiny browser transport: the DATA payload below back-pressures at once. The
+        // browser is SLOW but moving (16 bytes every 10s, ~80s in total): it keeps
+        // making progress, so it is never cut and the agent is never judged dead.
         let (agent_far, mut browser_far, mut relay) = spawn_framed_relay_capped(1 << 16, 16);
         let (far_r, far_w) = tokio::io::split(agent_far);
         let mut far_reader = FrameReader::new(far_r);
@@ -1812,22 +1814,24 @@ mod tests {
             "the first injected keepalive"
         );
         // The agent answers -- but a download backlog sits in front of the ack.
-        let backlog = vec![0x5Au8; 4096];
+        let backlog: Vec<u8> = (0..128u32).map(|i| i as u8).collect();
         far_writer.data(&backlog).await.unwrap();
         far_writer.keepalive_ack(0).await.unwrap();
         far_writer.flush().await.unwrap();
 
-        // The browser reads nothing for far longer than the 24s dead bound.
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(
-            !relay.is_finished(),
-            "a live, progressing agent must not be declared dead because the BROWSER is slow: {:?}",
-            (&mut relay).await
-        );
-
-        // The browser finally drains; the transfer completes intact.
-        let mut got = vec![0u8; backlog.len()];
-        browser_far.read_exact(&mut got).await.unwrap();
+        // Far longer than the 24s dead bound in total, yet always moving.
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert!(
+                !relay.is_finished(),
+                "a live agent must not be declared dead, nor a moving browser cut, because the BROWSER is slow: {:?}",
+                (&mut relay).await
+            );
+            let mut chunk = [0u8; 16];
+            browser_far.read_exact(&mut chunk).await.unwrap();
+            got.extend_from_slice(&chunk);
+        }
         assert_eq!(got, backlog);
         // Everything outstanding is answered (cumulative), then both sides FIN.
         far_writer.keepalive_ack(1_000).await.unwrap();
@@ -1953,8 +1957,9 @@ mod tests {
         assert!(matches!(far_reader.next().await.unwrap(), Some(Frame::Keepalive { counter: 0, .. })));
         far_writer.data(&vec![7u8; 4096]).await.unwrap();
         far_writer.flush().await.unwrap();
-        // Browser stalls for a minute, then drains; the agent never says another word.
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // Browser stalls (within its own 24s no-progress bound), then drains; the agent
+        // never says another word.
+        tokio::time::sleep(Duration::from_secs(20)).await;
         let mut got = vec![0u8; 4096];
         browser_far.read_exact(&mut got).await.unwrap();
         let drained = tokio::time::Instant::now();
@@ -1969,6 +1974,33 @@ mod tests {
         assert!(
             waited >= Duration::from_secs(23) && waited <= Duration::from_secs(30),
             "verdict ~24s after the drain, got {waited:?}"
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_a_browser_that_never_reads_is_cut_after_the_no_progress_bound() {
+        // The #958 suspension of the dead verdict holds only while bytes keep moving:
+        // a browser that accepts nothing for 24s ends the relay (resource exhaustion).
+        use ct_common::fallback_framing::{FrameWriter, KEEPALIVE_DEAD_AFTER};
+        use std::time::Duration;
+
+        let (agent_far, _browser_far, relay) = spawn_framed_relay_capped(1 << 16, 16);
+        let (_far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_writer = FrameWriter::new(far_w);
+        far_writer.data(&vec![1u8; 4096]).await.unwrap();
+        far_writer.flush().await.unwrap();
+        let start = tokio::time::Instant::now();
+
+        let err = tokio::time::timeout(Duration::from_secs(120), relay)
+            .await
+            .expect("a browser that never reads must not hold the relay open")
+            .unwrap()
+            .expect_err("closed with an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("browser-bound write made no progress"), "{err}");
+        let waited = start.elapsed();
+        assert!(
+            waited >= KEEPALIVE_DEAD_AFTER - Duration::from_secs(1) && waited <= KEEPALIVE_DEAD_AFTER + Duration::from_secs(2),
+            "cut about 24s after the last accepted byte, got {waited:?}"
         );
     }
 }
