@@ -381,6 +381,8 @@ struct LivenessClock {
     /// Last moment the agent-bound transport accepted a byte or finished a
     /// flush, in ms since `epoch` (#960 no-progress bound).
     write_progress_ms: std::sync::atomic::AtomicU64,
+    /// Same for the browser-bound transport (no-progress bound on the reader leg).
+    browser_progress_ms: std::sync::atomic::AtomicU64,
 }
 
 impl LivenessClock {
@@ -392,6 +394,7 @@ impl LivenessClock {
             agent_progress_ms: std::sync::atomic::AtomicU64::new(0),
             changed: tokio::sync::Notify::new(),
             write_progress_ms: std::sync::atomic::AtomicU64::new(0),
+            browser_progress_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
     fn now_ms(&self) -> u64 {
@@ -445,6 +448,14 @@ impl LivenessClock {
     fn mark_write_progress(&self) {
         self.write_progress_ms.store(self.now_ms(), std::sync::atomic::Ordering::SeqCst);
     }
+    fn mark_browser_progress(&self) {
+        self.browser_progress_ms.store(self.now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+    fn browser_stall_deadline(&self) -> tokio::time::Instant {
+        self.epoch
+            + std::time::Duration::from_millis(self.browser_progress_ms.load(std::sync::atomic::Ordering::SeqCst))
+            + KEEPALIVE_DEAD_AFTER
+    }
     fn write_stall_deadline(&self) -> tokio::time::Instant {
         self.epoch
             + std::time::Duration::from_millis(self.write_progress_ms.load(std::sync::atomic::Ordering::SeqCst))
@@ -455,21 +466,49 @@ impl LivenessClock {
 /// Run a browser-bound write, flagging the clock as stalled while (and only
 /// while) the transport makes the reader wait (#958). A write that completes on
 /// its first poll never touches the clock.
-async fn stall_aware<F: std::future::Future>(clock: &LivenessClock, fut: F) -> F::Output {
+///
+/// The suspended dead verdict is not a licence to park forever: the write must
+/// keep moving bytes. If the browser transport accepts no byte for
+/// [`KEEPALIVE_DEAD_AFTER`] (the mirror of [`bounded_write`]'s agent-side bound)
+/// the relay ends `TimedOut`; a slow browser that still accepts bytes is never
+/// cut, since every accepted byte restarts the window ([`ProgressWrite`]).
+async fn stall_aware<T>(
+    clock: &LivenessClock,
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     tokio::pin!(fut);
-    let mut stalled = false;
-    let out = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+    let stalled = AtomicBool::new(false);
+    // A fresh write starts its own no-progress window.
+    clock.mark_browser_progress();
+    let guarded = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
         std::task::Poll::Ready(out) => std::task::Poll::Ready(out),
         std::task::Poll::Pending => {
-            if !stalled {
-                stalled = true;
+            if !stalled.swap(true, SeqCst) {
                 clock.begin_stall();
             }
             std::task::Poll::Pending
         }
-    })
-    .await;
-    if stalled {
+    });
+    tokio::pin!(guarded);
+    let out = loop {
+        tokio::select! {
+            biased;
+            r = &mut guarded => break r,
+            _ = tokio::time::sleep_until(clock.browser_stall_deadline()) => {
+                if tokio::time::Instant::now() >= clock.browser_stall_deadline() {
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "framed relay: browser-bound write made no progress for {}ms",
+                            KEEPALIVE_DEAD_AFTER.as_millis()
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+    if stalled.load(SeqCst) {
         clock.end_stall();
     }
     out
@@ -481,6 +520,18 @@ async fn stall_aware<F: std::future::Future>(clock: &LivenessClock, fut: F) -> F
 struct ProgressWrite<'a, W> {
     inner: W,
     clock: &'a LivenessClock,
+    /// `true`: the browser-bound half; `false`: the agent-bound half.
+    browser: bool,
+}
+
+impl<W> ProgressWrite<'_, W> {
+    fn mark(&self) {
+        if self.browser {
+            self.clock.mark_browser_progress();
+        } else {
+            self.clock.mark_write_progress();
+        }
+    }
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWrite<'_, W> {
@@ -491,7 +542,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWrite<'_, W> {
     ) -> std::task::Poll<std::io::Result<usize>> {
         let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         if matches!(r, std::task::Poll::Ready(Ok(n)) if n > 0) {
-            self.clock.mark_write_progress();
+            self.mark();
         }
         r
     }
@@ -501,7 +552,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ProgressWrite<'_, W> {
     ) -> std::task::Poll<std::io::Result<()>> {
         let r = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
         if matches!(r, std::task::Poll::Ready(Ok(()))) {
-            self.clock.mark_write_progress();
+            self.mark();
         }
         r
     }
@@ -679,9 +730,10 @@ where
 
     let clock = LivenessClock::new();
     let (agent_read, agent_write) = tokio::io::split(agent);
-    let (mut browser_read, mut browser_write) = tokio::io::split(browser);
+    let (mut browser_read, browser_write) = tokio::io::split(browser);
+    let mut browser_write = ProgressWrite { inner: browser_write, clock: &clock, browser: true };
     let mut reader = FrameReader::new(agent_read);
-    let mut writer = FrameWriter::new(ProgressWrite { inner: agent_write, clock: &clock });
+    let mut writer = FrameWriter::new(ProgressWrite { inner: agent_write, clock: &clock, browser: false });
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<FramedEvent>(8);
 
     // Shared byte counters (atomics, not `Cell`: the enclosing future must stay
