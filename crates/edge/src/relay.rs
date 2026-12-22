@@ -1561,4 +1561,132 @@ mod tests {
         assert_eq!(fwd, 0);
         assert_eq!(rev, b"late reply".len() as u64);
     }
+    /// Like [`spawn_framed_relay`], with explicit duplex capacities so a test can
+    /// make either side's transport back-pressure after a handful of bytes.
+    #[allow(clippy::type_complexity)]
+    fn spawn_framed_relay_capped(
+        agent_cap: usize,
+        browser_cap: usize,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<std::io::Result<(u64, u64)>>,
+    ) {
+        let (agent_edge, agent_far) = tokio::io::duplex(agent_cap);
+        let (browser_edge, browser_far) = tokio::io::duplex(browser_cap);
+        let relay = tokio::spawn(async move {
+            let mut agent_edge = agent_edge;
+            let mut browser_edge = browser_edge;
+            framed_relay(&mut agent_edge, &mut browser_edge).await
+        });
+        (agent_far, browser_far, relay)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_958_a_slow_browser_does_not_make_a_healthy_agent_dead() {
+        // #958: the agent's KeepaliveAck queues in-band BEHIND a DATA backlog the
+        // reader leg can only deliver as fast as the browser reads. A browser that
+        // stalls longer than the dead bound must not turn that into a dead-peer
+        // verdict -- the agent did answer; the edge just could not read the ack.
+        use ct_common::fallback_framing::{Frame, FrameReader, FrameWriter};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Tiny browser transport: the DATA payload below back-pressures at once.
+        let (agent_far, mut browser_far, mut relay) = spawn_framed_relay_capped(1 << 16, 16);
+        let (far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_reader = FrameReader::new(far_r);
+        let mut far_writer = FrameWriter::new(far_w);
+
+        // The edge injects its first tracked keepalive after one cadence of silence.
+        assert!(
+            matches!(far_reader.next().await.unwrap(), Some(Frame::Keepalive { counter: 0, .. })),
+            "the first injected keepalive"
+        );
+        // The agent answers -- but a download backlog sits in front of the ack.
+        let backlog = vec![0x5Au8; 4096];
+        far_writer.data(&backlog).await.unwrap();
+        far_writer.keepalive_ack(0).await.unwrap();
+        far_writer.flush().await.unwrap();
+
+        // The browser reads nothing for far longer than the 24s dead bound.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(
+            !relay.is_finished(),
+            "a live, progressing agent must not be declared dead because the BROWSER is slow: {:?}",
+            (&mut relay).await
+        );
+
+        // The browser finally drains; the transfer completes intact.
+        let mut got = vec![0u8; backlog.len()];
+        browser_far.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, backlog);
+        // Everything outstanding is answered (cumulative), then both sides FIN.
+        far_writer.keepalive_ack(1_000).await.unwrap();
+        far_writer.fin().await.unwrap();
+        browser_far.shutdown().await.unwrap();
+        let (_fwd, rev) = tokio::time::timeout(Duration::from_secs(30), relay)
+            .await
+            .expect("the relay terminates after both FINs")
+            .unwrap()
+            .expect("no dead verdict for a healthy agent");
+        assert_eq!(rev, backlog.len() as u64);
+    }
+
+    /// Shared body of the #960 tests: the agent never reads, so every agent-bound
+    /// write back-pressures. Returns the relay's verdict (bounded by a paused-time
+    /// outer timeout, so a regression FAILS instead of hanging).
+    async fn blocked_agent_write_verdict(
+        outstanding_keepalive: bool,
+        peer_fin_first: bool,
+    ) -> std::io::Result<(u64, u64)> {
+        use ct_common::fallback_framing::FrameWriter;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        // 64-byte agent transport that nobody drains.
+        let (agent_far, mut browser_far, relay) = spawn_framed_relay_capped(64, 1 << 16);
+        let (_far_r, far_w) = tokio::io::split(agent_far);
+        let mut far_writer = FrameWriter::new(far_w);
+        if peer_fin_first {
+            far_writer.fin().await.unwrap();
+        }
+        if outstanding_keepalive {
+            // One cadence of silence: the edge injects (and tracks) keepalive 0
+            // into the buffer the agent never reads.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        // A browser upload larger than the transport can ever take.
+        browser_far.write_all(&vec![0xA5u8; 4096]).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(120), relay)
+            .await
+            .expect("#960: the dead-peer verdict must fire while an agent-bound write is blocked")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_960_blocked_write_with_outstanding_keepalive_still_gets_the_verdict() {
+        let err = blocked_agent_write_verdict(true, false).await.expect_err("dead verdict");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("keepalive unacked"), "names the keepalive verdict: {err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_960_blocked_write_without_outstanding_keepalive_is_bounded() {
+        // Continuous upload keeps `last_send` fresh, so nothing is tracked -- the
+        // write itself must be bounded by "no byte accepted for the dead bound".
+        let err = blocked_agent_write_verdict(false, false).await.expect_err("no-progress verdict");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("no progress"), "names the stalled write: {err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn framed_relay_960_blocked_write_after_peer_fin_is_bounded() {
+        // After the peer's FIN the tracker is cleared (liveness ends), but a write
+        // that cannot make progress must still end the relay.
+        let err = blocked_agent_write_verdict(false, true).await.expect_err("no-progress verdict");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("no progress"), "names the stalled write: {err}");
+    }
 }
