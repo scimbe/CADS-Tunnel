@@ -373,6 +373,10 @@ struct LivenessClock {
     epoch: tokio::time::Instant,
     stalled: std::sync::atomic::AtomicBool,
     resumed_ms: std::sync::atomic::AtomicU64,
+    /// Last moment the agent delivered a DATA or KeepaliveAck frame (ms since
+    /// `epoch`): an ack queued behind a backlog on a slow agent UPLINK is
+    /// queueing, not dead, as long as the agent keeps delivering.
+    agent_progress_ms: std::sync::atomic::AtomicU64,
     changed: tokio::sync::Notify,
     /// Last moment the agent-bound transport accepted a byte or finished a
     /// flush, in ms since `epoch` (#960 no-progress bound).
@@ -385,6 +389,7 @@ impl LivenessClock {
             epoch: tokio::time::Instant::now(),
             stalled: std::sync::atomic::AtomicBool::new(false),
             resumed_ms: std::sync::atomic::AtomicU64::new(0),
+            agent_progress_ms: std::sync::atomic::AtomicU64::new(0),
             changed: tokio::sync::Notify::new(),
             write_progress_ms: std::sync::atomic::AtomicU64::new(0),
         }
@@ -404,12 +409,22 @@ impl LivenessClock {
         self.stalled.store(false, std::sync::atomic::Ordering::SeqCst);
         self.changed.notify_one();
     }
+    /// The agent just delivered a DATA or KeepaliveAck frame.
+    fn note_agent_progress(&self) {
+        // No wake-up needed: an early deadline firing re-judges against this stamp
+        // (`verdict_due`) and re-arms, so the hot DATA path stays free of wake-ups.
+        self.agent_progress_ms.store(self.now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
     /// Age of the oldest outstanding keepalive as the verdict sees it: never
-    /// older than the time since the reader last resumed.
+    /// older than the time since the reader last resumed, nor than the time
+    /// since the agent last delivered a frame (agent-side signals only).
     fn effective_age_ms(&self, tracker: &KeepaliveTracker) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
         let now = self.now_ms();
-        let since_resume = now.saturating_sub(self.resumed_ms.load(std::sync::atomic::Ordering::SeqCst));
-        tracker.oldest_outstanding_age_ms(now).map(|age| age.min(since_resume))
+        let since = |stamp: &std::sync::atomic::AtomicU64| now.saturating_sub(stamp.load(SeqCst));
+        tracker
+            .oldest_outstanding_age_ms(now)
+            .map(|age| age.min(since(&self.resumed_ms)).min(since(&self.agent_progress_ms)))
     }
     /// `true` iff the dead-peer verdict is due: nothing suspends it and the
     /// oldest outstanding keepalive is past the bound.
@@ -626,7 +641,8 @@ async fn bounded_write<T>(
 ///   reader resumes the outstanding keepalives get a fresh bound
 ///   ([`LivenessClock`]). Every agent-bound write runs through
 ///   [`bounded_write`] (#960), so a blocked write cannot starve the verdict, and
-///   a write that accepts no byte for [`KEEPALIVE_DEAD_AFTER`] ends the relay
+///   a decoded DATA/KeepaliveAck frame counts as agent-side progress (a queued
+///   ack behind a backlog is not a dead agent); a write that accepts no byte for [`KEEPALIVE_DEAD_AFTER`] ends the relay
 ///   `TimedOut` even with nothing tracked.
 ///   Liveness ends at the peer's FIN (tracker discarded -- a peer is not
 ///   ACK-obliged after its own FIN, so a verdict then would be a guaranteed
@@ -708,6 +724,7 @@ where
                     return Ok::<(), std::io::Error>(());
                 }
                 Some(Frame::Data(payload)) => {
+                    clock.note_agent_progress();
                     // An empty DATA frame is a wire-legal no-op (never EOF);
                     // write_all(&[]) forwards nothing, exactly right.
                     rev_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -731,6 +748,7 @@ where
                     }
                 }
                 Some(Frame::KeepaliveAck { counter }) => {
+                    clock.note_agent_progress();
                     // Same I4 reasoning: a dropped AckSeen is covered by the
                     // next cumulative ack well inside the verdict bound.
                     let _ = ev_tx.try_send(FramedEvent::AckSeen(counter));
@@ -775,7 +793,9 @@ where
                 // promptly (close_notify, #229 class) instead of keeping a
                 // finished request's corpse alive with mutual pinging. A
                 // shutdown error is not a relay failure: the request completed.
-                let _ = writer.shutdown().await;
+                // Bounded too (#960): close_notify toward a path that stopped
+                // reading must not park the relay past the dead bound.
+                let _ = tokio::time::timeout(KEEPALIVE_DEAD_AFTER, writer.shutdown()).await;
                 return Ok::<(), std::io::Error>(());
             }
             // Echo the latest owed peer-keepalive counter (cumulative: the
