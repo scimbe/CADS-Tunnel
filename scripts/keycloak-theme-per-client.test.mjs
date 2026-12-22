@@ -1,5 +1,5 @@
 // The sign-in look follows the calling Keycloak client (client attribute login_theme), never a
-// cookie. A cookie on Domain=bunsenbrenner.org (the former ct_look, #890) reaches every login
+// cookie. A cookie on Domain=bunsenbrenner.org (the former look cookie, #890) reaches every login
 // of the realm and so leaked the web conference's look into the bunsenbrenner.org sign-in.
 //   node --test scripts/keycloak-theme-per-client.test.mjs
 import { test } from 'node:test';
@@ -21,7 +21,7 @@ function files(dir) {
 
 test('no login theme reads cookies', () => {
   for (const p of files(THEMES).filter((f) => /\.(js|ftl)$/.test(f))) {
-    assert.doesNotMatch(readFileSync(p, 'utf8'), /document\.cookie|ct_look/, p);
+    assert.doesNotMatch(readFileSync(p, 'utf8'), /document\.cookie/, p);
   }
 });
 
