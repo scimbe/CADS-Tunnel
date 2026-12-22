@@ -14,7 +14,7 @@ use ct_client::bench::{
 use ct_client::config::ClientConfig;
 use ct_client::e2e_mode::{parse_client_e2e, ClientE2e};
 use ct_client::ladder::{
-    connect_via_ladder, filtered_ladder, network_signature, LadderCache, Rung,
+    connect_via_ladder, filtered_ladder, Rung,
 };
 use ct_client::transport::{
     client_forward, client_tunnel_auto, client_tunnel_noise_tcp_timed, client_tunnel_noise_timed,
@@ -538,23 +538,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Single-tunnel mode (#31 FD3-c): walk the transport fallback ladder
     // (QUIC:<edge_port> → TLS-TCP:<edge_port> → QUIC:443 → TLS-TCP:443), landing on
-    // the first reachable rung and remembering it per network — so a :443-only
-    // restrictive network reaches the FD2 front door without re-paying a timeout on
-    // every blocked rung. CT_CLIENT_FORCE_TCP keeps only the TLS-TCP rungs.
+    // the first reachable rung — so a :443-only restrictive network reaches the FD2
+    // front door (#919: no per-network cache, this process connects exactly once). CT_CLIENT_FORCE_TCP keeps only the TLS-TCP rungs.
     // #74: the primary rungs use the port from the capability's edge_addr, so an
     // edge on a non-4433 port (e.g. the self-host stack on :4434) is reachable.
     let edge_port = edge_addr.port();
     let ladder = filtered_ladder(force_tcp, edge_port);
-    let netsig = network_signature().await;
     let per_rung = Duration::from_secs(2);
     let edge_ip = edge_addr.ip();
-    let mut cache = LadderCache::new();
     let cert_for_dial = edge_cert.clone();
     // #368: one shared QUIC endpoint for every Quic rung this ladder attempt
     // races (#367 can genuinely dial more than one concurrently) instead of
     // each rung binding its own throwaway UDP socket.
     let quic_endpoint = new_client_endpoint_for(edge_addr)?;
-    let picked = connect_via_ladder(&mut cache, &netsig, &ladder, |rung| {
+    let picked = connect_via_ladder(&ladder, |rung| {
         let cert = cert_for_dial.clone();
         let quic_endpoint = &quic_endpoint;
         async move { dial_rung(rung, edge_ip, cert, quic_endpoint, per_rung).await }

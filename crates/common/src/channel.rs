@@ -630,8 +630,7 @@ fn is_global_unicast_v4(v4: std::net::Ipv4Addr) -> bool {
 /// local subnet** as `local` — i.e. it must look like it is genuinely on the responder's
 /// own LAN, independent of anything the peer claims. A bare [`std::net::IpAddr`] carries
 /// no netmask, so this is a conservative heuristic prefix match (IPv4 `/24`, IPv6 `/64` —
-/// matching the same bucketing convention `ct-client`'s `local_egress_ip` classifier
-/// already uses for its own local-network heuristic), not an authoritative subnet lookup;
+/// the usual local-network bucketing), not an authoritative subnet lookup;
 /// a `candidate` outside a private/link-local/ULA range is rejected outright regardless of
 /// prefix (global-unicast candidates go through [`is_global_unicast`] instead, never
 /// through this path).
