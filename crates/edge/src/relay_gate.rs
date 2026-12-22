@@ -82,7 +82,8 @@ fn write_stall_error(idle: Duration) -> BoxError {
 
 /// Splice `a`↔`b` like [`tokio::io::copy_bidirectional`], but close the connection if
 /// NEITHER side produces a byte within `idle` (#427) — `copy_bidirectional` itself has
-/// no such hook, so this drives two manual read/write loops via `select!`, resetting the
+/// no such hook, so this drives two manual read/write loops (one future per direction,
+/// #1038: a stalled write in one direction never blocks the other), resetting the
 /// shared idle deadline on any activity from either side. EOF on one side half-closes
 /// the other (like `copy_bidirectional`), so a response still in flight after a
 /// client's FIN is delivered rather than dropped.
@@ -125,48 +126,98 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut buf_a = vec![0u8; 16 * 1024];
-    let mut buf_b = vec![0u8; 16 * 1024];
-    let (mut a_to_b, mut b_to_a) = (0u64, 0u64);
-    let (mut a_eof, mut b_eof) = (false, false);
-    while !(a_eof && b_eof) {
-        tokio::select! {
-            r = a.read(&mut buf_a), if !a_eof => {
-                let n = r?;
-                if n == 0 {
-                    a_eof = true;
-                    let _ = tokio::time::timeout(idle, b.shutdown()).await;
-                } else {
-                    tokio::time::timeout(idle, async {
-                        b.write_all(&buf_a[..n]).await?;
-                        b.flush().await
-                    })
-                    .await
-                    .map_err(|_| write_stall_error(idle))??;
-                    a_to_b += n as u64;
-                }
-            }
-            r = b.read(&mut buf_b), if !b_eof => {
-                let n = r?;
-                if n == 0 {
-                    b_eof = true;
-                    let _ = tokio::time::timeout(idle, a.shutdown()).await;
-                } else {
-                    tokio::time::timeout(idle, async {
-                        a.write_all(&buf_b[..n]).await?;
-                        a.flush().await
-                    })
-                    .await
-                    .map_err(|_| write_stall_error(idle))??;
-                    b_to_a += n as u64;
-                }
-            }
-            _ = tokio::time::sleep(idle) => {
-                return Err(format!("connection idle for {idle:?}, closing (#427)").into());
-            }
+    // #1038: the two directions are driven as independent futures of this one task
+    // (no spawn: the borrows stay), so a write stalled in one direction -- awaited
+    // for up to `idle` -- no longer parks the READ side of the opposite direction
+    // behind it. `&mut A` is itself `AsyncRead + AsyncWrite`, so the borrowing
+    // signature (and both `serve.rs` call sites) stay untouched.
+    let (mut a_r, mut a_w) = tokio::io::split(a);
+    let (mut b_r, mut b_w) = tokio::io::split(b);
+    let activity = SpliceActivity::new();
+    // Ends when BOTH directions are done (each half-closes its write side at its own
+    // EOF), or at the first error / idle expiry, which drops the other direction.
+    tokio::try_join!(
+        copy_one_direction(&mut a_r, &mut b_w, idle, &activity),
+        copy_one_direction(&mut b_r, &mut a_w, idle, &activity),
+    )
+}
+
+/// The shared idle clock of one splice (#427, kept across the #1038 split): "neither
+/// side produced a byte within `idle`" is judged on the most recent activity of EITHER
+/// direction, exactly as the single select loop did.
+struct SpliceActivity {
+    epoch: tokio::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+    /// Forward writes currently in flight. Each is bounded by its own
+    /// `timeout(idle)`, so while one runs the idle verdict is that bound's to give --
+    /// the opposite direction's idle watch must not pre-empt it with a different error.
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+impl SpliceActivity {
+    fn new() -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+            writes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
-    Ok((a_to_b, b_to_a))
+    fn touch(&self) {
+        self.last_ms.store(self.epoch.elapsed().as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn idle_deadline(&self, idle: Duration) -> tokio::time::Instant {
+        if self.writes.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return tokio::time::Instant::now() + idle;
+        }
+        self.epoch + Duration::from_millis(self.last_ms.load(std::sync::atomic::Ordering::SeqCst)) + idle
+    }
+}
+
+/// One splice direction: read `r` -> write+flush `w`, until `r`'s EOF (then half-close
+/// `w`, bounded) -- returns the bytes forwarded. Counted after the successful flush.
+async fn copy_one_direction<R, W>(
+    r: &mut R,
+    w: &mut W,
+    idle: Duration,
+    activity: &SpliceActivity,
+) -> Result<u64, BoxError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    use std::sync::atomic::Ordering;
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        // Read, giving up only when the WHOLE splice (either direction) has been
+        // silent for `idle`; activity elsewhere just re-arms the wait.
+        let n = loop {
+            tokio::select! {
+                r = r.read(&mut buf) => break r?,
+                _ = tokio::time::sleep_until(activity.idle_deadline(idle)) => {
+                    if tokio::time::Instant::now() >= activity.idle_deadline(idle) {
+                        return Err(format!("connection idle for {idle:?}, closing (#427)").into());
+                    }
+                }
+            }
+        };
+        activity.touch();
+        if n == 0 {
+            let _ = tokio::time::timeout(idle, w.shutdown()).await;
+            activity.touch();
+            return Ok(total);
+        }
+        activity.writes.fetch_add(1, Ordering::SeqCst);
+        let written = tokio::time::timeout(idle, async {
+            w.write_all(&buf[..n]).await?;
+            w.flush().await
+        })
+        .await;
+        activity.writes.fetch_sub(1, Ordering::SeqCst);
+        written.map_err(|_| write_stall_error(idle))??;
+        activity.touch();
+        total += n as u64;
+    }
 }
 
 /// The membership check a relay-gate pre-auth needs: is `holder` a current member of
