@@ -145,8 +145,7 @@ them show up on the public login page. Once you supply real OAuth-app
 credentials, **Google and GitHub** grow "Sign in with Google / GitHub" buttons
 on Keycloak's normal login page alongside the local account form — **no
 control-plane change**, and `#43`'s email-domain allow-list still gates access
-using whatever `email` the broker passes through (the providers set
-`trustEmail`).
+using whatever `email` the broker passes through (see "trustEmail" below).
 
 **GitLab** (the generic `gitlab.com`-style provider) is declared but currently
 **disabled** (`enabled: false`) on this deployment — flip it on in the admin
@@ -185,6 +184,33 @@ add it live in the admin console: **Identity Providers → Add provider → Open
 Connect v1.0**, paste the provider's discovery URL (`.../.well-known/openid-configuration`),
 set the client ID/secret, and give the provider the same broker redirect URI above
 with your chosen alias.
+
+### `trustEmail` per identity provider (#669, #762, #857)
+
+| IdP | `trustEmail` | Why |
+|---|---|---|
+| `google`, `github`, `gitlab` | `false` | Keycloak runs its own VERIFY_EMAIL step for a new social user; only then does the ID token carry `email_verified: true` for the e-mail gate (#43/#527). The upstream's assertion is not delegated to. |
+| `haw-gitlab` | `true` | Decision (#857): this is the institution's self-hosted GitLab; its accounts are provisioned by the institution and its verified e-mail is trusted, so no second verification mail is required. |
+
+`trustEmail: false` needs working outgoing mail (realm SMTP), and linking an existing
+account by e-mail then goes through Keycloak's "confirm link" mail, which is bound to the
+browser session that started the login.
+
+The realm JSON cannot carry this as a comment (a `_comment` field stops Keycloak from
+booting), so the decision is pinned by the contract test in `crates/control-plane/src/portal.rs`
+(`demo_realm_matches_the_portal_oidc_contract`): only `haw-gitlab` may be `true`.
+
+**Applying it to a running realm** (the file is only imported on first boot):
+
+    ./scripts/apply-realm-trustemail.sh --dry-run     # shows what would change
+    ./scripts/apply-realm-trustemail.sh               # applies; idempotent; reads the wanted values from the realm file
+
+Or by hand with kcadm (inside the Keycloak container, `/opt/keycloak/bin/kcadm.sh`; `update` merges, so it is idempotent):
+
+    kcadm.sh config credentials --server http://localhost:8080 --realm master --user "$KC_ADMIN_USER"   # prompts for the password
+    for a in google github gitlab; do kcadm.sh update identity-provider/instances/$a -r ct-demo -s trustEmail=false; done
+    kcadm.sh update identity-provider/instances/haw-gitlab -r ct-demo -s trustEmail=true
+    for a in google github gitlab haw-gitlab; do kcadm.sh get identity-provider/instances/$a -r ct-demo --fields alias,trustEmail; done
 
 ## Login look per client: `ct-mydailyidea`
 

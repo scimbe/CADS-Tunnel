@@ -1519,6 +1519,25 @@ mod tests {
             assert!(sec.starts_with("${KC_") && sec.ends_with(":}"), "{want} clientSecret from a resolvable ${{KC_*:}} placeholder, not baked/env-prefixed: {sec}");
         }
 
+        // #857: the one IdP that keeps `trustEmail: true` is the institutional, self-hosted
+        // GitLab. Decision (owner, #857): we trust the verified e-mails that instance asserts
+        // (its accounts are provisioned by the institution), so Keycloak must not demand a
+        // second verification mail for it. JSON has no comments (a `_comment` field stops
+        // Keycloak from booting, 2026-08-16), so the reason lives here and in
+        // docs/deploy/keycloak-sso.md. Flipping it, or trusting any other IdP, is a decision
+        // -- change this test together with the doc and scripts/apply-realm-trustemail.sh.
+        let haw = idps
+            .iter()
+            .find(|p| p["alias"] == "haw-gitlab")
+            .expect("haw-gitlab broker declared");
+        assert_eq!(haw["trustEmail"], true, "haw-gitlab keeps trustEmail=true (#857)");
+        let trusted: Vec<&str> = idps
+            .iter()
+            .filter(|p| p["trustEmail"] == true)
+            .filter_map(|p| p["alias"].as_str())
+            .collect();
+        assert_eq!(trusted, ["haw-gitlab"], "only haw-gitlab may trust the brokered e-mail (#857)");
+
         let redirect = client["redirectUris"]
             .as_array()
             .and_then(|u| u.iter().find_map(|v| v.as_str().filter(|s| s.ends_with("/portal/callback"))))
