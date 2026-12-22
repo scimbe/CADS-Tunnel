@@ -26,13 +26,16 @@ eine wachsende Historie wuerde das Repository jede Nacht um einen vollen Snapsho
 vergroessern. Die aufbewahrten Snapshots *sind* die Historie.
 
 Die Container-Schritte (SQLite-`.backup`, Volume-tar, Verify-Sonden, Restore) laufen
-im Hilfs-Image aus `scripts/lib-backup-image.sh`, das per Digest gepinnt ist und
-sqlite3 schon enthaelt (#1029). Zur Laufzeit wird nichts installiert, die Container
-laufen mit `--network none`; der naechtliche Lauf braucht also keinen Paketspiegel.
-**Einmalig pro Host** (auch auf einem frisch aufgebauten): `docker pull` des dort
-eingetragenen Image -- sonst scheitert der erste Lauf am Pull. Digest wechseln:
-Zeile in `lib-backup-image.sh` ersetzen; `scripts/check-pinned-images.py` lehnt einen
-Tag ohne Digest und jeden Paketinstall im Backup-Pfad ab.
+im selbst gebauten Hilfs-Image `ct-backup-helper:<sqlite-ver>-<n>`
+(`docker/deploy/backup-helper.Dockerfile`: offizielle Alpine-Basis per Digest, sqlite beim
+Build mit fester Version installiert, Muster wie `ct-keycloak-postgres`; #1029). Zur
+Laufzeit wird nichts installiert, die Container laufen mit `--network none`; der
+naechtliche Lauf braucht also keinen Paketspiegel. Fehlt der Tag auf einem Host (frisch
+aufgebaut), baut `scripts/lib-backup-image.sh` ihn einmalig per `docker build` -- nur dieser
+Build braucht Netz. Version anheben: Basis-Tag/Digest und Paketversionen im Dockerfile,
+Tag in `lib-backup-image.sh`; `scripts/check-pinned-images.py` verlangt ein lokales
+`ct-*`-Image mit festem Tag oder ein offizielles Image per Digest, lehnt Drittanbieter-Images
+und jeden Paketinstall im Backup-Pfad ab.
 
 ## Wiederherstellung
 

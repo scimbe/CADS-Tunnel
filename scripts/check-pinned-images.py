@@ -11,8 +11,11 @@ Accepted: `name:tag`, `name:tag@sha256:...`, `name@sha256:...`, and `name:${VAR:
 `${VAR-x}` tags (a default or an empty value silently becomes something unpinned).
 Second rule (#1029): the backup/verify/restore path (scripts/backup-*.sh, restore-selfhost.sh,
 lib-backup*.sh) must not install packages at runtime (`apk add`, `apt-get install`, `pip install`,
-...) -- the nightly backup then depends on a package mirror -- and the helper image in
-scripts/lib-backup-image.sh must be pinned by `@sha256:` digest.
+...) -- the nightly backup then depends on a package mirror. The helper image in
+scripts/lib-backup-image.sh must be a local `ct-*:<tag>` image (explicit tag, not latest) or an
+OFFICIAL image (no publisher namespace) pinned by `@sha256:` digest; third-party publishers
+are rejected. docker/deploy/backup-helper.Dockerfile must take its FROM by digest and install
+packages only with exact versions (`apk add pkg=ver`).
 Usage: check-pinned-images.py [ROOT]   (ROOT defaults to the repo root; scans ROOT/docker/deploy)
 Exit: 0 clean, 1 violations, 2 the scanner found no image lines at all (it would read as clean).
 """
@@ -67,12 +70,35 @@ for f in BACKUP_FILES:
             bad.append(f"{f.relative_to(root)}:{n}: runtime package install in the backup path (use the pinned helper image): {line.strip()[:100]}")
 helper = root / "scripts" / "lib-backup-image.sh"
 if not helper.is_file():
-    bad.append("scripts/lib-backup-image.sh: missing (pinned backup helper image)")
+    bad.append("scripts/lib-backup-image.sh: missing (backup helper image)")
 else:
     m = re.search(r'^BACKUP_HELPER_IMAGE="\$\{CADS_BACKUP_HELPER_IMAGE:-([^}"]+)\}"', helper.read_text(), re.M)
-    if not m or not re.search(r"@sha256:[0-9a-f]{64}$", m.group(1)):
-        bad.append("scripts/lib-backup-image.sh: BACKUP_HELPER_IMAGE default must be pinned as image@sha256:<64 hex>")
+    ref = m.group(1) if m else ""
+    local_ok = re.fullmatch(r"ct-[a-z0-9-]+:(?!latest$)[A-Za-z0-9][A-Za-z0-9._-]*", ref)
+    # official = a single path component (docker.io/library/<name>), digest-pinned
+    official_ok = re.fullmatch(r"(?:docker\.io/library/)?[a-z0-9][a-z0-9._-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}", ref)
+    if not (local_ok or official_ok):
+        bad.append(f"scripts/lib-backup-image.sh: BACKUP_HELPER_IMAGE '{ref}' must be a local ct-*:<tag> image "
+                   "(not latest) or an official image by @sha256 digest -- no third-party publishers")
     seen += 1
+    if local_ok:
+        df = root / "docker" / "deploy" / "backup-helper.Dockerfile"
+        if not df.is_file():
+            bad.append("docker/deploy/backup-helper.Dockerfile: missing (the ct-* helper image is built from it)")
+        else:
+            text = df.read_text()
+            froms = re.findall(r"^FROM\s+(\S+)", text, re.M)
+            for fr in froms:
+                if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}", fr) or "/" in fr.replace("docker.io/library/", ""):
+                    bad.append(f"docker/deploy/backup-helper.Dockerfile: FROM {fr} must be an official image pinned by @sha256 digest")
+            if not froms:
+                bad.append("docker/deploy/backup-helper.Dockerfile: no FROM line")
+            for n, line in enumerate(text.splitlines(), 1):
+                if re.search(r"\bapk\s+(?:--?\S+\s+)*add\b", line) and not line.lstrip().startswith("#"):
+                    pkgs = [t for t in re.split(r"\s+", line.split("add", 1)[1]) if t and not t.startswith("-") and t not in ("&&", "\\")]
+                    unpinned = [t for t in pkgs if "=" not in t]
+                    if unpinned:
+                        bad.append(f"docker/deploy/backup-helper.Dockerfile:{n}: apk packages without exact version: {' '.join(unpinned)}")
 
 if seen == 0:
     print("check-pinned-images: no image lines found -- scanner broken or wrong ROOT", file=sys.stderr)
