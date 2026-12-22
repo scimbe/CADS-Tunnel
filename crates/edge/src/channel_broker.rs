@@ -16,16 +16,17 @@
 //! `finish_rendezvous_pair`) and the shared stream-generic one (`:443` TLS-TCP and the
 //! WebSocket listener, one [`SharedChannelPairer`] over [`AdmittedStreamMember`] +
 //! `finish_relay_pair_over_streams`). Members on different paths can never meet.
-//! `CT_EDGE_UNIFIED_PAIRER=1` (only the literal `1`; default **off**) parks the `:4436`
-//! RELAY loop's members in the shared pairer too, tagged [`SessionSource::QuicNextBiStream`]
-//! so the shared completer keeps their wire contract per side: ack without newline, then
-//! FIN on the admission stream, then the session on a FRESH bi-stream (initiator
-//! `accept_bi`, acceptor `open_bi`) — while a `:443` partner is spliced on its own
-//! admission stream. Off (or `1` without a front-door channel broker to route into) is the
-//! QUIC-native path unchanged. The `:4435` rendezvous loop is never routed. Flipping this in
-//! production is gated on a run with a REAL deployed ct-agent client against a flagged-on
-//! edge, not on this module's unit tests: it changes which code path every fielded `:4436`
-//! client is completed by, and the flag exists so that can be reverted instantly.
+//! The flag is **default ON** since #858: the `:4436` RELAY loop parks its members in the shared
+//! pairer too, tagged [`SessionSource::QuicNextBiStream`] so the shared completer keeps their
+//! wire contract per side: ack without newline, then FIN on the admission stream, then the
+//! session on a FRESH bi-stream (initiator `accept_bi`, acceptor `open_bi`) -- while a `:443`
+//! partner is spliced on its own admission stream. `CT_EDGE_UNIFIED_PAIRER=0` (only the literal
+//! `0`) opts out and keeps the QUIC-native path unchanged; without a `:443` front-door channel
+//! broker there is no shared pairer to route into, so the relay stays QUIC-native either way
+//! (non-fatal, said at startup). The `:4435` rendezvous loop is never routed -- see ADR-0020 §4a
+//! for what that leaves open. The default flip was gated on, and is backed by, a run with a REAL
+//! shipped ct-agent against a test edge (ADR-0020 §4a, "#858 measurement"); the opt-out exists so
+//! the change of code path for every fielded `:4436` client can be reverted without a rebuild.
 
 use ct_common::sync::MutexExt;
 use ct_common::channel::{
@@ -2410,7 +2411,7 @@ pub type BoxedChannelStream = std::pin::Pin<Box<dyn AsyncDuplex>>;
 /// tokio's `AsyncWrite`/`AsyncRead` (runtime-tokio), so this is a thin, allocation-free
 /// combiner. #591 (U2 slice 2) wires it: the `:4436` relay accept loop boxes each admitted
 /// member's ADMISSION stream via [`QuicBi::admission`] and offers it to the shared pairer
-/// when `CT_EDGE_UNIFIED_PAIRER=1` (see [`unified_pairer_enabled`]); the session itself
+/// unless `CT_EDGE_UNIFIED_PAIRER=0` (see [`unified_pairer_enabled`]); the session itself
 /// then runs on a fresh bi-stream ([`SessionSource::QuicNextBiStream`]), wrapped by
 /// [`QuicBi::new`] at splice time.
 pub struct QuicBi {
@@ -2503,35 +2504,44 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SessionLeg<S> {
     }
 }
 
-/// #591: is the `:4436` relay routed through the shared `:443`/WS pairer? Default **off**
-/// — only the literal `1` arms it, the same vocabulary as `CT_EDGE_REQUIRE_ATTESTED_ENDPOINT`
-/// (#546). See the flag's semantics in [`run_channel_broker_loop`]'s `unified` parameter.
+/// #591/#858: is the `:4436` relay routed through the shared `:443`/WS pairer? Default
+/// **on** since #858; only the literal `0` opts out (the opt-out vocabulary mirrors the
+/// opt-in one it replaces: one exact spelling, so a typo cannot silently flip a wire path --
+/// any other value keeps the default and the startup line says so). See the flag's semantics
+/// in [`run_channel_broker_loop`]'s `unified` parameter.
 pub fn unified_pairer_enabled() -> bool {
-    std::env::var("CT_EDGE_UNIFIED_PAIRER").ok().as_deref() == Some("1")
+    unified_pairer_enabled_for(std::env::var("CT_EDGE_UNIFIED_PAIRER").ok().as_deref())
 }
 
-/// #591: the startup line for [`unified_pairer_enabled`], stated in both directions (the
+/// Pure core of [`unified_pairer_enabled`] over the raw env value.
+pub fn unified_pairer_enabled_for(raw: Option<&str>) -> bool {
+    raw != Some("0")
+}
+
+/// #591/#858: the startup line for [`unified_pairer_enabled`], stated in every case (the
 /// #552 rule: an OFF that never speaks cannot be checked by reading the log). Pure core over
-/// the raw env value + whether the `:443` shared pairer exists to route INTO — the flag alone
-/// is not enough: without a front-door channel broker there is no shared pairer, and the
-/// relay stays on its QUIC-native path with the reason said out loud.
+/// the raw env value + whether the `:443` shared pairer exists to route INTO -- the default
+/// alone is not enough: without a front-door channel broker there is no shared pairer, and the
+/// relay stays on its QUIC-native path with the reason said out loud (non-fatal).
 pub fn unified_pairer_startup_line_for(raw: Option<&str>, shared_pairer_present: bool) -> String {
-    match raw {
-        Some("1") if shared_pairer_present => {
-            "ct-edge: channel relay :4436 parks in the UNIFIED :443/WS pairer -- cross-transport \
-             pairs form, sessions on a fresh bi-stream (CT_EDGE_UNIFIED_PAIRER=1, #591)"
-                .to_string()
-        }
-        Some("1") => "ct-edge: channel relay :4436 on the QUIC-native pairer -- \
-                      CT_EDGE_UNIFIED_PAIRER=1 is set but no :443 front-door channel broker is \
-                      configured, so there is no shared pairer to route into (#591)"
+    match (raw, shared_pairer_present) {
+        (Some("0"), _) => "ct-edge: channel relay :4436 on the QUIC-native pairer -- \
+                           CT_EDGE_UNIFIED_PAIRER=0 opts out of the unified :443/WS pairer (#858)"
             .to_string(),
-        Some(v) => format!(
-            "ct-edge: channel relay :4436 on the QUIC-native pairer -- CT_EDGE_UNIFIED_PAIRER is \
-             set to {v:?}, and ONLY the literal \"1\" arms the unified pairer (#591)"
+        (None, true) => "ct-edge: channel relay :4436 parks in the UNIFIED :443/WS pairer -- cross-transport \
+                         relay pairs form, sessions on a fresh bi-stream (default; \
+                         CT_EDGE_UNIFIED_PAIRER=0 opts out, #858)"
+            .to_string(),
+        (Some("1"), true) => "ct-edge: channel relay :4436 parks in the UNIFIED :443/WS pairer -- cross-transport \
+                              relay pairs form, sessions on a fresh bi-stream (CT_EDGE_UNIFIED_PAIRER=1, #858)"
+            .to_string(),
+        (Some(v), true) => format!(
+            "ct-edge: channel relay :4436 parks in the UNIFIED :443/WS pairer (default) -- \
+             CT_EDGE_UNIFIED_PAIRER is set to {v:?}, and ONLY the literal \"0\" opts out (#858)"
         ),
-        None => "ct-edge: channel relay :4436 on the QUIC-native pairer (default). Set \
-                 CT_EDGE_UNIFIED_PAIRER=1 to park it in the shared :443/WS pairer (#591)"
+        (_, false) => "ct-edge: channel relay :4436 on the QUIC-native pairer -- the unified pairer is the \
+                       default, but no :443 front-door channel broker is configured (CT_FRONT_DOOR + \
+                       CT_EDGE_CP_URL + CT_EDGE_ADMIN_TOKEN), so there is no shared pairer to route into (#858)"
             .to_string(),
     }
 }
@@ -3831,11 +3841,11 @@ where
 /// pair with each other, and two `:4436` members still get today's wire (same ack bytes,
 /// fresh session bi-stream in the same open/accept order). `complete` is then never called.
 /// `None` is the QUIC-native path, byte-for-byte what ran before this parameter existed.
-/// `serve.rs` passes `Some` for the RELAY loop only when `CT_EDGE_UNIFIED_PAIRER=1` AND a
+/// `serve.rs` passes `Some` for the RELAY loop unless `CT_EDGE_UNIFIED_PAIRER=0` AND only when a
 /// front-door channel broker exists (the pairer to route into); the rendezvous loop always
-/// passes `None`. Default off: this touches wire compatibility with every deployed ct-agent
-/// dialing `:4436`, so a real ct-agent client run against a flagged-on edge is the gate
-/// before any production flip -- Rust unit tests alone are not.
+/// passes `None`. Default on since #858: this touches wire compatibility with every deployed
+/// ct-agent dialing `:4436`, which is why the flip was gated on a real ct-agent run against a
+/// flagged-on edge (ADR-0020 §4a) -- and why `=0` stays as the instant revert.
 ///
 /// Otherwise never returns: it *is* the endpoint's accept loop, spawned by `run_edge`.
 pub(crate) async fn run_channel_broker_loop<F, Fut, N, C, CFut>(
@@ -10158,15 +10168,33 @@ mod tests {
         }
 
         #[test]
+        fn unified_pairer_is_the_default_and_only_the_literal_zero_opts_out_858() {
+            assert!(unified_pairer_enabled_for(None), "unset -> unified (#858 default)");
+            assert!(unified_pairer_enabled_for(Some("1")), "the old opt-in spelling still means on");
+            assert!(!unified_pairer_enabled_for(Some("0")), "the literal 0 opts out");
+            for other in ["false", "off", "no", "", "00", " 0", "true", "2"] {
+                assert!(unified_pairer_enabled_for(Some(other)), "{other:?} must NOT opt out");
+            }
+        }
+
+        #[test]
         fn unified_pairer_startup_line_states_every_case_591() {
+            let default_on = unified_pairer_startup_line_for(None, true);
+            assert!(default_on.contains("UNIFIED") && default_on.contains("default") && default_on.contains("=0 opts out"), "{default_on}");
             let on = unified_pairer_startup_line_for(Some("1"), true);
             assert!(on.contains("UNIFIED") && on.contains("CT_EDGE_UNIFIED_PAIRER=1"), "{on}");
-            let no_pairer = unified_pairer_startup_line_for(Some("1"), false);
-            assert!(no_pairer.contains("QUIC-native") && no_pairer.contains("no :443 front-door"), "{no_pairer}");
-            let wrong_word = unified_pairer_startup_line_for(Some("true"), true);
-            assert!(wrong_word.contains("QUIC-native") && wrong_word.contains("\"true\""), "{wrong_word}");
-            let off = unified_pairer_startup_line_for(None, true);
-            assert!(off.contains("QUIC-native") && off.contains("default"), "{off}");
+            let opt_out = unified_pairer_startup_line_for(Some("0"), true);
+            assert!(opt_out.contains("QUIC-native") && opt_out.contains("opts out"), "{opt_out}");
+            let opt_out_no_pairer = unified_pairer_startup_line_for(Some("0"), false);
+            assert!(opt_out_no_pairer.contains("QUIC-native") && opt_out_no_pairer.contains("opts out"), "{opt_out_no_pairer}");
+            let wrong_word = unified_pairer_startup_line_for(Some("false"), true);
+            assert!(wrong_word.contains("UNIFIED") && wrong_word.contains("\"false\"") && wrong_word.contains("ONLY"), "{wrong_word}");
+            // No front-door channel broker: non-fatal, QUIC-native, and the reason is named --
+            // for the default and for an explicit `1` alike.
+            for raw in [None, Some("1")] {
+                let no_pairer = unified_pairer_startup_line_for(raw, false);
+                assert!(no_pairer.contains("QUIC-native") && no_pairer.contains("no :443 front-door"), "{no_pairer}");
+            }
         }
     }
 

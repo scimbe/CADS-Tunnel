@@ -5256,11 +5256,12 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                                         crate::channel_broker::ChannelPairer::new(),
                                     ));
                                 _relay_pairer_keepalive = Some(relay_pairer.clone());
-                                // #591: CT_EDGE_UNIFIED_PAIRER=1 parks :4436 members in the
-                                // SHARED :443/WS pairer (constructed by the front-door channel
-                                // broker above; `None` when that is not configured, in which
-                                // case the relay stays QUIC-native and the line says why).
-                                // Default off -- see `run_channel_broker_loop`'s `unified` doc.
+                                // #591/#858: :4436 members park in the SHARED :443/WS pairer
+                                // (constructed by the front-door channel broker above; `None`
+                                // when that is not configured, in which case the relay stays
+                                // QUIC-native and the line says why) unless
+                                // CT_EDGE_UNIFIED_PAIRER=0 opts out. Default ON since #858 --
+                                // see `run_channel_broker_loop`'s `unified` doc.
                                 let relay_unified = if crate::channel_broker::unified_pairer_enabled() {
                                     shared_channel_pairer.clone()
                                 } else {
