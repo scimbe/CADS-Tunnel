@@ -1637,12 +1637,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dial_rung_walks_the_ladder_to_the_live_quic_rung_and_caches_it() {
+    async fn dial_rung_walks_the_ladder_to_the_live_quic_rung() {
         // #31 FD3-b: the live per-rung dialer, driven by the FD3-a ladder, skips a
         // dead rung and lands on the reachable one — then caches it. A real edge
         // listens on an ephemeral QUIC (UDP) port; nothing listens on TCP there, so
         // the TLS-TCP rung is refused and the ladder walks on to the QUIC rung.
-        use crate::ladder::{connect_via_ladder, LadderCache, Rung};
+        use crate::ladder::{connect_via_ladder, Rung};
 
         let (server, cert) = build_server_endpoint_with_cert().expect("edge");
         let addr = server.local_addr().expect("addr");
@@ -1653,10 +1653,9 @@ mod tests {
 
         // Dead TLS-TCP rung first (no TCP listener on the QUIC port), then live QUIC.
         let ladder = vec![Rung::TlsTcp(addr.port()), Rung::Quic(addr.port())];
-        let mut cache = LadderCache::new();
         let ip = addr.ip();
         let quic_endpoint = new_client_endpoint().expect("client endpoint");
-        let got = connect_via_ladder(&mut cache, "test-net", &ladder, |rung| {
+        let got = connect_via_ladder(&ladder, |rung| {
             let cert = cert.clone();
             let quic_endpoint = &quic_endpoint;
             async move { dial_rung(rung, ip, cert, quic_endpoint, Duration::from_millis(500)).await }
@@ -1666,11 +1665,6 @@ mod tests {
         let (rung, conn) = got.expect("a rung connected");
         assert_eq!(rung, Rung::Quic(addr.port()), "landed on the live QUIC rung");
         assert!(matches!(conn, EdgeConn::Quic(_)), "connection is the QUIC transport");
-        assert_eq!(
-            cache.remembered("test-net"),
-            Some(Rung::Quic(addr.port())),
-            "the working rung is cached for the network"
-        );
         edge.abort();
     }
 
