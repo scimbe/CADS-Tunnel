@@ -19,6 +19,24 @@ use crate::state::{ConnectionCap, EdgeState};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Gauge lines for the earliest leaf-certificate expiry (#1041); empty when unknown.
+/// `seconds_left` is negative once a certificate has expired.
+fn leaf_cert_expiry_lines(not_after: Option<i64>, now: i64) -> String {
+    let Some(na) = not_after else { return String::new() };
+    format!(
+        "# HELP ct_edge_leaf_cert_not_after_timestamp_seconds Earliest expiry (unix time) of \
+         the leaf certificates this edge process issued for its acceptors; they are not rotated \
+         in-process, so this is when a restart becomes mandatory (#1041).\n\
+         # TYPE ct_edge_leaf_cert_not_after_timestamp_seconds gauge\n\
+         ct_edge_leaf_cert_not_after_timestamp_seconds {na}\n\
+         # HELP ct_edge_leaf_cert_seconds_left Seconds until that expiry; negative = already \
+         expired. scripts/edge-watch.sh alarms below CT_EDGE_CERT_MIN_DAYS (default 14 days).\n\
+         # TYPE ct_edge_leaf_cert_seconds_left gauge\n\
+         ct_edge_leaf_cert_seconds_left {left}\n",
+        left = na.saturating_sub(now),
+    )
+}
+
 /// Render the Edge's live gauges in the Prometheus text exposition format.
 /// Generic over the handle type so it is unit-testable without live QUIC
 /// connections (O1: live gauges; cumulative counters land in O2).
@@ -456,6 +474,15 @@ its own. `cross_family` is ordinary dual-stack.\n\
          # TYPE ct_edge_tunnel_history_tracked_tokens gauge\n\
          ct_edge_tunnel_history_tracked_tokens {tracked}\n",
         tracked = state.tunnel_history_tracked_tokens(),
+    ));
+    // #1041: how long the leaf certificates this process presents stay valid. They are
+    // baked in at startup and not rotated in-process yet, so an edge that runs longer
+    // than the leaf validity (90 days) would start presenting expired certificates;
+    // scripts/edge-watch.sh alarms on ..._seconds_left. Absent (no leaf issued by this
+    // process) renders nothing, like every other best-effort gauge here.
+    out.push_str(&leaf_cert_expiry_lines(
+        crate::pki::earliest_leaf_not_after_unix(),
+        i64::try_from(now).unwrap_or(i64::MAX),
     ));
     // JA4 TLS-ClientHello fingerprinting: informational only -- see `crate::ja4`'s
     // module doc for what this is and is deliberately NOT (no reputation lookup, no
@@ -1422,6 +1449,37 @@ mod tests {
                 "the {reason} row must exist before any splice is cut: {body}"
             );
         }
+    }
+
+    /// #1041: the expiry gauge states how long the baked-in leaf still lives, goes
+    /// negative after expiry, and renders nothing when no leaf is known.
+    #[test]
+    fn leaf_cert_expiry_gauge_1041() {
+        assert_eq!(leaf_cert_expiry_lines(None, 1_700_000_000), "");
+        let body = leaf_cert_expiry_lines(Some(1_700_000_000 + 10 * 86_400), 1_700_000_000);
+        assert!(body.contains("ct_edge_leaf_cert_seconds_left 864000\n"), "{body}");
+        assert!(
+            body.contains("ct_edge_leaf_cert_not_after_timestamp_seconds 1700864000\n"),
+            "{body}"
+        );
+        let expired = leaf_cert_expiry_lines(Some(1_700_000_000 - 5), 1_700_000_000);
+        assert!(expired.contains("ct_edge_leaf_cert_seconds_left -5\n"), "{expired}");
+    }
+
+    /// #1041: the gauge is wired into the real metrics body once a leaf was issued.
+    #[test]
+    fn metrics_body_carries_leaf_cert_gauge_1041() {
+        let ca = crate::pki::Ca::new("ct-edge-ca-1041-metrics").unwrap();
+        let _ = ca.issue(vec!["example.test".into()]).unwrap();
+        let state: EdgeState<u32> = EdgeState::new();
+        let body = render_edge_metrics(&state, None);
+        let left: i64 = body
+            .lines()
+            .find_map(|l| l.strip_prefix("ct_edge_leaf_cert_seconds_left "))
+            .expect("gauge missing from /metrics")
+            .parse()
+            .unwrap();
+        assert!(left > 80 * 86_400 && left <= 90 * 86_400 + 5, "{left}");
     }
 
     /// #553 follow-up: a registered listener must be VISIBLE, and an edge with none must be
