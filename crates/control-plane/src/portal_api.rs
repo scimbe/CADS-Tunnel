@@ -8029,8 +8029,12 @@ async fn login_allowlist_add_route(
     if email.is_empty() {
         return (StatusCode::BAD_REQUEST, "email required".to_string()).into_response();
     }
-    if !crate::portal::valid_email(email) {
-        return (StatusCode::BAD_REQUEST, "malformed email".to_string()).into_response();
+    // An entry is an e-mail address or, for a machine client, the subject of its service-account
+    // token (no `@`; `gate_check` matches both against this list).
+    let acceptable =
+        if email.contains('@') { crate::portal::valid_email(email) } else { crate::portal::is_safe_identifier(email) };
+    if !acceptable {
+        return (StatusCode::BAD_REQUEST, "malformed email or service-account id".to_string()).into_response();
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -17180,7 +17184,7 @@ mod tests {
 
         let t = tunnels.create("alice", "site", Some("alice.example")).unwrap().created().unwrap();
         let gate = login_gate_portal_router(KEY, tunnels.clone(), None);
-        for bad in ["a%2Fb%40c.d", "a%40b%3Fc", "a%40b%23c", "a%0A%40b.c", "no-at-sign", "%40b.c", "a%40", "a%40b%40c.d", "a%40b%2F..%2Fx"] {
+        for bad in ["a%2Fb%40c.d", "a%40b%3Fc", "a%40b%23c", "a%0A%40b.c", "sa%2F..%2Fx", "sa%23x", "%40b.c", "a%40", "a%40b%40c.d", "a%40b%2F..%2Fx"] {
             assert_eq!(post_form(&gate, &format!("/portal/tunnels/{}/login-allowlist", t.id), "alice", &format!("email={bad}")).await, StatusCode::BAD_REQUEST, "{bad}");
         }
         assert!(tunnels.login_allowlist_list("alice", &t.id).unwrap().unwrap_or_default().is_empty());
@@ -17188,6 +17192,12 @@ mod tests {
             post_form(&gate, &format!("/portal/tunnels/{}/login-allowlist", t.id), "alice", "email=a%2Bb%40example.com").await,
             StatusCode::SEE_OTHER
         );
+        // The subject of a service-account token has no `@` and must stay addable.
+        assert_eq!(
+            post_form(&gate, &format!("/portal/tunnels/{}/login-allowlist", t.id), "alice", "email=sa-0123abcd").await,
+            StatusCode::SEE_OTHER
+        );
+        assert!(tunnels.email_allowed_for_hostname("alice.example", "sa-0123abcd").unwrap());
     }
 
     #[tokio::test]
