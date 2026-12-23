@@ -234,6 +234,15 @@ pub fn agent_key_config_with(
         );
     }
 
+    // scimbe/ct-agent#524: with the issuer keys and reset floors coming from the control plane, an
+    // edge restart while it is away would know neither: enforce wants the state file.
+    if enforce_applies && issuers_from_cp && get("CT_EDGE_AGENT_KEY_STATE_FILE").map_or(true, |p| p.trim().is_empty()) {
+        warnings.push(
+            "CT_EDGE_AGENT_KEY_STATE_FILE fehlt: ein Neustart dieses Edge bei nicht erreichbarer Control Plane kennt weder Aussteller noch Resets"
+                .to_string(),
+        );
+    }
+
     Ok(AgentKeyConfig {
         mode,
         enforce_file,
@@ -519,6 +528,29 @@ mod tests {
             |_| Ok(String::new()),
         );
         assert!(result.is_err());
+    }
+
+    /// scimbe/ct-agent#524: issuers from the control plane let enforce start without env issuers, and
+    /// enforce without the state file is called out (an edge restart during an outage would know
+    /// neither issuer nor floors).
+    #[test]
+    fn enforce_with_issuers_from_the_control_plane_starts_and_asks_for_the_state_file_524() {
+        let cfg = |state_file: Option<&'static str>, cp: bool| {
+            agent_key_config_with(
+                move |k| match k {
+                    "CT_EDGE_AGENT_KEY_MODE" => Some("enforce".to_string()),
+                    "CT_EDGE_CP_URL" if cp => Some("http://cp:8090".to_string()),
+                    "CT_EDGE_AGENT_KEY_STATE_FILE" => state_file.map(str::to_string),
+                    _ => None,
+                },
+                |_| Ok(String::new()),
+            )
+        };
+        assert!(cfg(None, false).is_err(), "no issuer anywhere");
+        let without = cfg(None, true).expect("the control plane is the issuer source");
+        assert!(without.warnings.iter().any(|w| w.contains("CT_EDGE_AGENT_KEY_STATE_FILE")), "{:?}", without.warnings);
+        let with = cfg(Some("/data/agent-key-state.json"), true).unwrap();
+        assert!(with.warnings.iter().all(|w| !w.contains("CT_EDGE_AGENT_KEY_STATE_FILE")));
     }
 
     #[test]

@@ -345,7 +345,15 @@ async fn bind(
             return refused();
         }
     };
-    let signed = st.issuer.mint_binding(&tunnel_id, th, pubkey, now);
+    // The edges refuse a binding issued at or below the tunnel's floor (the second of the owner's
+    // reset or of a key change), so a binding is always issued above it: one the replaced key
+    // obtained in that very second cannot pass, and the new key's own is never caught by it.
+    let floor = match st.tunnels.agent_key_row(&tunnel_id) {
+        Ok(Some(row)) => row.floor,
+        _ => 0,
+    };
+    let issued_at = if floor == 0 { now } else { now.max(floor + 1) };
+    let signed = st.issuer.mint_binding(&tunnel_id, th, pubkey, issued_at);
     Json(BindResp {
         binding: hex_encode(&signed.encode()),
         issued_at: signed.binding.issued_at,
@@ -682,7 +690,10 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["floors"][0]["token"], hex_encode(&token));
-        assert!(v["floors"][0]["floor"].as_u64().unwrap() >= now_secs() - 5);
+        let floor = v["floors"][0]["floor"].as_u64().unwrap();
+        assert!(floor >= now_secs() - 5);
+        let (_, body) = bind_req(&r.app, &token, &key(2), None).await;
+        assert!(binding_of(&body).binding.issued_at > floor, "the edge refuses issued_at <= floor, so a binding is always minted above it");
         assert_eq!(v["issuers"].as_array().unwrap().len(), 2, "current and previous issuer");
     }
 

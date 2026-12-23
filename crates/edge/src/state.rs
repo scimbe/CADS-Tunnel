@@ -3026,8 +3026,10 @@ impl<H: Clone> EdgeState<H> {
     /// what a proven binding does to `token`'s pin. Only HashMap work;
     /// `registration_lock` is assumed held by the caller.
     fn pin_proven_locked(&self, token: &RoutingToken, proof: &ProvenKey) -> PinOutcome {
-        // scimbe/ct-agent#524: a binding older than the owner's reset never pins anything.
-        if proof.issued_at < self.agent_key_floor_for(token) {
+        // scimbe/ct-agent#524: a binding issued at or before the owner's reset (the floor is the
+        // second of the reset; the control plane issues above it) never pins anything.
+        let floor = self.agent_key_floor_for(token);
+        if floor > 0 && proof.issued_at <= floor {
             return PinOutcome::Rejected(AgentKeyReason::StaleBinding);
         }
         let mut pins = self.agent_pins.lock_safe();
@@ -3260,7 +3262,7 @@ impl<H: Clone> EdgeState<H> {
             let stale_ids: HashSet<u64> = {
                 let mut pins = self.agent_pins.lock_safe();
                 match pins.get_mut(&token) {
-                    Some(entry) if entry.pin.as_ref().is_some_and(|p| p.issued_at < floor) => {
+                    Some(entry) if entry.pin.as_ref().is_some_and(|p| p.issued_at <= floor) => {
                         entry.pin = None;
                         std::mem::take(&mut entry.proven_ids)
                     }
@@ -4364,6 +4366,12 @@ mod tests {
         // The old key's binding is refused -- the pin is gone, so only the floor says no.
         assert_eq!(
             state.register_with_candidate_checked(t.clone(), 11, cand(1), AgentKeyMode::Enforce, Some(proof(1, 100)), None),
+            Err(AgentKeyReason::StaleBinding)
+        );
+        // At the floor itself is still too old (the old key's renewal in the second of the reset);
+        // one second above is the first that is not.
+        assert_eq!(
+            state.register_with_candidate_checked(t.clone(), 13, cand(1), AgentKeyMode::Enforce, Some(proof(1, 150)), None),
             Err(AgentKeyReason::StaleBinding)
         );
         // The new key's binding, issued after the reset, is admitted.
