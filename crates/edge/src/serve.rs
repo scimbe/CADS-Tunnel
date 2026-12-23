@@ -516,7 +516,7 @@ where
             // The buffered ClientHello replays from the Prepend wrapper on first
             // read, so the browser<->origin TLS handshake completes end-to-end.
             let mut agent = join(agent_recv, agent_send);
-            let (a, b) = until_revoked(state, &token, relay(&mut stream, &mut agent)).await?; // #554
+            let (a, b) = until_revoked(state, &token, crate::relay::relay_browser(&mut stream, &mut agent)).await?; // #554
             state.note_relay(&token, a, b, crate::state::RelayKind::Browser);
             Ok(())
         }
@@ -620,7 +620,7 @@ where
     match open_agent_stream(state, &token).await {
         Ok((agent_send, agent_recv, _inflight)) => {
             let mut agent = join(agent_recv, agent_send);
-            let (a, b) = until_revoked(state, &token, relay(&mut stream, &mut agent)).await?; // #554
+            let (a, b) = until_revoked(state, &token, crate::relay::relay_browser(&mut stream, &mut agent)).await?; // #554
             state.note_relay(&token, a, b, crate::state::RelayKind::Browser);
             Ok(())
         }
@@ -7950,7 +7950,7 @@ mod tests {
             .split(';')
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|s| {
-                ["relay(", "framed_relay(", "relay_quic("]
+                ["relay(", "framed_relay(", "relay_quic(", "relay_browser("]
                     .iter()
                     .any(|f| s.contains(&format!(" {f}")) || s.contains(&format!("={f}")) || s.contains(&format!("= {f}")))
             })
