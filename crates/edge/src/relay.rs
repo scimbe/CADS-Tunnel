@@ -41,15 +41,12 @@ where
     copy_bidirectional(a, b).await
 }
 
-/// How long a browser-plane relay (SNI passthrough, Gelb-terminated) may carry no byte in either
-/// direction before the edge ends it. 900 s: a quiet WebSocket pings every 30-60 s and a long poll
-/// returns within two minutes, so neither comes near it, and a browser re-opens an idle HTTP/2
-/// connection without the user noticing; what it does end is a peer that completes a TLS
-/// ClientHello for a public hostname and then says nothing, which used to hold a browser-tunnel
-/// permit and an agent stream until the origin gave up (never, for an attacker's own "agent").
-/// Every byte in either direction restarts it. `CT_EDGE_BROWSER_RELAY_IDLE_SECS` overrides it
-/// (`0` = no bound, as before).
-pub(crate) const BROWSER_RELAY_IDLE_DEFAULT: std::time::Duration = std::time::Duration::from_secs(900);
+/// Longest silence (no byte in either direction) a browser-plane relay may have. It exists so that
+/// a forgotten or parked connection does not hold its slot for ever, not to end quiet sessions:
+/// SSH runs over this path too (TLS with the hostname as SNI), an idle shell without keepalives
+/// sends nothing for hours, and cutting it would look like a broken network. Every byte in either
+/// direction restarts it. `CT_EDGE_BROWSER_RELAY_IDLE_SECS` overrides it (`0` = no bound).
+pub(crate) const BROWSER_RELAY_IDLE_DEFAULT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 pub(crate) fn browser_relay_idle() -> Option<std::time::Duration> {
     match std::env::var("CT_EDGE_BROWSER_RELAY_IDLE_SECS").ok().as_deref().map(str::trim) {
