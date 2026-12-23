@@ -387,7 +387,7 @@ pub fn build_server_endpoint_from_ca_with_alpn(
 ) -> Result<(Endpoint, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = ca.issue(sans)?;
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = ct_common::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
     tls.alpn_protocols = alpn;
@@ -426,7 +426,7 @@ pub async fn build_dual_edge_from_ca(
     let mut quic_cfg = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key.clone_key())?;
     quic_cfg.transport_config(edge_server_transport()?);
     let endpoint = Endpoint::server(quic_cfg, quic_addr)?;
-    let tls_cfg = rustls::ServerConfig::builder()
+    let tls_cfg = ct_common::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
     let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
@@ -466,7 +466,7 @@ pub async fn build_channel_front_door_acceptor(
 ) -> Result<TlsAcceptor, BoxError> {
     install_crypto_provider();
     let (cert, key) = ca.issue(sans)?;
-    let mut tls_cfg = rustls::ServerConfig::builder()
+    let mut tls_cfg = ct_common::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
     // #500 K2: SERVER-preference order encodes the keepalive negotiation. A KA-capable
@@ -498,7 +498,7 @@ pub async fn build_relay_gate_front_door_acceptor(
 ) -> Result<TlsAcceptor, BoxError> {
     install_crypto_provider();
     let (cert, key) = ca.issue(sans)?;
-    let mut tls_cfg = rustls::ServerConfig::builder()
+    let mut tls_cfg = ct_common::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
     tls_cfg.alpn_protocols = vec![crate::sni::CT_EDGE_RELAY_ALPN.as_bytes().to_vec()];
@@ -513,7 +513,7 @@ pub fn build_client_endpoint_trusting_ca(
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_root)?;
-    let client_crypto = rustls::ClientConfig::builder()
+    let client_crypto = ct_common::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let client_config = quinn::ClientConfig::new(Arc::new(
@@ -718,7 +718,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.clone()).expect("root");
-        let mut crypto = rustls::ClientConfig::builder()
+        let mut crypto = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         crypto.alpn_protocols = vec![b"ct-edge-channel-ss".to_vec(), b"ct-edge-channel".to_vec()];
@@ -760,7 +760,7 @@ mod tests {
         });
         let mut roots_b = rustls::RootCertStore::empty();
         roots_b.add(cert_b).expect("root");
-        let crypto_b = rustls::ClientConfig::builder()
+        let crypto_b = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots_b)
             .with_no_client_auth();          // KEINE alpn_protocols -- wie jeder heutige Client
         let cfg_b = ClientConfig::new(std::sync::Arc::new(
@@ -812,7 +812,7 @@ mod tests {
             let srv = tokio::spawn(async move { acceptor.accept(s).await });
             let mut roots = rustls::RootCertStore::empty();
             roots.add(ca.root_der()).unwrap();
-            let mut cfg = rustls::ClientConfig::builder()
+            let mut cfg = ct_common::tls_provider::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             cfg.alpn_protocols = offer.iter().map(|p| p.as_bytes().to_vec()).collect();
@@ -1036,7 +1036,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca_root)?;
-        let mut ccfg = rustls::ClientConfig::builder()
+        let mut ccfg = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         ccfg.alpn_protocols = client_alpn;

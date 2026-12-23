@@ -723,7 +723,7 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
             certified.key_pair.serialize_der(),
         ));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -800,7 +800,7 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
             certified.key_pair.serialize_der(),
         ));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap();
@@ -838,7 +838,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         let _ = roots.add(cert);
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
             .with_no_client_auth();
@@ -885,7 +885,7 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
             certified.key_pair.serialize_der(),
         ));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -920,7 +920,7 @@ mod tests {
         });
 
         let client_side = tokio::net::TcpStream::connect(front_door_addr).await.unwrap();
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
             .with_no_client_auth();
@@ -1034,7 +1034,7 @@ mod tests {
         let cert = certified.cert.der().clone();
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap();
@@ -1042,7 +1042,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         let _ = roots.add(cert);
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
             .with_no_client_auth();
@@ -1187,12 +1187,12 @@ mod tests {
         let cert = certified.cert.der().clone();
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(scfg));
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
             .with_no_client_auth();

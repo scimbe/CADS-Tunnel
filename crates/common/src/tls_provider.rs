@@ -175,6 +175,26 @@ pub fn describe() -> String {
     )
 }
 
+/// `ClientConfig::builder()` (deprecated: implicit process default) on [`provider`], with the
+/// safe default protocol versions -- the same versions and groups, named explicitly.
+///
+/// `with_*protocol_versions` fails only when the provider has no cipher suite for a version
+/// asked for; this one is aws-lc-rs with `tls12` on, so it has suites for TLS 1.2 and 1.3.
+#[allow(clippy::expect_used)]
+pub fn client_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs has suites for the default protocol versions")
+}
+
+/// `ServerConfig::builder()` (deprecated) on [`provider`], safe default protocol versions.
+#[allow(clippy::expect_used)]
+pub fn server_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs has suites for the default protocol versions")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +205,16 @@ mod tests {
         let names: Vec<_> = provider_with(false).kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(names[0], NamedGroup::X25519MLKEM768);
         assert!(names.contains(&NamedGroup::X25519));
+    }
+
+    #[test]
+    fn the_builders_use_the_process_provider() {
+        let want: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        let c = client_builder().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
+        let got: Vec<_> = c.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(got, want);
+        assert_eq!(got[0], NamedGroup::X25519MLKEM768);
+        let _ = server_builder();
     }
 
     #[test]
