@@ -407,13 +407,29 @@ enum StateSource {
     File,
 }
 
-/// An operator's decision to accept the control plane that now answers, named by its database id
-/// (hex): the Edge has held floors of another database and refuses notes of this one until told.
-/// Needed after a control plane was rebuilt on purpose; harmless to leave set (it names one id).
+/// An operator's decision to accept the control plane that now answers, as `<db id>:<note key>`
+/// (both hex): the Edge has held floors of another database and refuses notes of this one until
+/// told. Both halves are named so that the operator confirms what is being trusted, not just the
+/// id; the refusal's log line prints exactly the value to set. Needed after a control plane was
+/// rebuilt on purpose; harmless to leave set (it names one database under one key).
 pub const AGENT_KEY_ACCEPT_DB_ENV: &str = "CT_EDGE_AGENT_KEY_ACCEPT_DB";
 
-fn accepted_db_from_env() -> Option<[u8; 16]> {
-    std::env::var(AGENT_KEY_ACCEPT_DB_ENV).ok().and_then(|v| ct_common::hex::decode(v.trim())).and_then(|v| <[u8; 16]>::try_from(v).ok())
+/// `<db id, 32 hex>:<note key, 64 hex>`; anything else (the id alone, wrong lengths) is nothing.
+fn parse_accept(v: &str) -> Option<crate::state::AuthorityPin> {
+    let (db, key) = v.trim().split_once(':')?;
+    Some(crate::state::AuthorityPin {
+        db: ct_common::hex::decode(db).and_then(|b| <[u8; 16]>::try_from(b).ok())?,
+        key: hex_decode_32(key)?,
+    })
+}
+
+/// The value an operator sets to accept `p`: what the refusal's log line prints.
+fn accept_value(p: &crate::state::AuthorityPin) -> String {
+    format!("{}:{}", hex(&p.db), hex(&p.key))
+}
+
+fn accepted_db_from_env() -> Option<crate::state::AuthorityPin> {
+    std::env::var(AGENT_KEY_ACCEPT_DB_ENV).ok().and_then(|v| parse_accept(&v))
 }
 
 /// Merge a state (a control-plane answer or the state file) into `state`: issuer keys replace the
@@ -432,7 +448,7 @@ fn apply_agent_key_state_with(
     body: &str,
     state: &crate::state::EdgeState<quinn::Connection>,
     source: StateSource,
-    accepted_db: Option<[u8; 16]>,
+    accepted: Option<crate::state::AuthorityPin>,
 ) -> Result<AgentKeySync, String> {
     let body: AgentKeyStateResp = serde_json::from_str(body).map_err(|e| format!("answer unreadable: {e}"))?;
     let issuers: Vec<[u8; 32]> = body.issuers.iter().filter_map(|k| hex_decode_32(k)).collect();
@@ -457,9 +473,9 @@ fn apply_agent_key_state_with(
     let trusted: Option<crate::state::AuthorityPin> = match (state.agent_key_pin(), candidate) {
         (Some(pin), Some(c)) if pin == c => Some(pin),
         (Some(pin), Some(c)) => {
-            if accepted_db == Some(c.db) {
+            if accepted == Some(c) {
                 eprintln!(
-                    "ct-edge: agent-key: the control plane's database changed and {AGENT_KEY_ACCEPT_DB_ENV} names it: accepted;                      the floors of the previous database ({}) are dropped",
+                    "ct-edge: agent-key: the control plane's database changed and {AGENT_KEY_ACCEPT_DB_ENV} names it (database and note key): accepted;                      the floors of the previous database ({}) are dropped",
                     hex(&pin.db)
                 );
                 state.adopt_agent_key_authority(c);
@@ -476,7 +492,7 @@ fn apply_agent_key_state_with(
                     hex(&c.key),
                     hex(&pin.db),
                     hex(&pin.key),
-                    hex(&c.db),
+                    accept_value(&c),
                 );
                 None
             }
@@ -1072,6 +1088,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The value to set is `<db id>:<note key>`, both confirmed; the id alone is nothing, and the
+    /// refusal's log line prints exactly that value.
+    #[test]
+    fn the_accept_value_names_database_and_note_key_524() {
+        let db = "07".repeat(16);
+        let key = "ab".repeat(32);
+        let p = parse_accept(&format!(" {db}:{key}\n")).unwrap();
+        assert_eq!((p.db, p.key), ([7; 16], [0xab; 32]));
+        assert_eq!(parse_accept(&accept_value(&p)), Some(p), "what the log line prints is what is accepted");
+        for bad in [db.as_str(), &format!("{db}:"), &format!("{db}:{}", "ab".repeat(31)), &format!("{}:{key}", "07".repeat(15)), &format!("{db}-{key}"), ""] {
+            assert!(parse_accept(bad).is_none(), "{bad:?}");
+        }
+    }
+
     fn dummy_state() -> crate::state::EdgeState<quinn::Connection> {
         crate::state::EdgeState::new()
     }
@@ -1122,11 +1152,15 @@ mod tests {
         apply_agent_key_state_with(&swapped, &s, StateSource::Live, None).unwrap();
         assert_eq!((s.agent_key_floor_for(&t), s.agent_key_authority_refused()), (777, 2));
         // Naming some other database accepts nothing.
-        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, Some([1; 16])).unwrap();
+        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, Some(crate::state::AuthorityPin { db: [1; 16], key: rebuilt_key.verifying_key().to_bytes() })).unwrap();
         assert_eq!((s.agent_key_floor_for(&t), s.agent_key_authority_refused()), (777, 3));
         // The operator names it.
         let rebuilt = state_body_as(&"ab".repeat(32), 1, &[([0xcd; 32], 30, 1)], &rebuilt_key, [8; 16]);
-        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, Some([8; 16])).unwrap();
+        let named = crate::state::AuthorityPin { db: [8; 16], key: rebuilt_key.verifying_key().to_bytes() };
+        // The right database under a key that is not the one it presents: no.
+        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, Some(crate::state::AuthorityPin { key: [1; 32], ..named })).unwrap();
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_authority_refused()), (777, 4));
+        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, Some(named)).unwrap();
         assert_eq!(s.agent_key_db_note().unwrap().id, [8; 16]);
         assert_eq!(s.agent_key_floor_for(&t), 30, "the new database's floor, not the old one's");
         assert_eq!(s.agent_key_pin().unwrap().key, rebuilt_key.verifying_key().to_bytes());
