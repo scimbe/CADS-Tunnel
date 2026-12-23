@@ -34,7 +34,7 @@ PATH="$T/bin:$PATH" CADS_BACKUP_PASSFILE="$T/pass" CADS_TUNNEL_SRC="$T/src" CADS
   CADS_BACKUP_WORK="$T/work" bash "$ROOT/scripts/backup-selfhost.sh" --no-push >"$T/out" 2>&1
 check "backup-selfhost.sh laeuft mit Shims durch" test $? -eq 0
 RUNS="$(grep '^run ' "$DOCKER_LOG")"
-check "Control-Plane-Backup startet einen Container" test -n "$(printf '%s' "$RUNS" | grep sqlite3)"
+check "Control-Plane-Backup startet einen Container" test -n "$(grep sqlite3 "$DOCKER_LOG")"
 check "alle Container-Starts nutzen das ct-backup-helper-Image mit festem Tag" test -z "$(printf '%s\n' "$RUNS" | grep -v ' ct-backup-helper:[0-9][0-9.]*-[0-9]* ')"
 check "Image fehlte: genau ein docker build (Dockerfile aus dem Repo)" test "$(grep -c '^build ' "$DOCKER_LOG")" -eq 1 -a -n "$(grep '^build .*backup-helper.Dockerfile' "$DOCKER_LOG")"
 : > "$DOCKER_LOG"

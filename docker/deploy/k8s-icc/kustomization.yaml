@@ -17,10 +17,12 @@ resources:
   - networkpolicy.yaml
 # Ein Image fuer Edge und Control-Plane, Build: .github/workflows/images.yml
 # (Stage `production`); die Basis waehlt die Rolle per `command`.
-# Betrieb: einen festen Stand setzen, z. B.
+# Betrieb: der Tag ist ein FESTER Stand (`sha-<kurz>` oder ein Digest), nie `main`/`latest`:
+# images.yml schiebt `main` bei jedem Push, ohne auf die CI zu warten, und mit
+# `imagePullPolicy: Always` hatte jeder Pod-Neustart oder Node-Drain das jeweils zuletzt
+# gepushte, ungeprueft erreichte Image gestartet. Anheben ist ein bewusster Schritt:
 #   kustomize edit set image ct-testbed=ghcr.io/scimbe/cads-tunnel/ct:sha-<kurz>
-# Die Vorgabe `main` ist veraenderlich; deshalb zieht der Pod sie bei jedem Start neu
-# (imagePullPolicy Always, Patch unten), sonst bliebe ein rollout restart beim alten Image.
+# (oder `digest: sha256:...` statt newTag). scripts/check-k8s-image-tags.py lehnt bewegliche Tags ab.
 #
 # Nicht Teil dieses Overlays: das Relay-Gate (ohne CT_EDGE_RELAY_UPSTREAM aus) und UDP
 # nach aussen; UDP gibt es nur clusterintern zum Channel-Broker (4435/4436, #1187).
@@ -30,12 +32,4 @@ resources:
 images:
   - name: ct-testbed
     newName: ghcr.io/scimbe/cads-tunnel/ct
-    newTag: main
-patches:
-  - target: {kind: Deployment, name: ct-edge}
-    patch: &immer-ziehen |-
-      - op: add
-        path: /spec/template/spec/containers/0/imagePullPolicy
-        value: Always
-  - target: {kind: Deployment, name: ct-control-plane}
-    patch: *immer-ziehen
+    newTag: sha-776c5a4

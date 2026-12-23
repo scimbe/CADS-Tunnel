@@ -39,6 +39,8 @@ PUSH=1
 
 # shellcheck source=./lib-backup-image.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
+# shellcheck source=./lib-backup-ops.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-ops.sh"
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "FEHLER: $*"; exit 1; }
@@ -68,13 +70,15 @@ docker exec ct-selfhost-keycloak-postgres-1 pg_dump -U keycloak -d keycloak --fo
 # --- Control-plane: SQLite with WAL. `.backup` takes a consistent snapshot of a
 # database that is being written to; copying the .db file alone would miss the WAL.
 log "Control-Plane-Datenbank sichern"
-backup_helper_run -v ct-selfhost_cpdata:/d -v "$STAGE":/out "$BACKUP_HELPER_IMAGE" -c \
-  'sqlite3 /d/control-plane.db ".backup /out/control-plane.db"' \
-  || die "sqlite-Backup fehlgeschlagen"
+backup_cp_db ct-selfhost_cpdata "$STAGE" || die "sqlite-Backup fehlgeschlagen"
 
 # --- Volumes that hold identity/state. Deliberately enumerated rather than
 # globbed: a new volume should be a conscious addition here, not silently
 # included (or silently missed) depending on what happens to exist.
+# ct-selfhost_shared traegt die Edge-CA (edge-ca-key.pem): ohne sie ist jeder
+# angepinnte Client nach einem Restore ungueltig (#496). Sie ist Pflichtmitglied
+# (lib-backup.sh); ihr Fehlen darf den Lauf nicht gruen lassen.
+REQUIRED_VOLUMES=" ct-selfhost_shared "
 for v in ct-selfhost_shared ct-selfhost_keycloak_data \
          help-site_help_agent_state cads-a2a-demo_a2a_demo_agent_state \
          cads-auction-demo_auction_demo_agent_state; do
@@ -85,9 +89,11 @@ for v in ct-selfhost_shared ct-selfhost_keycloak_data \
     # war groesser als alle echten Daten dieses Volumes zusammen. Am 16.08.
     # halbierte sich die Snapshot-Groesse, nachdem der Cache geleert wurde:
     # eine Schwankung, die wie ein Backup-Fehler aussieht und keiner war.
-    backup_helper_run -v "$v":/d -v "$STAGE/volumes":/out "$BACKUP_HELPER_IMAGE" -c \
-      "tar czf /out/$v.tar.gz --exclude='./tmp' --exclude='./tmp/*' -C /d ." \
-      || die "tar für $v fehlgeschlagen"
+    # SQLite-Dateien in den Volumes (tunnel-history, conn-audit) werden per
+    # `.backup` konsistent gesichert, nicht roh kopiert (backup_volume).
+    backup_volume "$v" "$STAGE/volumes" || die "tar für $v fehlgeschlagen"
+  elif [[ "$REQUIRED_VOLUMES" == *" $v "* ]]; then
+    die "Pflicht-Volume $v fehlt -- ohne die Edge-CA waere der Snapshot unbrauchbar"
   else
     log "Volume $v fehlt — übersprungen"
   fi

@@ -116,8 +116,89 @@ services:
       # of the very first real account's tunnel showing a bare "site" name
       # with no hostname).
       CT_CP_DNS_EDGE_IP: "${CT_CP_DNS_EDGE_IP:-57.131.133.91}"
+      # Variables ct-control-plane reads, forwarded BY NAME from the deploy environment (--env-file .env).
+      # Replaces `env_file: .env`, which handed every secret in .env to this service. A bare
+      # name passes a value only when one is set -- unset stays unset in the container (an empty
+      # string is not "unset" for every knob). CT_PRICING_* come from .env.pricing below.
+      # scripts/check-env-forwarding.py compares this list with the code (CI-ready): a new
+      # std::env::var in the crate fails the check until it is added here.
+      CT_CP_ACME_BROKER_ENABLED:
+      CT_CP_ACME_BROKER_TICK_SECS:
+      CT_CP_ACME_EMAIL:
+      CT_CP_ACME_HOME:
+      CT_CP_ACME_TIMEOUT_SECS:
+      CT_CP_DIRECT_PROBE:
+      CT_CP_DIRECT_PROBE_TICK_SECS:
+      CT_CP_HOST_INFO_DISK_PATH:
+      CT_CP_LIB_ACME_PATH:
+      CT_CP_MANAGED_CERT_BASE_DIR:
+      CT_CP_PLATFORM_ZONE:
+      CT_CP_UNAUTH_WRITE_PER_MIN:
+      CT_EDGE_ID:
+      CT_RELEASE_BASE:
+      CT_AGENT_CP_URL:
+      CT_AGENT_SETUP_PS1_URL:
+      CT_AGENT_SETUP_URL:
+      CT_AI_PREMIUM_BACKEND_KEY:
+      CT_AI_PREMIUM_BACKEND_URL:
+      CT_AI_STANDARD_BACKEND_KEY:
+      CT_AI_STANDARD_BACKEND_URL:
+      CT_ALERT_WEBHOOK_ALLOW_HOSTS:
+      CT_ALERT_WEBHOOK_ALLOW_HTTP:
+      CT_APPLE_TEAM_ID:
+      CT_BRIDGE_HOLDER_KEY:
+      CT_BRIDGE_NOISE_KEY:
+      CT_CHANNEL_BRIDGE_DISABLE_MANIFEST_INSTALL:
+      CT_CHANNEL_BROKER:
+      CT_CHANNEL_RELAY:
+      CT_CHECKOUT_ENABLED:
+      CT_CP_ACME_EAB_GTS_HMAC:
+      CT_CP_ACME_EAB_GTS_KID:
+      CT_CP_ACME_EAB_SSLCOM_HMAC:
+      CT_CP_ACME_EAB_SSLCOM_KID:
+      CT_CP_ACME_EAB_ZEROSSL_HMAC:
+      CT_CP_ACME_EAB_ZEROSSL_KID:
+      CT_CP_ADMIN_AUDIT_RETENTION_DAYS:
+      CT_CP_CHANNEL_RELAY_GATE_PORT:
+      CT_CP_EDGE_HEARTBEAT_REFUSE_V1:
+      CT_CP_EDGE_HEARTBEAT_SKEW_SECS:
+      CT_CP_SHUTDOWN_GRACE_SECS:
+      CT_DEBUG_A2A_TIMING:
+      CT_GATE_COOKIE_DOMAIN:
+      CT_GATE_REDIRECT_URI:
+      CT_MANIFEST_REGISTRY_URL:
+      CT_MANIFEST_TRUST_ALLOWLIST:
+      CT_MANIFEST_WORK_DIR:
+      CT_OIDC_ACCESS_AUD:
+      CT_OIDC_AUTHORIZE_URL:
+      CT_OIDC_PUBKEY_PATH:
+      CT_OIDC_REALM:
+      CT_OIDC_TOKEN:
+      CT_OIDC_TOKEN_URL:
+      CT_PADDLE_API_KEY:
+      CT_PADDLE_RETURN_URL:
+      CT_PADDLE_WEBHOOK_SECRET:
+      CT_PAYMENT_WEBHOOK_SECRET:
+      CT_PORTAL_ALLOWED_EMAIL_DOMAINS:
+      CT_PORTAL_REQUIRE_VERIFIED_EMAIL:
+      CT_PORTAL_SOCIAL_PROVIDERS:
+      CT_REKEY_DRAIN_MAX_BYTES:
+      CT_REKEY_DRAIN_MAX_SECS:
+      CT_SECURITY_HEADERS_HOSTS:
+      CT_TLS_PQ_ONLY:
+      CT_WRAP_DEMO_DIR:
+      CT_WRAP_DEMO_HOST:
+      CT_WRAP_DEMO_INVITE_URL:
+      CT_WRAP_DEMO_LIVE_REQUIRE_LOGIN:
+      CT_WRAP_DEMO_ORIGIN:
+      DESEC_API_BASE:
+      DESEC_DOMAIN:
+      DESEC_TOKEN:
+      KC_ADMIN_PASSWORD:
+      KC_ADMIN_USER:
+      KEYCLOAK_PUBLIC_URL:
     env_file:
-      - .env
+      # (.env is no longer an env_file here: the variables are named under `environment:` above.)
       # Admin-only pricing preview (crates/control-plane/src/pricing.rs): optional,
       # `required: false` so a deployment that hasn't created this file yet (every
       # deployment before scimbe copies his own real numbers in -- see

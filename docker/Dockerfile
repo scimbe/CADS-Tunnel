@@ -218,7 +218,12 @@ RUN /app/scripts/install-acme-sh.sh /opt/acme-sh
 # account state there -- `/data` is already the control-plane's own named
 # volume (see compose.selfhost.yml's `cpdata:/data`), so this directory
 # persists across restarts the same way the rest of its durable state does.
-RUN mkdir -p /data/acme && chown 65532:65532 /data/acme
+#
+# The volume ROOTS (`/data` for cpdata, `/shared` for the edge CA and its sqlite files)
+# must belong to 65532 as well: Docker copies the image directory's owner into a NEW
+# named volume, and an unowned root-created `/data` made the control plane fail with
+# "unable to open database file" on every fresh volume (new host, disaster recovery).
+RUN mkdir -p /data/acme /shared && chown 65532:65532 /data /data/acme /shared
 USER 65532:65532
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--"]

@@ -1,0 +1,11 @@
+# Companion of scripts/check-env-forwarding.py.
+#   <binary|*> <NAME or PREFIX*> <reason>
+# `*` = not an environment variable at all (a string literal that looks like one).
+# A binary-scoped line = read by the code, deliberately NOT forwarded from .env.
+* CARGO_PKG_VERSION  compile-time env!() name, not read at runtime
+* OUT_DIR  cargo build-script variable
+* TCP_INFO  Linux getsockopt option name
+* UPDATE_PASSWORD  Keycloak required-action alias
+* VERIFY_EMAIL  Keycloak required-action alias
+ct-control-plane CT_PRICING_*  tier prices come from the optional .env.pricing (still an env_file of the control plane)
+ct-control-plane CT_GATE_CLIENT_SECRET_*  family keyed by OIDC client id; one explicit line per client in compose.sso.yml

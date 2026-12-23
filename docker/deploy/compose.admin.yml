@@ -103,4 +103,7 @@ services:
       # ADMIN_UI_CERT_DIR is already required above for the edge's own mount.
       CT_CP_CERT_ADMIN_UI_PATH: "/certs/admin-ui/fullchain.pem"
     volumes:
-      - "${ADMIN_UI_CERT_DIR:?set ADMIN_UI_CERT_DIR=<host dir with admin-ui fullchain.pem+privkey.pem>}:/certs/admin-ui:ro"
+      # Only the certificate: the control plane reads fullchain.pem (CT_CP_CERT_*_PATH) and never needs
+      # privkey.pem -- a file read in this service must not yield the TLS key. (Bind-mounted FILE: the
+      # renewal must rewrite it in place, as acme.sh --install-cert does; check after the first renewal.)
+      - "${ADMIN_UI_CERT_DIR:?set ADMIN_UI_CERT_DIR=<host dir with admin-ui fullchain.pem+privkey.pem>}/fullchain.pem:/certs/admin-ui/fullchain.pem:ro"

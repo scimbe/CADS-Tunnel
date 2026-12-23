@@ -14,4 +14,6 @@ CADS_BACKUP_REQUIRED_MEMBERS=(
   MANIFEST.json
   deploy.env
   certs.tar.gz
+  # Edge-CA (edge-ca-key.pem): ohne sie ist jeder angepinnte Client nach einem Restore ungueltig.
+  volumes/ct-selfhost_shared.tar.gz
 )

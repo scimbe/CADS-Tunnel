@@ -54,6 +54,31 @@ jobs:
           python3 scripts/check-pinned-ci.py
           bash scripts/check-pinned-ci.test.sh
 
+      - name: Edge and control plane receive exactly the variables their code reads
+        # `env_file: .env` handed them every secret of the installation. A new std::env::var that no
+        # compose file forwards fails here instead of being silently unset in production.
+        run: |
+          python3 scripts/check-env-forwarding.py
+          bash scripts/check-env-forwarding.test.sh
+
+      - name: A backup can be restored and used by the service user
+        run: |
+          bash scripts/backup-restore-roundtrip.test.sh
+          bash scripts/backup-verify.test.sh
+
+      - name: Kubernetes manifests render, images are fixed, network policy matches the pod ports
+        run: |
+          bash scripts/check-k8s-render.sh
+          python3 scripts/check-k8s-image-tags.py
+          bash scripts/check-k8s-image-tags.test.sh
+
+      - name: Guards of the guards (log alarm, empty client secrets, audit exceptions, known gaps)
+        run: |
+          bash scripts/edge-watch-logs.test.sh
+          bash scripts/realm-empty-secret.test.sh
+          python3 scripts/check-audit-expiry.py
+          bash scripts/guard-gaps.test.sh
+
       - name: apply-realm-trustemail.sh is idempotent and follows the realm file (#857)
         run: bash scripts/apply-realm-trustemail.test.sh
 

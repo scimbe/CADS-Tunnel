@@ -46,9 +46,6 @@ x-logging: &default-logging
 services:
   edge:
     logging: *default-logging
-    # Without env_file the front-door vars below can't be overridden from .env.
-    env_file:
-      - .env
     environment:
       # Unified front door: ALPN=ct-edge -> relay; Portal SNI -> terminate+proxy
       # to the control plane; other SNI -> Browser-Plane passthrough. Binds
@@ -82,6 +79,51 @@ services:
       CT_EDGE_ADMIN_TOKEN_PREVIOUS: "${CT_EDGE_ADMIN_TOKEN_PREVIOUS:-}"
       CT_EDGE_REQUIRE_HOST_AUTH: "1"
       CT_EDGE_ADMIN_LISTEN: "0.0.0.0:9601"
+      # Variables ct-edge reads, forwarded BY NAME from the deploy environment (--env-file .env).
+      # Replaces `env_file: .env`, which handed every secret in .env to this service. A bare
+      # name passes a value only when one is set -- unset stays unset in the container (an empty
+      # string is not "unset" for every knob). Names above carry their own value.
+      # scripts/check-env-forwarding.py compares this list with the code (CI-ready): a new
+      # std::env::var in the crate fails the check until it is added here.
+      CT_DEBUG_A2A_TIMING:
+      CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS:
+      CT_EDGE_AGENT_KEY_ENFORCE_FILE:
+      CT_EDGE_AGENT_KEY_ENFORCE_PROVEN:
+      CT_EDGE_AGENT_KEY_MODE:
+      CT_EDGE_BROWSER_LISTEN:
+      CT_EDGE_HEARTBEAT_KEY_FILE:
+      CT_EDGE_HEARTBEAT_SIGN:
+      CT_EDGE_HISTORY_MAX_AGE_SECS:
+      CT_EDGE_ID:
+      CT_EDGE_JOIN_REJECT_AFTER:
+      CT_EDGE_JOIN_REJECT_DELAY_BASE_MS:
+      CT_EDGE_JOIN_REJECT_DELAY_MAX_MS:
+      CT_EDGE_JOIN_REJECT_LOG_WINDOW_SECS:
+      CT_EDGE_JOIN_REJECT_MAX_KEYS:
+      CT_EDGE_JOIN_REJECT_MAX_TARPITTED:
+      CT_EDGE_JOIN_REJECT_QUIET_SECS:
+      CT_EDGE_JOIN_REJECT_THROTTLE:
+      CT_EDGE_MAX_BROWSER_TUNNEL_CONNECTIONS:
+      CT_EDGE_MAX_CHANNEL_BROKER_CONNECTIONS:
+      CT_EDGE_MAX_CONNECTIONS:
+      CT_EDGE_MAX_TCP_AGENT_CONNECTIONS:
+      CT_EDGE_MAX_WS_CHANNEL_CONNECTIONS:
+      CT_EDGE_MESH_RELAY_ENABLED:
+      CT_EDGE_PUBLIC_ADDR:
+      CT_EDGE_RECEIPTS:
+      CT_EDGE_RENDEZVOUS_MAX_PER_MIN:
+      CT_EDGE_SHUTDOWN_GRACE_SECS:
+      CT_EDGE_TRACE:
+      CT_EDGE_TUNNEL_HISTORY:
+      CT_EDGE_TUNNEL_HISTORY_PATH:
+      CT_EDGE_TUNNEL_HISTORY_RETENTION_SECS:
+      CT_EDGE_TUNNEL_IDLE_EVICT_SECS:
+      CT_EDGE_UNIFIED_PAIRER:
+      CT_EDGE_WS_CHANNEL_CERT:
+      CT_EDGE_WS_CHANNEL_KEY:
+      CT_REKEY_DRAIN_MAX_BYTES:
+      CT_REKEY_DRAIN_MAX_SECS:
+      CT_TLS_PQ_ONLY:
     volumes:
       - "${PORTAL_CERT_DIR:?set PORTAL_CERT_DIR=<dir with portal fullchain.pem+privkey.pem>}:/certs/portal:ro"
       - "${WILDCARD_CERT_DIR:?set WILDCARD_CERT_DIR=<dir with wildcard fullchain.pem+privkey.pem>}:/certs/wildcard:ro"
@@ -149,4 +191,7 @@ services:
       CT_SECURITY_HSTS_INCLUDE_SUBDOMAINS: "${SECURITY_HSTS_INCLUDE_SUBDOMAINS:-}"
       CT_SECURITY_HSTS_MAX_AGE: "${SECURITY_HSTS_MAX_AGE:-}"
     volumes:
-      - "${PORTAL_CERT_DIR:?set PORTAL_CERT_DIR=<dir with portal fullchain.pem+privkey.pem>}:/certs/portal:ro"
+      # Only the certificate: the control plane reads fullchain.pem (CT_CP_CERT_*_PATH) and never needs
+      # privkey.pem -- a file read in this service must not yield the TLS key. (Bind-mounted FILE: the
+      # renewal must rewrite it in place, as acme.sh --install-cert does; check after the first renewal.)
+      - "${PORTAL_CERT_DIR:?set PORTAL_CERT_DIR=<dir with portal fullchain.pem+privkey.pem>}/fullchain.pem:/certs/portal/fullchain.pem:ro"

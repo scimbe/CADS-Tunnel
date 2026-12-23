@@ -112,4 +112,7 @@ services:
       # not_configured even though the cert genuinely exists and is in use.
       CT_CP_CERT_MASQUE_PATH: "/certs/masque/fullchain.pem"
     volumes:
-      - "${MASQUE_CERT_DIR:?set MASQUE_CERT_DIR=<host dir with masque fullchain.pem+privkey.pem>}:/certs/masque:ro"
+      # Only the certificate: the control plane reads fullchain.pem (CT_CP_CERT_*_PATH) and never needs
+      # privkey.pem -- a file read in this service must not yield the TLS key. (Bind-mounted FILE: the
+      # renewal must rewrite it in place, as acme.sh --install-cert does; check after the first renewal.)
+      - "${MASQUE_CERT_DIR:?set MASQUE_CERT_DIR=<host dir with masque fullchain.pem+privkey.pem>}/fullchain.pem:/certs/masque/fullchain.pem:ro"
