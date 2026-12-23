@@ -151,6 +151,9 @@ services:
     # day on a copy of the production DB: migrations 26.8.0/26.8.2/26.8.3 ran without ERROR,
     # 216 users and 27 clients preserved. Digest checked against quay.io and the running image.
     image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
+    # No optional client may be imported with an empty secret (anonymous client_credentials token):
+    # the wrapper gives each unset `"secret": "${NAME:}"` a random value, then execs kc.sh.
+    entrypoint: ["/opt/keycloak/ensure-client-secrets.sh"]
     command: ["start", "--import-realm"]
     depends_on:
       keycloak-postgres:
@@ -255,6 +258,7 @@ services:
       # recreates -- see the header comment above for why this matters.
       - keycloak_data:/opt/keycloak/data
       - ./keycloak/ct-demo-realm.json:/opt/keycloak/data/import/ct-demo-realm.json:ro
+      - ./keycloak/ensure-client-secrets.sh:/opt/keycloak/ensure-client-secrets.sh:ro
       # All login/account themes in ONE read-only mount (the image's /opt/keycloak/themes holds
       # only a README): ct-bunsenbrenner (realm default: bunsenbrenner.org look, real Terms text
       # EN/DE), ct-mydailyidea and ct-riisc (per client via the attribute login_theme, see
