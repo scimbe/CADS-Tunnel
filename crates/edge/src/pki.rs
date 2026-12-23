@@ -230,6 +230,10 @@ impl Ca {
     /// rcgen's effectively-unbounded default. Always inside the CA root's own
     /// window (enforced in `issue`, below).
     const LEAF_VALIDITY_DAYS: i64 = 90;
+    /// Certificates start this far in the past. A leaf is issued at every edge start, so without it an
+    /// agent whose clock runs behind by N minutes refuses the edge ("not valid yet", sent as the TLS
+    /// alert `CertificateExpired`) for N minutes after each restart.
+    const CLOCK_SKEW_HOURS: i64 = 1;
 
     /// Build the CA certificate deterministically from an existing signing key,
     /// so a reloaded key yields a root that still validates previously issued
@@ -247,7 +251,7 @@ impl Ca {
             .push(DnType::CommonName, common_name);
         let now = time::OffsetDateTime::now_utc();
         let not_after = now + time::Duration::days(Self::CA_VALIDITY_DAYS);
-        params.not_before = now;
+        params.not_before = now - time::Duration::hours(Self::CLOCK_SKEW_HOURS);
         params.not_after = not_after;
         let cert = params.self_signed(&key)?;
         let published_root = cert.der().clone();
@@ -271,7 +275,7 @@ impl Ca {
         // clamped to never outlive the CA root that signs it (`self.not_after`), so a
         // near-end-of-life root can't mint a leaf that outlives the root's own trust.
         let now = time::OffsetDateTime::now_utc();
-        params.not_before = now;
+        params.not_before = now - time::Duration::hours(Self::CLOCK_SKEW_HOURS);
         params.not_after = (now + time::Duration::days(Self::LEAF_VALIDITY_DAYS)).min(self.not_after);
         let leaf_not_after = params.not_after.unix_timestamp();
         let leaf = params.signed_by(&leaf_key, &self.cert, &self.key)?;
@@ -1016,6 +1020,32 @@ mod tests {
             leaf_not_after <= root_not_after,
             "a leaf must never outlive the CA root that signed it"
         );
+    }
+
+    /// A peer whose clock runs behind must accept a leaf that was issued just now: checked with the
+    /// verifier every Client uses, at the peer's own idea of the time.
+    #[test]
+    fn a_fresh_leaf_is_accepted_by_a_peer_whose_clock_runs_behind() {
+        use rustls::client::danger::ServerCertVerifier;
+
+        let ca = Ca::new("ct-edge-ca-skew").unwrap();
+        let (leaf, _key) = ca.issue(vec!["edge.test".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.root_der()).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .unwrap();
+        let name = rustls::pki_types::ServerName::try_from("edge.test").unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        for behind_secs in [0, 2, 300, 1800] {
+            let at = rustls::pki_types::UnixTime::since_unix_epoch(now - std::time::Duration::from_secs(behind_secs));
+            verifier
+                .verify_server_cert(&leaf, &[], &name, &[], at)
+                .unwrap_or_else(|e| panic!("clock {behind_secs} s behind: {e}"));
+        }
     }
 
     /// Run one real, in-process TLS handshake against `acceptor`: a client trusting
