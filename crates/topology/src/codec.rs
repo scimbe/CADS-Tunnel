@@ -25,6 +25,69 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// The format version this build reads and writes for every signed object.
+pub const FORMAT_VERSION: u8 = 1;
+/// Longest extension block of a signed object.
+pub const MAX_EXT: usize = 256;
+/// The reason of the error for an object this build cannot read correctly.
+pub const NEWER_VERSION: &str = "newer version needed: the object requires a reader newer than this build (reads format version 1)";
+
+impl DecodeError {
+    /// Is this the "newer version needed" refusal (and not a damaged object)?
+    pub fn needs_newer_version(&self) -> bool {
+        self.reason == NEWER_VERSION
+    }
+}
+
+/// Version header and extension block that every signed object carries inside the signed bytes.
+///
+/// `version` is the format the writer used, `min_reader` the oldest reader that reads the
+/// object correctly. A reader refuses `min_reader` above its own with [`NEWER_VERSION`]. Fields
+/// a newer format adds that an older reader may ignore go into `ext`, which is kept verbatim
+/// (so the signature and hashes still check) and must be empty in the object of a version this
+/// build knows: an extension in a current object would be content nobody agreed to read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Meta {
+    pub version: u8,
+    pub min_reader: u8,
+    pub ext: Vec<u8>,
+}
+
+impl Default for Meta {
+    fn default() -> Self {
+        Meta { version: FORMAT_VERSION, min_reader: FORMAT_VERSION, ext: Vec::new() }
+    }
+}
+
+impl Meta {
+    /// First two bytes of the object.
+    pub fn put_head(&self, e: &mut Enc) {
+        e.u8(self.version).u8(self.min_reader);
+    }
+    /// Last bytes of the object.
+    pub fn put_tail(&self, e: &mut Enc) {
+        e.bytes(&self.ext);
+    }
+    pub fn read_head(d: &mut Dec) -> Result<(u8, u8), DecodeError> {
+        let version = d.u8()?;
+        let min_reader = d.u8()?;
+        if min_reader == 0 || min_reader > version {
+            return Err(d.err("malformed version header"));
+        }
+        if min_reader > FORMAT_VERSION {
+            return Err(d.err(NEWER_VERSION));
+        }
+        Ok((version, min_reader))
+    }
+    pub fn read_tail(d: &mut Dec, head: (u8, u8)) -> Result<Meta, DecodeError> {
+        let ext = d.bytes(MAX_EXT)?.to_vec();
+        if head.0 <= FORMAT_VERSION && !ext.is_empty() {
+            return Err(d.err("extension bytes in an object of a version that defines none"));
+        }
+        Ok(Meta { version: head.0, min_reader: head.1, ext })
+    }
+}
+
 /// Append-only writer.
 #[derive(Default)]
 pub struct Enc {

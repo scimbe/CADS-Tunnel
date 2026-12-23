@@ -35,6 +35,8 @@ pub enum Code {
     GuestInStar,
     UnknownService,
     TooManyConnectionsOnNode,
+    /// The topology compiles to more admission lines than allowed at its largest size.
+    TooManyAdmissions,
     /// Warning: A connects to B and B to C, nothing connects A to C.
     Chain,
     /// Warning: removing this node splits the rest of the topology.
@@ -64,6 +66,7 @@ impl Code {
             Code::GuestInStar => "guest-in-star",
             Code::UnknownService => "unknown-service",
             Code::TooManyConnectionsOnNode => "too-many-connections-on-node",
+            Code::TooManyAdmissions => "too-many-admissions",
             Code::Chain => "chain",
             Code::SinglePointOfFailure => "single-point-of-failure",
             Code::UnconnectedNode => "unconnected-node",
@@ -88,6 +91,34 @@ impl fmt::Display for Finding {
         };
         write!(f, "{s} [{}] {}: {}", self.code.name(), self.element, self.message)
     }
+}
+
+/// Machines a node can have at most.
+fn machines_at_most(kind: Option<Kind>) -> u64 {
+    match kind {
+        Some(Kind::Single) => 1,
+        Some(Kind::Many { max }) => max as u64,
+        None => 0,
+    }
+}
+
+/// Admission lines the topology compiles to when every node is at its largest size, counted
+/// without building them (saturating, so a hostile `max` cannot overflow it). A channel has one
+/// line for the machine that accepts and one for each that opens.
+pub(crate) fn admissions_at_most(t: &Topology) -> u64 {
+    let count = |n: &Name| machines_at_most(t.nodes.get(n).map(|x| x.kind));
+    let mut total = 0u64;
+    for c in t.connections.values() {
+        let lines = match &c.shape {
+            Shape::Pair { from, to } => count(to).saturating_mul(count(from)).saturating_mul(2),
+            Shape::Star { hub, spokes } => {
+                let openers = spokes.iter().map(count).fold(0u64, u64::saturating_add);
+                if openers == 0 { 0 } else { count(hub).saturating_mul(openers.saturating_add(1)) }
+            }
+        };
+        total = total.saturating_add(lines);
+    }
+    total
 }
 
 /// All findings, errors first, then in element order.
@@ -163,8 +194,11 @@ pub fn validate(t: &Topology) -> Vec<Finding> {
                 if spokes.is_empty() {
                     add(err, Code::StarWithoutSpokes, el.clone(), "a star needs at least one spoke".into());
                 }
-                if spokes.len() > limits::MAX_SPOKES {
-                    add(err, Code::StarTooLarge, el.clone(), format!("{} spokes, at most {}", spokes.len(), limits::MAX_SPOKES));
+                // The cap is on machines, not nodes: the hub's process serves every spoke machine at
+                // once, and a spoke of kind many is up to `max` of them.
+                let machines = spokes.iter().map(|s| machines_at_most(kind_of(s))).fold(0u64, u64::saturating_add);
+                if machines > limits::MAX_SPOKES as u64 {
+                    add(err, Code::StarTooLarge, el.clone(), format!("{} spokes are up to {machines} machines, at most {}", spokes.len(), limits::MAX_SPOKES));
                 }
                 if spokes.contains(hub) {
                     add(err, Code::HubAmongSpokes, el.clone(), format!("hub {hub} is also a spoke"));
@@ -188,6 +222,11 @@ pub fn validate(t: &Topology) -> Vec<Finding> {
         if *count > limits::MAX_PER_NODE {
             add(err, Code::TooManyConnectionsOnNode, format!("node {n}"), format!("named by {count} connections, at most {}", limits::MAX_PER_NODE));
         }
+    }
+
+    let lines = admissions_at_most(t);
+    if lines > limits::MAX_ADMISSIONS as u64 {
+        add(err, Code::TooManyAdmissions, "topology".into(), format!("compiles to up to {lines} admission lines at its largest size, at most {}", limits::MAX_ADMISSIONS));
     }
 
     out.sort_by(|a, b| (a.severity, &a.element, a.code).cmp(&(b.severity, &b.element, b.code)));

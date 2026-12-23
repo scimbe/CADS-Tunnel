@@ -433,3 +433,74 @@ fn the_file_reader_has_limits() {
     let text = format!("{{\"format\":\"ct-topology/2\",\"name\":\"x\",\"nodes\":{{{nodes}}}}}");
     assert!(parse_json(&text).unwrap_err().to_string().contains("nodes"));
 }
+
+// ----------------------------------------------------------- bounds that count machines
+
+fn hubbed() -> Topology {
+    topo(vec![("hub", with_service(single(), "web", "localhost", 80)), ("a", single()), ("b", single())], vec![("bus", star("hub", &["a", "b"], &["web"]))])
+}
+
+#[test]
+fn a_star_cap_counts_machines_not_nodes() {
+    // Two spoke nodes of kind many with 20 machines each: two nodes, forty machines.
+    let mut t = hubbed();
+    for s in ["m1", "m2"] {
+        let mut node = single();
+        node.kind = Kind::Many { max: 20 };
+        t.nodes.insert(n(s), node);
+    }
+    t.connections.insert(n("bus"), star("hub", &["m1", "m2"], &[]));
+    fires(&t, Code::StarTooLarge, "connection bus");
+
+    // One node with exactly the cap is fine.
+    let mut t = hubbed();
+    let mut node = single();
+    node.kind = Kind::Many { max: limits::MAX_SPOKES as u16 };
+    t.nodes.insert(n("m1"), node);
+    t.connections.insert(n("bus"), star("hub", &["m1"], &[]));
+    assert!(find(&validate(&t), Code::StarTooLarge).is_empty());
+}
+
+#[test]
+fn what_a_topology_compiles_to_is_bounded_in_validation() {
+    // One node of up to 200 machines connected to many single nodes: 400 lines per connection.
+    let build = |conns: usize| {
+        let mut t = topo(vec![], vec![]);
+        let mut m = single();
+        m.kind = Kind::Many { max: limits::MAX_INSTANCES };
+        t.nodes.insert(n("m"), m);
+        for i in 0..conns {
+            t.nodes.insert(n(&format!("s{i}")), single());
+            t.connections.insert(n(&format!("c{i}")), pair("m", &format!("s{i}"), &[]));
+        }
+        t
+    };
+    let at_limit = limits::MAX_ADMISSIONS / (2 * limits::MAX_INSTANCES as usize);
+    assert!(find(&validate(&build(at_limit)), Code::TooManyAdmissions).is_empty());
+    fires(&build(at_limit + 1), Code::TooManyAdmissions, "topology");
+    // No instances needed to know: the largest size is what counts.
+    assert!(compile(&build(at_limit + 1), &Instances::new()).is_err());
+}
+
+#[test]
+fn stars_count_their_lines_one_for_the_hub_and_one_per_spoke_machine() {
+    // 10 hubs with 61 stars each over the same 32 spokes: 33 lines per star.
+    let build = |per_hub: usize| {
+        let mut t = Topology { name: n("lab"), nodes: Default::default(), connections: Default::default() };
+        for s in 0..32 {
+            t.nodes.insert(n(&format!("s{s}")), single());
+        }
+        let spokes: Vec<String> = (0..32).map(|s| format!("s{s}")).collect();
+        let spokes: Vec<&str> = spokes.iter().map(|x| x.as_str()).collect();
+        for h in 0..10 {
+            t.nodes.insert(n(&format!("h{h}")), with_service(single(), "web", "localhost", 80));
+            for k in 0..per_hub {
+                t.connections.insert(n(&format!("c{h}-{k}")), star(&format!("h{h}"), &spokes, &["web"]));
+            }
+        }
+        t
+    };
+    // 600 stars x 33 = 19 800 lines; 610 x 33 = 20 130.
+    assert!(find(&validate(&build(60)), Code::TooManyAdmissions).is_empty());
+    fires(&build(61), Code::TooManyAdmissions, "topology");
+}

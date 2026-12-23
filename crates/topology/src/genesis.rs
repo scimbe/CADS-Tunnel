@@ -4,12 +4,11 @@
 //! and ML-DSA-65, both must verify). Whoever holds the id can check everything else by
 //! themselves: nothing about the owner comes from the provider.
 
-use crate::codec::{Dec, DecodeError, Enc};
+use crate::codec::{Dec, DecodeError, Enc, Meta, NEWER_VERSION};
 use ct_common::ctwrap::hybrid_sig::{HybridPublicKey, HybridSignature, HybridSigningKey};
 use sha2::{Digest, Sha256};
 
 const GENESIS_MAGIC: &[u8; 3] = b"CTG";
-const GENESIS_VERSION: u8 = 1;
 const ID_DOMAIN: &[u8] = b"ct-topology/2 id";
 pub(crate) const DELEGATION_DOMAIN: &[u8] = b"ct-topology/2 delegation";
 
@@ -29,17 +28,40 @@ pub(crate) fn sha(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// The founding statement. Not signed: it is hashed, and the hash is the id.
+///
+/// `threshold` and `recovery` are reserved now because the id commits to them, and an id cannot
+/// be changed later. This build knows one owner key and no recovery path: a threshold other than
+/// 1 would mean the owner wants more than one signature, which this build would silently not
+/// ask for, so it refuses such a genesis ("newer version needed"). A recovery key adds a way
+/// to act that this build does not offer; it is carried and covered by the id, and unused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Genesis {
+    pub meta: Meta,
     pub owner: HybridPublicKey,
+    /// How many owner signatures are needed. Always 1 in this version.
+    pub threshold: u8,
+    /// Reserved: a key that may replace the owner key. Not used by this version.
+    pub recovery: Option<HybridPublicKey>,
     /// Random, chosen by the owner; two topologies of one owner differ by it.
     pub nonce: [u8; 32],
 }
 
 impl Genesis {
+    pub fn new(owner: HybridPublicKey, nonce: [u8; 32]) -> Self {
+        Genesis { meta: Meta::default(), owner, threshold: 1, recovery: None, nonce }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
-        e.raw(GENESIS_MAGIC).u8(GENESIS_VERSION).raw(&self.owner.encode()).raw(&self.nonce);
+        e.raw(GENESIS_MAGIC);
+        self.meta.put_head(&mut e);
+        e.raw(&self.owner.encode()).u8(self.threshold);
+        match &self.recovery {
+            None => e.u8(0),
+            Some(k) => e.u8(1).raw(&k.encode()),
+        };
+        e.raw(&self.nonce);
+        self.meta.put_tail(&mut e);
         e.finish()
     }
 
@@ -48,13 +70,17 @@ impl Genesis {
         if &d.array::<3>()? != GENESIS_MAGIC {
             return Err(d.err("not a genesis (bad magic)"));
         }
-        if d.u8()? != GENESIS_VERSION {
-            return Err(d.err("unknown genesis version"));
-        }
+        let head = Meta::read_head(&mut d)?;
         let owner = read_key(&mut d, "owner")?;
+        let threshold = d.u8()?;
+        if threshold != 1 {
+            return Err(d.err_at("threshold", NEWER_VERSION));
+        }
+        let recovery = if d.flag()? { Some(read_key(&mut d, "recovery")?) } else { None };
         let nonce = d.array::<32>()?;
+        let meta = Meta::read_tail(&mut d, head)?;
         d.finish()?;
-        Ok(Genesis { owner, nonce })
+        Ok(Genesis { meta, owner, threshold, recovery, nonce })
     }
 
     pub fn id(&self) -> TopologyId {
@@ -94,6 +120,7 @@ impl KeyRole {
 /// the owner's key raises it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delegation {
+    pub meta: Meta,
     pub topology: TopologyId,
     pub role: KeyRole,
     pub key: HybridPublicKey,
@@ -104,7 +131,9 @@ pub struct Delegation {
 impl Delegation {
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
+        self.meta.put_head(&mut e);
         e.raw(&self.topology.0).u8(self.role.byte()).raw(&self.key.encode()).u64(self.epoch).u64(self.not_after);
+        self.meta.put_tail(&mut e);
         e.finish()
     }
 }
@@ -130,6 +159,7 @@ impl SignedDelegation {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut d = Dec::new(bytes);
+        let head = Meta::read_head(&mut d)?;
         let topology = TopologyId(d.array::<32>()?);
         let role = match d.u8()? {
             1 => KeyRole::Issuer,
@@ -139,13 +169,16 @@ impl SignedDelegation {
         let key = read_key(&mut d, "key")?;
         let epoch = d.u64()?;
         let not_after = d.u64()?;
+        let meta = Meta::read_tail(&mut d, head)?;
         let signature = read_sig(&mut d, "signature")?;
         d.finish()?;
-        Ok(SignedDelegation { body: Delegation { topology, role, key, epoch, not_after }, signature })
+        Ok(SignedDelegation { body: Delegation { meta, topology, role, key, epoch, not_after }, signature })
     }
 
-    /// The owner signed it, for this topology, in this role, and it has not run out at `now`.
-    pub fn verify(&self, genesis: &Genesis, role: KeyRole, now: u64) -> Result<(), DelegationError> {
+    /// The owner signed it, for this topology, in this role, and it has not run out at `at`.
+    /// `at` is the time the signed thing claims for itself (a revision's `issued_at`) when a
+    /// reader replays history, and the current time when it asks about a live proof.
+    pub fn verify(&self, genesis: &Genesis, role: KeyRole, at: u64) -> Result<(), DelegationError> {
         if self.body.topology != genesis.id() {
             return Err(DelegationError::OtherTopology);
         }
@@ -155,7 +188,7 @@ impl SignedDelegation {
         if genesis.owner.verify(DELEGATION_DOMAIN, &self.body.encode(), &self.signature).is_err() {
             return Err(DelegationError::NotSignedByOwner);
         }
-        if now > self.body.not_after {
+        if at > self.body.not_after {
             return Err(DelegationError::Expired);
         }
         Ok(())

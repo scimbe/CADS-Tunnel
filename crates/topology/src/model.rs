@@ -20,12 +20,15 @@ pub mod limits {
     pub const MAX_CONNECTIONS: usize = 1000;
     /// Connections that name one node (each is one channel process on every machine of it).
     pub const MAX_PER_NODE: usize = 64;
+    /// Machines on the spoke side of one star (a spoke of kind many counts as its `max`).
     pub const MAX_SPOKES: usize = 32;
     pub const MAX_LABELS: usize = 16;
     pub const MAX_SERVICES: usize = 16;
     pub const MAX_USES: usize = 16;
     /// Largest `max` of a node of kind `many`.
     pub const MAX_INSTANCES: u16 = 200;
+    /// Admission lines a topology may compile to at its largest size, and places a reader keeps.
+    pub const MAX_ADMISSIONS: usize = 20_000;
     pub const MAX_NAME_LEN: usize = 32;
     pub const MAX_HOST_LEN: usize = 253;
     /// Nesting depth a file may have (the schema itself needs 4).

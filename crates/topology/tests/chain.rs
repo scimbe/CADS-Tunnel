@@ -5,6 +5,7 @@
 mod support;
 use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
 use ct_topology::canon::hash_bytes;
+use ct_topology::codec::Meta;
 use ct_topology::compile::*;
 use ct_topology::genesis::*;
 use ct_topology::lease::*;
@@ -45,16 +46,16 @@ struct World {
 }
 
 fn world() -> World {
-    let genesis = Genesis { owner: key(1).public().clone(), nonce: [9; 32] };
+    let genesis = Genesis::new(key(1).public().clone(), [9; 32]);
     let topology = sample();
     let mut inst = Instances::new();
     inst.insert(n("api"), 2);
-    let state = ChainState::new(genesis.clone());
+    let state = ChainState::start(genesis.id(), &genesis.encode()).unwrap();
     World { genesis, topology, inst, state }
 }
 
 fn deleg(w: &World, role: KeyRole, signer_seed: u8, subject_seed: u8, epoch: u64, not_after: u64) -> SignedDelegation {
-    let body = Delegation { topology: w.genesis.id(), role, key: key(subject_seed).public().clone(), epoch, not_after };
+    let body = Delegation { meta: Meta::default(), topology: w.genesis.id(), role, key: key(subject_seed).public().clone(), epoch, not_after };
     SignedDelegation::sign(&key(signer_seed), body, [3; 32])
 }
 
@@ -77,13 +78,16 @@ fn draft(w: &World, st: &ChainState) -> Draft {
     let topology_bytes = w.topology.encode();
     let delegation = deleg(w, KeyRole::Issuer, 1, 2, 1, NOW + 365 * DAY);
     let body = RevisionBody {
+        meta: Meta::default(),
         topology: w.genesis.id(),
         epoch: 1,
-        number: st.number + 1,
-        prev: st.head,
+        number: st.number() + 1,
+        prev: *st.head(),
         topology_hash: hash_bytes(&topology_bytes),
         admissions_hash: admissions_hash(&admissions),
         slices_root: [7; 32],
+        providers_hash: [0; 32],
+        lease_secs: DEFAULT_LEASE_SECS,
         revoked: vec![],
         issuer: key(2).public().fingerprint(),
         issued_at: NOW,
@@ -112,15 +116,15 @@ fn first(w: &World) -> (Bundle, ChainState) {
 fn an_honest_chain_is_accepted_and_the_state_follows() {
     let w = world();
     let (b1, s1) = first(&w);
-    assert_eq!((s1.number, s1.epoch), (1, 1));
-    assert_eq!(s1.head, b1.revision.head_hash());
-    assert_eq!(s1.holders.len(), 4, "api#0, api#1, db#0 and partner#0 hold a place");
+    assert_eq!((s1.number(), s1.epoch()), (1, 1));
+    assert_eq!(*s1.head(), b1.revision.head_hash());
+    assert_eq!(s1.holders().len(), 4, "api#0, api#1, db#0 and partner#0 hold a place");
     let b2 = draft(&w, &s1).seal();
     let s2 = accept(&s1, &b2, NOW + 10).unwrap();
-    assert_eq!(s2.number, 2);
-    assert_ne!(s2.head, s1.head);
+    assert_eq!(s2.number(), 2);
+    assert_ne!(s2.head(), s1.head());
     // The old state is not touched by accepting.
-    assert_eq!(s1.number, 1);
+    assert_eq!(s1.number(), 1);
     let t = check_content(&b2.revision.body, &w.topology.encode(), &w.inst, &b2.admissions, &SECRET).unwrap();
     assert_eq!(t, w.topology);
 }
@@ -138,7 +142,7 @@ fn expect_refused(_w: &World, st: &ChainState, name: &str, b: &Bundle, want: &Ch
 fn manipulated_revisions_are_refused_for_their_reason() {
     let w = world();
     let (_, s1) = first(&w);
-    let other = Genesis { owner: key(1).public().clone(), nonce: [10; 32] };
+    let other = Genesis::new(key(1).public().clone(), [10; 32]);
 
     let cases: Vec<Manipulation> = vec![
         ("delegation signed by somebody else than the owner", |w, s| {
@@ -206,12 +210,12 @@ fn manipulated_revisions_are_refused_for_their_reason() {
             d.seal()
         }, ChainError::EpochNotDelegation),
         ("replay of the revision already accepted", |w, _| {
-            let st0 = ChainState::new(w.genesis.clone());
+            let st0 = ChainState::start(w.genesis.id(), &w.genesis.encode()).unwrap();
             draft(w, &st0).seal()
         }, ChainError::NumberNotNext { expected: 2, got: 1 }),
         ("a revision number skipped", |w, s| {
             let mut d = draft(w, s);
-            d.body.number = s.number + 2;
+            d.body.number = s.number() + 2;
             d.seal()
         }, ChainError::NumberNotNext { expected: 2, got: 3 }),
         ("a fork: right number, another predecessor", |w, s| {
@@ -253,7 +257,7 @@ fn manipulated_revisions_are_refused_for_their_reason() {
 
     // A delegation of another topology (same owner key, other nonce).
     let mut d = draft(&w, &s1);
-    d.delegation = SignedDelegation::sign(&key(1), Delegation { topology: other.id(), role: KeyRole::Issuer, key: key(2).public().clone(), epoch: 1, not_after: NOW + DAY }, [3; 32]);
+    d.delegation = SignedDelegation::sign(&key(1), Delegation { meta: Meta::default(), topology: other.id(), role: KeyRole::Issuer, key: key(2).public().clone(), epoch: 1, not_after: NOW + DAY }, [3; 32]);
     expect_refused(&w, &s1, "delegation of another topology", &d.seal(), &ChainError::Delegation(DelegationError::OtherTopology));
 }
 
@@ -268,7 +272,7 @@ fn an_older_epoch_cannot_speak_again() {
     d.body.epoch = 2;
     d.body.issuer = key(3).public().fingerprint();
     let s2 = accept(&s1, &d.seal(), NOW).unwrap();
-    assert_eq!(s2.epoch, 2);
+    assert_eq!(s2.epoch(), 2);
     // The old issuer (epoch 1, delegation still valid) signs the next revision.
     let b = draft(&w, &s2).seal();
     expect_refused(&w, &s2, "old epoch", &b, &ChainError::EpochRegressed { seen: 2, got: 1 });
@@ -287,7 +291,7 @@ fn a_place_gets_another_holder_key_only_with_the_owners_repair() {
             r.holder = new;
         }
     };
-    let repair_body = |number: u64, old_h: [u8; 32]| RepairBody { topology: w.genesis.id(), slot: sr, old_holder: old_h, new_holder: new, number };
+    let repair_body = |number: u64, old_h: [u8; 32]| RepairBody { meta: Meta::default(), topology: w.genesis.id(), slot: sr, old_holder: old_h, new_holder: new, number };
 
     // The issuer alone cannot.
     let mut d = draft(&w, &s1);
@@ -329,17 +333,34 @@ fn a_place_gets_another_holder_key_only_with_the_owners_repair() {
     d.repairs = vec![SignedRepair::sign(&key(1), repair_body(2, old), [4; 32])];
     expect_refused(&w, &s1, "unused repair", &d.seal(), &ChainError::RepairUnused(sr));
 
-    // The owner's repair is accepted, and the place keeps the new key afterwards.
+    // The owner's repair, but the revision does not list the replaced key as revoked.
     let mut d = draft(&w, &s1);
     swap(&mut d);
     d.repairs = vec![SignedRepair::sign(&key(1), repair_body(2, old), [4; 32])];
+    expect_refused(&w, &s1, "repair without revoking the old key", &d.seal(), &ChainError::RepairKeyNotRevoked(sr));
+
+    // The owner's repair is accepted, and the place keeps the new key afterwards.
+    let mut d = draft(&w, &s1);
+    swap(&mut d);
+    d.body.revoked = vec![old];
+    d.repairs = vec![SignedRepair::sign(&key(1), repair_body(2, old), [4; 32])];
     let s2 = accept(&s1, &d.seal(), NOW).unwrap();
-    assert_eq!(s2.holders[&sr], new);
-    // Going back to the old key needs a repair as well, and the used repair cannot be replayed (the key stays, nothing needs it):
-    let d = draft(&w, &s2);
-    expect_refused(&w, &s2, "old key back without repair", &d.seal(), &ChainError::RebindWithoutRepair(sr));
+    assert_eq!(s2.holders()[&sr], new);
+    assert!(s2.revoked().contains(&old), "the replaced key is revoked for good");
+    // Going back to the old key is refused: it is revoked, and no repair can undo that.
+    let mut d = draft(&w, &s2);
+    d.body.revoked = vec![old];
+    expect_refused(&w, &s2, "old key back", &d.seal(), &ChainError::HolderRevoked(sr));
+    // Even with the owner's repair back to it.
+    let mut d = draft(&w, &s2);
+    d.body.revoked = vec![old];
+    let back = RepairBody { meta: Meta::default(), topology: w.genesis.id(), slot: sr, old_holder: new, new_holder: old, number: 3 };
+    d.repairs = vec![SignedRepair::sign(&key(1), back, [4; 32])];
+    expect_refused(&w, &s2, "repair back to the revoked key", &d.seal(), &ChainError::HolderRevoked(sr));
+    // A used repair cannot be replayed (the key stays, nothing needs it).
     let mut d = draft(&w, &s2);
     swap(&mut d);
+    d.body.revoked = vec![old];
     d.repairs = vec![SignedRepair::sign(&key(1), repair_body(2, old), [4; 32])];
     expect_refused(&w, &s2, "repair replayed", &d.seal(), &ChainError::RepairUnused(sr));
 }
@@ -353,7 +374,7 @@ fn removing_a_machine_does_not_free_its_place_for_another_key() {
     let mut d = draft(&w, &s1);
     d.admissions.retain(|r| r.member != partner);
     let s2 = accept(&s1, &d.seal(), NOW).unwrap();
-    assert!(s2.holders.contains_key(&partner), "the place is remembered");
+    assert!(s2.holders().contains_key(&partner), "the place is remembered");
     // Revision 3 admits the partner again with a key of the provider's choosing.
     let mut d = draft(&w, &s2);
     for r in d.admissions.iter_mut().filter(|r| r.member == partner) {
@@ -379,7 +400,7 @@ fn revocations_only_grow() {
     d.body.revoked = vec![victim];
     d.admissions.retain(|r| r.holder != victim);
     let s2 = accept(&s1, &d.seal(), NOW).unwrap();
-    assert!(s2.revoked.contains(&victim));
+    assert!(s2.revoked().contains(&victim));
     // The next revision forgets the revocation.
     let mut d = draft(&w, &s2);
     d.admissions.retain(|r| r.holder != victim);
@@ -484,8 +505,8 @@ fn what_the_provider_reads_holds_no_names() {
 // ------------------------------------------------------------------------------ the lease
 
 fn lease_for(w: &World, st: &ChainState, seed: u8) -> (SignedLease, SignedDelegation) {
-    let body = Lease { topology: w.genesis.id(), epoch: st.epoch, number: st.number, head: st.head, issued_at: NOW, valid_until: NOW + DAY };
-    (SignedLease::sign(&key(seed), body, [6; 32]), deleg(w, KeyRole::Lease, 1, seed, st.epoch, NOW + 365 * DAY))
+    let body = Lease { meta: Meta::default(), topology: w.genesis.id(), epoch: st.epoch(), number: st.number(), head: *st.head(), issued_at: NOW, valid_until: NOW + DAY };
+    (SignedLease::sign(&key(seed), body, [6; 32]), deleg(w, KeyRole::Lease, 1, seed, st.epoch(), NOW + 365 * DAY))
 }
 
 #[test]
@@ -495,7 +516,8 @@ fn a_lease_proves_the_head_for_a_time_and_nothing_more() {
     let (l, d) = lease_for(&w, &s1, 4);
     assert_eq!(verify_lease(&s1, &l, &d, NOW + 10), Ok(NOW + DAY));
     assert_eq!(verify_lease(&s1, &l, &d, NOW + DAY), Err(LeaseError::Expired));
-    assert_eq!(verify_lease(&s1, &l, &d, NOW - 1000), Err(LeaseError::FromFuture));
+    let ahead = SignedLease::sign(&key(4), Lease { issued_at: NOW + DAY, valid_until: NOW + 2 * DAY, ..l.body.clone() }, [6; 32]);
+    assert_eq!(verify_lease(&s1, &ahead, &d, NOW + 10), Err(LeaseError::FromFuture));
 
     // The provider cannot lengthen it.
     let mut longer = l.clone();
@@ -539,12 +561,12 @@ fn a_lease_proves_the_head_for_a_time_and_nothing_more() {
 
 #[test]
 fn genesis_ids_differ_with_every_input() {
-    let g = Genesis { owner: key(1).public().clone(), nonce: [9; 32] };
+    let g = Genesis::new(key(1).public().clone(), [9; 32]);
     assert_eq!(Genesis::decode(&g.encode()).unwrap(), g);
     let mut g2 = g.clone();
     g2.nonce[0] ^= 1;
     assert_ne!(g.id(), g2.id());
-    assert_ne!(g.id(), Genesis { owner: key(2).public().clone(), nonce: [9; 32] }.id());
+    assert_ne!(g.id(), Genesis::new(key(2).public().clone(), [9; 32]).id());
     let mut bytes = g.encode();
     bytes.push(0);
     assert!(Genesis::decode(&bytes).is_err());
@@ -597,7 +619,7 @@ fn fuzz_the_decoders_of_the_signed_objects() {
     fuzz_bytes(4, &b1.revision.encode(), |x| SignedRevision::decode(x).ok().map(|v| v.encode()), 1500);
     fuzz_bytes(5, &encode_admissions(&b1.admissions), |x| decode_admissions(x).ok().map(|v| encode_admissions(&v)), 3000);
     // A bundle with a repair, so the repair reader is exercised too.
-    let rep = SignedRepair::sign(&key(1), RepairBody { topology: w.genesis.id(), slot: [3; 32], old_holder: [1; 32], new_holder: [2; 32], number: 2 }, [4; 32]);
+    let rep = SignedRepair::sign(&key(1), RepairBody { meta: Meta::default(), topology: w.genesis.id(), slot: [3; 32], old_holder: [1; 32], new_holder: [2; 32], number: 2 }, [4; 32]);
     let mut bundle = b1.clone();
     bundle.repairs = vec![rep];
     fuzz_bytes(6, &bundle.encode(), |x| Bundle::decode(x).ok().map(|v| v.encode()), 1500);
@@ -627,9 +649,10 @@ fn golden_hashes_of_the_signed_objects() {
     let w = world();
     let (b1, s1) = first(&w);
     let (l, d) = lease_for(&w, &s1, 4);
+    let cp = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW);
     let sha = |b: &[u8]| hex(&hash_bytes(b));
     let out = format!(
-        "genesis-id {}\ndelegation {}\nrevision {}\nhead {}\nadmissions-hash {}\nlease {}\nbundle {}\n",
+        "genesis-id {}\ndelegation {}\nrevision {}\nhead {}\nadmissions-hash {}\nlease {}\nbundle {}\ncheckpoint {}\ncheckpoint-state {}\nposition {}\n",
         hex(&w.genesis.id().0),
         sha(&d.encode()),
         sha(&b1.revision.encode()),
@@ -637,6 +660,511 @@ fn golden_hashes_of_the_signed_objects() {
         hex(&b1.revision.body.admissions_hash),
         sha(&l.encode()),
         sha(&b1.encode()),
+        sha(&cp.encode()),
+        hex(&s1.snapshot().hash()),
+        sha(&s1.position().encode()),
     );
     check("chain.hashes.txt", &out);
+}
+
+// ================================================================== hardening (review of 2026-12-23)
+
+fn checkpoint_with(w: &World, owner_seed: u8, epoch: u64, at: &ChainState, snap: CheckpointState, issued_at: u64) -> CheckpointBundle {
+    let body = CheckpointBody {
+        meta: Meta::default(),
+        topology: w.genesis.id(),
+        epoch,
+        number: at.number(),
+        head: *at.head(),
+        state_hash: snap.hash(),
+        lease_secs: at.lease_secs(),
+        issued_at,
+    };
+    CheckpointBundle { checkpoint: SignedCheckpoint::sign(&key(owner_seed), body, [8; 32]), state: snap }
+}
+
+/// A draft signed by a second issuer key (3) under epoch 2: what the owner sets up after a theft.
+fn under_epoch_2(w: &World, st: &ChainState) -> Draft {
+    let mut d = draft(w, st);
+    d.delegation = deleg(w, KeyRole::Issuer, 1, 3, 2, NOW + 365 * DAY);
+    d.signer = key(3);
+    d.body.epoch = 2;
+    d.body.issuer = key(3).public().fingerprint();
+    d
+}
+
+// ------------------------------------------------------------------------ first contact
+
+#[test]
+fn a_reader_starts_only_from_the_id_it_expects() {
+    let w = world();
+    let bytes = w.genesis.encode();
+    assert!(ChainState::start(w.genesis.id(), &bytes).is_ok());
+    // The provider hands over the genesis of another topology (same owner, other nonce).
+    let other = Genesis::new(key(1).public().clone(), [77; 32]);
+    assert_eq!(ChainState::start(w.genesis.id(), &other.encode()).unwrap_err(), StartError::NotTheExpectedTopology);
+    // Or one of an attacker's own.
+    let evil = Genesis::new(key(9).public().clone(), [9; 32]);
+    assert_eq!(ChainState::start(w.genesis.id(), &evil.encode()).unwrap_err(), StartError::NotTheExpectedTopology);
+    // Or bytes that are no genesis.
+    assert!(matches!(ChainState::start(w.genesis.id(), &bytes[..20]), Err(StartError::Genesis(_))));
+}
+
+// -------------------------------------------------------------- the owner's checkpoint
+
+#[test]
+fn a_checkpoint_of_the_owner_ends_a_branch_a_stolen_key_started() {
+    let w = world();
+    let (_, s1) = first(&w);
+    let intruder = [0xAB; 32];
+    let honest = records(&w);
+
+    // The stolen issuer key signs revision 2 with a place of the thief's own; the keeper, which
+    // still holds the same key, signs the honest revision 2. Readers split.
+    let mut stolen = draft(&w, &s1);
+    stolen.admissions.push(AdmissionRecord { channel: honest[0].channel, member: intruder, role: Role::Initiate, holder: [0xEE; 32], expires: NOW + DAY });
+    stolen.admissions.sort_by_key(|r| (r.channel, r.member, r.role == Role::Accept));
+    let stolen = stolen.seal();
+    let honest_b = draft(&w, &s1).seal();
+    let reader_a = accept(&s1, &stolen, NOW + 1).unwrap();
+    let reader_b = accept(&s1, &honest_b, NOW + 1).unwrap();
+    assert_ne!(reader_a.head(), reader_b.head());
+    assert!(reader_a.holders().contains_key(&intruder), "the thief's place is in");
+    assert_eq!(compare(&reader_a.position(), &reader_b.position()), Relation::Diverged);
+
+    // The owner delegates a new issuer key under epoch 2 and signs a checkpoint at revision 1.
+    let cp = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW + 5);
+    let next = under_epoch_2(&w, &s1).seal();
+    // Without the checkpoint neither branch can take the owner's revision 2.
+    assert!(accept(&reader_a, &next, NOW + 10).is_err());
+    assert!(accept(&reader_b, &next, NOW + 10).is_err());
+
+    let fresh = ChainState::start(w.genesis.id(), &w.genesis.encode()).unwrap();
+    let mut finals = Vec::new();
+    for r in [&reader_a, &reader_b, &fresh] {
+        let at_cp = apply_checkpoint(r, &cp, NOW + 6).expect("the checkpoint is taken");
+        assert_eq!((at_cp.epoch(), at_cp.number()), (2, 1));
+        assert_eq!(at_cp.head(), s1.head());
+        finals.push(accept(&at_cp, &next, NOW + 10).expect("the owner's line goes on"));
+    }
+    assert_eq!(finals[0], finals[1]);
+    assert_eq!(finals[1], finals[2], "three readers, one state");
+    assert!(!finals[0].holders().contains_key(&intruder), "what the stolen key widened is gone");
+
+    // The stolen key's epoch is out for everybody who took the checkpoint.
+    let again = draft(&w, &finals[0]).seal();
+    expect_refused(&w, &finals[0], "stolen key after the checkpoint", &again, &ChainError::EpochRegressed { seen: 2, got: 1 });
+}
+
+#[test]
+fn a_checkpoint_is_taken_only_when_it_is_the_owners_and_newer() {
+    let w = world();
+    let (_, s1) = first(&w);
+    let cp2 = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW + 5);
+    let at2 = apply_checkpoint(&s1, &cp2, NOW + 6).unwrap();
+
+    // Replayed by the provider, the same one again, and an older one: none puts a reader back.
+    assert_eq!(apply_checkpoint(&at2, &cp2, NOW + 7).unwrap_err(), ChainError::CheckpointNotNewer { have: 2, got: 2 });
+    let old = checkpoint_with(&w, 1, 1, &s1, s1.snapshot(), NOW + 5);
+    assert_eq!(apply_checkpoint(&at2, &old, NOW + 7).unwrap_err(), ChainError::CheckpointNotNewer { have: 2, got: 1 });
+    // A reader at epoch 1 does not take a checkpoint of epoch 1 either.
+    assert_eq!(apply_checkpoint(&s1, &old, NOW + 7).unwrap_err(), ChainError::CheckpointNotNewer { have: 1, got: 1 });
+
+    // Signed by the issuer, not the owner.
+    let forged = checkpoint_with(&w, 2, 3, &s1, s1.snapshot(), NOW + 5);
+    assert_eq!(apply_checkpoint(&s1, &forged, NOW + 7).unwrap_err(), ChainError::CheckpointNotOwner);
+    // The signature does not carry over to another body.
+    let mut edited = checkpoint_with(&w, 1, 3, &s1, s1.snapshot(), NOW + 5);
+    edited.checkpoint.body.number = 99;
+    assert_eq!(apply_checkpoint(&s1, &edited, NOW + 7).unwrap_err(), ChainError::CheckpointNotOwner);
+    // A state the hash does not cover (the provider swaps the places).
+    let mut swapped = checkpoint_with(&w, 1, 3, &s1, s1.snapshot(), NOW + 5);
+    swapped.state.holders.insert([0xAA; 32], [0xBB; 32]);
+    assert_eq!(apply_checkpoint(&s1, &swapped, NOW + 7).unwrap_err(), ChainError::CheckpointStateMismatch);
+    // Another topology; dated in the future; an impossible lease period.
+    let mut other = checkpoint_with(&w, 1, 3, &s1, s1.snapshot(), NOW + 5);
+    other.checkpoint.body.topology = TopologyId([9; 32]);
+    assert_eq!(apply_checkpoint(&s1, &other, NOW + 7).unwrap_err(), ChainError::WrongTopology);
+    let future = checkpoint_with(&w, 1, 3, &s1, s1.snapshot(), NOW + 10 * DAY);
+    assert_eq!(apply_checkpoint(&s1, &future, NOW + 7).unwrap_err(), ChainError::FromFuture);
+    let mut snap = s1.snapshot();
+    let k = *snap.holders.keys().next().unwrap();
+    // A place held by a key the same checkpoint revokes contradicts itself.
+    snap.revoked.insert(snap.holders[&k]);
+    assert_eq!(apply_checkpoint(&s1, &checkpoint_with(&w, 1, 3, &s1, snap, NOW + 5), NOW + 7).unwrap_err(), ChainError::HolderRevoked(k));
+    let mut zero = checkpoint_with(&w, 1, 3, &s1, s1.snapshot(), NOW + 5);
+    zero.checkpoint.body.lease_secs = 0;
+    zero.checkpoint = SignedCheckpoint::sign(&key(1), zero.checkpoint.body.clone(), [8; 32]);
+    assert_eq!(apply_checkpoint(&s1, &zero, NOW + 7).unwrap_err(), ChainError::BadLeaseSecs);
+}
+
+#[test]
+fn a_late_reader_starts_from_a_checkpoint_and_replays_old_revisions_as_of_their_place() {
+    let w = world();
+    let (_, s1) = first(&w);
+    let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW + 10).unwrap();
+    // The owner's checkpoint at revision 2; the reader joins 30 days later.
+    let cp = checkpoint_with(&w, 1, 1, &s2, s2.snapshot(), NOW + 20);
+    let later = NOW + 30 * DAY;
+    let fresh = ChainState::start(w.genesis.id(), &w.genesis.encode()).unwrap();
+    let st = apply_checkpoint(&fresh, &cp, later).unwrap();
+    assert_eq!((st.number(), st.epoch()), (2, 1));
+    assert_eq!(st.holders(), s2.holders());
+
+    // The delegation of revision 1 ran out in the meantime (NOW + 1 day); the revision is still
+    // valid as of its own date, so a reader that replays the chain from the genesis accepts it.
+    let mut d = draft(&w, &fresh);
+    d.delegation = deleg(&w, KeyRole::Issuer, 1, 2, 1, NOW + DAY);
+    let replayed = accept(&fresh, &d.seal(), later).expect("history is checked as of its place");
+    assert_eq!(replayed.number(), 1);
+    // A revision dated after the delegation ran out is not.
+    let mut d = draft(&w, &replayed);
+    d.delegation = deleg(&w, KeyRole::Issuer, 1, 2, 1, NOW + DAY);
+    d.body.issued_at = NOW + DAY + 1;
+    expect_refused_at(&replayed, "dated after the delegation", &d.seal(), later, &ChainError::Delegation(DelegationError::Expired));
+    // And the dates follow the order of the chain: an old key cannot slip in a backdated revision.
+    let mut d = draft(&w, &s2);
+    d.body.issued_at = NOW - DAY;
+    expect_refused_at(&s2, "backdated", &d.seal(), later, &ChainError::BeforePrevious);
+}
+
+fn expect_refused_at(st: &ChainState, name: &str, b: &Bundle, now: u64, want: &ChainError) {
+    let got = accept(st, b, now).expect_err(&format!("{name}: accepted"));
+    assert_eq!(&got, want, "{name}: refused for the wrong reason ({got})");
+}
+
+#[test]
+fn a_clock_turned_back_does_not_revive_an_old_proof() {
+    let w = world();
+    let (_, s0) = first(&w);
+    // The reader is shown the head at a time 3 days on.
+    let s1 = accept(&s0, &draft(&w, &s0).seal(), NOW + 3 * DAY).unwrap();
+    assert_eq!(s1.seen(), NOW + 3 * DAY);
+    // A later call with an earlier time does not take the highest time seen back.
+    let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW + 10).unwrap();
+    assert_eq!(s2.seen(), NOW + 3 * DAY);
+    let (l1, d1) = lease_for(&w, &s1, 4);
+    // Then somebody feeds it the time of the proof.
+    assert_eq!(verify_lease(&s1, &l1, &d1, NOW + 10), Err(LeaseError::Expired), "the proof ran out at NOW + 1 day");
+}
+
+// ---------------------------------------------------------------------------- the lease
+
+#[test]
+fn the_revision_limits_the_lease_and_the_lease_never_outlives_its_key() {
+    let w = world();
+    let (_, s0) = first(&w);
+    let mut d = draft(&w, &s0);
+    d.body.lease_secs = 3600;
+    let s1 = accept(&s0, &d.seal(), NOW).unwrap();
+    assert_eq!(s1.lease_secs(), 3600);
+    // The signer wrote a day; the revision allows an hour.
+    let (l, d1) = lease_for(&w, &s1, 4);
+    assert_eq!(verify_lease(&s1, &l, &d1, NOW + 10), Ok(NOW + 3600));
+    assert_eq!(verify_lease(&s1, &l, &d1, NOW + 3600), Err(LeaseError::Expired));
+    // A delegation that ends sooner ends the proof with it.
+    let short = deleg(&w, KeyRole::Lease, 1, 4, 1, NOW + 100);
+    assert_eq!(verify_lease(&s1, &l, &short, NOW + 10), Ok(NOW + 100));
+    assert_eq!(verify_lease(&s1, &l, &short, NOW + 100), Err(LeaseError::Expired));
+    assert_eq!(verify_lease(&s1, &l, &short, NOW + 101), Err(LeaseError::Delegation(DelegationError::Expired)));
+
+    // The period itself is bounded in the revision.
+    for bad in [0, MAX_LEASE_SECS + 1, u64::MAX] {
+        let mut d = draft(&w, &s0);
+        d.body.lease_secs = bad;
+        expect_refused(&w, &s0, "lease_secs out of range", &d.seal(), &ChainError::BadLeaseSecs);
+    }
+    let mut d = draft(&w, &s0);
+    d.body.lease_secs = MAX_LEASE_SECS;
+    assert!(accept(&s0, &d.seal(), NOW).is_ok());
+}
+
+// -------------------------------------------------------------------- versions and the reserved fields
+
+fn newer() -> Meta {
+    Meta { version: 2, min_reader: 2, ext: vec![] }
+}
+
+#[test]
+fn an_object_that_needs_a_newer_reader_is_refused_by_name_and_never_misread() {
+    let w = world();
+    let (b1, s1) = first(&w);
+    let reason = |e: ct_topology::codec::DecodeError| {
+        assert!(e.needs_newer_version(), "refused for another reason: {e}");
+        assert!(e.to_string().contains("newer version needed"));
+    };
+    let mut g = w.genesis.clone();
+    g.meta = newer();
+    reason(Genesis::decode(&g.encode()).unwrap_err());
+
+    let mut dbody = b1.delegation.body.clone();
+    dbody.meta = newer();
+    reason(SignedDelegation::decode(&SignedDelegation::sign(&key(1), dbody, [3; 32]).encode()).unwrap_err());
+
+    let (l, _) = lease_for(&w, &s1, 4);
+    let mut lbody = l.body.clone();
+    lbody.meta = newer();
+    reason(SignedLease::decode(&SignedLease::sign(&key(4), lbody, [6; 32]).encode()).unwrap_err());
+
+    let mut rbody = b1.revision.body.clone();
+    rbody.meta = newer();
+    reason(SignedRevision::decode(&SignedRevision::sign(&key(2), rbody, [5; 32]).encode()).unwrap_err());
+
+    let cp = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW);
+    let mut cbody = cp.checkpoint.body.clone();
+    cbody.meta = newer();
+    let cp_newer = CheckpointBundle { checkpoint: SignedCheckpoint::sign(&key(1), cbody, [8; 32]), state: cp.state.clone() };
+    reason(CheckpointBundle::decode(&cp_newer.encode()).unwrap_err());
+
+    let mut bundle = b1.clone();
+    let rep = RepairBody { meta: newer(), topology: w.genesis.id(), slot: [3; 32], old_holder: [1; 32], new_holder: [2; 32], number: 2 };
+    bundle.repairs = vec![SignedRepair::sign(&key(1), rep, [4; 32])];
+    reason(Bundle::decode(&bundle.encode()).unwrap_err());
+
+    // The position two readers exchange carries the same header.
+    let mut p = s1.position().encode();
+    p[0] = 2;
+    p[1] = 2;
+    reason(Position::decode(&p).unwrap_err());
+
+    // A threshold other than one is an owner's wish this build would not honour: refused, not ignored.
+    let mut multi = w.genesis.clone();
+    multi.threshold = 2;
+    reason(Genesis::decode(&multi.encode()).unwrap_err());
+}
+
+#[test]
+fn what_a_newer_writer_marks_as_ignorable_is_kept_verbatim_and_current_objects_have_no_extension() {
+    let w = world();
+    let (_, s0) = first(&w);
+    // Version 2 that an old reader may read (min_reader 1) with an extension block.
+    let ext = Meta { version: 2, min_reader: 1, ext: vec![1, 2, 3] };
+    let mut d = draft(&w, &s0);
+    d.body.meta = ext.clone();
+    d.delegation = SignedDelegation::sign(&key(1), Delegation { meta: ext.clone(), ..d.delegation.body.clone() }, [3; 32]);
+    let b = d.seal();
+    let decoded = Bundle::decode(&b.encode()).expect("readable by this build");
+    assert_eq!(decoded.revision.body.meta, ext);
+    assert_eq!(decoded.encode(), b.encode(), "the extension is kept, so signatures and the head still check");
+    let s1 = accept(&s0, &decoded, NOW).expect("accepted with the extension unread");
+    assert_eq!(*s1.head(), b.revision.head_hash());
+
+    // The same bytes in an object of the version this build writes are content nobody agreed on.
+    let mut body = b.revision.body.clone();
+    body.meta = Meta { version: 1, min_reader: 1, ext: vec![1] };
+    let e = SignedRevision::decode(&SignedRevision::sign(&key(2), body, [5; 32]).encode()).unwrap_err();
+    assert!(!e.needs_newer_version() && e.reason.contains("extension"), "{e}");
+    // A header that contradicts itself is damage, not a newer version.
+    for bad in [Meta { version: 1, min_reader: 0, ext: vec![] }, Meta { version: 1, min_reader: 2, ext: vec![] }] {
+        let mut body = b.revision.body.clone();
+        body.meta = bad;
+        let e = SignedRevision::decode(&SignedRevision::sign(&key(2), body, [5; 32]).encode()).unwrap_err();
+        assert!(e.reason.contains("malformed version header"), "{e}");
+    }
+    // The extension is bounded.
+    let mut body = b.revision.body.clone();
+    body.meta = Meta { version: 2, min_reader: 1, ext: vec![0; 257] };
+    let e = SignedRevision::decode(&SignedRevision::sign(&key(2), body, [5; 32]).encode()).unwrap_err();
+    assert_eq!(e.reason, "longer than allowed");
+}
+
+#[test]
+fn the_genesis_reserves_a_recovery_key_that_the_id_covers() {
+    let w = world();
+    let mut with = w.genesis.clone();
+    with.recovery = Some(key(5).public().clone());
+    assert_eq!(Genesis::decode(&with.encode()).unwrap(), with);
+    assert_ne!(with.id(), w.genesis.id(), "the id commits to it");
+    // Carried and unused: a reader of this build starts from it like from any other.
+    assert!(ChainState::start(with.id(), &with.encode()).is_ok());
+}
+
+// ------------------------------------------------------------------------- head and split views
+
+#[test]
+fn the_head_is_the_hash_of_the_body_so_a_resigned_revision_keeps_it() {
+    let w = world();
+    let (_, s0) = first(&w);
+    let d = draft(&w, &s0);
+    let a = SignedRevision::sign(&d.signer, d.body.clone(), [1; 32]);
+    let b = SignedRevision::sign(&d.signer, d.body.clone(), [2; 32]);
+    assert_ne!(a.signature.encode(), b.signature.encode(), "ML-DSA signatures are randomized");
+    assert_eq!(a.head_hash(), b.head_hash());
+    assert_eq!(a.head_hash(), a.body.head_hash());
+}
+
+#[test]
+fn two_readers_compare_positions_and_equivocation_has_a_proof() {
+    let w = world();
+    let (_, s1) = first(&w);
+    let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW).unwrap();
+    let p = |s: &ChainState| s.position();
+    assert_eq!(compare(&p(&s1), &p(&s1)), Relation::Same);
+    assert_eq!(compare(&p(&s1), &p(&s2)), Relation::PeerAhead);
+    assert_eq!(compare(&p(&s2), &p(&s1)), Relation::PeerBehind);
+    let mut other = p(&s1);
+    other.topology = TopologyId([5; 32]);
+    assert_eq!(compare(&p(&s1), &other), Relation::OtherTopology);
+    assert_eq!(Position::decode(&p(&s2).encode()).unwrap(), p(&s2));
+    assert!(Position::decode(&p(&s2).encode()[..20]).is_err());
+
+    // Two different revision 2s under one epoch, both signed by the delegated issuer.
+    let a = draft(&w, &s1).seal();
+    let mut d = draft(&w, &s1);
+    d.body.slices_root = [0x55; 32];
+    let b = d.seal();
+    let sa = accept(&s1, &a, NOW).unwrap();
+    let sb = accept(&s1, &b, NOW).unwrap();
+    assert_eq!(compare(&sa.position(), &sb.position()), Relation::Diverged);
+    let proof = prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&b.revision, &b.delegation)).expect("proof");
+    assert_eq!((proof.epoch, proof.number), (1, 2));
+    assert_eq!(proof.heads, [a.revision.head_hash(), b.revision.head_hash()]);
+
+    // The same revision signed twice is not equivocation.
+    let again = Bundle { revision: SignedRevision::sign(&key(2), a.revision.body.clone(), [99; 32]), ..a.clone() };
+    assert_eq!(prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&again.revision, &again.delegation)), Err(EquivocationError::SameRevision));
+    // Different numbers or epochs are a catch-up or an old branch, not proof.
+    let c = draft(&w, &s2).seal();
+    assert_eq!(prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&c.revision, &c.delegation)), Err(EquivocationError::DifferentNumber));
+    let e2 = under_epoch_2(&w, &s1).seal();
+    assert_eq!(prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&e2.revision, &e2.delegation)), Err(EquivocationError::DifferentEpoch));
+    // A revision nobody delegated cannot be part of a proof; the provider cannot frame the issuer.
+    let mut forged = b.clone();
+    forged.revision.body.slices_root = [0x66; 32];
+    assert_eq!(
+        prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&forged.revision, &forged.delegation)),
+        Err(EquivocationError::NotAValidRevision(1, ChainErrorKind::BadSignature))
+    );
+    let mut stranger = d_sign_with(&w, &s1, 6);
+    stranger.delegation = a.delegation.clone();
+    assert_eq!(
+        prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&stranger.revision, &stranger.delegation)),
+        Err(EquivocationError::NotAValidRevision(1, ChainErrorKind::IssuerNotDelegate))
+    );
+}
+
+fn d_sign_with(w: &World, st: &ChainState, seed: u8) -> Bundle {
+    let mut d = draft(w, st);
+    d.body.slices_root = [0x77; 32];
+    d.body.issuer = key(seed).public().fingerprint();
+    d.signer = key(seed);
+    d.seal()
+}
+
+// ------------------------------------------------------------------------------ naming keys
+
+#[test]
+fn a_machine_holds_keys_of_its_own_places_and_cannot_name_the_others() {
+    let id = TopologyId([1; 32]);
+    let (a, b) = (slot("api", 0), slot("api", 1));
+    let ka = slot_key(&id, &SECRET, &a);
+    assert_eq!(ref_of(&ka), slot_ref(&id, &SECRET, &a), "the machine names its own place from its key");
+    assert_ne!(ka, slot_key(&id, &SECRET, &b));
+    assert_ne!(ka, SECRET);
+    assert_ne!(ref_of(&ka), ka, "the name does not show the key");
+    // What the machine can try with what it holds: use its key where the secret goes.
+    assert_ne!(slot_ref(&id, &ka, &b), slot_ref(&id, &SECRET, &b));
+    // Places and channels are keyed apart.
+    let key_c = ChannelKey { connection: n("api-db"), acceptor: slot("db", 0), initiator: Some(a.clone()) };
+    let kc = channel_key(&id, &SECRET, &key_c);
+    assert_ne!(kc, ka);
+    assert_eq!(ref_of(&kc), channel_ref(&id, &SECRET, &key_c));
+    let other_channel = ChannelKey { initiator: Some(b), ..key_c.clone() };
+    assert_ne!(channel_key(&id, &SECRET, &other_channel), kc);
+    assert_ne!(channel_ref(&id, &ka, &other_channel), channel_ref(&id, &SECRET, &other_channel));
+}
+
+// ------------------------------------------------------------------------- bounded state
+
+fn filler_state(n: usize) -> CheckpointState {
+    let mut s = CheckpointState::default();
+    for i in 0..n {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        s.holders.insert(k, [0xF0; 32]);
+    }
+    s
+}
+
+#[test]
+fn the_places_a_reader_remembers_are_bounded_and_only_a_checkpoint_makes_room() {
+    let w = world();
+    let fresh = ChainState::start(w.genesis.id(), &w.genesis.encode()).unwrap();
+    let mut at = fresh.clone();
+    // A checkpoint at the limit is taken; one over is refused (as bytes and as a value).
+    let full = checkpoint_with(&w, 1, 1, &at, filler_state(MAX_HOLDERS), NOW);
+    at = apply_checkpoint(&at, &full, NOW).unwrap();
+    assert_eq!(at.holders().len(), MAX_HOLDERS);
+    let over = checkpoint_with(&w, 1, 1, &fresh, filler_state(MAX_HOLDERS + 1), NOW);
+    assert_eq!(apply_checkpoint(&fresh, &over, NOW).unwrap_err(), ChainError::TooLarge);
+    assert_eq!(CheckpointBundle::decode(&over.encode()).unwrap_err().reason, "more elements than allowed");
+    // A revision that would add places beyond the limit is refused.
+    let b = draft(&w, &at).seal();
+    assert_eq!(accept(&at, &b, NOW).unwrap_err(), ChainError::TooManyPlaces);
+    // The owner's checkpoint of a smaller state gives room again.
+    let room = checkpoint_with(&w, 1, 2, &at, CheckpointState::default(), NOW + 1);
+    let cleared = apply_checkpoint(&at, &room, NOW + 2).unwrap();
+    assert!(accept(&cleared, &under_epoch_2(&w, &cleared).seal(), NOW + 3).is_ok());
+
+    // One revision carries at most that many lines, and that many revoked keys.
+    let mut d = draft(&w, &fresh);
+    let line = d.admissions[0].clone();
+    d.admissions = vec![line; MAX_ADMISSIONS + 1];
+    assert_eq!(accept(&fresh, &d.seal(), NOW).unwrap_err(), ChainError::TooLarge);
+    let mut d = draft(&w, &fresh);
+    d.body.revoked = (0..=MAX_REVOKED as u32).map(|i| { let mut k = [0u8; 32]; k[..4].copy_from_slice(&i.to_be_bytes()); k }).collect();
+    assert_eq!(accept(&fresh, &d.seal(), NOW).unwrap_err(), ChainError::TooLarge);
+}
+
+// ------------------------------------------------------------------------- the end of the numbers
+
+#[test]
+fn nothing_overflows_at_the_last_value() {
+    let w = world();
+    let fresh = ChainState::start(w.genesis.id(), &w.genesis.encode()).unwrap();
+    let mut cp = checkpoint_with(&w, 1, u64::MAX, &fresh, CheckpointState::default(), u64::MAX);
+    cp.checkpoint.body.number = u64::MAX;
+    cp.checkpoint.body.head = [3; 32];
+    cp.checkpoint = SignedCheckpoint::sign(&key(1), cp.checkpoint.body.clone(), [8; 32]);
+    let end = apply_checkpoint(&fresh, &cp, u64::MAX).expect("the last number is a legal state");
+    assert_eq!((end.number(), end.epoch(), end.seen()), (u64::MAX, u64::MAX, u64::MAX));
+
+    // The revision after it cannot exist, and asking does not panic.
+    let mut d = draft(&w, &fresh);
+    d.body.number = u64::MAX;
+    d.body.prev = [3; 32];
+    d.body.epoch = u64::MAX;
+    d.delegation = deleg(&w, KeyRole::Issuer, 1, 2, u64::MAX, u64::MAX);
+    d.body.issued_at = u64::MAX;
+    assert_eq!(accept(&end, &d.seal(), u64::MAX).unwrap_err(), ChainError::NumberOverflow);
+
+    // Times at the end of the range: a proof dated at the last second, the clock at the last second.
+    let lease = SignedLease::sign(&key(4), Lease { meta: Meta::default(), topology: w.genesis.id(), epoch: u64::MAX, number: u64::MAX, head: [3; 32], issued_at: u64::MAX - 5, valid_until: u64::MAX }, [6; 32]);
+    let ld = SignedDelegation::sign(&key(1), Delegation { meta: Meta::default(), topology: w.genesis.id(), role: KeyRole::Lease, key: key(4).public().clone(), epoch: u64::MAX, not_after: u64::MAX }, [3; 32]);
+    assert_eq!(verify_lease(&end, &lease, &ld, u64::MAX), Err(LeaseError::Expired));
+    assert_eq!(verify_lease(&end, &lease, &ld, 0), Err(LeaseError::Expired), "the state has seen the last second");
+}
+
+// --------------------------------------------------------------------------- more fuzz
+
+#[test]
+fn fuzz_the_decoders_of_checkpoint_position_and_genesis_with_recovery() {
+    let w = world();
+    let (_, s1) = first(&w);
+    let cp = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW);
+    fuzz_bytes(11, &cp.encode(), |x| CheckpointBundle::decode(x).ok().map(|v| v.encode()), 1500);
+    fuzz_bytes(12, &s1.position().encode(), |x| Position::decode(x).ok().map(|v| v.encode()), 1500);
+    let mut g = w.genesis.clone();
+    g.recovery = Some(key(5).public().clone());
+    fuzz_bytes(13, &g.encode(), |x| Genesis::decode(x).ok().map(|v| v.encode()), 2000);
+    fuzz_bytes(14, &s1.snapshot().encode(), |x| CheckpointState::decode(x).ok().map(|v| v.encode()), 1500);
+    assert_eq!(CheckpointBundle::decode(&cp.encode()).unwrap(), cp);
+    // Places out of order are not one encoding.
+    let mut bytes = s1.snapshot().encode();
+    let (first, second) = (4, 4 + 64);
+    let a: Vec<u8> = bytes[first..first + 64].to_vec();
+    let b: Vec<u8> = bytes[second..second + 64].to_vec();
+    bytes[first..first + 64].copy_from_slice(&b);
+    bytes[second..second + 64].copy_from_slice(&a);
+    assert!(CheckpointState::decode(&bytes).unwrap_err().reason.contains("strictly increasing"));
 }

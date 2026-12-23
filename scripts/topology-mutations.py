@@ -31,23 +31,31 @@ def m(f, old, new, label=None):
 
 # revision.rs: accept
 rev = "revision.rs"
-m(rev, "b.delegation.verify(&state.genesis, KeyRole::Issuer, now).map_err(ChainError::Delegation)?;", "let _ = b.delegation.verify(&state.genesis, KeyRole::Issuer, now);")
+m(rev, "b.delegation.verify(&state.genesis, KeyRole::Issuer, rev.issued_at).map_err(ChainError::Delegation)?;", "let _ = b.delegation.verify(&state.genesis, KeyRole::Issuer, rev.issued_at);")
+m(rev, "b.delegation.verify(&state.genesis, KeyRole::Issuer, rev.issued_at).map_err(ChainError::Delegation)?;", "b.delegation.verify(&state.genesis, KeyRole::Issuer, now).map_err(ChainError::Delegation)?;", "delegation checked against now, not the place in the chain")
 for old in [
     "if rev.topology != id {",
     "if rev.issuer != b.delegation.body.key.fingerprint() {",
     "if b.delegation.body.key.verify(REVISION_DOMAIN, &rev.encode(), &b.revision.signature).is_err() {",
     "if rev.epoch != b.delegation.body.epoch {",
     "if rev.epoch < state.epoch {",
-    "if rev.number != state.number + 1 {",
+    "if rev.number != next {",
     "if rev.prev != state.head {",
     "if rev.issued_at > now.saturating_add(MAX_SKEW_SECS) {",
+    "if rev.issued_at.saturating_add(MAX_SKEW_SECS) < state.last_issued {",
+    "if !lease_secs_ok(rev.lease_secs) {",
+    "if b.admissions.len() > MAX_ADMISSIONS || rev.revoked.len() > MAX_REVOKED {",
     "if rev.admissions_hash != admissions_hash(&b.admissions) {",
     "if !state.revoked.is_subset(&revoked) {",
     "if revoked.contains(h) {",
     "if old != h {",
+    "if !revoked.contains(old) {",
     "if !used.contains(&r.body.slot) {",
+    "if holders.len() > MAX_HOLDERS {",
 ]:
     m(rev, old, "if false {")
+m(rev, "let Some(next) = state.number.checked_add(1) else { return Err(ChainError::NumberOverflow) };", "let next = state.number.wrapping_add(1);")
+m(rev, "let now = now.max(state.seen);\n\n    // Who signed", "let now = now;\n\n    // Who signed", "accept forgets the highest time seen")
 m(rev, "Some(prev) if prev != r.holder =>", "Some(prev) if false =>")
 m(rev, "&& state.genesis.owner.verify(REPAIR_DOMAIN, &r.body.encode(), &r.signature).is_ok();", "&& true;")
 m(rev, "&& r.body.number == rev.number", "&& true")
@@ -55,40 +63,86 @@ m(rev, "&& &r.body.old_holder == old", "&& true")
 m(rev, "&& &r.body.new_holder == h", "&& true")
 m(rev, "let ok = r.body.topology == id", "let ok = true")
 m(rev, "let mut holders = state.holders.clone();", "let mut holders = BTreeMap::new();")
+m(rev, "        revoked,\n        last_issued: rev.issued_at.max(state.last_issued),", "        revoked: BTreeSet::new(),\n        last_issued: rev.issued_at.max(state.last_issued),", "revoked keys are not carried on")
+m(rev, "last_issued: rev.issued_at.max(state.last_issued),", "last_issued: 0,", "last issue date is not carried on")
+# revision.rs: head, start, checkpoint, positions
+m(rev, "    pub fn head_hash(&self) -> [u8; 32] {\n        self.body.head_hash()", "    pub fn head_hash(&self) -> [u8; 32] {\n        sha(HEAD_DOMAIN, &[&self.encode()])", "head covers the signature")
+m(rev, "if genesis.id() != expected {", "if false {")
+for old in [
+    "if cp.topology != state.id() {",
+    "if state.genesis.owner.verify(CHECKPOINT_DOMAIN, &cp.encode(), &c.checkpoint.signature).is_err() {",
+    "if c.state.hash() != cp.state_hash {",
+    "if !state.is_fresh() && cp.epoch <= state.epoch {",
+    "if cp.issued_at > now.saturating_add(MAX_SKEW_SECS) {",
+    "if !lease_secs_ok(cp.lease_secs) {",
+    "if c.state.holders.len() > MAX_HOLDERS || c.state.revoked.len() > MAX_REVOKED {",
+]:
+    m(rev, old, "if false {")
+m(rev, "find(|(_, h)| c.state.revoked.contains(*h))", "find(|(_, h)| false && c.state.revoked.contains(*h))")
+m(rev, "epoch: cp.epoch,\n        number: cp.number,", "epoch: state.epoch,\n        number: cp.number,", "checkpoint does not set the epoch")
+m(rev, "if !strictly_after(&last, &slot) {", "if false {")
+m(rev, "if mine.head == theirs.head { Relation::Same } else { Relation::Diverged }", "Relation::Same")
+m(rev, "} else if mine.number < theirs.number {", "} else if mine.number > theirs.number {")
+m(rev, "if version != crate::codec::FORMAT_VERSION {", "if false {")
+for old in [
+    "if a.0.body.epoch != b.0.body.epoch {",
+    "if a.0.body.number != b.0.body.number {",
+    "if heads[0] == heads[1] {",
+    "if rev.body.topology != g.id() {",
+    "if rev.body.issuer != d.body.key.fingerprint() {",
+    "if d.body.key.verify(REVISION_DOMAIN, &rev.body.encode(), &rev.signature).is_err() {",
+    "if rev.body.epoch != d.body.epoch {",
+]:
+    m(rev, old, "if false {")
+m(rev, "d.verify(g, KeyRole::Issuer, rev.body.issued_at).map_err(ChainErrorKind::Delegation)?;", "let _ = d.verify(g, KeyRole::Issuer, rev.body.issued_at);")
 # revision.rs: check_content
 m(rev, "    if rev.admissions_hash != admissions_hash(admissions) {\n        return Err(ChainError::AdmissionsHashMismatch);\n    }\n    if hash_bytes", "    if hash_bytes")
 m(rev, "if hash_bytes(topology_bytes) != rev.topology_hash {", "if false {")
 m(rev, "if !granted.contains(&r.order_key()) {", "if false {")
-m(rev, "sha(REF_OUTER, &[secret, &inner])", "sha(REF_OUTER, &[&inner])", "refs do not depend on the naming secret")
-# genesis.rs: delegation
+# revision.rs: opaque names
+m(rev, "let mut all: Vec<&[u8]> = vec![master, &topology.0, &k];", "let mut all: Vec<&[u8]> = vec![&topology.0, &k];", "name keys do not depend on the naming secret")
+m(rev, "sha(NAME_REF, &[key])", "*key", "a name is its key")
+# codec.rs: versions
+cod = "codec.rs"
+m(cod, "if min_reader == 0 || min_reader > version {", "if false {")
+m(cod, "if min_reader > FORMAT_VERSION {", "if false {")
+m(cod, "if head.0 <= FORMAT_VERSION && !ext.is_empty() {", "if false {")
+# genesis.rs
 gen = "genesis.rs"
+m(gen, "if threshold != 1 {", "if false {")
 for old in [
     "if self.body.topology != genesis.id() {",
     "if self.body.role != role {",
     "if genesis.owner.verify(DELEGATION_DOMAIN, &self.body.encode(), &self.signature).is_err() {",
-    "if now > self.body.not_after {",
+    "if at > self.body.not_after {",
 ]:
     m(gen, old, "if false {")
 # lease.rs
 ls = "lease.rs"
-m(ls, "delegation.verify(&state.genesis, KeyRole::Lease, now).map_err(LeaseError::Delegation)?;", "let _ = delegation.verify(&state.genesis, KeyRole::Lease, now);")
+m(ls, "delegation.verify(state.genesis(), KeyRole::Lease, now).map_err(LeaseError::Delegation)?;", "let _ = delegation.verify(state.genesis(), KeyRole::Lease, now);")
+m(ls, "let now = now.max(state.seen());", "let now = now;", "lease forgets the highest time seen")
 for old in [
     "if l.topology != state.id() {",
-    "if delegation.body.epoch != state.epoch {",
-    "if l.epoch != state.epoch {",
+    "if delegation.body.epoch != state.epoch() {",
+    "if l.epoch != state.epoch() {",
     "if delegation.body.key.verify(LEASE_DOMAIN, &l.encode(), &lease.signature).is_err() {",
-    "if l.number != state.number {",
-    "if l.head != state.head {",
+    "if l.number != state.number() {",
+    "if l.head != *state.head() {",
     "if l.issued_at > now.saturating_add(MAX_SKEW_SECS) {",
     "if l.valid_until <= l.issued_at {",
     "if l.valid_until - l.issued_at > MAX_LEASE_SECS {",
-    "if now >= l.valid_until {",
+    "if now >= end {",
 ]:
     m(ls, old, "if false {")
+m(ls, ".min(delegation.body.not_after);", ";", "lease outlives its delegation")
+m(ls, "l.valid_until.min(l.issued_at.saturating_add(state.lease_secs().min(MAX_LEASE_SECS)))", "l.valid_until", "lease ignores the period of the revision")
 # validate.rs: silence each error rule in turn
 CLOSURE = "let mut add = |sev, code, element: String, message: String| out.push(Finding { severity: sev, code, element, message });"
 for code in sorted(set(re.findall(r"add\(err, Code::(\w+)", (SRC / "validate.rs").read_text()))):
     m("validate.rs", CLOSURE, "let mut add = |sev, code, element: String, message: String| if code != Code::%s { out.push(Finding { severity: sev, code, element, message }) };" % code, "validate: rule %s silenced" % code)
+m("validate.rs", ".map(|s| machines_at_most(kind_of(s)))", ".map(|_| 1u64)", "star cap counts nodes")
+m("validate.rs", "count(to).saturating_mul(count(from)).saturating_mul(2)", "count(to).saturating_mul(count(from))", "pair lines undercounted")
+m("validate.rs", "count(hub).saturating_mul(openers.saturating_add(1))", "count(hub).saturating_mul(openers)", "star lines undercounted")
 # diff.rs: each widening mark
 dif = "diff.rs"
 m(dif, 'out.push(c(ChangeKind::Added, format!("connection {n}"), "added", true));', 'out.push(c(ChangeKind::Added, format!("connection {n}"), "added", false));')
