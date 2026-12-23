@@ -106,5 +106,43 @@ exit 3' > "$T/alert.sh"
 run_verify "$T/bin1"; rc=$?
 check "Alarmkommando schlaegt fehl: Exit bleibt 1" test $rc -eq 1
 
+# ---- (8) Profil ohne Keycloak (AP-07): der Snapshot traegt keinen Dump und gilt trotzdem als wiederherstellbar;
+#      ohne Angabe im Manifest (aeltere Snapshots) und mit "keycloak": true bleibt der Dump Pflicht.
+remanifest() { # remanifest <dir> <manifest-json> <dump 0|1>
+  mksnap "$1"; mkdir -p "$1/x" && tar xzf "$1/snap.tar.gz" -C "$1/x"
+  printf '%s\n' "$2" > "$1/x/MANIFEST.json"
+  [ "$3" = 1 ] || rm "$1/x/keycloak.pgdump"
+  tar czf "$1/snap.tar.gz" -C "$1/x" .
+}
+remanifest "$T/nokc" '{"keycloak": false}' 0
+mkshims "$T/bin8" "$T/nokc"
+run_verify "$T/bin8"; rc=$?
+check "Profil ohne Keycloak: Exit 0 ($(tail -1 "$T/out" | cut -c1-90))" test $rc -eq 0
+check "Profil ohne Keycloak: kein Alarm" test ! -s "$T/alarm"
+check "Profil ohne Keycloak: der Dump wird nicht angefasst (kein pg_restore)" bash -c '! grep -q "TABLE DATA" "$1"' _ "$T/out"
+
+remanifest "$T/oldmanifest" '{}' 0
+mkshims "$T/bin9" "$T/oldmanifest"
+run_verify "$T/bin9"; rc=$?
+check "Manifest ohne Profilangabe und ohne Dump: Exit 1, Meldung nennt keycloak.pgdump" bash -c "[ $rc -eq 1 ] && grep -q 'fehlen Pflichtdateien: keycloak.pgdump' '$T/out'"
+
+remanifest "$T/kctrue" '{"keycloak": true}' 0
+mkshims "$T/bin10" "$T/kctrue"
+run_verify "$T/bin10"; rc=$?
+check "Profil mit Keycloak, Dump fehlt: Exit 1, Meldung nennt keycloak.pgdump" bash -c "[ $rc -eq 1 ] && grep -q 'fehlen Pflichtdateien: keycloak.pgdump' '$T/out'"
+
+remanifest "$T/kcgood" '{"keycloak": true}' 1
+mkshims "$T/bin11" "$T/kcgood"
+run_verify "$T/bin11"; rc=$?
+check "Profil mit Keycloak und Dump: Exit 0, Dump wurde geprueft" bash -c "[ $rc -eq 0 ] && grep -q 'Keycloak-Dump: 25 Tabellen' '$T/out'"
+
+# ---- (9) Profil-Entscheidung des Backups (lib-backup.sh)
+# shellcheck source=./lib-backup.sh
+source "$HERE/lib-backup.sh"
+printf 'KC_ADMIN_PASSWORD=x\n' > "$T/env.kc"; : > "$T/env.base"
+check "Profil: Container da -> Keycloak" test "$(backup_keycloak_profile 1 "$T/env.kc")" = 1
+check "Profil: kein Container, .env ohne Keycloak -> Grundprofil" test "$(backup_keycloak_profile 0 "$T/env.base")" = 0
+check "Profil: kein Container, aber .env richtet Keycloak ein -> Abbruch statt Snapshot ohne Konten" bash -c 'source "$1"; ! backup_keycloak_profile 0 "$2" >/dev/null' _ "$HERE/lib-backup.sh" "$T/env.kc"
+
 if [ "$FAILS" -ne 0 ]; then echo "$FAILS Test(s) fehlgeschlagen"; exit 1; fi
 echo "alle Tests gruen"

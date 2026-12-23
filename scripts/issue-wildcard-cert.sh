@@ -35,8 +35,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT/docker/deploy/.env"
-PORTAL_PUBLIC_HOST="${PORTAL_PUBLIC_HOST:-bunsenbrenner.org}"
-ACME_EMAIL="${ACME_EMAIL:-scimbe@gmail.com}"
+# Both name an operator and have no default: the deployment's own .env supplies them (deploy-selfhost.sh
+# --frontdoor keeps them there), or export them for this run.
+. "$ROOT/scripts/lib-operator-values.sh"
+PORTAL_PUBLIC_HOST="$(operator_value PORTAL_PUBLIC_HOST "$ENV_FILE")"
+ACME_EMAIL="$(operator_value ACME_EMAIL "$ENV_FILE")"
 WILDCARD_CERT_DIR="${WILDCARD_CERT_DIR:-$HOME/ct-certs/wildcard}"
 STAGING=0
 SKIP_CERT=0
@@ -68,6 +71,8 @@ done
 DESEC_TOKEN="$(grep -E '^DESEC_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2- || true)"
 [ -n "$DESEC_TOKEN" ] || die "DESEC_TOKEN not found in $ENV_FILE (see docs/dns01-desec.md)"
 export DESEC_TOKEN
+[ -n "$PORTAL_PUBLIC_HOST" ] || die "PORTAL_PUBLIC_HOST is not set (not in the environment nor in $ENV_FILE; it names an operator and has no default)"
+[ -n "$ACME_EMAIL" ] || die "ACME_EMAIL is not set (not in the environment nor in $ENV_FILE; it names an operator and has no default)"
 
 WILDCARD_HOST="*.$PORTAL_PUBLIC_HOST"
 log "issuing the shared wildcard cert for $WILDCARD_HOST"

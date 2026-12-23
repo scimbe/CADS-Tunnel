@@ -17,6 +17,7 @@ check() { local d="$1"; shift; if "$@"; then echo "ok   - $d"; else echo "FAIL -
 # Das Skript leitet ROOT aus seinem eigenen Pfad ab: Kopie in einen Mini-Baum mit .env.
 mkdir -p "$T/root/scripts" "$T/root/docker/deploy" "$T/bin"
 cp "$SRC" "$T/root/scripts/authorize-pipeline.sh"
+cp "$(dirname "$SRC")/lib-operator-values.sh" "$T/root/scripts/"
 echo "CT_EDGE_ADMIN_TOKEN=adm-test-secret" > "$T/root/docker/deploy/.env"
 cat > "$T/bin/curl" <<'SH'
 #!/usr/bin/env bash
@@ -51,7 +52,7 @@ SH
 cat > "$T/root/scripts/lib-acme.sh" <<'SH'
 issue_cert() { echo "issue_cert $*" >> "$CURL_LOG"; return "${ISSUE_RC:-0}"; }
 SH
-run() { : > "$T/curl.log"; CURL_LOG="$T/curl.log" PATH="$T/bin:$PATH" PORTAL_PUBLIC_HOST=portal.example "$@" 2>&1; }
+run() { : > "$T/curl.log"; CURL_LOG="$T/curl.log" PATH="$T/bin:$PATH" PORTAL_PUBLIC_HOST=portal.example ACME_EMAIL=ops@example.org "$@" 2>&1; }
 SCR="$T/root/scripts/authorize-pipeline.sh"
 
 # (a) DESEC_TOKEN fehlt: Fehlermeldung sichtbar, kein curl.
@@ -78,6 +79,14 @@ check "#904: Vollauf endet mit Exit 0" test "$RC_D" -eq 0
 check "#904: Reihenfolge issue_cert, authorize-host, enroll/issue" \
   bash -c 'test "$(grep -oE "^issue_cert|authorize-host|enroll/issue" "$1" | tr "\n" " ")" = "issue_cert authorize-host enroll/issue "' _ "$T/curl.log"
 check "#904: Routing- und Join-Token stehen in der Ausgabe" bash -c 'grep -qE "^CT_AGENT_TOKEN=[0-9a-f]{64}$" <<<"$1" && grep -q "join-token-xyz" <<<"$1"' _ "$OUT_D"
+
+# (e) AP-07: Betreiberwerte haben keine Vorgabe -- fehlt einer, nennt die Meldung seinen Namen.
+: > "$T/curl.log"
+OUT_E="$(CURL_LOG="$T/curl.log" PATH="$T/bin:$PATH" bash "$SCR" pipe.example.org tenant-a 2>&1)"; RC_E=$?
+check "AP-07: ohne PORTAL_PUBLIC_HOST: Fehler mit dem Namen des Werts" bash -c 'test "$1" -ne 0 && grep -q "PORTAL_PUBLIC_HOST is not set" <<<"$2"' _ "$RC_E" "$OUT_E"
+OUT_E="$(CURL_LOG="$T/curl.log" PATH="$T/bin:$PATH" PORTAL_PUBLIC_HOST=portal.example bash "$SCR" pipe.example.org tenant-a 2>&1)"; RC_E=$?
+check "AP-07: ohne ACME_EMAIL: Fehler mit dem Namen des Werts" bash -c 'test "$1" -ne 0 && grep -q "ACME_EMAIL is not set" <<<"$2"' _ "$RC_E" "$OUT_E"
+check "AP-07: beide Fehler kamen vor jedem Edge-Aufruf" test ! -s "$T/curl.log"
 
 [ "$FAILS" -eq 0 ] || { echo "$FAILS Pruefung(en) fehlgeschlagen"; exit 1; }
 echo "alle Pruefungen gruen"

@@ -36,8 +36,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT/docker/deploy/.env"
-PORTAL_PUBLIC_HOST="${PORTAL_PUBLIC_HOST:-bunsenbrenner.org}"
-ACME_EMAIL="${ACME_EMAIL:-scimbe@gmail.com}"
+# Both name an operator and have no default: the deployment's own .env supplies them (deploy-selfhost.sh
+# --frontdoor keeps them there), or export them for this run.
+. "$ROOT/scripts/lib-operator-values.sh"
+PORTAL_PUBLIC_HOST="$(operator_value PORTAL_PUBLIC_HOST "$ENV_FILE")"
+ACME_EMAIL="$(operator_value ACME_EMAIL "$ENV_FILE")"
 STAGING=0
 SKIP_CERT=0
 
@@ -96,6 +99,8 @@ env_get() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true; }
 # nobody saw and burned a join token, and every retry authorized yet another token. The
 # DNS-01 cert does not depend on the authorization, so it comes first and is cached
 # (issue_cert skips issuance while the files are valid), which makes a retry cheap.
+[ -n "$PORTAL_PUBLIC_HOST" ] || die "PORTAL_PUBLIC_HOST is not set (not in the environment nor in $ENV_FILE; it names an operator and has no default)"
+[ "$SKIP_CERT" = "1" ] || [ -n "$ACME_EMAIL" ] || die "ACME_EMAIL is not set (not in the environment nor in $ENV_FILE; it names an operator and has no default)"
 ADMIN_TOKEN="$(env_get CT_EDGE_ADMIN_TOKEN)"
 [ -n "$ADMIN_TOKEN" ] || die "CT_EDGE_ADMIN_TOKEN not found in $ENV_FILE"
 

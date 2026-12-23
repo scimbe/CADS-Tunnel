@@ -115,6 +115,34 @@ use it. Set both `CT_EDGE_IPV4_DEFAULT` and `CT_EDGE_IPV4_RELAY` (no defaults; c
 from `docker inspect` of the running edge before the first use). Both networks must already
 exist with a subnet that contains these addresses.
 
+**Values that name an operator have no default (AP-07).** A deployment that forgot one must stop and say which, not
+fall back to somebody else's domain, mailbox, IP or backup repository. `scripts/check-provider-neutral.py` is red when
+one comes back as a default.
+
+| value | where it is read | when it is required |
+|---|---|---|
+| `PORTAL_PUBLIC_HOST` | `deploy-selfhost.sh`, `issue-wildcard-cert.sh`, `authorize-pipeline.sh` | `--frontdoor`; kept in `docker/deploy/.env` |
+| `CT_CP_DNS_EDGE_IP` | `compose.selfhost.yml`, `deploy-selfhost.sh` | `--frontdoor`; kept in `.env` (the edge's public IP, the target of auto-created tunnel hostnames) |
+| `ACME_EMAIL` | `deploy-selfhost.sh`, `issue-wildcard-cert.sh`, `authorize-pipeline.sh` | whenever a certificate is issued (not with `--skip-cert`); kept in `.env` |
+| `CT_CHANNEL_BROKER` | control plane (`main.rs`) | when `CT_BRIDGE_HOLDER_KEY`/`CT_BRIDGE_NOISE_KEY` are set; unset, the log names it and the bridge dialer stays off |
+| `CADS_BACKUP_REPO` | `backup-selfhost.sh` (not with `--no-push`), `restore-selfhost.sh` | always for a push and for a restore |
+
+The paths `CADS_BACKUP_PASSFILE` (`~/.config/cads-backup/passphrase`), `CADS_TUNNEL_SRC` (the checkout the script lives
+in), `CADS_CERT_DIRS` (`~/ct-certs`) and `CADS_CERT_PARENT` (`~`) now follow the invoking user instead of a fixed
+`/home/<name>`; a host that kept the old layout sets them explicitly.
+
+**Before this reaches an existing installation**, set each value explicitly there: put `CT_CP_DNS_EDGE_IP` and
+`ACME_EMAIL` into `docker/deploy/.env` (`PORTAL_PUBLIC_HOST` is already persisted by earlier deploys), `CT_CHANNEL_BROKER`
+into the control plane's environment if the bridge dialer is in use, and `CADS_BACKUP_REPO` into the cron environment of
+`backup-selfhost.sh`, `backup-verify.sh` and any restore. Snapshots taken before this change lack
+`CT_CP_DNS_EDGE_IP` in their `deploy.env`: `restore-selfhost.sh` checks that before it stops anything and names the
+value; pass it as an environment variable for that restore.
+
+**Backup and restore per profile.** The Keycloak dump belongs to a snapshot only when the deployment runs Keycloak:
+`backup-selfhost.sh` records `"keycloak": true|false` in `MANIFEST.json`, `backup-verify.sh` and `restore-selfhost.sh`
+follow it, and a manifest without the field (older snapshots) still demands the dump. A deployment whose `.env` configures
+Keycloak but whose database container is gone is refused, not backed up without its accounts.
+
 ### Hosted (Kubernetes)
 
 Before `apply`, create the two out-of-band Secrets the base needs (never
