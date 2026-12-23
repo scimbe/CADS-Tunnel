@@ -32,10 +32,6 @@ pub struct KeyedRateLimiter<K> {
     /// Opt-in (see [`Self::with_max_tracked_keys_protecting_penalised`]): at capacity, never
     /// evict an entry that is over its limit in favour of a fresh key.
     protect_penalised: bool,
-    /// Protect mode only: the window in which a fresh key could not be tracked because every
-    /// tracked entry was over its limit. While it is the current window, [`Self::over_limit`]
-    /// answers `true` for untracked keys too (the global backstop).
-    saturated_window: Option<u64>,
 }
 
 impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
@@ -47,7 +43,6 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
             max_tracked_keys: None,
             insertion_order: VecDeque::new(),
             protect_penalised: false,
-            saturated_window: None,
         }
     }
 
@@ -63,7 +58,6 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
             max_tracked_keys: Some(max_tracked_keys),
             insertion_order: VecDeque::new(),
             protect_penalised: false,
-            saturated_window: None,
         }
     }
 
@@ -72,8 +66,9 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
     /// an attacker push a penalised key out with `max_tracked_keys` fresh ones and start over.
     /// Here, at capacity, the oldest entry that is **not** over its limit is evicted; an
     /// over-limit entry is never evicted for a fresh key. If every tracked entry is over its
-    /// limit the fresh key is not tracked at all and, as a global backstop, every untracked key
-    /// reports [`Self::over_limit`] until the window ends. Only meaningful with a window
+    /// limit the fresh key is not tracked for the rest of the window and stays allowed:
+    /// refusing every unknown source at that point would let whoever holds enough addresses
+    /// (one IPv6 /48 has 65536 /64s) lock everybody else out. Only meaningful with a window
     /// index that advances (a penalised entry then expires with its window).
     pub fn with_max_tracked_keys_protecting_penalised(max_per_window: u32, max_tracked_keys: usize) -> Self {
         let mut l = Self::with_max_tracked_keys(max_per_window, max_tracked_keys);
@@ -136,8 +131,7 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
                         self.insertion_order.push_front(k);
                     }
                     if !evicted {
-                        // Every tracked key is penalised: track nothing new, raise the backstop.
-                        self.saturated_window = Some(window);
+                        // Every tracked key is penalised: keep them all, do not track this one.
                         return true;
                     }
                 } else if self.counters.len() >= cap {
@@ -180,7 +174,7 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
     pub fn over_limit(&self, key: &K, window: u64) -> bool {
         match self.counters.get(key) {
             Some((w, count)) => *w == window && *count >= self.max_per_window,
-            None => self.protect_penalised && self.saturated_window == Some(window),
+            None => false,
         }
     }
 }
@@ -228,16 +222,20 @@ mod tests {
     }
 
     #[test]
-    fn saturated_table_sheds_untracked_keys_for_the_rest_of_the_window_only() {
+    fn a_table_full_of_penalised_keys_keeps_them_and_does_not_lock_out_everybody_else() {
         let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(1, 3);
         for k in 0..3u32 {
             let _ = rl.allow(&k, 7); // each now at its limit
         }
-        assert!(!rl.over_limit(&99, 7), "no backstop before a fresh key was turned away");
-        let _ = rl.allow(&99, 7); // table is all penalised: nothing to evict
-        assert!(rl.over_limit(&99, 7) && rl.over_limit(&100, 7), "global backstop engaged");
-        assert!(!rl.over_limit(&100, 8), "a new window clears it");
-        assert!(rl.allow(&100, 8));
+        for k in 50..90u32 {
+            assert!(rl.allow(&k, 7), "a fresh source is served");
+            assert!(!rl.over_limit(&k, 7) && !rl.over_limit(&1000, 7), "and nobody unknown is penalised");
+        }
+        for k in 0..3u32 {
+            assert!(rl.over_limit(&k, 7), "the penalised keys stay penalised");
+        }
+        assert!(rl.allow(&100, 8), "the next window starts clean");
+        assert!(!rl.over_limit(&0, 8));
     }
 
     #[test]

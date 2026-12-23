@@ -365,9 +365,9 @@ impl JoinRefusalPenalty {
     ///
     /// This is the number that says how close the penalty runs to its bound. At the bound
     /// the table evicts the oldest entry that is NOT over its budget; an over-budget entry
-    /// is never evicted for a fresh source (finding 12), and if every tracked entry is
-    /// penalised a global backstop sheds untracked sources for the rest of the window. A
-    /// saturated table still means sources below the budget are forgotten oldest-first.
+    /// is never evicted for a fresh source. If every tracked entry is penalised, further
+    /// sources are served but not counted until the window ends. A saturated table still
+    /// means sources below the budget are forgotten oldest-first.
     pub fn tracked_ips(&self) -> usize {
         self.limiter.lock_safe().tracked_keys()
     }
@@ -5512,12 +5512,12 @@ mod tests {
         assert_eq!(p.max_tracked_ips(), JOIN_REFUSAL_MAX_TRACKED_IPS);
 
         // The bound used to cost exactly this: the abusive IP was pushed out FIFO by traffic
-        // that was individually harmless and was no longer shed (the audit's finding 12). Now
+        // that was individually harmless and was no longer shed (an earlier review). Now
         // an over-budget entry is never evicted for a fresh one, so the penalty holds while the
         // table is saturated; the metric above still says how close to the bound it runs.
         assert!(
             p.penalized(victim, window),
-            "a saturated table must not drop an already-penalized IP (finding 12)"
+            "a saturated table must not drop an already-penalized IP"
         );
     }
 
