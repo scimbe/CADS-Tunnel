@@ -417,6 +417,20 @@ pub async fn client_tunnel_stream<P>(
 where
     P: AsyncRead + AsyncWrite + Unpin,
 {
+    let session = client_tunnel_stream_setup(conn, token, cap, client_private, setup_deadline).await?;
+    client_tunnel_stream_bridge(session, app).await
+}
+
+/// The stream open, rendezvous and Noise handshake of [`client_tunnel_stream`]: everything that
+/// happens before the first byte of the local connection is used. A failure here leaves the local
+/// connection untouched, so the caller may try again on another QUIC connection (#1259).
+pub(crate) async fn client_tunnel_stream_setup(
+    conn: &Connection,
+    token: &RoutingToken,
+    cap: &Capability,
+    client_private: &[u8; 32],
+    setup_deadline: Duration,
+) -> Result<TunnelSession, BoxError> {
     // Bound the stream open, the rendezvous and the Noise handshake with `setup_deadline`,
     // mirroring the one-shot timed tunnels (issue #123): if the edge accepts the connection but
     // never relays (no agent for the token, or a stalled/hostile edge), setup fails fast instead
@@ -453,6 +467,22 @@ where
         Err(_) => return Err(tunnel_timeout_error(setup_deadline)),
     };
 
+    Ok(TunnelSession { transport, send, recv })
+}
+
+/// An established tunnel stream: Noise session plus the QUIC stream halves.
+pub(crate) struct TunnelSession {
+    transport: ct_common::noise::NoiseTransport,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+}
+
+/// Bridge the local `app` stream to the Origin over an established [`TunnelSession`].
+pub(crate) async fn client_tunnel_stream_bridge<P>(session: TunnelSession, app: P) -> Result<(), BoxError>
+where
+    P: AsyncRead + AsyncWrite + Unpin,
+{
+    let TunnelSession { transport, send, recv } = session;
     // Bridge the local app stream <-> the Origin over the Noise session.
     let cipher = join(recv, send);
     noise_pump(transport, cipher, app).await?;
@@ -546,20 +576,42 @@ pub async fn client_forward(
         let cap = cap.clone();
         let shared_conn = shared_conn.clone();
         tokio::spawn(async move {
-            match client_forward_conn(&shared_conn, edge_addr, edge_cert, setup_deadline).await {
-                Ok(conn) => {
-                    // Never `conn.close()` here -- it's shared; closing it here would
-                    // sever every OTHER local connection currently riding it. A dead
-                    // connection is naturally noticed and redialed by the next accept's
-                    // own `client_forward_conn` call via `close_reason()`.
-                    if let Err(e) =
-                        client_tunnel_stream(&conn, &token, &cap, &client_private, sock, setup_deadline)
-                            .await
+            let mut sock = sock;
+            // Never `conn.close()` here -- the connection is shared; closing it would sever
+            // every OTHER local connection riding it. A dead connection is redialed by the
+            // next call's `client_forward_conn` via `close_reason()`.
+            let conn = match client_forward_conn(&shared_conn, edge_addr, edge_cert.clone(), setup_deadline).await {
+                Ok(c) => c,
+                Err(e) => return eprintln!("ct-client: forward dial failed: {e}"),
+            };
+            let session = match client_tunnel_stream_setup(&conn, &token, &cap, &client_private, setup_deadline).await {
+                Ok(s) => s,
+                Err(first) => {
+                    // #1259: the setup failed on a connection other local connections may have
+                    // used before (an edge that serves one stream per connection answers the
+                    // second stream with silence; a connection that died between two calls).
+                    // The local connection has not been touched yet, so drop that connection
+                    // from the cache and try once more on a fresh one. An edge that cannot
+                    // serve a fresh connection fails here too, and the error is reported.
                     {
-                        eprintln!("ct-client: forwarded connection ended: {e}");
+                        let mut guard = shared_conn.lock().await;
+                        if guard.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id()) {
+                            *guard = None;
+                        }
+                    }
+                    eprintln!("ct-client: tunnel setup failed on a shared connection ({first}); dialing again");
+                    let conn = match client_forward_conn(&shared_conn, edge_addr, edge_cert, setup_deadline).await {
+                        Ok(c) => c,
+                        Err(e) => return eprintln!("ct-client: forward dial failed: {e}"),
+                    };
+                    match client_tunnel_stream_setup(&conn, &token, &cap, &client_private, setup_deadline).await {
+                        Ok(s) => s,
+                        Err(e) => return eprintln!("ct-client: forwarded connection ended: {e}"),
                     }
                 }
-                Err(e) => eprintln!("ct-client: forward dial failed: {e}"),
+            };
+            if let Err(e) = client_tunnel_stream_bridge(session, &mut sock).await {
+                eprintln!("ct-client: forwarded connection ended: {e}");
             }
         });
     }
