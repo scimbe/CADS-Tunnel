@@ -56,6 +56,12 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
     ignore:
+      # A new major version (for 0.x: a new minor) of a library is a migration with its own review,
+      # and for the crypto and wire libraries a compatibility question between old and new agents.
+      # Left out here so that such pull requests do not pile up red; security-audit.yml reports
+      # daily when a version we use has a known vulnerability, whatever its major version.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
       # Own repositories, pinned together by tag and raised deliberately.
       - dependency-name: ct-agent
       - dependency-name: manifest-core
