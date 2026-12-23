@@ -3034,6 +3034,8 @@ async fn admit_tcp_agent_a<S>(
     state: &EdgeState<Connection>,
     tcp_agent_cap: Option<&ConnectionCap>,
     role_label: &'static str,
+    // The one deadline of this connection's whole admission, role byte included.
+    deadline: tokio::time::Instant,
     // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N3): the
     // connecting socket's source IP, already at hand in `serve_tcp_connection`
     // for #603's audit record, so the agent-key observation on the fallback can
@@ -3059,7 +3061,7 @@ where
     // exactly as before; an `Enforce` tunnel gets `None` and answers `NO`, which
     // the `else` branch below already writes.
     let state = &TcpParkWithAgentKey { state, peer_ip };
-    let (_token, parked, sub_permit) = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+    let (_token, parked, sub_permit) = tokio::time::timeout_at(deadline, async {
         let mut token_buf = [0u8; 32];
         stream.read_exact(&mut token_buf).await?;
         let token = RoutingToken(token_buf);
@@ -3125,6 +3127,8 @@ async fn admit_tcp_agent_b<S>(
     state: &EdgeState<Connection>,
     tcp_agent_cap: Option<&ConnectionCap>,
     role_label: &'static str,
+    // The one deadline of this connection's whole admission, role byte included.
+    deadline: tokio::time::Instant,
     // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N3), as in
     // [`admit_tcp_agent_a`].
     peer_ip: std::net::IpAddr,
@@ -3139,7 +3143,7 @@ async fn admit_tcp_agent_b<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let admitted = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+    let admitted = tokio::time::timeout_at(deadline, async {
         let mut token_buf = [0u8; 32];
         stream.read_exact(&mut token_buf).await?;
         let token = RoutingToken(token_buf);
@@ -3545,9 +3549,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut role = [0u8; 1];
+    // ONE deadline for the whole admission of this connection (role byte and the role's own
+    // reads and checks): the role byte and each role's exchange used to have a 10 s bound
+    // of their own, so a peer could spend 20 s -- and trickle inside each -- before being cut.
+    let deadline = tokio::time::Instant::now() + TCP_FALLBACK_ADMISSION_TIMEOUT;
     // A peer that completes TLS and then sends nothing would otherwise hold a
     // shared connection-cap slot until TCP keepalive gives up.
-    tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, stream.read_exact(&mut role))
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut role))
         .await
         .map_err(|_| "timed out waiting for the TCP role byte")??;
     match role[0] {
@@ -3578,7 +3586,7 @@ where
             // #410's bound only means anything while the registration is still
             // parked, so the permit has to outlive admission.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "A", peer_ip).await?
+                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "A", deadline, peer_ip).await?
             else {
                 let _ = stream.shutdown().await;
                 return Ok(());
@@ -3622,7 +3630,7 @@ where
             // Held for the whole parked-and-relaying life of this connection,
             // exactly as in the 'A' arm -- see `admit_tcp_agent_a`'s doc.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "K", peer_ip).await?
+                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "K", deadline, peer_ip).await?
             else {
                 let _ = stream.shutdown().await;
                 return Ok(());
@@ -3699,7 +3707,7 @@ where
             // poisoned the first PING round trip ("malformed PONG"), driving an
             // endless redial loop.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "F", peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "F", deadline, peer_ip).await?
             else {
                 return Ok(());
             };
@@ -3753,7 +3761,7 @@ where
         }
         b'B' => {
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "B", peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "B", deadline, peer_ip).await?
             else {
                 return Ok(());
             };
@@ -3800,7 +3808,7 @@ where
             // so it can never reach this arm -- zero behavior change for any
             // already-deployed client.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "L", peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "L", deadline, peer_ip).await?
             else {
                 return Ok(());
             };
@@ -3843,7 +3851,7 @@ where
         b'C' => {
             // #258: bound the challenge/PoW admission exchange; the deliver/relay
             // dispatch below is left unbounded (park/relay-wait, same as elsewhere).
-            let token = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+            let token = tokio::time::timeout_at(deadline, async {
                 let mut chal = [0u8; 17];
                 chal[..16].copy_from_slice(&challenge.nonce);
                 chal[16] = challenge.difficulty;
@@ -3934,7 +3942,7 @@ where
             // through this phase.
             // ct-agent#329: the hostname comes out too, so a deliver-wait timeout below
             // can name it like the SNI/Gelb legs do.
-            let (token, host) = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+            let (token, host) = tokio::time::timeout_at(deadline, async {
                 let mut admin_token = [0u8; 32];
                 stream.read_exact(&mut admin_token).await?;
                 let mut hl = [0u8; 2];
@@ -7306,6 +7314,29 @@ mod tests {
         let (res, elapsed) = server_task.await.unwrap();
         assert!(res.is_err(), "a silent connection must be dropped");
         assert!(elapsed >= TCP_FALLBACK_ADMISSION_TIMEOUT, "elapsed {elapsed:?}");
+        drop(attacker_side);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_fallback_admission_has_one_deadline_for_the_role_byte_and_the_role_exchange() {
+        // The role byte and each role's reads used to have 10 s of their own, so a peer could
+        // spend 9 s on the role byte and 9 more trickling the token: nearly twice the bound.
+        let state: Arc<EdgeState<Connection>> = Arc::new(EdgeState::new());
+        let (edge_side, mut attacker_side) = tokio::io::duplex(64);
+        let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+        let server_task = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let res = serve_tcp_connection(edge_side, &state, &challenge, None, test_peer_ip()).await;
+            (res, start.elapsed())
+        });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        attacker_side.write_all(b"A").await.unwrap(); // the role byte, late
+        let (res, elapsed) = server_task.await.unwrap();
+        assert!(res.is_err());
+        assert!(
+            elapsed <= TCP_FALLBACK_ADMISSION_TIMEOUT + Duration::from_secs(1),
+            "the whole admission ends at one deadline, elapsed {elapsed:?}"
+        );
         drop(attacker_side);
     }
 
