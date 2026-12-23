@@ -2572,6 +2572,50 @@ pub fn unified_pairer_startup_line_for(raw: Option<&str>, shared_pairer_present:
     }
 }
 
+/// #1251: is the `:4435` RENDEZVOUS loop routed through the shared `:443`/WS pairer too?
+/// A real ct-agent always opens with a rendezvous admission, so a member that can only
+/// reach the edge over `:443` and a member that reaches `:4435` over QUIC parked in
+/// different pairers and never met (0 of 10 in the #1251 series). Default **on**; only the
+/// literal `0` opts out, like [`unified_pairer_enabled`], whose switch it also needs: with
+/// `CT_EDGE_UNIFIED_PAIRER=0` nothing is routed into the shared pairer at all.
+pub fn unified_rendezvous_enabled_for(unified_pairer_raw: Option<&str>, raw: Option<&str>) -> bool {
+    unified_pairer_enabled_for(unified_pairer_raw) && raw != Some("0")
+}
+
+/// [`unified_rendezvous_enabled_for`] over the process environment.
+pub fn unified_rendezvous_enabled() -> bool {
+    unified_rendezvous_enabled_for(
+        std::env::var("CT_EDGE_UNIFIED_PAIRER").ok().as_deref(),
+        std::env::var("CT_EDGE_UNIFIED_RENDEZVOUS").ok().as_deref(),
+    )
+}
+
+/// #1251: the startup line for [`unified_rendezvous_enabled`], stated in every case (#552).
+pub fn unified_rendezvous_startup_line_for(
+    unified_pairer_raw: Option<&str>,
+    raw: Option<&str>,
+    shared_pairer_present: bool,
+) -> String {
+    if !unified_pairer_enabled_for(unified_pairer_raw) {
+        "ct-edge: channel rendezvous :4435 on the QUIC-native pairer -- CT_EDGE_UNIFIED_PAIRER=0 \
+         opts out of every unified pairer (#1251)"
+            .to_string()
+    } else if raw == Some("0") {
+        "ct-edge: channel rendezvous :4435 on the QUIC-native pairer -- CT_EDGE_UNIFIED_RENDEZVOUS=0 \
+         opts out (#1251)"
+            .to_string()
+    } else if !shared_pairer_present {
+        "ct-edge: channel rendezvous :4435 on the QUIC-native pairer -- no :443 front-door channel \
+         broker is configured, so there is no shared pairer to route into (#1251)"
+            .to_string()
+    } else {
+        "ct-edge: channel rendezvous :4435 parks in the UNIFIED :443/WS pairer -- a QUIC member and a \
+         :443-only member of one channel meet in the rendezvous phase (default; \
+         CT_EDGE_UNIFIED_RENDEZVOUS=0 opts out, #1251)"
+            .to_string()
+    }
+}
+
 impl tokio::io::AsyncWrite for QuicBi {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
@@ -2832,8 +2876,9 @@ pub enum SessionSource {
 }
 
 pub struct AdmittedStreamMember<S> {
-    /// #591: the raw QUIC connection, `Some` ONLY for [`SessionSource::QuicNextBiStream`]
-    /// — what the completer opens/accepts the fresh session bi-stream on, what a
+    /// #591: the raw QUIC connection, `Some` ONLY for a member admitted on a QUIC broker
+    /// ([`SessionSource::QuicNextBiStream`] from `:4436`, [`SessionSource::EndpointSwap`] from
+    /// `:4435`, #1251) — what the completer opens/accepts the fresh session bi-stream on, what a
     /// `pairing` refusal holds open until the peer has read it (#753), and what a park
     /// expiry closes with the named `park-expired:` reason (ct-agent#21). `None` on every
     /// stream-transport member.
@@ -3082,6 +3127,7 @@ pub fn completion_for(a: ParkPhase, b: ParkPhase) -> StreamPairCompletion {
 async fn ack_member_for_session<S: AsyncWrite + Unpin>(
     stream: &mut S,
     session: SessionSource,
+    quic_native: bool,
     peer_endpoint: &str,
     peer_noise: Option<[u8; 32]>,
     peer_holder: &[u8; 32],
@@ -3090,7 +3136,10 @@ async fn ack_member_for_session<S: AsyncWrite + Unpin>(
     sp: bool,
     side: PairSide,
 ) -> Result<(), RelayHandoffError> {
-    if session != SessionSource::QuicNextBiStream {
+    // #1251: a `:4435` rendezvous member parked in the shared pairer is `EndpointSwap` with
+    // its connection; it reads the ack to the stream's EOF exactly like a `:4436` member, so
+    // it gets the same newline-free bytes. Every other stream member keeps the line.
+    if session != SessionSource::QuicNextBiStream && !quic_native {
         return write_member_ack(stream, peer_endpoint, peer_noise, peer_holder, peer_attest, own_observed, sp, side)
             .await;
     }
@@ -3180,6 +3229,7 @@ where
             ack_member_for_session(
                 &mut a.stream,
                 a.session,
+                a.conn.is_some(),
                 &b.req.endpoint,
                 b.noise,
                 &b.req.grant.grant.holder,
@@ -3192,6 +3242,7 @@ where
             ack_member_for_session(
                 &mut b.stream,
                 b.session,
+                b.conn.is_some(),
                 &a.req.endpoint,
                 a.noise,
                 &a.req.grant.grant.holder,
@@ -4087,8 +4138,11 @@ where
 /// fresh session bi-stream in the same open/accept order). `complete` is then never called.
 /// `None` is the QUIC-native path, byte-for-byte what ran before this parameter existed.
 /// `serve.rs` passes `Some` for the RELAY loop unless `CT_EDGE_UNIFIED_PAIRER=0` AND only when a
-/// front-door channel broker exists (the pairer to route into); the rendezvous loop always
-/// passes `None`. Default on since #858: this touches wire compatibility with every deployed
+/// front-door channel broker exists (the pairer to route into). Since #1251 it passes `Some`
+/// for the RENDEZVOUS loop too (member parked as [`SessionSource::EndpointSwap`], acked with
+/// the QUIC-native bytes, closed after the ack), unless `CT_EDGE_UNIFIED_RENDEZVOUS=0` or
+/// `CT_EDGE_UNIFIED_PAIRER=0`: a real ct-agent always starts with a rendezvous admission, so
+/// without this a `:443`-only member and a QUIC member never met. Default on since #858: this touches wire compatibility with every deployed
 /// ct-agent dialing `:4436`, which is why the flip was gated on a real ct-agent run against a
 /// flagged-on edge (ADR-0020 §4a) -- and why `=0` stays as the instant revert.
 ///
@@ -4307,7 +4361,14 @@ pub(crate) async fn run_channel_broker_loop<F, Fut, N, C, CFut>(
                     noise,
                     attest,
                     observed,
-                    session: SessionSource::QuicNextBiStream,
+                    // #1251: the `:4435` loop's member has no session leg of its own -- it
+                    // closes after the ack and the pair continues out of band (EndpointSwap) --
+                    // while a `:4436` member's session is a fresh bi-stream.
+                    session: if phase == ParkPhase::Rendezvous {
+                        SessionSource::EndpointSwap
+                    } else {
+                        SessionSource::QuicNextBiStream
+                    },
                     leg: None,
                     _permit,
                 };
@@ -10132,6 +10193,11 @@ mod tests {
         }
 
         fn spawn_relay_loop(chan: [u8; 32], unified: Option<SharedChannelPairer>) -> Loop {
+            spawn_loop(chan, ParkPhase::Relay, unified)
+        }
+
+        /// The loop for either QUIC port: `Relay` is `:4436`, `Rendezvous` is `:4435` (#1251).
+        fn spawn_loop(chan: [u8; 32], phase: ParkPhase, unified: Option<SharedChannelPairer>) -> Loop {
             let pk = operator_pubkey();
             let (server, cert) = build_server_endpoint_with_cert().expect("server");
             let addr = server.local_addr().expect("addr");
@@ -10145,10 +10211,15 @@ mod tests {
                     || 500u64,
                     move |c: ChannelId, _h: [u8; 32]| async move { (c.0 == chan).then_some((pk, None, None)) },
                     10_000,
-                    ParkPhase::Relay, // the :4436 loop's constant phase
+                    phase, // the loop's constant phase: its port
                     move |a, b, now| {
                         hit.store(true, Ordering::SeqCst);
-                        finish_relay_pair(a, b, now)
+                        async move {
+                            match phase {
+                                ParkPhase::Rendezvous => finish_rendezvous_pair(a, b, now).await,
+                                _ => finish_relay_pair(a, b, now).await,
+                            }
+                        }
                     },
                     None,
                     crate::shutdown::ShutdownSignal::never(),
@@ -10520,6 +10591,237 @@ mod tests {
                 }
                 other => panic!("expected the named ApplicationClose, got {other:?}"),
             }
+        }
+
+        /// #1251: a `:443` member's edge arm on a `[0xFF, phase]`-marked leg (what a real
+        /// ct-agent v0.8 sends), completed exactly as `serve.rs`'s ChannelBroker arm does.
+        async fn marked_stream_member_edge_arm(
+            server_half: tokio::io::DuplexStream,
+            chan: [u8; 32],
+            shared: SharedChannelPairer,
+        ) -> Result<bool, String> {
+            let pk = operator_pubkey();
+            let authorize = move |c: ChannelId, _h: [u8; 32]| async move { (c.0 == chan).then_some((pk, None, None)) };
+            let paired = admit_and_pair_on_boxed_stream(
+                Box::pin(server_half),
+                "203.0.113.2:2222".parse().unwrap(),
+                500,
+                std::time::Duration::from_secs(5),
+                &authorize,
+                10_500,
+                &shared,
+                None,
+                true,
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            match paired {
+                None => Ok(false),
+                Some(((a, pa), (b, pb))) => finish_stream_pair_inner(a, b, 500, completion_for(pa, pb))
+                    .await
+                    .map(|_| true)
+                    .map_err(|e| e.to_string()),
+            }
+        }
+
+        /// A rendezvous-marked `:443` member's client: join, answer the challenge, read the
+        /// ack to the stream's EOF (the rendezvous contract). Returns the raw ack.
+        async fn rendezvous_stream_client(
+            client_half: tokio::io::DuplexStream,
+            req: ChannelJoinRequest,
+            holder: SigningKey,
+        ) -> Vec<u8> {
+            let mut c = client_half;
+            c.write_all(&[crate::channel_broker::PHASE_PREAMBLE_MAGIC, 0x01]).await.expect("preamble");
+            let rb = req.encode();
+            c.write_all(&(rb.len() as u16).to_be_bytes()).await.expect("len");
+            c.write_all(&rb).await.expect("req");
+            let mut ch = [0u8; 32];
+            within("challenge", c.read_exact(&mut ch)).await.expect("challenge");
+            c.write_all(&holder.sign(&ch).to_bytes()).await.expect("sig");
+            let mut ack = Vec::new();
+            within("stream ack to EOF", (&mut c).take(512).read_to_end(&mut ack)).await.expect("ack");
+            let _ = c.shutdown().await;
+            // The edge's keepalive pump may have ticked NULs before the ack.
+            let first = ack.iter().position(|b| *b != 0).unwrap_or(ack.len());
+            ack[first..].to_vec()
+        }
+
+        #[tokio::test]
+        async fn a_quic_rendezvous_member_and_a_443_rendezvous_member_meet_in_the_shared_pairer_1251() {
+            // The #1251 shape, QUIC first: the `:4435` member parks in the SHARED pairer (the
+            // QUIC pairer stays empty), the `:443` member's arrival completes the pair on the
+            // front-door arm. Both are acked with their own transport's bytes -- QUIC: no
+            // newline then FIN, `:443`: a `\n`-terminated line -- and both streams then end.
+            let chan = [0xA1u8; 32];
+            let shared = new_shared_channel_pairer();
+            let l = spawn_loop(chan, ParkPhase::Rendezvous, Some(shared.clone()));
+            let holder_a = holder_sk(0xA1); // QUIC
+            let holder_b = holder_sk(0xA2); // :443
+            let req_a = request(chan, &holder_a, Direction::Initiate, "203.0.113.1:7001");
+            let req_b = request(chan, &holder_b, Direction::Accept, "relay-only");
+
+            let client_a = build_client_endpoint(l.cert.clone()).expect("client a");
+            let src_a = client_a.local_addr().expect("a local");
+            let conn_a = within("connect a", client_a.connect(l.addr, "localhost").expect("cfg")).await.expect("conn a");
+            let mut recv_a = quic_join_no_ack(&conn_a, &req_a, &holder_a).await;
+            wait_until("QUIC rendezvous member parks in the shared pairer", || shared.lock().unwrap().len() == 1).await;
+            assert_eq!(l.quic_pairer.lock().unwrap().len(), 0, "the QUIC-native pairer never saw the member");
+
+            let (client_half, server_half) = tokio::io::duplex(16 * 1024);
+            let edge_b = tokio::spawn(marked_stream_member_edge_arm(server_half, chan, shared.clone()));
+            let b_ack = tokio::spawn(rendezvous_stream_client(client_half, req_b, holder_b));
+
+            let ack_a = within("ack a", recv_a.read_to_end(512)).await.expect("ack a");
+            assert_eq!(
+                String::from_utf8_lossy(&ack_a),
+                format!("OK relay-only r={src_a} sp=0"),
+                "QUIC side: the QUIC-native rendezvous ack (no trailing newline), the peer's relay-only endpoint"
+            );
+            let ack_b = within("ack b", b_ack).await.expect("b client");
+            assert_eq!(
+                String::from_utf8_lossy(&ack_b),
+                "OK 203.0.113.1:7001 r=203.0.113.2:2222 sp=0\n",
+                ":443 side: the line ack with its `\\n`, then EOF"
+            );
+            conn_a.close(0u32.into(), b"done");
+            assert_eq!(within("edge arm", edge_b).await.expect("edge task"), Ok(true), "the :443 arm completed the pair");
+            assert_eq!(shared.lock().unwrap().len(), 0, "the pair left the shared pairer");
+            assert!(!l.old_completer_hit.load(Ordering::SeqCst), "the QUIC-native completer must not run");
+            l.driver.abort();
+        }
+
+        #[tokio::test]
+        async fn a_443_rendezvous_member_and_a_quic_rendezvous_member_meet_in_the_shared_pairer_1251() {
+            // Reverse order and roles: the `:443` member parks first, the `:4435` member's
+            // arrival completes the pair inside the rendezvous loop's own task.
+            let chan = [0xA3u8; 32];
+            let shared = new_shared_channel_pairer();
+            let l = spawn_loop(chan, ParkPhase::Rendezvous, Some(shared.clone()));
+            let holder_a = holder_sk(0xA3); // :443
+            let holder_b = holder_sk(0xA4); // QUIC
+            let req_a = request(chan, &holder_a, Direction::Initiate, "relay-only");
+            let req_b = request(chan, &holder_b, Direction::Accept, "203.0.113.2:7002");
+
+            let (client_half, server_half) = tokio::io::duplex(16 * 1024);
+            let edge_a = tokio::spawn(marked_stream_member_edge_arm(server_half, chan, shared.clone()));
+            let a_ack = tokio::spawn(rendezvous_stream_client(client_half, req_a, holder_a));
+            wait_until("the :443 member parks in the shared pairer", || shared.lock().unwrap().len() == 1).await;
+            assert_eq!(within("edge arm", edge_a).await.expect("edge task"), Ok(false), "first arrival parks");
+
+            let client_b = build_client_endpoint(l.cert.clone()).expect("client b");
+            let src_b = client_b.local_addr().expect("b local");
+            let conn_b = within("connect b", client_b.connect(l.addr, "localhost").expect("cfg")).await.expect("conn b");
+            let mut recv_b = quic_join_no_ack(&conn_b, &req_b, &holder_b).await;
+            let ack_b = within("ack b", recv_b.read_to_end(512)).await.expect("ack b");
+            assert_eq!(String::from_utf8_lossy(&ack_b), format!("OK relay-only r={src_b} sp=0"));
+            let ack_a = within("ack a", a_ack).await.expect("a client");
+            assert_eq!(String::from_utf8_lossy(&ack_a), format!("OK 203.0.113.2:7002 r=203.0.113.2:2222 sp=0\n"));
+            conn_b.close(0u32.into(), b"done");
+            assert_eq!(l.quic_pairer.lock().unwrap().len(), 0);
+            assert!(!l.old_completer_hit.load(Ordering::SeqCst));
+            wait_until("the pair left the shared pairer", || shared.lock().unwrap().len() == 0).await;
+            l.driver.abort();
+        }
+
+        /// Two QUIC rendezvous members through a `:4435` loop; returns both acks.
+        async fn drive_quic_rendezvous_pair(
+            l: &Loop,
+            chan: [u8; 32],
+            parked_in: impl Fn() -> usize,
+        ) -> (Vec<u8>, Vec<u8>, std::net::SocketAddr, std::net::SocketAddr) {
+            let holder_a = holder_sk(0xA5);
+            let holder_b = holder_sk(0xA6);
+            let req_a = request(chan, &holder_a, Direction::Initiate, "203.0.113.1:7001");
+            let req_b = request(chan, &holder_b, Direction::Accept, "203.0.113.2:7002");
+            let client_a = build_client_endpoint(l.cert.clone()).expect("client a");
+            let src_a = client_a.local_addr().expect("a local");
+            let conn_a = within("connect a", client_a.connect(l.addr, "localhost").expect("cfg")).await.expect("conn a");
+            let mut recv_a = quic_join_no_ack(&conn_a, &req_a, &holder_a).await;
+            wait_until("A parks", || parked_in() == 1).await;
+            let client_b = build_client_endpoint(l.cert.clone()).expect("client b");
+            let src_b = client_b.local_addr().expect("b local");
+            let conn_b = within("connect b", client_b.connect(l.addr, "localhost").expect("cfg")).await.expect("conn b");
+            let mut recv_b = quic_join_no_ack(&conn_b, &req_b, &holder_b).await;
+            let ack_a = within("ack a", recv_a.read_to_end(512)).await.expect("ack a");
+            let ack_b = within("ack b", recv_b.read_to_end(512)).await.expect("ack b");
+            conn_a.close(0u32.into(), b"done");
+            conn_b.close(0u32.into(), b"done");
+            (ack_a, ack_b, src_a, src_b)
+        }
+
+        #[tokio::test]
+        async fn two_quic_rendezvous_members_get_the_same_bytes_on_either_pairer_1251() {
+            // Compatibility pin: the common QUIC <-> QUIC rendezvous must not change on the wire
+            // when the loop is routed into the shared pairer. Same ack bytes as the QUIC-native
+            // completer, in both configurations.
+            let chan = [0xA5u8; 32];
+            let shared = new_shared_channel_pairer();
+            let unified = spawn_loop(chan, ParkPhase::Rendezvous, Some(shared.clone()));
+            let shared_len = { let s = shared.clone(); move || s.lock().unwrap().len() };
+            let (ack_a, ack_b, src_a, src_b) = drive_quic_rendezvous_pair(&unified, chan, shared_len).await;
+            expect_quic_native_ack(&ack_a, "203.0.113.2:7002", src_a);
+            expect_quic_native_ack(&ack_b, "203.0.113.1:7001", src_b);
+            assert!(!unified.old_completer_hit.load(Ordering::SeqCst), "unified: the shared completer ran");
+            assert_eq!(unified.quic_pairer.lock().unwrap().len(), 0);
+            unified.driver.abort();
+
+            let native = spawn_loop(chan, ParkPhase::Rendezvous, None);
+            let quic_len = { let q = native.quic_pairer.clone(); move || q.lock().unwrap().len() };
+            let (n_ack_a, n_ack_b, n_src_a, n_src_b) = drive_quic_rendezvous_pair(&native, chan, quic_len).await;
+            expect_quic_native_ack(&n_ack_a, "203.0.113.2:7002", n_src_a);
+            expect_quic_native_ack(&n_ack_b, "203.0.113.1:7001", n_src_b);
+            assert!(native.old_completer_hit.load(Ordering::SeqCst), "switched off: the QUIC-native completer ran");
+            native.driver.abort();
+        }
+
+        #[tokio::test]
+        async fn switched_off_a_quic_and_a_443_rendezvous_member_never_meet_1251() {
+            // The revert (`CT_EDGE_UNIFIED_RENDEZVOUS=0`) is today's behaviour, pinned so the
+            // switch is known to change something: the QUIC member parks in its own pairer, the
+            // `:443` member in the shared one, and neither is paired.
+            let chan = [0xA7u8; 32];
+            let shared = new_shared_channel_pairer();
+            let l = spawn_loop(chan, ParkPhase::Rendezvous, None);
+            let holder_a = holder_sk(0xA7);
+            let holder_b = holder_sk(0xA8);
+            let req_a = request(chan, &holder_a, Direction::Initiate, "203.0.113.1:7001");
+            let req_b = request(chan, &holder_b, Direction::Accept, "relay-only");
+            let client_a = build_client_endpoint(l.cert.clone()).expect("client a");
+            let conn_a = within("connect a", client_a.connect(l.addr, "localhost").expect("cfg")).await.expect("conn a");
+            let _recv_a = quic_join_no_ack(&conn_a, &req_a, &holder_a).await;
+            wait_until("QUIC member parks natively", || l.quic_pairer.lock().unwrap().len() == 1).await;
+            let (client_half, server_half) = tokio::io::duplex(16 * 1024);
+            let edge_b = tokio::spawn(marked_stream_member_edge_arm(server_half, chan, shared.clone()));
+            let _b = tokio::spawn(rendezvous_stream_client(client_half, req_b, holder_b));
+            assert_eq!(within("edge arm", edge_b).await.expect("edge task"), Ok(false), ":443 member parks, no pair");
+            assert_eq!(shared.lock().unwrap().len(), 1);
+            assert_eq!(l.quic_pairer.lock().unwrap().len(), 1);
+            l.driver.abort();
+        }
+
+        #[test]
+        fn unified_rendezvous_needs_both_switches_and_only_the_literal_zero_opts_out_1251() {
+            assert!(unified_rendezvous_enabled_for(None, None), "default on");
+            assert!(unified_rendezvous_enabled_for(Some("1"), Some("1")));
+            assert!(!unified_rendezvous_enabled_for(None, Some("0")), "its own switch");
+            assert!(!unified_rendezvous_enabled_for(Some("0"), None), "UNIFIED_PAIRER=0 turns every unified pairer off");
+            for other in ["false", "off", "no", "", "00", " 0"] {
+                assert!(unified_rendezvous_enabled_for(None, Some(other)), "{other:?} must NOT opt out");
+            }
+        }
+
+        #[test]
+        fn unified_rendezvous_startup_line_states_every_case_1251() {
+            let on = unified_rendezvous_startup_line_for(None, None, true);
+            assert!(on.contains("UNIFIED") && on.contains("default") && on.contains("CT_EDGE_UNIFIED_RENDEZVOUS=0"), "{on}");
+            let own = unified_rendezvous_startup_line_for(None, Some("0"), true);
+            assert!(own.contains("QUIC-native") && own.contains("CT_EDGE_UNIFIED_RENDEZVOUS=0"), "{own}");
+            let all = unified_rendezvous_startup_line_for(Some("0"), None, true);
+            assert!(all.contains("QUIC-native") && all.contains("CT_EDGE_UNIFIED_PAIRER=0"), "{all}");
+            let none = unified_rendezvous_startup_line_for(None, None, false);
+            assert!(none.contains("QUIC-native") && none.contains("no :443 front-door"), "{none}");
         }
 
         #[test]
