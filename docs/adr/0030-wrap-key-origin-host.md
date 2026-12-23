@@ -63,10 +63,13 @@ ownership of the pair, and its lifecycle.
 
 10. **Routing at the edge.** The agent binds only the application host, and the edge routes a
     browser by the hostnames agents bind, so authorizing `K` for the token is not enough: the
-    lab showed the key origin's connection closed. `route_host` therefore serves a hostname
-    that the control plane authorized for a token and that nobody binds with the agent of that
-    token, as long as the agent holds a bound hostname. Revoke clears both. The alternative is an
-    agent that binds `K` itself; this ADR does not need it.
+    lab showed the key origin's connection closed. `route_host` therefore serves a key origin
+    (looked up directly from its application host, `ct_common::keyhost::app_host`) with the agent
+    that has bound that application host, if `K` is authorized for the same token. No other
+    unbound name follows, and revoke clears both. The alternative is an agent that binds `K`
+    itself; this ADR does not need it. The capability and direct paths are keyed by token and
+    never see hostnames; a second edge cannot look `K` up in the registry and refuses it as an
+    ordinary route miss.
 11. **Disable and enable.** Disabling either name revokes the token at the edge, which ends both.
     Enabling re-authorizes both names (a plain tunnel keeps today's behaviour). The edge has no
     un-revoke: the agent is refused until the edge restarts, as it was for the application host
