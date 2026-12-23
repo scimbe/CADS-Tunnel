@@ -4098,6 +4098,9 @@ pub(crate) async fn run_channel_broker_loop<F, Fut, N, C, CFut>(
     // of serialized in the accept loop — the admission analog of #120/#1's already-spawned pair
     // COMPLETION. Arc so each spawned task can hold them. (The pairer itself is now a parameter --
     // see this function's own doc comment, #400.)
+    let quic_retry = crate::source_guard::RetryPolicy::from_env_value(
+        std::env::var("CT_EDGE_QUIC_RETRY_ABOVE_PCT").ok().as_deref(),
+    );
     let now_fn = std::sync::Arc::new(now_fn);
     let authorize = std::sync::Arc::new(authorize);
     let complete = std::sync::Arc::new(complete);
@@ -4170,6 +4173,11 @@ pub(crate) async fn run_channel_broker_loop<F, Fut, N, C, CFut>(
             }
             continue;
         }
+        // QUIC address validation once the cap is filling up, before a permit is taken
+        // (same policy and reasoning as the agent endpoint, see `source_guard::RetryPolicy`).
+        let Some(incoming) = crate::source_guard::retry_unvalidated(quic_retry, incoming, cap.as_ref()) else {
+            continue;
+        };
         // #450: every other public listener acquires a connection-cap permit before
         // spawning its per-connection task; this loop spawned unbounded until now.
         // Shed BEFORE spawning (cheaper than admitting then dropping mid-handshake),

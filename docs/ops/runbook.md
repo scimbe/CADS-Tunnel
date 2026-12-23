@@ -807,6 +807,13 @@ default (**4096**) so no single listener can consume the whole budget:
 | `CT_EDGE_MAX_TCP_AGENT_CONNECTIONS` | TLS-TCP fallback agent registrations (reachable with a bare token, no PoW) | #410 |
 | `CT_EDGE_MAX_WS_CHANNEL_CONNECTIONS` | browser WebSocket channel joins (`:4437`) | #451 |
 | `CT_EDGE_MAX_CHANNEL_BROKER_CONNECTIONS` | `:443` front-door channel-broker arm | #450 |
+| `CT_EDGE_MAX_UNADMITTED_PER_IP` | connections of one source IP (IPv6: one /64) that are **not yet admitted**, on the QUIC port, `:443` and the TCP fallback. Default 256. Registered agents and established relays do not count, so a site behind one NAT address is not limited by it | edge-limits |
+
+Related, not a cap: `CT_EDGE_QUIC_RETRY_ABOVE_PCT` (default `10`) makes the QUIC listeners demand
+address validation (one extra round trip for peers without a token from an earlier connection)
+once that percentage of `CT_EDGE_MAX_CONNECTIONS` is in use; `0` = always, `off` = never. Metrics:
+`ct_edge_unadmitted_connections`, `ct_edge_unadmitted_source_sheds_total{listener}`,
+`ct_edge_quic_retries_sent_total`. Shed lines are logged at most once per 10 s.
 
 **`0` does not mean "allow nothing" — it switches the cap OFF.** `0`, `off`, `false` and
 `none` all disable the control entirely; that is the deliberate opt-out. An *unset* variable

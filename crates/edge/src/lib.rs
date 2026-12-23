@@ -29,6 +29,8 @@ pub mod relay_gate;
 pub mod serve;
 pub mod shutdown;
 pub mod source_guard;
+#[cfg(test)]
+mod edge_limits_tests;
 pub mod sni;
 pub mod state;
 pub mod transport;
