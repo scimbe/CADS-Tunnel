@@ -604,4 +604,140 @@ mod tests {
         let err = start_selfhosted(addr, None).err().expect("the udp port is taken");
         assert!(err.contains("udp"), "{err}");
     }
+
+    /// Lab proof for AP-34 (needs docker and the images; run the test BINARY on a host with docker):
+    ///
+    ///   CT_LAB_INTERNAL_ACME=1 CT_LAB_IMAGE=<an image the binary runs in, e.g. rust:1-slim> \
+    ///     <ct_control_plane test binary> --ignored internal_acme_issuance
+    ///
+    /// A real ACME client (certbot) obtains a certificate from a real ACME server (Pebble). The
+    /// challenge is published through this router into the control plane's own DNS responder, and
+    /// Pebble validates by querying that responder. All three run in a docker network with no route
+    /// out (`--internal`): nothing public is reachable, and the issuance completes. The control-plane
+    /// side runs as this same test binary in server mode (`internal_acme_cp_side`) inside that network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "lab: needs docker, ghcr.io/letsencrypt/pebble and certbot/certbot images"]
+    async fn internal_acme_issuance_without_internet() {
+        use std::process::Command;
+        if std::env::var("CT_LAB_INTERNAL_ACME").is_err() {
+            return;
+        }
+        let image = std::env::var("CT_LAB_IMAGE").unwrap_or_else(|_| "rust:1-slim".to_string());
+        let sh = |args: &[&str]| -> (bool, String) {
+            let o = Command::new("docker").args(args).output().expect("docker");
+            (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        };
+        let tag = format!("ctlab{}", std::process::id());
+        let net = format!("{tag}-net");
+        struct Cleanup(Vec<String>, String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for c in &self.0 {
+                    let _ = Command::new("docker").args(["rm", "-f", c]).output();
+                }
+                let _ = Command::new("docker").args(["network", "rm", &self.1]).output();
+            }
+        }
+        let mut cleanup = Cleanup(vec![], net.clone());
+        let (ok, out) = sh(&["network", "create", "--internal", &net]);
+        assert!(ok, "{out}");
+
+        // The control-plane side: this binary in server mode, alias "cp" on the internal network.
+        let exe = std::env::current_exe().unwrap();
+        let cp = format!("{tag}-cp");
+        cleanup.0.push(cp.clone());
+        let (ok, out) = sh(&[
+            "run", "-d", "--name", &cp, "--network", &net, "--network-alias", "cp",
+            "-e", "CT_LAB_INTERNAL_ACME=1", "-v", &format!("{}:/t:ro", exe.display()),
+            &image, "/t", "--ignored", "--exact", "dns01_challenge::tests::internal_acme_cp_side", "--nocapture",
+        ]);
+        assert!(ok, "{out}");
+        let mut token = String::new();
+        for _ in 0..60 {
+            let (_, logs) = sh(&["logs", &cp]);
+            if let Some(l) = logs.lines().find(|l| l.starts_with("LAB-TOKEN=")) {
+                token = l.trim_start_matches("LAB-TOKEN=").to_string();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        assert!(!token.is_empty(), "the control-plane side did not come up: {}", sh(&["logs", &cp]).1);
+        let (_, cp_ip) =
+            sh(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{net}\").IPAddress}}}}"), &cp]);
+        let cp_ip = cp_ip.trim().to_string();
+        let host = "app.lab.test";
+
+        // Files for the containers.
+        let dir = std::env::temp_dir().join(format!("{tag}-files"));
+        std::fs::create_dir_all(dir.join("le")).unwrap();
+        std::fs::write(
+            dir.join("pebble.json"),
+            r#"{"pebble":{"listenAddress":"0.0.0.0:14000","managementListenAddress":"0.0.0.0:15000","certificate":"test/certs/localhost/cert.pem","privateKey":"test/certs/localhost/key.pem","httpPort":5002,"tlsPort":5001,"ocspResponderURL":"","externalAccountBindingRequired":false}}"#,
+        )
+        .unwrap();
+        let hook = |what: &str, path: &str| {
+            format!(
+                "import json, os, urllib.request\nbody = {{'token': '{token}', 'hostname': os.environ['CERTBOT_DOMAIN'], 'value': os.environ.get('CERTBOT_VALIDATION', '')}}\n\
+                 r = urllib.request.Request('http://cp:{LAB_HTTP_PORT}{path}', data=json.dumps(body).encode(), headers={{'content-type': 'application/json'}})\n\
+                 print('{what}', urllib.request.urlopen(r, timeout=30).status)\n"
+            )
+        };
+        std::fs::write(dir.join("auth.py"), hook("publish", "/agent/dns01-challenge")).unwrap();
+        std::fs::write(dir.join("clean.py"), hook("clear", "/agent/dns01-challenge/clear")).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+
+        let pebble = format!("{tag}-pebble");
+        cleanup.0.push(pebble.clone());
+        let (ok, out) = sh(&[
+            "run", "-d", "--name", &pebble, "--network", &net, "--network-alias", "pebble",
+            "-e", "PEBBLE_VA_NOSLEEP=1", "-v", &format!("{dir_s}:/cfg:ro"),
+            "ghcr.io/letsencrypt/pebble:latest", "-config", "/cfg/pebble.json", "-dnsserver", &format!("{cp_ip}:{LAB_DNS_PORT}"),
+        ]);
+        assert!(ok, "{out}");
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let certbot = format!("{tag}-certbot");
+        cleanup.0.push(certbot.clone());
+        let (ok, out) = sh(&[
+            "run", "--name", &certbot, "--network", &net,
+            "-v", &format!("{dir_s}:/cfg:ro"), "-v", &format!("{dir_s}/le:/etc/letsencrypt"),
+            "certbot/certbot:latest", "certonly", "--non-interactive", "--agree-tos", "--register-unsafely-without-email",
+            "--server", "https://pebble:14000/dir", "--no-verify-ssl", "--manual", "--preferred-challenges", "dns",
+            "--manual-auth-hook", "python3 /cfg/auth.py", "--manual-cleanup-hook", "python3 /cfg/clean.py", "-d", host,
+        ]);
+        let (_, pebble_log) = sh(&["logs", &pebble]);
+        let (_, cp_log) = sh(&["logs", &cp]);
+        assert!(ok, "certbot failed:\n{out}\npebble:\n{pebble_log}\ncp:\n{cp_log}");
+        // The files belong to root inside the container: read them through it.
+        let (ok, listed) = sh(&["run", "--rm", "-v", &format!("{dir_s}/le:/etc/letsencrypt"), "certbot/certbot:latest", "certificates"]);
+        assert!(ok && listed.contains(&format!("Identifiers: {host}")) && listed.contains("VALID"), "{listed}");
+        assert!(out.contains("Successfully received certificate"), "{out}");
+        // The internal network has no way out: prove it from a container on it.
+        let (reached, _) = sh(&["run", "--rm", "--network", &net, "busybox", "wget", "-q", "-T", "3", "-O", "-", "http://1.1.1.1/"]);
+        assert!(!reached, "the lab network must not reach the internet");
+        let _ = sh(&["run", "--rm", "-v", &format!("{dir_s}:/d"), "busybox", "rm", "-rf", "/d/le"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const LAB_DNS_PORT: u16 = 5353;
+    const LAB_HTTP_PORT: u16 = 8080;
+
+    /// The control-plane side of the lab proof above, run as a server inside the lab network: the real
+    /// router, the real self-hosted DNS responder, one admitted hostname. Prints its routing token and
+    /// serves until the container is removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "lab server, started by internal_acme_issuance_without_internet"]
+    async fn internal_acme_cp_side() {
+        if std::env::var("CT_LAB_INTERNAL_ACME").is_err() {
+            return;
+        }
+        let provider = start_selfhosted(format!("0.0.0.0:{LAB_DNS_PORT}").parse().unwrap(), None).unwrap();
+        let (edge_mesh, tunnels) = (store(), tunnels());
+        let t = admit(&tunnels, "app.lab.test");
+        edge_mesh.record_ownership(&t.routing_token, Some("app.lab.test"), "edge-1", 0).unwrap();
+        let app = dns01_challenge_router(edge_mesh, tunnels, Some(provider));
+        let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{LAB_HTTP_PORT}")).await.unwrap();
+        println!("LAB-TOKEN={}", t.routing_token);
+        axum::serve(listener, app).await.unwrap();
+    }
 }
