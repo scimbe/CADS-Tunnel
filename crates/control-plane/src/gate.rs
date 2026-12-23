@@ -1071,7 +1071,7 @@ async fn gate_request_access_submit(State(st): State<GateState>, Form(form): For
     // free-text field this session's own Trojan-Source/injection sweep already
     // applies elsewhere in this codebase's request bodies.
     let note: String = form.note.chars().take(500).collect();
-    if email.is_empty() || !email.contains('@') || email.len() > 254 {
+    if !crate::portal::valid_email(email) {
         return Html(request_access_form_html(&form.host, Some("Enter a real email address."))).into_response();
     }
     match st.tunnels.record_access_request(&form.host, email, &note, now_secs()) {

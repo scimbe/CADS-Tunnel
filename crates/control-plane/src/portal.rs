@@ -1170,6 +1170,58 @@ pub(crate) fn urlencode(s: &str) -> String {
     out
 }
 
+/// Percent-encode one URL path segment of a value that came from a user, so
+/// that a `/`, `?`, `#` or `..` inside it cannot change which route a rendered
+/// form or link points at. Returns `None` when no encoding can make the value a
+/// usable segment: the empty string and the dot segments `.` / `..` (browsers
+/// resolve those, also in their `%2e` spelling, before the request is sent).
+/// The caller then renders the row without an action instead of a wrong one.
+pub(crate) fn path_segment(s: &str) -> Option<String> {
+    if s.is_empty() || s == "." || s == ".." {
+        return None;
+    }
+    Some(urlencode(s))
+}
+
+/// `{prefix}{segment}{suffix}` with `value` percent-encoded as one path segment
+/// (see [`path_segment`]). The result only contains URL-safe ASCII from `value`,
+/// so it needs no further HTML escaping.
+pub(crate) fn segment_url(prefix: &str, value: &str, suffix: &str) -> Option<String> {
+    path_segment(value).map(|seg| format!("{prefix}{seg}{suffix}"))
+}
+
+/// Characters that never belong into an identifier or e-mail address that is
+/// later placed into a URL, a form value or a log line: control characters,
+/// whitespace (incl. U+2028/2029), invisible/bidirectional formatting marks and
+/// `/ \ ? # % < > "`.
+fn is_unsafe_identifier_char(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(c, '/' | '\\' | '?' | '#' | '%' | '<' | '>' | '"')
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// A non-empty, bounded identifier made only of characters that are safe to
+/// carry through URLs and HTML (see [`is_unsafe_identifier_char`]). For values
+/// that are not e-mail addresses, e.g. a grantee subject.
+pub(crate) fn is_safe_identifier(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 254 && !s.chars().any(is_unsafe_identifier_char)
+}
+
+/// The one shape check for every input that stores an e-mail address (anonymous
+/// access request, login allow-list, channel allow-list, topology shares):
+/// safe characters only and exactly one `@` with a non-empty local and domain
+/// part. This is NOT verification of ownership.
+pub(crate) fn valid_email(s: &str) -> bool {
+    if !is_safe_identifier(s) {
+        return false;
+    }
+    match s.split_once('@') {
+        Some((local, domain)) => !local.is_empty() && !domain.is_empty() && !domain.contains('@'),
+        None => false,
+    }
+}
+
 /// The customer portal shell (logged-out state): a self-contained, CSP-safe HTML
 /// page offering real "Continue with Google/GitHub" buttons (via Keycloak's
 /// `kc_idp_hint`, #portal-idp-hint), each shown only when actually enabled+configured

@@ -71,6 +71,8 @@ icu_normalizer = "2.2"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# Test-only: resolve rendered form actions the way a browser does (WHATWG URL parsing).
+url = "2"
 # Test-only: generate a throwaway RSA key at runtime to prove the JWKS -> verifier
 # round-trip (#42 KC2-b) without committing a private key (secret-guard forbids).
 rsa = { version = "0.9", features = ["pem"] }
