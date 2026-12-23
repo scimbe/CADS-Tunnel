@@ -62,6 +62,92 @@ pub fn dns01_challenge_router(
     }
 }
 
+/// The DNS-01 backend this control plane publishes challenge records to (AP-34).
+///
+/// `deSEC` is one operator's managed DNS; a deployment that wants no third-party service answers
+/// the CA's `_acme-challenge` TXT queries itself: with `CT_CP_DNS01_SELFHOSTED_LISTEN` set
+/// (`host:port`, e.g. `0.0.0.0:53`) the control plane serves them over UDP and TCP from its own
+/// [`AcmeDnsStore`], and [`Dns01Provider::SelfHosted`] publishes there. The zone's NS record (or a
+/// CNAME of `_acme-challenge.<host>` into a zone served here) must point at that address; this
+/// code does not and cannot do that for the operator. Records survive a restart when
+/// `CT_CP_DNS01_STORE_PATH` is set (a CA's multi-perspective validation may still need one).
+///
+/// Explicitly configuring the self-hosted responder wins over deSEC, so an installation that
+/// still carries a `DESEC_TOKEN` can be moved over by setting the one variable.
+pub const SELFHOSTED_LISTEN_VAR: &str = "CT_CP_DNS01_SELFHOSTED_LISTEN";
+/// Optional path of the persisted challenge store of the self-hosted responder.
+pub const SELFHOSTED_STORE_VAR: &str = "CT_CP_DNS01_STORE_PATH";
+
+/// What the environment asks for: the responder's address and the store path, or `None` when the
+/// self-hosted backend is not configured. An address that does not parse is an error naming the
+/// variable, not a silent fall back to another backend.
+pub fn selfhosted_config_from(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<(std::net::SocketAddr, Option<String>)>, String> {
+    let Some(listen) = get(SELFHOSTED_LISTEN_VAR).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|e| format!("{SELFHOSTED_LISTEN_VAR}={listen:?} is not a host:port address ({e})"))?;
+    let store_path = get(SELFHOSTED_STORE_VAR).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    Ok(Some((addr, store_path)))
+}
+
+/// Bind the self-hosted responder (UDP and TCP on `addr`) and start serving. Both sockets are bound
+/// here, before this returns, so a port that is taken or needs a privilege is an error the caller
+/// reports, not a provider that publishes into a DNS server that never started. Must be called
+/// inside a tokio runtime.
+pub fn start_selfhosted(addr: std::net::SocketAddr, store_path: Option<&str>) -> Result<Dns01Provider, String> {
+    let store = match store_path {
+        Some(path) => ct_dns::store::AcmeDnsStore::open(path).map_err(|e| format!("opening {path}: {e}"))?,
+        None => ct_dns::store::AcmeDnsStore::new(),
+    };
+    let store = Arc::new(store);
+    let udp = std::net::UdpSocket::bind(addr).map_err(|e| format!("binding udp {addr}: {e}"))?;
+    let tcp = std::net::TcpListener::bind(addr).map_err(|e| format!("binding tcp {addr}: {e}"))?;
+    udp.set_nonblocking(true).map_err(|e| e.to_string())?;
+    tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let udp = tokio::net::UdpSocket::from_std(udp).map_err(|e| e.to_string())?;
+    let tcp = tokio::net::TcpListener::from_std(tcp).map_err(|e| e.to_string())?;
+    let (s1, s2) = (store.clone(), store.clone());
+    tokio::spawn(async move {
+        if let Err(e) = ct_dns::server::udp_loop(s1, udp).await {
+            eprintln!("ct-cp: dns01 self-hosted responder (udp) stopped: {e}");
+        }
+    });
+    tokio::spawn(async move {
+        if let Err(e) = ct_dns::server::tcp_loop(s2, tcp).await {
+            eprintln!("ct-cp: dns01 self-hosted responder (tcp) stopped: {e}");
+        }
+    });
+    eprintln!(
+        "ct-cp: dns01: self-hosted responder on {addr} (udp+tcp){}",
+        store_path.map(|p| format!(", store {p}")).unwrap_or_default()
+    );
+    Ok(Dns01Provider::SelfHosted(store))
+}
+
+/// The provider the control plane runs with: the self-hosted responder when configured, else deSEC
+/// when its token and zone are, else none (the challenge routes then do not exist).
+pub fn dns01_provider_from_env() -> Option<Dns01Provider> {
+    match selfhosted_config_from(|k| std::env::var(k).ok()) {
+        Ok(Some((addr, path))) => match start_selfhosted(addr, path.as_deref()) {
+            Ok(p) => return Some(p),
+            Err(e) => {
+                eprintln!("ct-cp: dns01: self-hosted responder not started ({e}) -- DNS-01 publishing is DISABLED");
+                return None;
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("ct-cp: dns01: {e} -- DNS-01 publishing is DISABLED");
+            return None;
+        }
+    }
+    ct_dns::provider::DesecClient::from_env().map(Dns01Provider::Desec)
+}
+
 #[derive(Deserialize)]
 struct ChallengeReq {
     /// The tunnel's routing token, hex — proof of ownership (#153: checked
@@ -439,5 +525,83 @@ mod tests {
             dns_store.txt("_acme-challenge.app.example.com").is_empty(),
             "the challenge record must never be published for a not-yet-admitted hostname"
         );
+    }
+
+    // --- AP-34: the control plane's own DNS responder -------------------------------------------
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn the_selfhosted_backend_is_off_unless_asked_for_and_a_bad_address_names_its_variable() {
+        assert_eq!(selfhosted_config_from(lookup(&[])), Ok(None));
+        assert_eq!(selfhosted_config_from(lookup(&[(SELFHOSTED_LISTEN_VAR, "  ")])), Ok(None));
+        let (addr, path) =
+            selfhosted_config_from(lookup(&[(SELFHOSTED_LISTEN_VAR, "127.0.0.1:5353"), (SELFHOSTED_STORE_VAR, "/var/lib/x")]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(addr.port(), 5353);
+        assert_eq!(path.as_deref(), Some("/var/lib/x"));
+        let err = selfhosted_config_from(lookup(&[(SELFHOSTED_LISTEN_VAR, "not-an-address")])).unwrap_err();
+        assert!(err.contains(SELFHOSTED_LISTEN_VAR), "{err}");
+    }
+
+    /// The whole path without any third-party service: the owner's token publishes through the
+    /// router, and a DNS query over real UDP -- what a CA's validator sends -- gets the value back;
+    /// clearing removes it; the same over TCP.
+    #[tokio::test]
+    async fn a_published_challenge_is_answered_over_dns_by_the_control_plane_itself() {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let provider = start_selfhosted(free, None).unwrap();
+        let edge_mesh = store();
+        let tunnels = tunnels();
+        let t = admit(&tunnels, "app.example.com");
+        edge_mesh.record_ownership(&t.routing_token, Some("app.example.com"), "edge-1", 0).unwrap();
+        let app = dns01_challenge_router(edge_mesh, tunnels, Some(provider));
+        let post = |path: &str, body: serde_json::Value| {
+            app.clone().oneshot(
+                Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap(),
+            )
+        };
+        let resp = post(
+            "/agent/dns01-challenge",
+            serde_json::json!({"token": t.routing_token, "hostname": "app.example.com", "value": "validation-value"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let ns = free.to_string();
+        let got = ct_dns::client::query_txt(&ns, "_acme-challenge.app.example.com").await.unwrap();
+        assert_eq!(got, vec!["validation-value".to_string()], "answered by this process over TCP");
+        // And over UDP, the transport a CA's validator tries first.
+        let udp_txt = || async {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sock.send_to(&ct_dns::message::build_query(7, "_acme-challenge.app.example.com", 16), free).await.unwrap();
+            let mut buf = [0u8; 512];
+            let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv_from(&mut buf)).await.unwrap().unwrap();
+            ct_dns::message::parse_txt_answers(&buf[..n])
+        };
+        assert_eq!(udp_txt().await, vec!["validation-value".to_string()], "answered by this process over UDP");
+
+        let resp = post(
+            "/agent/dns01-challenge/clear",
+            serde_json::json!({"token": t.routing_token, "hostname": "app.example.com"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let gone = ct_dns::client::query_txt(&ns, "_acme-challenge.app.example.com").await.unwrap();
+        assert!(gone.is_empty(), "{gone:?}");
+        assert!(udp_txt().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_address_already_in_use_is_an_error_not_a_provider_without_a_server() {
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        let err = start_selfhosted(addr, None).err().expect("the udp port is taken");
+        assert!(err.contains("udp"), "{err}");
     }
 }

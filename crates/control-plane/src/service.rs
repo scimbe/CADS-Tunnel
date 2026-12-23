@@ -7486,11 +7486,12 @@ pub fn persistent_control_plane_router(
         // ACME DNS-01 challenge-publish (ADR-0003 follow-up): an agent proves hostname
         // ownership via its routing token (checked against edge_mesh) instead of ever
         // holding the zone-wide DNS credential itself. Absent when no DNS-01 backend
-        // is configured (same deSEC config the A-record autopilot already reads).
+        // is configured: the control plane's own DNS responder (CT_CP_DNS01_SELFHOSTED_LISTEN,
+        // no third-party service) or deSEC (the same config the A-record autopilot reads).
         .merge(crate::dns01_challenge::dns01_challenge_router(
             edge_mesh_store.clone(),
             tunnels.clone(),
-            ct_dns::provider::DesecClient::from_env().map(ct_dns::provider::Dns01Provider::Desec),
+            crate::dns01_challenge::dns01_provider_from_env(),
         ))
         // #233: Rot/Gelb/Grün admission-broker endpoints (agent admission poll +
         // issuance-complete callback). Always mounted -- unlike the sweep loop
