@@ -5,6 +5,7 @@ pub mod admin;
 /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049
 pub mod agent_key;
 pub mod audit_log;
+pub mod blocking_writer;
 /// #1064: no caller anywhere in the workspace, no timeout on its accept/read path, and
 /// `verify_stateless` gives it no replay protection -- gated out of the public API surface
 /// rather than deleted, so a future admission path's design decisions (timeouts, who owns

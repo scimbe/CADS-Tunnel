@@ -2383,7 +2383,8 @@ pub(crate) async fn serve_connection_guarded(
             // #603: durable record of this registration's source IP -- a real
             // Agent (holder of the routing token), not a rendezvous client.
             if let Some(log) = state.audit_log() {
-                if let Err(e) = log.record(
+                if let Err(e) = log.record_class(
+                    state.is_established(&token),
                     crate::audit_log::ConnTransport::QuicRelayAgent,
                     conn.remote_address().ip(),
                     unix_now() as i64,
@@ -3329,7 +3330,8 @@ fn note_parked_fallback_relay(
 /// 'C' rendezvous) instead of duplicating the `state.audit_log()` call five times.
 fn audit_log_tcp_fallback(state: &EdgeState<Connection>, peer_ip: std::net::IpAddr, token: &RoutingToken) {
     if let Some(log) = state.audit_log() {
-        if let Err(e) = log.record(
+        if let Err(e) = log.record_class(
+            state.is_established(token),
             crate::audit_log::ConnTransport::TcpFallback,
             peer_ip,
             unix_now() as i64,
@@ -4599,6 +4601,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     if let Some(path) = audit_log_path {
         match crate::audit_log::SqliteAuditLog::open(&path) {
             Ok(log) => {
+                log.defer_writes(); // the INSERT never runs on an async worker
                 let log = std::sync::Arc::new(log);
                 state.set_audit_log(log.clone());
                 let retention_secs =
@@ -4671,7 +4674,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                     Ok(_) => {}
                     Err(e) => eprintln!("ct-edge: tunnel history: boot-time repair failed: {e} (#776)"),
                 }
-                state.set_tunnel_history(history.clone());
+                state.set_tunnel_history_deferred(history.clone());
                 let idle_evict_secs = crate::tunnel_history::idle_evict_secs_from(
                     std::env::var("CT_EDGE_TUNNEL_IDLE_EVICT_SECS").ok().as_deref(),
                 );
@@ -5846,6 +5849,18 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     // connection this function was already about to drop by returning anyway.
     drop(_relay_pairer_keepalive);
     drop(_rendezvous_pairer_keepalive);
+    // The drain above tore registrations down and queued their session closes; write what is
+    // queued before the process ends (the writers are threads, not part of the runtime).
+    {
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            st.flush_history_writes();
+            if let Some(log) = st.audit_log() {
+                log.flush_writes();
+            }
+        })
+        .await;
+    }
     Ok(())
 }
 
