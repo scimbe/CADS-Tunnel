@@ -123,7 +123,7 @@ partner, both are reaped at `CHANNEL_PARK_TTL_SECS`, and both sides see a ~30–
 `CT_CHANNEL_FRONT_DOOR_ONLY=1` on **both** members so they deterministically park in the
 same (`:443`) pairer.
 
-**Transport unification (#495), in progress, flag-gated `CT_EDGE_UNIFIED_PAIRER`:**
+**Transport unification (#495), `CT_EDGE_UNIFIED_PAIRER`, U2 default ON since #858 (opt-out `=0`):**
 - **U1 (landed):** ack-format unification — stream acks carry `r=`/`sp=` like the QUIC
   completers; and a `SessionSource` abstraction (`SameStream` for `:443`/WS,
   `EndpointSwap` for QUIC rendezvous) so a pair with any EndpointSwap side completes
@@ -163,9 +163,26 @@ OK <endpoint-or-mode> [<peer_noise_hex64> <peer_holder_hex64> <peer_attest_hex12
   "how does the `:443` side connect directly?" gap. The **rendezvous** endpoint (`:4435`)
   stays separate: a successful direct rendezvous needs both sides UDP-capable by
   definition, so there is nothing to gain from mixing it into the relay pool.
+  **Corrected by the #858 measurement:** a real ct-agent always does a rendezvous admission
+  first, so a UDP-blocked (`:443`-only) member and a QUIC member park in different pairers
+  and never meet, with or without the flag. Open in #1251.
 
-Until U2+ ship and the flag is enabled, the `FRONT_DOOR_ONLY` guidance above stays
-required. See issue #495 for the slice-by-slice plan.
+**#858 measurement (2026-12-22)**: shipped ct-agent v0.8.1 against a test edge built from
+`main`, network namespaces, both members relay-only, 64 KiB + 4 MiB each way byte-identical,
+10 repetitions per cell; median = launch to first byte at both members.
+
+| Cell | Flag OFF | Flag ON |
+|---|---|---|
+| both QUIC (`:4435`/`:4436`) | 10/10, 0.114 s | 10/10, 0.125 s |
+| both `FRONT_DOOR_ONLY` | 10/10, 0.229 s | 10/10, 0.255 s |
+| QUIC ↔ `:443`-only | 0/10 | 0/10 (#1251) |
+| UDP to `:4435` blocked ↔ `:443`-only (relay legs split across transports) | 0/10 | 10/10, 3.7–5.2 s |
+
+No regression with the flag on, and the split-relay-leg case it was built for now pairs; an
+edge restart followed by fresh pairs was clean (5/5 each way). The default therefore flipped
+to ON (#858); `CT_EDGE_UNIFIED_PAIRER=0` restores the QUIC-native `:4436` pairer without a
+rebuild. Until #1251 is decided, the `FRONT_DOOR_ONLY` guidance above stays required for a
+member without UDP: set it on **both** sides. See issue #495 for the slice-by-slice plan.
 
 ### Key custody (decided 2026-07-17)
 The channel operator's grant-signing key is **agent-held**, not control-plane-held.

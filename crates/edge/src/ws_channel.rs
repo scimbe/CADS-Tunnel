@@ -370,6 +370,11 @@ struct AcceptPermit(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermi
 #[derive(Clone, Copy)]
 struct PeerIp(std::net::IpAddr);
 
+/// #1253: watches the TCP connection under this WebSocket, threaded from the accept loop the
+/// same way. `None` where the kernel does not tell.
+#[derive(Clone)]
+struct AcceptPath(Option<crate::path_watch::PathWatch>);
+
 impl AcceptPermit {
     fn new(permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
         Self(Arc::new(std::sync::Mutex::new(permit)))
@@ -386,6 +391,7 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     accept_permit: Option<axum::extract::Extension<AcceptPermit>>,
     peer_ip: Option<axum::extract::Extension<PeerIp>>,
+    path: Option<axum::extract::Extension<AcceptPath>>,
     State(state): State<WsChannelState>,
 ) -> Response {
     let ws = ws.max_message_size(WS_MAX_MESSAGE_BYTES).max_frame_size(WS_MAX_MESSAGE_BYTES);
@@ -418,7 +424,8 @@ async fn ws_upgrade_handler(
         },
     };
     let ip = peer_ip.map(|axum::extract::Extension(PeerIp(ip))| ip);
-    ws.on_upgrade(move |socket| handle_ws_channel_join(socket, state, permit, ip))
+    let path = path.and_then(|axum::extract::Extension(AcceptPath(path))| path);
+    ws.on_upgrade(move |socket| handle_ws_channel_join(socket, state, permit, ip, path))
 }
 
 async fn handle_ws_channel_join(
@@ -426,11 +433,13 @@ async fn handle_ws_channel_join(
     state: WsChannelState,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     peer_ip: Option<std::net::IpAddr>,
+    path: Option<crate::path_watch::PathWatch>,
 ) {
     // Boxed into the shared cross-transport stream type so this browser member
     // correlates through the SAME pairer a `:443`/QUIC member offers itself to --
     // either can now be the partner.
-    let stream: crate::channel_broker::BoxedChannelStream = Box::pin(WsByteStream::new(socket));
+    let stream: crate::channel_broker::BoxedChannelStream =
+        Box::pin(crate::path_watch::WatchedStream::new(WsByteStream::new(socket), path));
     let now = ct_common::time::now_secs();
     // `observed` (the member's reflexive source address) has no meaning for a browser
     // leg the same way it does for a dialable UDP/TCP peer -- a browser is always
@@ -582,7 +591,8 @@ async fn serve_with_optional_tls(
             let router = router
                 .clone()
                 .layer(axum::Extension(AcceptPermit::new(permit)))
-                .layer(axum::Extension(PeerIp(addr.ip())));
+                .layer(axum::Extension(PeerIp(addr.ip())))
+                .layer(axum::Extension(AcceptPath(crate::path_watch::PathWatch::for_socket(&stream))));
             let tls = tls.clone();
             futures_util::future::Either::Right(async move {
                 let service = hyper_util::service::TowerToHyperService::new(router);

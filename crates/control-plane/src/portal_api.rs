@@ -38,6 +38,8 @@ mod share;
 /// #782: signed forensic receipts -- the owner-scoped `receipts.jsonl` export, fetched
 /// from the edge and verifiable offline; see `portal_api/receipts.rs`.
 mod receipts;
+/// #859: `GET /portal/agents` -- display and re-fetch of the account's agent identities and grants.
+mod agents;
 
 /// #297: map a storage/DB error to a generic 500 instead of leaking `e`'s `Display`
 /// (SQLite internals — constraint/table/column names, schema state) to the caller.
@@ -2664,7 +2666,7 @@ caveat as the Traffic monitor page applies here too.</p>
 <script>
 var CT_KNOWN_ZONES = {known_zones_json};
 (function(){{
- function esc(s){{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }}
+ function esc(s){{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }}
  function zoneFor(hostname){{
   if(!hostname) return null;
   var best = null;
@@ -3078,7 +3080,7 @@ connection has been up.</p>
 <div id="tunnelsTable" class="help">Loading…</div>
 <script>
 (function(){
- function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
  function transportBadge(t){
   return t === 'direct_p2p'
    ? '<span class="badge ok">direct P2P (advertised)</span>'
@@ -3582,7 +3584,7 @@ sie bleiben beim Agenten (ADR-0016) und tauchen hier nur indirekt auf (z.&nbsp;B
 <div id="agentsTable" class="help">Lade…</div>
 <script>
 (function(){
- function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
  var data = null;
  function ago(ts){
   if(!ts) return 'nie';
@@ -3812,7 +3814,7 @@ fetch('/admin-ui/health').then(function(r){{return r.ok?r.json():Promise.reject(
    + '<div class="kpi"><div class="label">Edge</div><div class="value" style="font-size:1.1rem">' + edgeBadge + '</div></div>';
   if(edge.active_tunnels != null){{ stats += '<div class="kpi"><div class="label">Active tunnels</div><div class="value">' + edge.active_tunnels + '</div></div>'; }}
   if(edge.active_agents != null){{ stats += '<div class="kpi"><div class="label">Active agents</div><div class="value">' + edge.active_agents + '</div></div>'; }}
-  if(edge.detail){{ stats += '<div class="kpi help" style="grid-column:1/-1">' + String(edge.detail).replace(/&/g,'&amp;').replace(/</g,'&lt;') + '</div>'; }}
+  if(edge.detail){{ stats += '<div class="kpi help" style="grid-column:1/-1">' + String(edge.detail).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;') + '</div>'; }}
   document.getElementById('health').innerHTML = stats;
  }})
  .catch(function(s){{ document.getElementById('health').innerHTML = '<div class="kpi msg err">could not load health (' + s + ')</div>'; }});
@@ -7149,7 +7151,7 @@ this.textContent=willExpand?'Collapse all':'Expand all';
     let topology_select_script = if owned_count > 0 {
         r#"<script>
 (function(){
- function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
  var selects = document.querySelectorAll('.topology-select');
  if(!selects.length) return;
  fetch('/me/topologies').then(function(r){ return r.ok ? r.json() : Promise.reject(r.status); })
@@ -7463,7 +7465,7 @@ pub(crate) fn page(title: &str, body: &str, email: Option<&str>) -> String {
  details[open] summary{{margin-bottom:.4rem}}
 </style></head><body>
 <div class="card">
-<nav><div class="nav-links"><a href="/portal/account">Account</a><a href="/portal/tunnels">Tunnels</a><a href="/portal/usage">Usage</a><a href="/portal/fleet">Fleet</a><a href="/portal/channels">Channels</a>{services_link}<a href="/portal/topologies">Topologies</a><a href="/portal/agent-bridges">Agent bridges</a></div><div class="nav-account">{signed_in_as}<a class="nav-signout" href="/portal/logout">Sign out</a></div></nav>
+<nav><div class="nav-links"><a href="/portal/account">Account</a><a href="/portal/tunnels">Tunnels</a><a href="/portal/usage">Usage</a><a href="/portal/fleet">Fleet</a><a href="/portal/channels">Channels</a><a href="/portal/agents">Agents</a>{services_link}<a href="/portal/topologies">Topologies</a><a href="/portal/agent-bridges">Agent bridges</a></div><div class="nav-account">{signed_in_as}<a class="nav-signout" href="/portal/logout">Sign out</a></div></nav>
 {body}
 </div>
 <script>
@@ -7636,7 +7638,7 @@ existing tunnels/channels or anyone else's data.</p>
 <script>
 (function(){
  var list=document.getElementById('sa-list'),msg=document.getElementById('sa-msg'),secretBox=document.getElementById('sa-secret-box');
- function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+ function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
  function say(t){if(msg)msg.textContent=t;}
  function showSecret(clientId,secret){
   secretBox.style.display='block';
@@ -7745,6 +7747,7 @@ pub fn channel_claim_router(
 ) -> Router {
     Router::new()
         .route("/portal/channels", get(channels_page))
+        .route("/portal/agents", get(agents::agents_page))
         .route("/portal/channels/new", get(new_channel_page).post(new_channel_submit))
         .route("/portal/channels/:channel/manage", get(manage_channel_page))
         .route("/portal/channels/:channel/manage/search-agents", get(manage_search_agents))
@@ -8142,7 +8145,7 @@ to compose it together -- they wire in their own agents, never yours.</p>
 <script>
 (function(){
  var list=document.getElementById('list'),shared=document.getElementById('sharedlist'),msg=document.getElementById('msg');
- function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+ function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
  function say(t){if(msg)msg.textContent=t;}
  function rows(items){
   return items.map(function(t){

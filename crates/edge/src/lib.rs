@@ -20,6 +20,7 @@ pub mod ja4;
 pub mod join_reject_guard;
 pub mod log_throttle;
 pub mod observe;
+pub mod path_watch;
 pub mod pki;
 /// #782: the dedicated receipts signing key (`edge-receipts-key.bin`) and its env toggle.
 pub mod receipts;
