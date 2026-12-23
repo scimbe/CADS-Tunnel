@@ -74,9 +74,10 @@ docker run -d --name "$P-writer" --network none --user "$CADS_SERVICE_UID:$CADS_
 mkdir -p "$T/stage/volumes"
 check "backup_cp_db" backup_cp_db "$P-cpdata" "$T/stage"
 # Repeated: the writer opens and closes the database for every insert, so its -wal/-shm files come and
-# go. A single run missed that they can vanish between the check and the chown.
-backup_volume_repeatedly() { local i; for i in 1 2 3 4 5 6 7 8 9 10; do backup_volume "$P-shared" "$T/stage/volumes" || { echo "Durchlauf $i gescheitert"; return 1; }; done; }
-check "backup_volume (shared, mit laufendem SQLite-Schreiber, 10 Mal)" backup_volume_repeatedly
+# go. A single run missed that they can vanish between the check and the chown, ten runs mostly missed
+# that a raw copy of them can be cut short while tar reads ("short read").
+backup_volume_repeatedly() { local i; for i in $(seq 1 40); do backup_volume "$P-shared" "$T/stage/volumes" || { echo "Durchlauf $i gescheitert"; return 1; }; done; }
+check "backup_volume (shared, mit laufendem SQLite-Schreiber, 40 Mal)" backup_volume_repeatedly
 docker rm -f "$P-writer" >/dev/null 2>&1
 check "Archiv der Edge-CA-Volume enthaelt edge-ca-key.pem" bash -c "tar tzf '$T/stage/volumes/$P-shared.tar.gz' | grep -qx './edge-ca-key.pem'"
 check "Archiv enthaelt keine rohen -wal/-shm-Dateien" bash -c "! tar tzf '$T/stage/volumes/$P-shared.tar.gz' | grep -E -- '-(wal|shm)\$'"

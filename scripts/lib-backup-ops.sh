@@ -36,19 +36,34 @@ backup_cp_db() {
 
 # backup_volume <volume> <ausgabeverzeichnis>
 # Tar des Volumes (ohne tmp/). SQLite-Dateien werden nicht roh kopiert: ein laufender
-# Schreiber liefert so ein zerrissenes Abbild. Stattdessen wird das Volume erst
-# kopiert und jede SQLite-Datei dann per `.backup` aus dem Original ersetzt.
+# Schreiber liefert so ein zerrissenes Abbild, und schrumpft die Datei beim Lesen, bricht
+# tar ab ("short read"). Das Volume wird deshalb ohne sie kopiert und jede SQLite-Datei per
+# `.backup` aus dem Original ergaenzt. Scheitert das Lesen einer anderen Datei (etwa eine, die
+# gerade ersetzt wird), folgen neue Versuche, danach ein Fehler: nie ein stilles Teilarchiv.
 backup_volume() {
   local v="$1" out="$2"
   backup_helper_run -v "$v":/d -v "$out":/out "$BACKUP_HELPER_IMAGE" -c "
     set -e
-    mkdir /stage
-    tar -C /d --exclude=./tmp -cf - . | tar -C /stage -xf -
-    find /d -path /d/tmp -prune -o -type f \\( -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) -print |
+    set -o pipefail
+    # Dateien duerfen waehrend der Aufzaehlung und des Lesens verschwinden: dann von vorn.
+    list() {
+      find /d -path /d/tmp -prune -o -type f \\( -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \\) -print > /cand || return 1
+      : > /dbs; echo ./tmp > /skip
+      while IFS= read -r f; do
+        if [ \"\$(head -c 15 \"\$f\")\" = 'SQLite format 3' ]; then
+          printf '%s\n' \"\$f\" >> /dbs
+          for s in '' -wal -shm -journal; do printf '%s\n' \"./\${f#/d/}\$s\" >> /skip; done
+        fi
+      done < /cand
+    }
+    copy() { rm -rf /stage && mkdir /stage && tar -C /d -X /skip -cf - . | tar -C /stage -xf -; }
+    n=1
+    until list && copy; do
+      [ \$n -lt 5 ] || { echo 'Volume $v: Kopie fuenfmal gescheitert' >&2; exit 1; }
+      n=\$((n+1)); sleep 1
+    done
     while IFS= read -r f; do
-      [ \"\$(head -c 15 \"\$f\")\" = 'SQLite format 3' ] || continue
       rel=\${f#/d/}
-      rm -f \"/stage/\$rel\" \"/stage/\$rel-wal\" \"/stage/\$rel-shm\" \"/stage/\$rel-journal\"
       sqlite3 -cmd \".timeout 30000\" \"\$f\" \".backup '/stage/\$rel'\"
       own=\$(stat -c %u:%g \"\$f\")
       chown \"\$own\" \"/stage/\$rel\"
@@ -56,7 +71,7 @@ backup_volume() {
       for s in -wal -shm; do
         if [ -e \"\$f\$s\" ]; then chown \"\$own\" \"\$f\$s\" 2>/dev/null || [ ! -e \"\$f\$s\" ]; fi
       done
-    done
+    done < /dbs
     tar czf \"/out/$v.tar.gz\" -C /stage .
   "
 }
