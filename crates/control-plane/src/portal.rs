@@ -661,11 +661,11 @@ async fn portal_callback(
     let code = q.code.as_deref().unwrap_or("");
     let state = q.state.as_deref().unwrap_or("");
     if code.is_empty() || state.is_empty() {
-        return (StatusCode::BAD_REQUEST, "missing code or state").into_response();
+        return sign_in_incomplete(StatusCode::BAD_REQUEST);
     }
     // The `state` must match the single-use cookie from login (CSRF defence).
     if cookie_value(&headers, STATE_COOKIE).as_deref() != Some(state) {
-        return (StatusCode::FORBIDDEN, "invalid or missing CSRF state").into_response();
+        return sign_in_incomplete(StatusCode::FORBIDDEN);
     }
     // Valid state (PP4): exchange the code for the subject, then mint a session
     // cookie and land the customer on their home. The single-use state cookie is
@@ -733,6 +733,43 @@ async fn portal_callback(
         }
     }
 }
+
+/// The page a visitor gets when `/portal/callback` is reached without a usable sign-in: no code or
+/// state (a link that went straight to the IdP, an IdP error, a reload), or a state that does not match
+/// this browser's cookie. Same status code as before; it only says what happened and offers to start
+/// over. It never continues the login by itself and echoes nothing from the request.
+fn sign_in_incomplete(status: StatusCode) -> Response {
+    let mut resp = (status, Html(SIGN_IN_INCOMPLETE_HTML)).into_response();
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(axum::http::header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
+}
+
+const SIGN_IN_INCOMPLETE_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>CADS-Tunnel — sign-in not completed</title>
+<style>
+ :root{--bg:#0e1116;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;
+       --accent:#d98a4f;--accent-ink:#20130a;--serif:ui-serif,Georgia,"Iowan Old Style","Palatino Linotype",serif}
+ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;margin:0;background:var(--bg);color:var(--text);
+      display:flex;min-height:100vh;align-items:center;justify-content:center}
+ .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:2.5rem;max-width:480px;margin:1rem}
+ h1{font-family:var(--serif);font-weight:600;font-size:1.4rem;margin:.2rem 0 1rem}
+ p{color:var(--muted);font-size:.95rem;line-height:1.5}
+ a.btn{display:inline-block;margin-top:1.4rem;background:var(--accent);color:var(--accent-ink);text-decoration:none;
+       padding:.55rem 1.1rem;border-radius:8px;font-weight:600}
+</style></head><body>
+<div class="card">
+ <h1>Sign-in could not be completed</h1>
+ <p>The sign-in did not finish in this browser. This happens when a sign-in link is opened directly,
+    when the page was reloaded, or when the sign-in was started in another tab or browser.
+    Nothing was changed &mdash; start again below.</p>
+ <a class="btn" href="/portal/login">Sign in again</a>
+</div>
+</body></html>"#;
 
 /// `GET /portal/home` (#25 PP3): the logged-in customer home. Gated on a valid
 /// signed session cookie; without one the visitor is bounced to the shell.
@@ -2277,6 +2314,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let html = String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("Sign-in could not be completed") && html.contains(r#"href="/portal/login">Sign in again"#), "{html}");
+
+        // An IdP error (no code), with values that must never be reflected.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/portal/callback?error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E&state=s9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let html = String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains("Sign in again") && !html.contains("script") && !html.contains("access_denied") && !html.contains("s9"));
+        // The page itself makes no automatic move (no redirect, no meta refresh, no script).
+        assert!(!html.contains("http-equiv") && !html.contains("<script"));
 
         // State present but no cookie -> 403 (CSRF).
         let resp = app

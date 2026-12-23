@@ -715,7 +715,7 @@ async fn gate_callback(State(st): State<GateState>, headers: HeaderMap, Query(q)
     let code = q.code.as_deref().unwrap_or("");
     let state = q.state.as_deref().unwrap_or("");
     if code.is_empty() || state.is_empty() {
-        return (StatusCode::BAD_REQUEST, "missing code or state").into_response();
+        return gate_sign_in_incomplete(&headers, StatusCode::BAD_REQUEST);
     }
     if cookie_value(&headers, GATE_STATE_COOKIE).as_deref() != Some(state) {
         return gate_csrf_mismatch_response(&headers);
@@ -921,11 +921,41 @@ fn share_denied_html(host: &str) -> String {
 /// so it still names the most recent attempt's host+return -- enough to offer
 /// a one-click "try again" straight back into `/gate/start` instead of making
 /// the visitor navigate back to wherever they started.
+/// "Sign in again" for the target a visitor started from (`/gate/start` re-checks that the host is gated).
+fn gate_retry_url(headers: &HeaderMap) -> Option<String> {
+    let target = cookie_value(headers, GATE_TARGET_COOKIE)?;
+    let (host, return_path) = target.split_once('|')?;
+    Some(format!("/gate/start?host={}&return={}", urlencode(host), urlencode(return_path)))
+}
+
+/// `/gate/callback` reached without a code or state (a link straight to the IdP, an IdP error, a
+/// reload): a short page instead of bare text, status unchanged, with a way to start over for the
+/// target the visitor came from when the browser still has it. Never continues by itself and echoes
+/// nothing from the request.
+fn gate_sign_in_incomplete(headers: &HeaderMap, status: StatusCode) -> Response {
+    let button = match gate_retry_url(headers) {
+        Some(url) => format!(r#" <a class="retry" href="{url}">Sign in again</a>"#),
+        None => String::new(),
+    };
+    let inner = format!(
+        r#" <h1>Sign-in could not be completed</h1>
+ <p>The sign-in did not finish in this browser. This happens when a sign-in link is opened directly,
+    when the page was reloaded, or when the sign-in was started in another tab. Nothing was changed.
+    Open the page you wanted again to sign in.</p>
+{button}"#
+    );
+    let extra_style = r#" a.retry{display:inline-block;margin-top:1rem;background:var(--accent);color:var(--accent-ink);
+      font-weight:600;text-decoration:none;padding:.6rem 1.1rem;border-radius:8px}
+"#;
+    let mut resp = (status, Html(gate_page("Sign-in not completed", &inner, extra_style))).into_response();
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(axum::http::header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
+}
+
 fn gate_csrf_mismatch_response(headers: &HeaderMap) -> Response {
-    let retry = cookie_value(headers, GATE_TARGET_COOKIE).and_then(|target| {
-        let (host, return_path) = target.split_once('|')?;
-        Some(format!("/gate/start?host={}&return={}", urlencode(host), urlencode(return_path)))
-    });
+    let retry = gate_retry_url(headers);
     match retry {
         Some(retry_url) => {
             let mut resp = (StatusCode::FORBIDDEN, Html(csrf_expired_html(&retry_url))).into_response();
@@ -936,7 +966,7 @@ fn gate_csrf_mismatch_response(headers: &HeaderMap) -> Response {
         // No target cookie either -- nothing to recover to (e.g. a forged
         // callback hit with no prior /gate/start at all); the old plain
         // 403 is the honest response here.
-        None => (StatusCode::FORBIDDEN, "invalid or missing CSRF state").into_response(),
+        None => gate_sign_in_incomplete(headers, StatusCode::FORBIDDEN),
     }
 }
 
@@ -3014,5 +3044,41 @@ mod tests {
             assert_eq!(args.code_verifier, pkce_verifier(TEST_KEY, &test_state(target)), "{target}");
             assert!(!packed.contains("s3cret"), "the secret itself never travels in the packed arguments");
         }
+    }
+
+    #[tokio::test]
+    async fn gate_callback_without_code_or_state_shows_a_page_and_keeps_the_target() {
+        let tunnels = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+        let app = gate_router_with(
+            tunnels,
+            Some(cfg()),
+            TEST_KEY,
+            stub_exchanger("bob@example.com"),
+            Some(Arc::from(".bunsenbrenner.org")),
+            OidcVerifierHandle::empty(),
+        );
+        let get = |uri: &str, cookie: Option<&str>| {
+            let mut r = Request::get(uri.to_string());
+            if let Some(c) = cookie {
+                r = r.header("cookie", c);
+            }
+            app.clone().oneshot(r.body(Body::empty()).unwrap())
+        };
+        // An IdP error: no code. Status unchanged (400), a page, the retry for the stored target.
+        let resp = get("/gate/callback?error=access_denied&error_description=%3Cb%3Ex&state=zz", Some("ct_gate_target=a.bunsenbrenner.org|/x%3Fq")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let html = body_text(resp).await;
+        assert!(html.contains("Sign-in could not be completed"), "{html}");
+        assert!(html.contains(r#"href="/gate/start?host=a.bunsenbrenner.org&return="#), "{html}");
+        assert!(!html.contains("access_denied") && !html.contains("<b>") && !html.contains("zz"), "nothing reflected: {html}");
+        // No target cookie: still a page, no retry button, status unchanged.
+        let resp = get("/gate/callback", None).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let html = body_text(resp).await;
+        assert!(html.contains("Sign-in could not be completed") && !html.contains("class=\"retry\""), "{html}");
+        // A wrong state without any target: the page too, 403 as before.
+        let resp = get("/gate/callback?code=a&state=b", None).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(body_text(resp).await.contains("Sign-in could not be completed"));
     }
 }
