@@ -1667,7 +1667,15 @@ impl<H: Clone> EdgeState<H> {
     /// Resolve a public hostname (from the TLS SNI) to its routing token.
     pub fn route_host(&self, host: &str) -> Option<RoutingToken> {
         let key = ct_common::normalize_hostname(host)?;
-        self.hosts.read_safe().get(&key).cloned()
+        if let Some(token) = self.hosts.read_safe().get(&key) {
+            return Some(token.clone());
+        }
+        // ADR-0030: the key origin of a web application host is authorized by the control plane
+        // for the application host's token, but the agent binds only the application host. A
+        // hostname that is authorized for a token and not bound by anybody is served by that
+        // token's agent, as long as it holds a bound hostname (an agent that is gone has none).
+        let token = self.host_auth.read_safe().as_ref()?.get(&key)?.clone();
+        self.hosts.read_safe().values().any(|t| *t == token).then_some(token)
     }
 
     /// Set whether `host` is currently in the **Gelb** certificate tier
@@ -4241,6 +4249,26 @@ mod tests {
         assert!(!state.host_bind_allowed("app.test", &token(7)) && !state.host_bind_allowed("app-keys.test", &token(7)));
         assert!(state.host_bind_allowed("other.test", &token(8)));
         assert_eq!(state.dump_host_auth().unwrap(), vec![("other.test".to_string(), token(8))]);
+    }
+
+    /// ADR-0030: a hostname the control plane authorized for a token, which no agent binds itself
+    /// (a key origin), is routed to that token's agent once it has bound its own hostname.
+    #[test]
+    fn an_authorized_but_unbound_hostname_routes_to_its_tokens_agent_adr_0030() {
+        let state = EdgeState::<u32>::new();
+        state.require_host_auth();
+        state.authorize_host("app.test", token(7));
+        state.authorize_host("app-keys.test", token(7));
+        state.authorize_host("other-keys.test", token(8));
+        assert_eq!(state.route_host("app-keys.test"), None, "no agent has bound anything yet");
+        state.register_host("app.test", token(7)).unwrap();
+        assert_eq!(state.route_host("app.test"), Some(token(7)));
+        assert_eq!(state.route_host("app-keys.test"), Some(token(7)), "the key origin follows the agent of its token");
+        assert_eq!(state.route_host("other-keys.test"), None, "another token has no agent");
+        assert_eq!(state.route_host("never-authorized.test"), None);
+        state.revoke_token(&token(7));
+        assert_eq!(state.route_host("app-keys.test"), None, "revoke ends both names");
+        assert_eq!(state.route_host("app.test"), None);
     }
 
     #[test]

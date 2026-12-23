@@ -2263,7 +2263,9 @@ async fn admin_ui_disable_hostname(
 
     let mut detail = "no live tunnel on this hostname to revoke".to_string();
     if let Some((edge_url, edge_token)) = &st.domain_admin.edge_admin {
-        match st.tunnels.routing_token_for_hostname(&host) {
+        // ADR-0030: the key origin of a web application host is a name of the same tunnel, so
+        // disabling either name revokes the token, which ends both.
+        match st.tunnels.routing_token_for_name(&host) {
             Ok(Some(token)) => {
                 // #936: token in the `x-ct-routing-token` header, not the URL.
                 match crate::edge_admin_route::send_edge_admin(
@@ -2314,6 +2316,34 @@ async fn admin_ui_enable_hostname(State(st): State<AdminUiState>, headers: Heade
     };
     match st.tunnels.enable_hostname(&host) {
         Ok(was_disabled) => {
+            // ADR-0030: a web application host and its key origin come back together. Lifting the
+            // block alone leaves the key origin out until something authorizes it again, so both
+            // names are authorized at the edge here (a plain tunnel keeps the behaviour above).
+            if was_disabled {
+                if let (Ok(Some((token, a, k))), Some((edge_url, edge_token))) =
+                    (st.tunnels.pair_of_name(&host), &st.domain_admin.edge_admin)
+                {
+                    for name in [a, k] {
+                        if st.tunnels.is_hostname_disabled(&name).unwrap_or(true) {
+                            continue;
+                        }
+                        let sent = crate::edge_admin_route::send_edge_admin(
+                            &edge_admin_http_client(),
+                            reqwest::Method::POST,
+                            edge_url,
+                            &format!("/admin/authorize-host/{name}"),
+                            &token,
+                            edge_token.as_str(),
+                            &[],
+                            true,
+                        )
+                        .await;
+                        if !matches!(&sent, Ok(r) if r.status().is_success()) {
+                            eprintln!("ct-cp: admin_ui_enable_hostname: edge authorize-host for {name} did not succeed");
+                        }
+                    }
+                }
+            }
             let _ = st.audit.record(
                 &session.email,
                 "hostname_enable",

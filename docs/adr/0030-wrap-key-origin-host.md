@@ -61,6 +61,17 @@ ownership of the pair, and its lifecycle.
 9. **Edge restart.** The registry holds one hostname per token, so `K` is not
    recorded there; rehydrate replays `(token, K)` from the tunnel row.
 
+10. **Routing at the edge.** The agent binds only the application host, and the edge routes a
+    browser by the hostnames agents bind, so authorizing `K` for the token is not enough: the
+    lab showed the key origin's connection closed. `route_host` therefore serves a hostname
+    that the control plane authorized for a token and that nobody binds with the agent of that
+    token, as long as the agent holds a bound hostname. Revoke clears both. The alternative is an
+    agent that binds `K` itself; this ADR does not need it.
+11. **Disable and enable.** Disabling either name revokes the token at the edge, which ends both.
+    Enabling re-authorizes both names (a plain tunnel keeps today's behaviour). The edge has no
+    un-revoke: the agent is refused until the edge restarts, as it was for the application host
+    alone.
+
 ## Consequences
 
 - Multi-edge: `mesh_ownership` knows `A` only; a second edge learns `K` from

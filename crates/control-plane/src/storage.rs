@@ -3831,6 +3831,19 @@ impl SqliteTunnelStore {
             .optional()
     }
 
+    /// The web application host and key origin of the tunnel that holds `name` as either, with
+    /// its routing token: `(token, hostname, key_host)`; `None` for a tunnel without a key origin.
+    pub fn pair_of_name(&self, name: &str) -> rusqlite::Result<Option<(String, String, String)>> {
+        self.read()
+            .query_row(
+                "SELECT routing_token, hostname, key_host FROM subject_tunnels
+                 WHERE key_host IS NOT NULL AND hostname IS NOT NULL AND (hostname = ?1 COLLATE NOCASE OR key_host = ?1 COLLATE NOCASE)",
+                params![name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+    }
+
     /// The routing tokens of the tunnels that hold `name` or its partner (ADR-0030, see
     /// [`host_claim_refusal`]): what the registry's authorize-host proxy compares the caller's
     /// token with, so a token cannot be authorized for a name that is paired with another tunnel's.
@@ -15961,5 +15974,21 @@ mod key_host_tests {
         // Both together are fine, one after the other only if the partner is not left behind.
         let y = created(s.create("alice", "y", Some("y.example.org")));
         assert!(matches!(s.transfer_tunnel(&y.id, "alice", "bob", ok).unwrap(), TransferTunnelOutcome::Transferred(_)));
+    }
+
+    #[test]
+    fn the_pair_of_a_name_is_known_under_either_name_and_only_for_a_key_host_tunnel() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let w = created(s.create_wrap_host("alice", "app", "app.example.org", None));
+        created(s.create("alice", "o", Some("o.example.org")));
+        for name in ["app.example.org", "app-keys.example.org", "APP.example.org"] {
+            assert_eq!(
+                s.pair_of_name(name).unwrap(),
+                Some((w.routing_token.clone(), "app.example.org".to_string(), "app-keys.example.org".to_string())),
+                "{name}"
+            );
+        }
+        assert_eq!(s.pair_of_name("o.example.org").unwrap(), None, "an ordinary tunnel has no pair");
+        assert_eq!(s.pair_of_name("nothing.example.org").unwrap(), None);
     }
 }

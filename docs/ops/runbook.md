@@ -1064,6 +1064,10 @@ control plane claims, publishes, replays and releases both as one.
   request one certificate naming both names. The wildcard certificate covers both.
 - **Edge restart:** nothing to do; rehydrate replays both names. Check with
   `/admin/host-auth-dump`.
+- **Disable / enable** (admin console): either name revokes the token at the edge, which ends both;
+  enabling re-authorizes both. The edge keeps the revocation in memory, so the agent is served
+  again after the next edge restart.
+- **Lab:** `scripts/ct-wrap-e2e/key-host-lab/` runs all of this with real processes and Chromium.
 
 ## Redeploy the edge — aftermath checklist
 
