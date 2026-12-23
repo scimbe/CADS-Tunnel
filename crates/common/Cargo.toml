@@ -42,7 +42,7 @@ tokio = { version = "1", features = ["io-util", "sync", "macros", "time"] }
 # Checked against NIST ACVP vectors (tests/ctwrap_kat.rs) and against two independent
 # implementations (tests/ctwrap_cross.rs).
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"], optional = true }
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"], optional = true }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["mldsa65"], optional = true }
 # The deterministic stream that feeds snow's ephemeral key in ct-e2e/1 (seeded from the
 # caller's generator). Already in the tree through rand 0.8.
 rand_chacha = { version = "0.3", default-features = false, optional = true }
