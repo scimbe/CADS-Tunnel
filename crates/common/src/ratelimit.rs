@@ -29,6 +29,9 @@ pub struct KeyedRateLimiter<K> {
     /// `max_tracked_keys` is set — the eviction order for [`Self::allow`]'s capacity bound. A
     /// `HashMap` has no ordering of its own, hence this side structure.
     insertion_order: VecDeque<K>,
+    /// Opt-in (see [`Self::with_max_tracked_keys_protecting_penalised`]): at capacity, never
+    /// evict an entry that is over its limit in favour of a fresh key.
+    protect_penalised: bool,
 }
 
 impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
@@ -39,6 +42,7 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
             last_swept_window: 0,
             max_tracked_keys: None,
             insertion_order: VecDeque::new(),
+            protect_penalised: false,
         }
     }
 
@@ -53,7 +57,23 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
             last_swept_window: 0,
             max_tracked_keys: Some(max_tracked_keys),
             insertion_order: VecDeque::new(),
+            protect_penalised: false,
         }
+    }
+
+    /// [`Self::with_max_tracked_keys`] for callers that use the limiter as a penalty box
+    /// ([`Self::over_limit`] sheds a key that exhausted its budget). Plain FIFO eviction lets
+    /// an attacker push a penalised key out with `max_tracked_keys` fresh ones and start over.
+    /// Here, at capacity, the oldest entry that is **not** over its limit is evicted; an
+    /// over-limit entry is never evicted for a fresh key. If every tracked entry is over its
+    /// limit the fresh key is not tracked for the rest of the window and stays allowed:
+    /// refusing every unknown source at that point would let whoever holds enough addresses
+    /// (one IPv6 /48 has 65536 /64s) lock everybody else out. Only meaningful with a window
+    /// index that advances (a penalised entry then expires with its window).
+    pub fn with_max_tracked_keys_protecting_penalised(max_per_window: u32, max_tracked_keys: usize) -> Self {
+        let mut l = Self::with_max_tracked_keys(max_per_window, max_tracked_keys);
+        l.protect_penalised = true;
+        l
     }
 
     /// Record an attempt for `key` in `window`; returns whether it is allowed
@@ -91,7 +111,30 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
         // regardless of `max_tracked_keys`); only this side structure leaked.
         if !self.counters.contains_key(key) {
             if let Some(cap) = self.max_tracked_keys {
-                if self.counters.len() >= cap {
+                if self.counters.len() >= cap && self.protect_penalised {
+                    // Evict the oldest entry that is not over its limit; keep the others (and
+                    // their order). Scan is bounded by the table size.
+                    let mut kept: Vec<K> = Vec::new();
+                    let mut evicted = false;
+                    while let Some(oldest) = self.insertion_order.pop_front() {
+                        match self.counters.get(&oldest) {
+                            None => continue, // already gone (window sweep)
+                            Some((w, c)) if *w == window && *c >= self.max_per_window => kept.push(oldest),
+                            Some(_) => {
+                                self.counters.remove(&oldest);
+                                evicted = true;
+                                break;
+                            }
+                        }
+                    }
+                    for k in kept.into_iter().rev() {
+                        self.insertion_order.push_front(k);
+                    }
+                    if !evicted {
+                        // Every tracked key is penalised: keep them all, do not track this one.
+                        return true;
+                    }
+                } else if self.counters.len() >= cap {
                     while let Some(oldest) = self.insertion_order.pop_front() {
                         if self.counters.remove(&oldest).is_some() {
                             break;
@@ -151,6 +194,60 @@ mod tests {
         fn insertion_order_len(&self) -> usize {
             self.insertion_order.len()
         }
+    }
+
+    #[test]
+    fn a_flood_of_fresh_keys_does_not_release_a_penalised_one() {
+        let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(2, 8);
+        assert!(rl.allow(&0, 5));
+        assert!(rl.allow(&0, 5));
+        assert!(!rl.allow(&0, 5));
+        assert!(rl.over_limit(&0, 5), "key 0 is penalised");
+        for k in 1..=1000u32 {
+            let _ = rl.allow(&k, 5);
+        }
+        assert!(rl.over_limit(&0, 5), "1000 fresh keys through an 8-key table did not release it");
+        assert!(rl.tracked_keys() <= 8);
+    }
+
+    #[test]
+    fn plain_fifo_limiter_keeps_its_behaviour() {
+        let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys(1, 4);
+        assert!(rl.allow(&0, 5));
+        assert!(!rl.allow(&0, 5));
+        for k in 1..=4u32 {
+            let _ = rl.allow(&k, 5);
+        }
+        assert!(!rl.over_limit(&0, 5), "unchanged: FIFO eviction forgets the oldest key");
+    }
+
+    #[test]
+    fn a_table_full_of_penalised_keys_keeps_them_and_does_not_lock_out_everybody_else() {
+        let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(1, 3);
+        for k in 0..3u32 {
+            let _ = rl.allow(&k, 7); // each now at its limit
+        }
+        for k in 50..90u32 {
+            assert!(rl.allow(&k, 7), "a fresh source is served");
+            assert!(!rl.over_limit(&k, 7) && !rl.over_limit(&1000, 7), "and nobody unknown is penalised");
+        }
+        for k in 0..3u32 {
+            assert!(rl.over_limit(&k, 7), "the penalised keys stay penalised");
+        }
+        assert!(rl.allow(&100, 8), "the next window starts clean");
+        assert!(!rl.over_limit(&0, 8));
+    }
+
+    #[test]
+    fn unpenalised_entries_are_still_evicted_first() {
+        let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(2, 3);
+        let _ = rl.allow(&0, 1);
+        let _ = rl.allow(&0, 1); // 0 penalised... count 2 >= 2
+        let _ = rl.allow(&1, 1);
+        let _ = rl.allow(&2, 1);
+        let _ = rl.allow(&3, 1); // evicts 1, not 0
+        assert!(rl.over_limit(&0, 1));
+        assert_eq!(rl.tracked_keys(), 3);
     }
 
     fn token(b: u8) -> RoutingToken {

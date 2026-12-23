@@ -419,6 +419,31 @@ its own. `cross_family` is ordinary dual-stack.\n\
             "ct_edge_listener_conn_cap_sheds_total{{listener=\"{label}\"}} {n}\n"
         ));
     }
+    // Per-source cap on not-yet-admitted connections (source_guard.rs): refusals by
+    // listener, how many unproven connections exist right now, and Retry packets sent
+    // for QUIC address validation.
+    out.push_str(
+        "# HELP ct_edge_unadmitted_source_sheds_total Connections refused because their source \
+         IP (IPv6: /64) already had its allowance of not-yet-admitted connections, by listener.\n\
+         # TYPE ct_edge_unadmitted_source_sheds_total counter\n",
+    );
+    for (label, n) in crate::source_guard::source_shed_totals() {
+        out.push_str(&format!(
+            "ct_edge_unadmitted_source_sheds_total{{listener=\"{label}\"}} {n}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "# HELP ct_edge_unadmitted_connections Connections currently counted against a per-source \
+         allowance (accepted but not yet registered, proven or handed to a long-lived path).\n\
+         # TYPE ct_edge_unadmitted_connections gauge\n\
+         ct_edge_unadmitted_connections {}\n\
+         # HELP ct_edge_quic_retries_sent_total QUIC Retry packets sent to peers whose source \
+         address was not yet validated.\n\
+         # TYPE ct_edge_quic_retries_sent_total counter\n\
+         ct_edge_quic_retries_sent_total {}\n",
+        crate::source_guard::unadmitted_now(),
+        crate::source_guard::quic_retries_sent()
+    ));
     // Which of those rows can actually fail /healthz. Without it, the two rows above are
     // ambiguous in the direction that matters: an operator seeing "expected but never seen"
     // cannot tell whether the container is about to restart itself or whether nothing at all

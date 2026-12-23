@@ -1868,7 +1868,31 @@ fn log_front_door_error(
     log_front_door_error_on(LEG_FRONT_DOOR, log, now, e)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_front_door(
+    inbound: tokio::net::TcpStream,
+    state: &EdgeState<Connection>,
+    acceptor: &tokio_rustls::TlsAcceptor,
+    proxies: &std::collections::HashMap<String, ProxyTarget>,
+    default_host: Option<&str>,
+    challenge: &Challenge,
+    channel: Option<&ChannelFrontDoor>,
+    wildcard_acceptor: Option<&tokio_rustls::TlsAcceptor>,
+    mesh_relay: Option<&MeshRelayConfig>,
+    relay_gate: Option<&crate::relay_gate::RelayGateContext>,
+    browser_tunnel_cap: Option<&ConnectionCap>,
+    tcp_agent_cap: Option<&ConnectionCap>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<(), BoxError> {
+    serve_front_door_guarded(
+        inbound, state, acceptor, proxies, default_host, challenge, channel, wildcard_acceptor, mesh_relay,
+        relay_gate, browser_tunnel_cap, tcp_agent_cap, permit, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_front_door_guarded(
     mut inbound: tokio::net::TcpStream,
     state: &EdgeState<Connection>,
     acceptor: &tokio_rustls::TlsAcceptor,
@@ -1897,6 +1921,12 @@ pub async fn serve_front_door(
     // travels with the connection instead of dropping early. See #451's issue for the
     // "0 permits for 2N live sockets" gap this closes.
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    // The connection's per-source slot (see `source_guard`): it counts the accept, the
+    // ClientHello read and the classification below. Every route except the edge-relay
+    // role dispatch leaves the unproven phase here (portal and browser connections from
+    // one NAT address are many and long-lived by nature); the edge-relay route hands the
+    // slot to `serve_tcp_connection_guarded`, which releases it on admission.
+    source: Option<&crate::source_guard::SourceSlot>,
 ) -> Result<(), BoxError> {
     // #121 Phase B1: the member's reflexive (post-NAT) source, captured from the accepted TCP
     // socket before `inbound` is consumed, so a `:443`/front-door channel join can observe it
@@ -1923,7 +1953,13 @@ pub async fn serve_front_door(
     // costs nothing to build since it captures `proxies` by reference. `proxies`
     // is a small, fixed set (Portal + optional Auth IdP, built once at process
     // start, not one entry per live tunnel), so the O(n) scan here is negligible.
-    match crate::sni::classify_front_door(&hello, |h| proxies.keys().any(|k| k.eq_ignore_ascii_case(h)), default_host) {
+    let route = crate::sni::classify_front_door(&hello, |h| proxies.keys().any(|k| k.eq_ignore_ascii_case(h)), default_host);
+    if !matches!(route, crate::sni::FrontDoorRoute::EdgeRelay) {
+        if let Some(slot) = source {
+            slot.admit();
+        }
+    }
+    match route {
         crate::sni::FrontDoorRoute::EdgeRelay => {
             let joined = Prepend {
                 pre: hello,
@@ -1933,7 +1969,7 @@ pub async fn serve_front_door(
             let tls = tokio::time::timeout(FRONT_DOOR_TLS_ACCEPT_TIMEOUT, acceptor.accept(joined))
                 .await
                 .map_err(|_| -> BoxError { "front door: TLS handshake not completed within the timeout (#422)".into() })??;
-            serve_tcp_connection(tls, state, challenge, tcp_agent_cap, observed.ip()).await
+            serve_tcp_connection_guarded(tls, state, challenge, tcp_agent_cap, observed.ip(), source).await
         }
         crate::sni::FrontDoorRoute::Proxy(host) => {
             let (addr, tls) = proxies
@@ -2242,21 +2278,58 @@ pub async fn serve_connection(
     state: &EdgeState<Connection>,
     challenge: &Challenge,
 ) -> Result<Option<(RoutingToken, u64)>, BoxError> {
+    serve_connection_guarded(conn, state, challenge, None, true).await
+}
+
+/// Read exactly `buf.len()` bytes before `deadline`. One deadline covers a whole
+/// admission phase, so a peer that trickles single bytes cannot stretch it.
+async fn read_exact_by(
+    recv: &mut quinn::RecvStream,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+    what: &'static str,
+) -> Result<(), BoxError> {
+    match tokio::time::timeout_at(deadline, recv.read_exact(buf)).await {
+        Ok(r) => {
+            r?;
+            Ok(())
+        }
+        Err(_) => Err(format!("serve_connection: {what} not received within the admission deadline").into()),
+    }
+}
+
+/// [`serve_connection`] with the per-source allowance of the connection: `source` is
+/// released as soon as the peer is admitted (agent registered, proof of work solved for
+/// a resolvable token), so only unproven connections count against their source.
+pub(crate) async fn serve_connection_guarded(
+    conn: &Connection,
+    state: &EdgeState<Connection>,
+    challenge: &Challenge,
+    source: Option<&crate::source_guard::SourceSlot>,
+    // `false` once this connection already holds [`MAX_REGISTRATIONS_PER_CONNECTION`]
+    // registrations: a further 'A'/'V' is answered `NO` and registers nothing.
+    allow_register: bool,
+) -> Result<Option<(RoutingToken, u64)>, BoxError> {
     let (mut send, mut recv) = tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, conn.accept_bi())
         .await
         .map_err(|_| "serve_connection: no stream opened within the admission timeout (#449)")??;
+    // One deadline for everything this stream has to say before it is admitted. Roles
+    // that need a proof of work get the longer PoW budget, measured from the same start.
+    let started = tokio::time::Instant::now();
+    let deadline = started + ROLE_DISPATCH_TIMEOUT;
     let mut role = [0u8; 1];
-    tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, recv.read_exact(&mut role))
-        .await
-        .map_err(|_| "serve_connection: role byte not received within the admission timeout (#449)")??;
+    read_exact_by(&mut recv, &mut role, deadline, "role byte").await?;
 
     match role[0] {
         b'A' => {
             let mut token = [0u8; 32];
-            tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, recv.read_exact(&mut token))
-                .await
-                .map_err(|_| "serve_connection: token not received within the admission timeout (#449)")??;
+            read_exact_by(&mut recv, &mut token, deadline, "token").await?;
             let token = RoutingToken(token);
+            if !allow_register {
+                send.write_all(b"NO").await?;
+                send.finish()?;
+                return Ok(None);
+            }
             // #27 RB3 / #421: a revoked token stays down even though the agent
             // keeps reconnecting — refuse the registration instead of accepting
             // it. Checked-and-registered atomically (one `registration_lock`
@@ -2292,6 +2365,10 @@ pub async fn serve_connection(
             }
             send.write_all(b"OK").await?;
             send.finish()?;
+            // Registered: this agent no longer counts as an unproven connection.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             // #583: this event was previously silent -- diagnosing whether an
             // outage was a real deregistration or just a dead-but-not-yet-evicted
             // connection required inference from unrelated log lines.
@@ -2339,23 +2416,30 @@ pub async fn serve_connection(
         // reach this arm at all.
         b'V' => {
             let mut token = [0u8; 32];
-            tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, recv.read_exact(&mut token))
-                .await
-                .map_err(|_| "serve_connection: 'V' token not received in time (#449)")??;
+            read_exact_by(&mut recv, &mut token, deadline, "'V' token").await?;
             let token = RoutingToken(token);
+            if !allow_register {
+                send.write_all(b"NO").await?;
+                send.finish()?;
+                return Ok(None);
+            }
             let mode = state.agent_key_mode_for(&token);
             let issuers = state.agent_key_issuers();
             let remote = conn.remote_address();
             // Nonce out, binding + proof-of-possession back -- verified locally,
             // without any control-plane round trip (INC-20261011-004).
-            let proof = crate::agent_key::prove_agent_key(
-                &mut recv,
-                &mut send,
-                &token,
-                &issuers,
-                unix_now(),
+            // One deadline for the whole proof exchange (its own per-read bounds stay,
+            // but trickled bytes cannot stretch the sum). Nothing is registered yet, so
+            // cancelling here leaves no state behind.
+            let proof = match tokio::time::timeout_at(
+                deadline,
+                crate::agent_key::prove_agent_key(&mut recv, &mut send, &token, &issuers, unix_now()),
             )
-            .await;
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => return Err("serve_connection: 'V' proof not completed within the admission deadline".into()),
+            };
             let proven = match proof {
                 Ok(proven) => proven,
                 Err(reason) => {
@@ -2395,6 +2479,9 @@ pub async fn serve_connection(
             }
             send.write_all(b"OK").await?;
             send.finish()?;
+            if let Some(slot) = source {
+                slot.admit();
+            }
             {
                 let mut th_buf = [0u8; 8];
                 let th = token_hex(&token, &mut th_buf);
@@ -2411,9 +2498,7 @@ pub async fn serve_connection(
             send.write_all(&chal).await?;
 
             let mut req = [0u8; 40];
-            tokio::time::timeout(POW_RESPONSE_TIMEOUT, recv.read_exact(&mut req))
-                .await
-                .map_err(|_| "serve_connection: PoW response not received within the timeout (#449)")??;
+            read_exact_by(&mut recv, &mut req, started + POW_RESPONSE_TIMEOUT, "PoW response").await?;
             let token = check_request(challenge, &req).map_err(|_| "proof of work rejected")?;
 
             // #472: reject a token that resolves to no registered Agent (QUIC
@@ -2431,6 +2516,11 @@ pub async fn serve_connection(
             // cost, this caps how many rendezvous a single token drives per window.
             if !state.rendezvous_allowed(&token, rendezvous_window()) {
                 return Err("rendezvous rate limit exceeded".into());
+            }
+            // Proof of work solved for a registered token and within its rate limit:
+            // this client has paid for its connection, it stops counting as unproven.
+            if let Some(slot) = source {
+                slot.admit();
             }
 
             // #603: durable record of this rendezvous client's source IP -- PoW
@@ -2505,15 +2595,15 @@ pub async fn serve_connection(
             // Agent advertises its direct-path listener (M11.4b-ii):
             // token(32) | addr_len(1) | addr | cert_len(2 BE) | cert.
             let mut token = [0u8; 32];
-            recv.read_exact(&mut token).await?;
+            read_exact_by(&mut recv, &mut token, deadline, "token").await?;
             let mut al = [0u8; 1];
-            recv.read_exact(&mut al).await?;
+            read_exact_by(&mut recv, &mut al, deadline, "al").await?;
             let mut addr_buf = vec![0u8; al[0] as usize];
-            recv.read_exact(&mut addr_buf).await?;
+            read_exact_by(&mut recv, &mut addr_buf, deadline, "addr_buf").await?;
             let mut cl = [0u8; 2];
-            recv.read_exact(&mut cl).await?;
+            read_exact_by(&mut recv, &mut cl, deadline, "cl").await?;
             let mut cert = vec![0u8; u16::from_be_bytes(cl) as usize];
-            recv.read_exact(&mut cert).await?;
+            read_exact_by(&mut recv, &mut cert, deadline, "cert").await?;
             let addr: SocketAddr = std::str::from_utf8(&addr_buf)?.parse()?;
             // #665: was unconditional -- a revoked Agent's own reconnect loop
             // could deterministically keep re-advertising a direct endpoint
@@ -2533,15 +2623,15 @@ pub async fn serve_connection(
             // format: 'H' | token(32) | host_len(2 BE) | host. A browser-mode
             // agent declares its hostname after registering the tunnel ('A').
             let mut token = [0u8; 32];
-            recv.read_exact(&mut token).await?;
+            read_exact_by(&mut recv, &mut token, deadline, "token").await?;
             let mut hl = [0u8; 2];
-            recv.read_exact(&mut hl).await?;
+            read_exact_by(&mut recv, &mut hl, deadline, "hl").await?;
             let hlen = u16::from_be_bytes(hl) as usize;
             if hlen == 0 || hlen > 253 {
                 return Err("invalid Browser-Plane hostname length".into());
             }
             let mut host = vec![0u8; hlen];
-            recv.read_exact(&mut host).await?;
+            read_exact_by(&mut recv, &mut host, deadline, "host").await?;
             let host = std::str::from_utf8(&host).map_err(|_| "hostname is not valid UTF-8")?;
             // The wire value is attacker-controlled and ends up in the log lines below.
             let host_log = crate::sni::log_safe(host);
@@ -2607,7 +2697,7 @@ pub async fn serve_connection(
             // reply `[0]` if none, else `[1] addr_len(1) addr cert_len(2 BE) cert`.
             // Separate from the 'C' relay flow — it changes no data path.
             let mut token = [0u8; 32];
-            recv.read_exact(&mut token).await?;
+            read_exact_by(&mut recv, &mut token, deadline, "token").await?;
             match state.direct_endpoint(&RoutingToken(token)) {
                 Some((addr, cert)) => {
                     let a = addr.to_string();
@@ -2648,9 +2738,9 @@ pub async fn serve_connection(
             // The control plane calls this when a customer revokes a tunnel; the
             // edge tears the tunnel down and blocks its re-registration.
             let mut auth = [0u8; 32];
-            recv.read_exact(&mut auth).await?;
+            read_exact_by(&mut recv, &mut auth, deadline, "auth").await?;
             let mut token = [0u8; 32];
-            recv.read_exact(&mut token).await?;
+            read_exact_by(&mut recv, &mut token, deadline, "token").await?;
             if state.admin_revoke_ok(&auth) {
                 state.revoke_token(&RoutingToken(token));
                 send.write_all(b"OK").await?;
@@ -2664,26 +2754,68 @@ pub async fn serve_connection(
     }
 }
 
+/// How many tunnel registrations one QUIC connection may hold. A real agent registers
+/// once per connection (ct-agent `register_tunnel` is called once per dial, and once on
+/// a reprobe connection); the room above that covers an agent that re-registers after a
+/// refusal and an agent that proves its key after an unproven registration. Without a
+/// bound a single connection could register unboundedly many tokens.
+pub const MAX_REGISTRATIONS_PER_CONNECTION: usize = 8;
+
+/// How long a connection whose first stream was served without a registration (a
+/// client rendezvous that finished, a `'W'`/`'P'` query, a refused registration) may stay
+/// open for the peer to close it first. Closing sooner would discard reply bytes still
+/// in flight; staying longer holds the connection's cap permit for nothing, because the
+/// edge's own keep-alives would otherwise keep it open for as long as the peer likes.
+pub const UNREGISTERED_LINGER: Duration = Duration::from_secs(3);
+
+/// What one QUIC connection did, for [`run_edge`]'s cleanup.
+pub struct AgentConnectionOutcome {
+    /// Every registration made on this connection; all of them are evicted when it ends.
+    pub registrations: Vec<(RoutingToken, u64)>,
+    /// `Err` when the first stream failed admission (the connection is then closed).
+    pub result: Result<(), BoxError>,
+}
+
 /// Serve a whole QUIC connection: the first stream, then — if it was an Agent
-/// registration (`'A'`) — every subsequent control stream the Agent opens on the
+/// registration (`'A'`/`'V'`) — every subsequent control stream the Agent opens on the
 /// same connection until it closes (#40). An Agent binds its Browser-Plane
 /// hostname with a **separate** `'H'` stream *after* `'A'`; handling only the
 /// first stream left that bind unaccepted, so `route_host` never resolved.
-/// Returns the registration (from the `'A'` stream) for eviction on drop. A
+/// Returns every registration made (not just the first) for eviction on drop. A
 /// non-Agent first stream (a Client `'C'`, a direct query) is served once as
 /// before.
 pub async fn serve_agent_connection(
     conn: &Connection,
     state: &EdgeState<Connection>,
     challenge: &Challenge,
-) -> Result<Option<(RoutingToken, u64)>, BoxError> {
-    let registered = serve_connection(conn, state, challenge).await;
-    if matches!(registered, Ok(Some(_))) {
-        // Keep accepting the Agent's further streams ('H' bind, re-register);
-        // the loop ends when accept_bi errors as the connection closes.
-        while serve_connection(conn, state, challenge).await.is_ok() {}
+) -> AgentConnectionOutcome {
+    serve_agent_connection_guarded(conn, state, challenge, None).await
+}
+
+pub(crate) async fn serve_agent_connection_guarded(
+    conn: &Connection,
+    state: &EdgeState<Connection>,
+    challenge: &Challenge,
+    source: Option<&crate::source_guard::SourceSlot>,
+) -> AgentConnectionOutcome {
+    let mut registrations = Vec::new();
+    match serve_connection_guarded(conn, state, challenge, source, true).await {
+        Err(e) => return AgentConnectionOutcome { registrations, result: Err(e) },
+        Ok(Some(reg)) => registrations.push(reg),
+        Ok(None) => return AgentConnectionOutcome { registrations, result: Ok(()) },
     }
-    registered
+    // Keep accepting the Agent's further streams ('H' bind, re-register); the loop ends
+    // when accept_bi errors as the connection closes. Every registration made here is
+    // kept, so it is evicted with the first one.
+    loop {
+        let allow = registrations.len() < MAX_REGISTRATIONS_PER_CONNECTION;
+        match serve_connection_guarded(conn, state, challenge, source, allow).await {
+            Ok(Some(reg)) => registrations.push(reg),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    AgentConnectionOutcome { registrations, result: Ok(()) }
 }
 
 /// Write one [`TCP_PING_MAGIC`] frame carrying `counter`, then read back
@@ -3251,6 +3383,22 @@ fn audit_log_tcp_fallback(state: &EdgeState<Connection>, peer_ip: std::net::IpAd
 /// TTL / known-token check isn't the right shape here, and `browser_tunnel_cap`
 /// (#254) for the precedent this mirrors.
 pub async fn serve_tcp_connection<S>(
+    stream: S,
+    state: &EdgeState<Connection>,
+    challenge: &Challenge,
+    tcp_agent_cap: Option<&ConnectionCap>,
+    peer_ip: std::net::IpAddr,
+) -> Result<(), BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_tcp_connection_guarded(stream, state, challenge, tcp_agent_cap, peer_ip, None).await
+}
+
+/// [`serve_tcp_connection`] with the connection's per-source slot, released once the
+/// peer is admitted (agent parked, proof of work solved for a resolvable token, or a
+/// peer edge).
+pub(crate) async fn serve_tcp_connection_guarded<S>(
     mut stream: S,
     state: &EdgeState<Connection>,
     challenge: &Challenge,
@@ -3262,6 +3410,7 @@ pub async fn serve_tcp_connection<S>(
     // already capture it (the front-door arm's `observed`, the dedicated
     // `:4433` listener's own accept-time `addr`).
     peer_ip: std::net::IpAddr,
+    source: Option<&crate::source_guard::SourceSlot>,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -3305,6 +3454,10 @@ where
                 let _ = stream.shutdown().await;
                 return Ok(());
             };
+            // Registered / proven: stops counting against its source.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             audit_log_tcp_fallback(state, peer_ip, &token);
             // Await the parked Client, then relay this agent stream to it.
             match parked.await {
@@ -3345,6 +3498,10 @@ where
                 let _ = stream.shutdown().await;
                 return Ok(());
             };
+            // Registered / proven: stops counting against its source.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             audit_log_tcp_fallback(state, peer_ip, &token);
             match park_and_ping(&mut stream, parked).await {
                 Ok(mut client) => {
@@ -3417,6 +3574,10 @@ where
             else {
                 return Ok(());
             };
+            // Registered / proven: stops counting against its source.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             audit_log_tcp_fallback(state, peer_ip, &token);
             match park_and_ping(&mut stream, parked).await {
                 Ok(mut client) => {
@@ -3467,6 +3628,10 @@ where
             else {
                 return Ok(());
             };
+            // Registered / proven: stops counting against its source.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             audit_log_tcp_fallback(state, peer_ip, &token);
             match parked.await {
                 Ok(mut client) => {
@@ -3510,6 +3675,10 @@ where
             else {
                 return Ok(());
             };
+            // Registered / proven: stops counting against its source.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             audit_log_tcp_fallback(state, peer_ip, &token);
             match park_and_ping(&mut stream, parked).await {
                 Ok(mut client) => {
@@ -3570,6 +3739,10 @@ where
             })
             .await
             .map_err(|_| "tcp-fallback: role 'C' admission timed out")??;
+            // Registered / proven: stops counting against its source.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             audit_log_tcp_fallback(state, peer_ip, &token);
 
             // Prefer a parked TCP-fallback agent; else relay to a QUIC agent.
@@ -3613,6 +3786,11 @@ where
             }
         }
         b'M' => {
+            // A peer edge, authenticated below by the shared admin token: never an
+            // anonymous connection that should count against its source.
+            if let Some(slot) = source {
+                slot.admit();
+            }
             // Edge-to-edge mesh relay (ADR-0021 Part 1): a PEER edge that got a
             // local miss for `host` dials here to reach the Agent this edge
             // actually owns. Authenticated by the shared CT_EDGE_ADMIN_TOKEN
@@ -4027,6 +4205,120 @@ fn resolve_channel_relay_addr(
     Ok(relay)
 }
 
+/// The main QUIC accept loop: one task per connection, until `shutdown`. Split out of
+/// [`run_edge`] so the accept-side limits (address validation, the per-source allowance,
+/// registration eviction) can be driven by tests over a real endpoint.
+pub(crate) async fn quic_accept_loop(
+    endpoint: &quinn::Endpoint,
+    state: &Arc<EdgeState<Connection>>,
+    conn_cap: Option<&ConnectionCap>,
+    source_cap: Option<&crate::source_guard::SourceCap>,
+    quic_retry: crate::source_guard::RetryPolicy,
+    difficulty: u8,
+    shutdown: &crate::shutdown::ShutdownSignal,
+) {
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                eprintln!("ct-edge: QUIC front door stopping new accepts (shutdown)");
+                // #1192: close every agent connection that carries no stream right away
+                // (QUIC CONNECTION_CLOSE, application code 4001 = edge restarting), so
+                // idle agents reconnect fast; busy ones finish their requests within the
+                // drain deadline below and are closed when their last stream ends.
+                crate::shutdown::begin_agent_drain();
+                break;
+            }
+            accepted = endpoint.accept() => match accepted {
+                Some(i) => i,
+                None => break,
+            },
+        };
+        // A peer that has not proven it owns its source address gets a Retry once the
+        // cap is filling up (see `RetryPolicy`), BEFORE it can take a permit: the permit
+        // below is then only ever held for validated peers when it matters.
+        let Some(incoming) = crate::source_guard::retry_unvalidated(quic_retry, incoming, conn_cap) else {
+            continue;
+        };
+        // #86 SEC86b: when a connection cap is configured and full, shed this
+        // connection cheaply (no handshake response) rather than spawning unbounded.
+        let permit = match conn_cap {
+            Some(cap) => match cap.try_admit() {
+                Some(p) => Some(p),
+                None => {
+                    incoming.ignore();
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let state = state.clone();
+        let source_cap = source_cap.cloned();
+        tokio::spawn(async move {
+            // Hold the admission permit for the whole connection lifetime, so the
+            // slot frees only when this handler returns.
+            let _permit = permit;
+            if let Ok(conn) = incoming.await {
+                // The handshake completed, so the source address is real: count this
+                // connection against it until it is admitted. Over the allowance it is
+                // closed at once (before any stream is read).
+                let source_slot = match &source_cap {
+                    Some(sc) => match sc.try_enter(conn.remote_address().ip(), "quic") {
+                        Some(slot) => Some(slot),
+                        None => {
+                            conn.close(0u32.into(), b"too many unadmitted connections from this source");
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let mut nonce = [0u8; 16];
+                rand::rngs::OsRng.fill_bytes(&mut nonce);
+                let challenge = Challenge { nonce, difficulty };
+                // #1192: tracked for the shutdown drain (idle connections are closed at
+                // once with the restart code, busy ones when their last stream ends).
+                let _tracked = crate::shutdown::agent_registry().register(&conn);
+                let outcome = serve_agent_connection_guarded(&conn, &state, &challenge, source_slot.as_ref()).await;
+                let registered_any = !outcome.registrations.is_empty();
+                // A failed admission (no stream in time, bad role/PoW, revoked token, a
+                // relay that errored) must not leave the connection parked here: the
+                // edge's own keep-alives stop QUIC's idle timeout from ever firing, so
+                // an unclosed failure would hold this `conn_cap` permit indefinitely.
+                // A short grace first lets a reject reply already written to the stream
+                // (e.g. `NO`) reach the peer; `close` would discard unsent stream data.
+                // The same holds for a first stream that was served WITHOUT registering
+                // (a finished client rendezvous, a 'W'/'P' query, a refused 'A'): nothing
+                // will ever be served on this connection again, so it is closed once the
+                // peer has had `UNREGISTERED_LINGER` to read the reply and close first.
+                // Registered agents are untouched, and so is any relay still running
+                // (it ran inside the serve call above).
+                if outcome.result.is_err() {
+                    if tokio::time::timeout(FAILED_ADMISSION_CLOSE_GRACE, conn.closed()).await.is_err() {
+                        conn.close(0u32.into(), b"admission failed");
+                    }
+                } else if !registered_any
+                    && tokio::time::timeout(UNREGISTERED_LINGER, conn.closed()).await.is_err()
+                {
+                    conn.close(0u32.into(), b"nothing further served on this connection");
+                }
+                conn.closed().await;
+                // Evict EVERY registration this connection made so a later Client
+                // route() fails fast instead of hitting a dead handle (#2) -- and, with
+                // redundant agents (#8), so the OTHER agents serving the same token
+                // keep the tunnel up.
+                for (token, reg) in outcome.registrations {
+                    state.remove_registration(&token, reg);
+                    // #583: previously silent; see the matching registration
+                    // log line in `serve_connection`'s `'A'` branch.
+                    let mut th_buf = [0u8; 8];
+                    let th = token_hex(&token, &mut th_buf);
+                    eprintln!("ct-edge: agent deregistered token={th} reg={reg} (#583)");
+                }
+            }
+        });
+    }
+}
+
 pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxError> {
     // #400 (follow-up to #376): #376 fixed signal *delivery* (tini as PID 1, `STOPSIGNAL
     // SIGTERM`) so a SIGTERM/Ctrl-C actually reaches this process; this is the missing
@@ -4204,6 +4496,23 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
         eprintln!("ct-edge: max {n} concurrent connections (CT_EDGE_MAX_CONNECTIONS, #86/#95)");
         ConnectionCap::new(n as usize)
     });
+    // Per-source allowance of connections that are not yet admitted (registered, proven
+    // or handed to a long-lived path), shared by the QUIC front door and the TCP
+    // listeners. Registered agents and established relays never count, so a site behind
+    // one NAT address is not limited by it. `CT_EDGE_MAX_UNADMITTED_PER_IP` tunes it,
+    // `0`/`off` disables it; IPv6 sources are counted per /64.
+    let source_cap = crate::source_guard::resolve_per_source_limit(
+        std::env::var("CT_EDGE_MAX_UNADMITTED_PER_IP").ok().as_deref(),
+    )
+    .map(|n| {
+        eprintln!("ct-edge: max {n} not-yet-admitted connections per source IP (IPv6: per /64) (CT_EDGE_MAX_UNADMITTED_PER_IP)");
+        crate::source_guard::SourceCap::new(n as usize)
+    });
+    // QUIC address validation (Retry) once the connection cap is filling up.
+    let quic_retry = crate::source_guard::RetryPolicy::from_env_value(
+        std::env::var("CT_EDGE_QUIC_RETRY_ABOVE_PCT").ok().as_deref(),
+    );
+    eprintln!("ct-edge: QUIC address validation policy {quic_retry:?} (CT_EDGE_QUIC_RETRY_ABOVE_PCT)");
     // #254: a SEPARATE, smaller cap just for the BrowserTunnel/SNI-passthrough arm
     // (`serve_sni_passthrough`/`serve_gelb_terminated`) -- it's reached with an
     // attacker-controlled SNI hostname and no per-token/PoW gate of its own, so without
@@ -5030,14 +5339,16 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                             FRONT_DOOR_ABORT_LOG_TOP_CLASSES,
                         ),
                     ));
-                    tokio::spawn(crate::transport::serve_listener(
+                    let source_cap_fd = source_cap.clone();
+                    tokio::spawn(crate::transport::serve_listener_guarded(
                         fl,
                         conn_cap.clone(),
+                        source_cap_fd,
                         ":443 front door",
                         None,
                         shutdown.clone(),
                         Some(front_door_health),
-                        move |tcp, _addr, permit| {
+                        move |tcp, _addr, permit, source_slot| {
                             let state = fstate.clone();
                             let acceptor = facceptor.clone();
                             let proxies = proxies.clone();
@@ -5061,7 +5372,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                                 // not PROVABLY a benign client abort; the benign classes are
                                 // counted (ct_edge_front_door_client_aborts_total) and
                                 // condensed instead of repeated per occurrence.
-                                if let Err(e) = serve_front_door(
+                                if let Err(e) = serve_front_door_guarded(
                                     tcp,
                                     &state,
                                     &acceptor,
@@ -5075,6 +5386,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                                     browser_tunnel_cap.as_ref(),
                                     tcp_agent_cap.as_ref(),
                                     permit,
+                                    source_slot.as_ref(),
                                 )
                                 .await
                                 {
@@ -5166,14 +5478,15 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     // stays open for the tunnel's whole life; only the TLS handshake itself is bounded,
     // via `TCP_FALLBACK_ADMISSION_TIMEOUT` inside the handler, unchanged from before.
     let tcp_agent_cap_loop = tcp_agent_cap.clone();
-    tokio::spawn(crate::transport::serve_listener(
+    tokio::spawn(crate::transport::serve_listener_guarded(
         tcp_listener,
         conn_cap.clone(),
+        source_cap.clone(),
         "TCP fallback",
         None,
         shutdown.clone(),
         Some(state.expect_listener("TCP fallback", unix_now())),
-        move |tcp, addr, permit| {
+        move |tcp, addr, permit, source_slot| {
             let acceptor = acceptor.clone();
             let state = state_tcp.clone();
             let tcp_agent_cap = tcp_agent_cap_loop.clone();
@@ -5195,7 +5508,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                 // fails for any reason, including a NAT/firewall silently dropping an
                 // idle TCP-fallback connection mid-session, previously left zero log
                 // output explaining why.
-                if let Err(e) = serve_tcp_connection(tls, &state, &challenge, tcp_agent_cap.as_ref(), addr.ip()).await {
+                if let Err(e) = serve_tcp_connection_guarded(tls, &state, &challenge, tcp_agent_cap.as_ref(), addr.ip(), source_slot.as_ref()).await {
                     // #533-follow: same classifier and throttle as the `:443` arm. A client
                     // that closes without close_notify is ordinary, not a fault -- logging
                     // it flat produced 44 error-shaped lines in three hours, in exactly the
@@ -5491,75 +5804,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     // triggered, this breaks out (stops admitting new Agent connections) instead of
     // looping forever; already-admitted connections are untouched here (each runs to
     // completion on its own already-spawned task, same as before this change).
-    loop {
-        let incoming = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => {
-                eprintln!("ct-edge: QUIC front door stopping new accepts (shutdown)");
-                // #1192: close every agent connection that carries no stream right away
-                // (QUIC CONNECTION_CLOSE, application code 4001 = edge restarting), so
-                // idle agents reconnect fast; busy ones finish their requests within the
-                // drain deadline below and are closed when their last stream ends.
-                crate::shutdown::begin_agent_drain();
-                break;
-            }
-            accepted = endpoint.accept() => match accepted {
-                Some(i) => i,
-                None => break,
-            },
-        };
-        // #86 SEC86b: when a connection cap is configured and full, shed this
-        // connection cheaply (no handshake response) rather than spawning unbounded.
-        let permit = match &conn_cap {
-            Some(cap) => match cap.try_admit() {
-                Some(p) => Some(p),
-                None => {
-                    incoming.ignore();
-                    continue;
-                }
-            },
-            None => None,
-        };
-        let state = state.clone();
-        tokio::spawn(async move {
-            // Hold the admission permit for the whole connection lifetime, so the
-            // slot frees only when this handler returns.
-            let _permit = permit;
-            if let Ok(conn) = incoming.await {
-                let mut nonce = [0u8; 16];
-                rand::rngs::OsRng.fill_bytes(&mut nonce);
-                let challenge = Challenge { nonce, difficulty };
-                // #1192: tracked for the shutdown drain (idle connections are closed at
-                // once with the restart code, busy ones when their last stream ends).
-                let _tracked = crate::shutdown::agent_registry().register(&conn);
-                let registered = serve_agent_connection(&conn, &state, &challenge).await;
-                // A failed admission (no stream in time, bad role/PoW, revoked token, a
-                // relay that errored) must not leave the connection parked here: the
-                // edge's own keep-alives stop QUIC's idle timeout from ever firing, so
-                // an unclosed failure would hold this `conn_cap` permit indefinitely.
-                // A short grace first lets a reject reply already written to the stream
-                // (e.g. `NO`) reach the peer; `close` would discard unsent stream data.
-                if registered.is_err()
-                    && tokio::time::timeout(FAILED_ADMISSION_CLOSE_GRACE, conn.closed()).await.is_err()
-                {
-                    conn.close(0u32.into(), b"admission failed");
-                }
-                conn.closed().await;
-                // Evict exactly this dropped agent's registration so a later
-                // Client route() fails fast instead of hitting a dead handle (#2)
-                // — and, with redundant agents (#8), so the OTHER agents serving
-                // the same token keep the tunnel up.
-                if let Ok(Some((token, reg))) = registered {
-                    state.remove_registration(&token, reg);
-                    // #583: previously silent; see the matching registration
-                    // log line in `serve_connection`'s `'A'` branch.
-                    let mut th_buf = [0u8; 8];
-                    let th = token_hex(&token, &mut th_buf);
-                    eprintln!("ct-edge: agent deregistered token={th} reg={reg} (#583)");
-                }
-            }
-        });
-    }
+    quic_accept_loop(&endpoint, &state, conn_cap.as_ref(), source_cap.as_ref(), quic_retry, difficulty, &shutdown).await;
 
     // #400: bounded grace-drain. Every accept point above has already stopped admitting
     // (the SIGTERM/Ctrl-C task triggered `shutdown`, which every listener spawned in this
@@ -11924,14 +12169,19 @@ mod tests {
     fn run_edge_wires_the_agent_drain_on_shutdown_1192() {
         let src = include_str!("serve.rs");
         let prod = src.split("\n#[cfg(test)]\n").next().unwrap();
-        let run_edge = &prod[prod.find("pub async fn run_edge(").expect("run_edge")..];
-        let stop = run_edge.find("QUIC front door stopping new accepts (shutdown)").expect("the shutdown branch");
-        let begin = run_edge.find("crate::shutdown::begin_agent_drain()").expect("begin_agent_drain is called");
-        let brk = stop + run_edge[stop..].find("break;").expect("the branch leaves the loop");
+        // The accept loop lives in `quic_accept_loop` (split out of `run_edge` so the accept-side
+        // limits can be tested); the drain branch is checked there, the deadline close in `run_edge`.
+        let accept = &prod[prod.find("pub(crate) async fn quic_accept_loop(").expect("quic_accept_loop")..];
+        let accept = &accept[..accept.find("pub async fn run_edge(").expect("run_edge follows")];
+        let stop = accept.find("QUIC front door stopping new accepts (shutdown)").expect("the shutdown branch");
+        let begin = accept.find("crate::shutdown::begin_agent_drain()").expect("begin_agent_drain is called");
+        let brk = stop + accept[stop..].find("break;").expect("the branch leaves the loop");
         assert!(stop < begin && begin < brk, "begin_agent_drain sits in the shutdown branch, before `break`");
+        assert!(accept.contains("crate::shutdown::agent_registry().register(&conn)"), "agent connections are registered");
+        let run_edge = &prod[prod.find("pub async fn run_edge(").expect("run_edge")..];
+        let called = run_edge.find("quic_accept_loop(&endpoint").expect("run_edge runs the accept loop");
         let fin = run_edge.find("crate::shutdown::finish_drain(&endpoint").expect("the deadline close is wired");
-        assert!(fin > brk, "the deadline close happens after the accept loop");
-        assert!(run_edge.contains("crate::shutdown::agent_registry().register(&conn)"), "agent connections are registered");
+        assert!(fin > called, "the deadline close happens after the accept loop");
     }
 
     #[test]
