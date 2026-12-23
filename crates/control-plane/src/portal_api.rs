@@ -3820,6 +3820,7 @@ fetch('/admin-ui/health').then(function(r){{return r.ok?r.json():Promise.reject(
  .catch(function(s){{ document.getElementById('health').innerHTML = '<div class="kpi msg err">could not load health (' + s + ')</div>'; }});
 fetch('/admin-ui/system').then(function(r){{return r.ok?r.json():Promise.reject(r.status);}})
  .then(function(s){{
+  function esc(v){{ return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }}
   function gb(bytes){{ return bytes == null ? null : (bytes / (1024*1024*1024)).toFixed(1) + ' GB'; }}
   function fmtUptime(secs){{
    if(secs == null) return '-';
@@ -3832,13 +3833,13 @@ fetch('/admin-ui/system').then(function(r){{return r.ok?r.json():Promise.reject(
   var diskPct = (s.disk_total_bytes && s.disk_available_bytes != null)
    ? Math.round(100 * (s.disk_total_bytes - s.disk_available_bytes) / s.disk_total_bytes) + '% used'
    : null;
-  var html = '<div class="kpi"><div class="label">Hostname</div><div class="value" style="font-size:1.1rem">' + (s.hostname || '-') + '</div></div>'
-   + '<div class="kpi"><div class="label">Kernel</div><div class="value" style="font-size:.95rem">' + (s.kernel || '-') + '</div></div>'
+  var html = '<div class="kpi"><div class="label">Hostname</div><div class="value" style="font-size:1.1rem">' + esc(s.hostname || '-') + '</div></div>'
+   + '<div class="kpi"><div class="label">Kernel</div><div class="value" style="font-size:.95rem">' + esc(s.kernel || '-') + '</div></div>'
    + '<div class="kpi"><div class="label">Host uptime</div><div class="value">' + fmtUptime(s.uptime_seconds) + '</div></div>'
    + '<div class="kpi"><div class="label">CPUs</div><div class="value">' + s.cpu_count + '</div></div>'
    + '<div class="kpi"><div class="label">Load (1/5/15m)</div><div class="value" style="font-size:1.15rem">' + (s.load_avg_1m != null ? s.load_avg_1m.toFixed(2) + ' / ' + s.load_avg_5m.toFixed(2) + ' / ' + s.load_avg_15m.toFixed(2) : '-') + '</div></div>'
    + '<div class="kpi"><div class="label">Memory' + (memPct ? ' (' + memPct + ')' : '') + '</div><div class="value">' + (gb(s.mem_available_bytes) || '-') + '<span class="unit">free of ' + (gb(s.mem_total_bytes) || '-') + '</span></div></div>'
-   + '<div class="kpi"><div class="label">Disk' + (diskPct ? ' (' + diskPct + ')' : '') + '</div><div class="value">' + (gb(s.disk_available_bytes) || '-') + '<span class="unit">free of ' + (gb(s.disk_total_bytes) || '-') + ' -- ' + (s.disk_mount || s.disk_path_checked) + '</span></div></div>';
+   + '<div class="kpi"><div class="label">Disk' + (diskPct ? ' (' + diskPct + ')' : '') + '</div><div class="value">' + (gb(s.disk_available_bytes) || '-') + '<span class="unit">free of ' + (gb(s.disk_total_bytes) || '-') + ' -- ' + esc(s.disk_mount || s.disk_path_checked) + '</span></div></div>';
   document.getElementById('hostSystem').innerHTML = html;
  }})
  .catch(function(s){{ document.getElementById('hostSystem').innerHTML = '<div class="kpi msg err">could not load host system info (' + s + ')</div>'; }});
@@ -17291,5 +17292,15 @@ mod tests {
         // Rendered through innerHTML, so the note stays HTML-escaped exactly as before.
         let price = plans[1]["price"].as_str().unwrap();
         assert!(price.contains("back\\slash") && price.contains("&lt;/script&gt;"), "{price}");
+    }
+
+    #[test]
+    fn dashboard_escapes_host_system_values_before_innerhtml() {
+        let html = admin_dashboard_page_html(&admin_session());
+        for field in ["s.hostname || '-'", "s.kernel || '-'", "s.disk_mount || s.disk_path_checked"] {
+            assert!(html.contains(&format!("esc({field})")), "{field} must go through esc(): {html}");
+            assert!(!html.contains(&format!("+ ({field}) +")), "{field} concatenated raw");
+        }
+        assert!(html.contains("function esc(v)"), "the helper is defined next to its use");
     }
 }
