@@ -28,6 +28,7 @@
 //! shipped ct-agent against a test edge (ADR-0020 §4a, "#858 measurement"); the opt-out exists so
 //! the change of code path for every fielded `:4436` client can be reverted without a rebuild.
 
+use crate::path_watch::PathWatch;
 use ct_common::sync::MutexExt;
 use ct_common::channel::{
     encode_channel_refusal, verify_holder_possession, verify_stateless, ChannelId,
@@ -2829,6 +2830,11 @@ pub struct AdmittedStreamMember<S> {
     /// difference the unified pairer must respect at completion time (see
     /// [`SessionSource`]).
     session: SessionSource,
+    /// #1253: how the edge learns that this member's leg ended for good. `Some` for a pumped
+    /// `:443` member only. A QUIC member's connection is watched instead
+    /// ([`crate::relay::RelayTally::a_gone`]); a WebSocket member reports it through its stream,
+    /// so once that has ended only the next write to it does.
+    leg: Option<LegWatch>,
     /// #451: the [`crate::state::ConnectionCap`] permit admitting this connection, carried on
     /// the value that owns the live stream (same rationale as [`AdmittedMember::_permit`]) —
     /// `admit_and_pair_on_stream`'s caller (the `:443` front door's `ChannelBroker` arm,
@@ -3083,20 +3089,22 @@ async fn ack_member_for_session<S: AsyncWrite + Unpin>(
 
 /// #591: one side's session leg for the splice (see [`SessionLeg`]). `initiator` selects
 /// the QUIC role per [`crate::relay::next_session_bi`]; a non-QUIC member's leg is simply
-/// the stream it was admitted over, `initiator` unused.
+/// the stream it was admitted over, `initiator` unused. A QUIC leg comes with the drain it
+/// needs before its connection may close (#1254).
 async fn session_leg<S>(
     stream: S,
     session: SessionSource,
     conn: Option<quinn::Connection>,
     initiator: bool,
     label: &str,
-) -> std::io::Result<SessionLeg<S>> {
+) -> std::io::Result<(SessionLeg<S>, Option<crate::relay::QuicLegDrain>)> {
     match (session, conn) {
         (SessionSource::QuicNextBiStream, Some(conn)) => {
             let (send, recv) = crate::relay::next_session_bi(&conn, initiator, label).await?;
-            Ok(SessionLeg::Fresh(QuicBi::new(conn, send, recv)))
+            let drain = crate::relay::QuicLegDrain::new(&conn, &send);
+            Ok((SessionLeg::Fresh(QuicBi::new(conn, send, recv)), Some(drain)))
         }
-        _ => Ok(SessionLeg::Same(stream)),
+        _ => Ok((SessionLeg::Same(stream), None)),
     }
 }
 
@@ -3192,8 +3200,9 @@ where
                     };
                     let (a_stream, a_session, a_conn) = (a.stream, a.session, a.conn.take());
                     let (b_stream, b_session, b_conn) = (b.stream, b.session, b.conn.take());
+                    let (a_leg, b_leg) = (a.leg.take(), b.leg.take());
                     let splice = async move {
-                        let (leg_a, leg_b) = if initiator_is_a {
+                        let ((leg_a, drain_a), (leg_b, drain_b)) = if initiator_is_a {
                             let la = session_leg(a_stream, a_session, a_conn, true, label).await?;
                             let lb = session_leg(b_stream, b_session, b_conn, false, label).await?;
                             (la, lb)
@@ -3202,7 +3211,34 @@ where
                             let la = session_leg(a_stream, a_session, a_conn, false, label).await?;
                             (la, lb)
                         };
-                        crate::relay::relay_streams(leg_a, leg_b, label).await
+                        let conn_a = drain_a.as_ref().map(|d| d.conn().clone());
+                        let conn_b = drain_b.as_ref().map(|d| d.conn().clone());
+                        let tally = crate::relay::RelayTally::default();
+                        let mut quic_gone = None;
+                        let relayed = tokio::select! {
+                            biased;
+                            r = crate::relay::relay_streams_tallied(leg_a, leg_b, label, &tally) => r.map(|_| ()),
+                            // #1253: one member is gone for good, so nothing the other one still
+                            // sends can arrive. Dropping both legs lets each deliver what it holds
+                            // and then close.
+                            () = leg_ended(a_leg.as_ref()) => Ok(()),
+                            () = leg_ended(b_leg.as_ref()) => Ok(()),
+                            gone = tally.a_gone(conn_a.as_ref()) => { quic_gone = gone; Ok(()) }
+                            gone = tally.b_gone(conn_b.as_ref()) => { quic_gone = gone; Ok(()) }
+                        };
+                        let cause = quic_gone
+                            .or(leg_error(a_leg.as_ref(), a.observed))
+                            .or(leg_error(b_leg.as_ref(), b.observed));
+                        crate::relay::drain_quic_legs(&tally, drain_a, drain_b).await;
+                        relayed?;
+                        match cause {
+                            None => Ok(tally.bytes()),
+                            Some(e) => {
+                                // Such an end was counted as a splice before it had a name (#517).
+                                note_channel_splice(tally.bytes());
+                                Err(e)
+                            }
+                        }
                     };
                     // Both sides acked cleanly; a failure now is the splice itself, not a
                     // one-sided ack race.
@@ -3330,7 +3366,7 @@ where
     // the relay finisher relays each side the PEER's, so a `:443`-only pair can pin each other.
     let (stream, req, operator, noise, attest, _observed) =
         admit_channel_join_on_duplex(stream, observed, now, join_timeout, authorize).await?;
-    let member = AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, _permit: permit };
+    let member = AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, leg: None, _permit: permit };
     // Unmarked: this generic path (WS + tests) has no phase peek -- historical behavior.
     Ok(offer_admitted_stream_member(pairer, deadline, member, ParkLiveness::default(), ParkPhase::Unmarked, Some(observed.ip()))
         .await?
@@ -3430,6 +3466,122 @@ pub(crate) const PARK_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Durat
 /// their permits forever.
 pub(crate) const PARK_HALF_CLOSE_LINGER: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long a pumped leg stays open for its client to close it after the splice behind it has
+/// ended (#1253). Nothing can reach the client any more and nothing it sends can be delivered;
+/// what is left is letting it read the last bytes and the EOF, so this starts when the client's
+/// kernel has them ([`crate::path_watch::delivered`]). With the 10 s in which a dead QUIC partner
+/// is noticed this keeps an orphaned leg well under 30 s, unless its client is still reading.
+pub(crate) const SPLICE_ENDED_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why a pumped leg ended for good, i.e. in both directions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegEnd {
+    /// The client closed or reset its connection.
+    HungUp,
+    /// The client's path is dead ([`crate::path_watch`]).
+    PathDead,
+    /// Half-closed and without a byte for [`PARK_HALF_CLOSE_LINGER`].
+    Idle,
+}
+
+impl LegEnd {
+    /// What the splice reports about it. A client that hung up is the ordinary end of a session.
+    fn error(self) -> Option<std::io::Error> {
+        match self {
+            LegEnd::HungUp => None,
+            LegEnd::PathDead => Some(crate::path_watch::path_dead_error()),
+            LegEnd::Idle => Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("half-closed and idle for {PARK_HALF_CLOSE_LINGER:?}"),
+            )),
+        }
+    }
+}
+
+/// What a leg's pump and its [`PumpedLeg`] tell each other beyond the bytes (#1253). An EOF on
+/// the duplex between them can be a half-close as well as the end of everything, and holding a
+/// leg open is right for the one and wrong for the other.
+#[derive(Debug, Clone, Copy, Default)]
+struct LegState {
+    /// The splice dropped its end.
+    splice_ended: bool,
+    /// The pump is through with the client.
+    ended: Option<LegEnd>,
+    /// The splice has read everything the client sent.
+    drained: bool,
+}
+
+/// The splice's view of a pumped leg's end.
+#[derive(Debug, Clone)]
+pub(crate) struct LegWatch(tokio::sync::watch::Receiver<LegState>);
+
+/// Resolves once `leg` ended for good and everything its client sent has been passed on; never
+/// for a leg without a watch.
+async fn leg_ended(leg: Option<&LegWatch>) {
+    if let Some(LegWatch(state)) = leg {
+        if state.clone().wait_for(|s| s.ended.is_some() && s.drained).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Why `leg` ended, if that is worth an error, naming the member at `observed`.
+fn leg_error(leg: Option<&LegWatch>, observed: std::net::SocketAddr) -> Option<std::io::Error> {
+    let e = leg?.0.borrow().ended?.error()?;
+    Some(std::io::Error::new(e.kind(), format!("member {observed}: {e}")))
+}
+
+/// The splice's end of a pumped leg.
+struct PumpedLeg {
+    io: tokio::io::DuplexStream,
+    state: std::sync::Arc<tokio::sync::watch::Sender<LegState>>,
+}
+
+impl PumpedLeg {
+    fn watch(&self) -> LegWatch {
+        LegWatch(self.state.subscribe())
+    }
+}
+
+impl Drop for PumpedLeg {
+    // Runs before `io` is dropped, so the pump never sees that EOF without this flag.
+    fn drop(&mut self) {
+        self.state.send_modify(|s| s.splice_ended = true);
+    }
+}
+
+impl AsyncRead for PumpedLeg {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.remaining();
+        let polled = std::pin::Pin::new(&mut self.io).poll_read(cx, buf);
+        if matches!(polled, std::task::Poll::Ready(Ok(()))) && before > 0 && buf.remaining() == before {
+            self.state.send_if_modified(|s| !std::mem::replace(&mut s.drained, true));
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for PumpedLeg {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 /// `shutdown()` on a leg's write half, bounded by [`PARK_HALF_CLOSE_LINGER`]: a client that
 /// stops reading can leave a TLS close-notify flush pending, and an unbounded wait here
 /// would keep the idle bound from ever being armed.
@@ -3454,13 +3606,18 @@ async fn bounded_shutdown<W: tokio::io::AsyncWrite + Unpin>(w: &mut W) {
 /// leg is no longer parked, while the opposite direction keeps flowing (see
 /// [`PARK_HALF_CLOSE_LINGER`]). When the pump goes down the parked side then fails fast on its
 /// next write -- the corpse surfaces at pairing instead of poisoning it silently); the arm
-/// side dropping/shutting down closes the real connection.
+/// side shutting down is a half-close towards the client, dropping its end closes the real
+/// connection within [`SPLICE_ENDED_LINGER`] of the last byte (#1253). `path` additionally
+/// tears the leg down once the client's path is dead.
 fn spawn_park_keepalive_pump(
     stream: BoxedChannelStream,
     keepalive: bool,
     dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> tokio::io::DuplexStream {
+    path: Option<PathWatch>,
+) -> PumpedLeg {
     let (near, far) = tokio::io::duplex(16 * 1024);
+    let state = std::sync::Arc::new(tokio::sync::watch::Sender::new(LegState::default()));
+    let near = PumpedLeg { io: near, state: state.clone() };
     tokio::spawn(async move {
         let (mut real_r, mut real_w) = tokio::io::split(stream);
         let (mut far_r, mut far_w) = tokio::io::split(far);
@@ -3498,7 +3655,7 @@ fn spawn_park_keepalive_pump(
         // half and the pump keeps forwarding outbound (the ack/EX must still reach a
         // half-closed old client, which can still receive).
         enum ClientToSplice {
-            Aborted,
+            Aborted(LegEnd),
             HalfClosed,
         }
         enum SpliceToClient {
@@ -3509,21 +3666,33 @@ fn spawn_park_keepalive_pump(
         // splice->client write never blocks this leg's reads from the client.
         let client_to_splice = async {
             let mut from_client = vec![0u8; 16 * 1024];
+            let path_dead = crate::path_watch::path_dead(path.as_ref());
+            tokio::pin!(path_dead);
+            // Set once the splice is gone: what the client still sends is read and discarded,
+            // because closing a socket with unread data resets it and takes the last bytes on
+            // their way to the client with it.
+            let mut discard = false;
             loop {
-                match real_r.read(&mut from_client).await {
-                    Err(_) => {
-                        // Hard error (RST-class): unambiguous death on every client version.
+                let read = tokio::select! {
+                    biased;
+                    r = real_r.read(&mut from_client) => r.map_err(|_| LegEnd::HungUp),
+                    () = &mut path_dead => Err(LegEnd::PathDead),
+                };
+                match read {
+                    Err(end) => {
+                        // Hard error (RST-class) or a dead path: unambiguous death on every
+                        // client version.
                         if parked.load(std::sync::atomic::Ordering::Relaxed) {
                             dead.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return ClientToSplice::Aborted;
+                        return ClientToSplice::Aborted(end);
                     }
                     Ok(0) => {
                         if keepalive && parked.load(std::sync::atomic::Ordering::Relaxed) {
                             // KA contract: the parked leg stays fully open, so EOF while
                             // parked = death.
                             dead.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return ClientToSplice::Aborted;
+                            return ClientToSplice::Aborted(LegEnd::HungUp);
                         }
                         // A half-close: a legacy client's (or a v0.4.12 process death --
                         // wire-ambiguous by design until the client speaks the KA ALPN),
@@ -3537,10 +3706,13 @@ fn spawn_park_keepalive_pump(
                         bounded_shutdown(&mut far_w).await;
                         return ClientToSplice::HalfClosed;
                     }
+                    Ok(_) if discard => {}
                     Ok(n) => {
                         touch();
                         if far_w.write_all(&from_client[..n]).await.is_err() {
-                            return ClientToSplice::Aborted;
+                            // Only the splice dropping its end fails this write.
+                            discard = true;
+                            continue;
                         }
                         let _ = far_w.flush().await;
                     }
@@ -3590,7 +3762,7 @@ fn spawn_park_keepalive_pump(
                 }
             }
         };
-        {
+        let ended = {
             tokio::pin!(client_to_splice);
             tokio::pin!(splice_to_client);
             let mut client_to_splice_done = false;
@@ -3601,12 +3773,33 @@ fn spawn_park_keepalive_pump(
             let linger = tokio::time::sleep(PARK_HALF_CLOSE_LINGER);
             tokio::pin!(linger);
             let mut linger_armed = false;
+            // #1253: once the splice is gone and the client has received everything, it gets
+            // SPLICE_ENDED_LINGER to close, whatever it still sends. Closing earlier would let
+            // anything it sends reset the connection and discard what is still queued for it.
+            let delivered = crate::path_watch::delivered(path.as_ref(), PARK_HALF_CLOSE_LINGER);
+            tokio::pin!(delivered);
+            let mut splice_state = state.subscribe();
+            let mut splice_ended = false;
+            let mut closing = false;
+            // While (auf) runs, it watches the path itself, so that what the client sent before
+            // is passed on first. After a half-close nobody reads any more.
+            let path_dead = crate::path_watch::path_dead(path.as_ref());
+            tokio::pin!(path_dead);
             loop {
+                let delivering = splice_ended && splice_to_client_done && !closing;
                 tokio::select! {
+                    () = &mut delivered, if delivering => {
+                        closing = true;
+                        linger_armed = true;
+                        linger.as_mut().reset(tokio::time::Instant::now() + SPLICE_ENDED_LINGER);
+                    }
                     res = &mut client_to_splice, if !client_to_splice_done => {
                         client_to_splice_done = true;
-                        if matches!(res, ClientToSplice::Aborted) || splice_to_client_done {
-                            break;
+                        if let ClientToSplice::Aborted(end) = res {
+                            break Some(end);
+                        }
+                        if splice_to_client_done {
+                            break None;
                         }
                         // HalfClosed: (ab) keeps running alone until its own end.
                         if !linger_armed {
@@ -3617,8 +3810,11 @@ fn spawn_park_keepalive_pump(
                     }
                     res = &mut splice_to_client, if !splice_to_client_done => {
                         splice_to_client_done = true;
-                        if matches!(res, SpliceToClient::Failed) || client_to_splice_done {
-                            break;
+                        if matches!(res, SpliceToClient::Failed) {
+                            break Some(LegEnd::HungUp);
+                        }
+                        if client_to_splice_done {
+                            break None;
                         }
                         // PeerClosed: (auf) keeps running alone until its own end.
                         if !linger_armed {
@@ -3627,21 +3823,40 @@ fn spawn_park_keepalive_pump(
                             linger.as_mut().reset(tokio::time::Instant::now() + PARK_HALF_CLOSE_LINGER);
                         }
                     }
-                    _ = &mut linger, if linger_armed => {
+                    _ = splice_state.wait_for(|s| s.splice_ended), if !splice_ended => {
+                        splice_ended = true;
+                        // A client that takes nothing of what is left is bounded, too.
+                        if !linger_armed {
+                            linger_armed = true;
+                            touch();
+                            linger.as_mut().reset(tokio::time::Instant::now() + PARK_HALF_CLOSE_LINGER);
+                        }
+                    }
+                    () = &mut path_dead, if client_to_splice_done => break Some(LegEnd::PathDead),
+                    _ = &mut linger, if linger_armed && !delivering => {
+                        if closing {
+                            break None;
+                        }
                         let last = started
                             + std::time::Duration::from_millis(
                                 last_active_ms.load(std::sync::atomic::Ordering::Relaxed),
                             );
                         let deadline = last + PARK_HALF_CLOSE_LINGER;
                         if tokio::time::Instant::now() >= deadline {
-                            break;
+                            break Some(LegEnd::Idle);
                         }
                         linger.as_mut().reset(deadline);
                     }
                 }
             }
+        };
+        // Said before the splice can see the EOF, and the EOF before the client's side is
+        // closed: neither may wait for a client that no longer answers.
+        state.send_modify(|s| s.ended = ended);
+        drop((far_r, far_w));
+        if ended != Some(LegEnd::PathDead) {
+            let _ = tokio::time::timeout(SPLICE_ENDED_LINGER, real_w.shutdown()).await;
         }
-        bounded_shutdown(&mut real_w).await;
     });
     near
 }
@@ -3651,7 +3866,8 @@ fn spawn_park_keepalive_pump(
 /// `pki::build_channel_front_door_acceptor`'s list), the admitted stream is wrapped in
 /// [`spawn_park_keepalive_pump`] BEFORE it is offered/parked, so a parked leg carries one
 /// NUL of application payload every [`PARK_KEEPALIVE_INTERVAL`]. `keepalive: false` is
-/// byte-for-byte [`admit_and_pair_on_stream`].
+/// byte-for-byte [`admit_and_pair_on_stream`]. `path` watches the connection under `stream`, so
+/// that a member whose path is cut does not hold its partner's leg (#1253).
 #[allow(clippy::too_many_arguments)] // mirrors admit_and_pair_on_stream's signature + the flag
 pub async fn admit_and_pair_on_boxed_stream<F, Fut>(
     stream: BoxedChannelStream,
@@ -3663,6 +3879,7 @@ pub async fn admit_and_pair_on_boxed_stream<F, Fut>(
     pairer: &std::sync::Mutex<ChannelPairer<AdmittedStreamMember<BoxedChannelStream>>>,
     permit: Option<OwnedSemaphorePermit>,
     keepalive: bool,
+    path: Option<PathWatch>,
 ) -> Result<PairedWithPhases<BoxedChannelStream>, BoxError>
 where
     F: Fn(ChannelId, [u8; 32]) -> Fut,
@@ -3734,8 +3951,10 @@ where
     let (liveness, dead) = ParkLiveness::monitored();
     // #558: counted here, from the same flag the pump and the TTL read.
     note_channel_park_leg(keepalive);
-    let stream: BoxedChannelStream = Box::pin(spawn_park_keepalive_pump(stream, keepalive, dead));
-    let member = AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, _permit: permit };
+    let parked = spawn_park_keepalive_pump(stream, keepalive, dead, path);
+    let leg = Some(parked.watch());
+    let stream: BoxedChannelStream = Box::pin(parked);
+    let member = AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, leg, _permit: permit };
     offer_admitted_stream_member(pairer, deadline, member, liveness, phase, Some(observed.ip())).await
 }
 
@@ -4055,6 +4274,7 @@ pub(crate) async fn run_channel_broker_loop<F, Fut, N, C, CFut>(
                     attest,
                     observed,
                     session: SessionSource::QuicNextBiStream,
+                    leg: None,
                     _permit,
                 };
                 let outcome = offer_admitted_stream_member(
@@ -4129,6 +4349,9 @@ mod tests {
     use crate::transport::{build_client_endpoint, build_server_endpoint_with_cert};
     use ct_common::channel::{ChannelGrant, Rights};
     use ed25519_dalek::{Signer, SigningKey};
+
+    mod path_cut;
+    mod relay_teardown;
 
     const OP_SEED: [u8; 32] = [5u8; 32];
 
@@ -4763,6 +4986,7 @@ mod tests {
             observed: "203.0.113.9:9999".parse().unwrap(),
             session: SessionSource::SameStream,
             conn: None,
+            leg: None,
             _permit: None,
         };
         let b = AdmittedStreamMember {
@@ -4777,6 +5001,7 @@ mod tests {
             observed: "203.0.113.9:9999".parse().unwrap(),
             session: SessionSource::SameStream,
             conn: None,
+            leg: None,
             _permit: None,
         };
 
@@ -5321,6 +5546,7 @@ mod tests {
             observed: "203.0.113.9:9999".parse().unwrap(),
             session: SessionSource::SameStream,
             conn: None,
+            leg: None,
             _permit: None,
         };
         member.notify_park_expired().await;
@@ -5339,7 +5565,7 @@ mod tests {
         let boxed: BoxedChannelStream = Box::pin(real);
         let (lv, _dead) = ParkLiveness::monitored();
         let _ = lv;
-        let mut parked_end = spawn_park_keepalive_pump(boxed, true, _dead);
+        let mut parked_end = spawn_park_keepalive_pump(boxed, true, _dead, None);
         let (mut client_r, mut client_w) = tokio::io::split(client_end);
 
         // Three intervals of parked silence -> exactly three NULs, on schedule.
@@ -5381,8 +5607,8 @@ mod tests {
         let (client_b, real_b) = tokio::io::duplex(4096);
         let (_la, dead_a) = ParkLiveness::monitored();
         let (_lb, dead_b) = ParkLiveness::monitored();
-        let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), false, dead_a);
-        let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), false, dead_b);
+        let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), false, dead_a, None);
+        let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), false, dead_b, None);
         let _splice =
             tokio::spawn(async move { crate::relay::relay_streams(leg_a, leg_b, "auf019").await });
         let (_a_r, mut a_w) = tokio::io::split(client_a); // a liest NIE (_a_r bleibt am Leben)
@@ -5484,6 +5710,7 @@ mod tests {
             &pairer,
             None,
             true,
+            None,
         )
         .await
         .expect("admit");
@@ -5606,12 +5833,12 @@ mod tests {
         };
 
         let (client_a, s_a) = member(0x5a, Direction::Accept);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit A");
         assert!(r.is_none(), "A parks rendezvous-marked");
         let (client_b, s_b) = member(0x5b, Direction::Initiate);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit B");
         let ((a, pa), (b, pb)) = r.expect("B pairs with parked A");
@@ -5666,6 +5893,7 @@ mod tests {
             observed: "203.0.113.4:4004".parse().unwrap(),
             session: SessionSource::EndpointSwap,
             conn: None,
+            leg: None,
             _permit: None,
         };
         let b = AdmittedStreamMember {
@@ -5680,6 +5908,7 @@ mod tests {
             observed: "203.0.113.5:5005".parse().unwrap(),
             session: SessionSource::SameStream,
             conn: None,
+            leg: None,
             _permit: None,
         };
         let done = tokio::spawn(finish_relay_pair_over_streams(a, b, 500));
@@ -5771,7 +6000,7 @@ mod tests {
         let join_timeout = std::time::Duration::from_millis(200);
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            admit_and_pair_on_boxed_stream(Box::pin(s), obs, 500, join_timeout, &authorize, 10_000, &pairer, None, true),
+            admit_and_pair_on_boxed_stream(Box::pin(s), obs, 500, join_timeout, &authorize, 10_000, &pairer, None, true, None),
         )
         .await
         .expect("the peek must not hang past join_timeout (#509)");
@@ -5801,7 +6030,7 @@ mod tests {
         c.write_all(&[PHASE_PREAMBLE_MAGIC, 0x7F]).await.expect("bad marker");
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            admit_and_pair_on_boxed_stream(Box::pin(s), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true),
+            admit_and_pair_on_boxed_stream(Box::pin(s), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None),
         )
         .await
         .expect("an unknown marker must fail promptly, not hang");
@@ -5871,12 +6100,12 @@ mod tests {
         };
 
         let (client_a, s_a) = member(0x4a, Direction::Accept, 0xAA);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit A");
         assert!(r.is_none(), "A parks");
         let (client_b, s_b) = member(0x4b, Direction::Initiate, 0xBB);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit B");
         let ((a, _), (b, _)) = r.expect("B pairs with parked A");
@@ -5937,12 +6166,12 @@ mod tests {
 
         // (1) A parks Relay-marked; B arrives Rendezvous-marked -> both queue.
         let (_ca, s_a) = admit(0xe1, Direction::Accept, Some([PHASE_PREAMBLE_MAGIC, 0x02]));
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit A (relay-marked)");
         assert!(r.is_none(), "A parks");
         let (_cb, s_b) = admit(0xe2, Direction::Initiate, Some([PHASE_PREAMBLE_MAGIC, 0x01]));
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit B (rendezvous-marked)");
         assert!(r.is_none(), "phase mismatch: B queues instead of pairing with A");
@@ -5950,14 +6179,14 @@ mod tests {
 
         // (2) A second Relay-marked arrival (different holder) pairs with A's Relay park.
         let (_cc, s_c) = admit(0xe2, Direction::Initiate, Some([PHASE_PREAMBLE_MAGIC, 0x02]));
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_c), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_c), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit C (relay-marked)");
         assert!(r.is_some(), "relay pairs with relay");
 
         // (3) No preamble on a KA connection -> Unmarked -> pairs with B's marked park.
         let (_cd, s_d) = admit(0xe1, Direction::Accept, None);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_d), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_d), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit D (v0.4.13-style, no preamble)");
         assert!(r.is_some(), "Unmarked pairs with the remaining marked park");
@@ -5965,7 +6194,7 @@ mod tests {
 
         // (4) Unknown phase byte -> admission error, nothing parked.
         let (_ce, s_e) = admit(0xe3, Direction::Accept, Some([PHASE_PREAMBLE_MAGIC, 0x7F]));
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_e), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true).await;
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_e), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None).await;
         assert!(r.is_err(), "unknown phase marker is rejected");
         assert!(pairer.lock().unwrap().is_empty());
     }
@@ -6113,7 +6342,7 @@ mod tests {
         // unambiguous death signal -- see the pump's half-close discriminator); its client
         // then DIES.
         let (client_a, s_a) = admit(0xa1, Direction::Accept);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, true, None)
             .await
             .expect("admit A");
         assert!(r.is_none(), "A parks");
@@ -6126,14 +6355,14 @@ mod tests {
 
         // A re-parks fresh (the tester's serve loop does exactly this).
         let (client_a2, s_a2) = admit(0xa1, Direction::Accept);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a2), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a2), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false, None)
             .await
             .expect("admit A2");
         assert!(r.is_none(), "A's fresh park queues");
 
         // B arrives: must pair with the FRESH park, never the corpse.
         let (client_b, s_b) = admit(0xb2, Direction::Initiate);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false, None)
             .await
             .expect("admit B");
         let ((a, _), (b, _)) = r.expect("B pairs with the live park");
@@ -6196,7 +6425,7 @@ mod tests {
 
         // A parks as a NON-KA member and half-closes (the legacy pattern).
         let (client_a, s_a) = admit(0xa7, Direction::Accept);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_a), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false, None)
             .await
             .expect("admit A");
         assert!(r.is_none(), "A parks");
@@ -6208,7 +6437,7 @@ mod tests {
         // B arrives: A's half-closed park must STILL pair (no corpse flag), and A must
         // still receive the relay ack through the pump.
         let (client_b, s_b) = admit(0xb8, Direction::Initiate);
-        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false)
+        let r = admit_and_pair_on_boxed_stream(Box::pin(s_b), obs, 500, std::time::Duration::from_secs(5), &authorize, 10_000, &pairer, None, false, None)
             .await
             .expect("admit B");
         let ((a, _), (b, _)) = r.expect("the half-closed legacy park pairs");
@@ -6644,8 +6873,8 @@ mod tests {
                     .await
                     .expect("admit 2");
             finish_relay_pair_over_streams(
-                AdmittedStreamMember { stream: s1, req: r1, operator: op1, noise: None, attest: None, observed: "203.0.113.1:1111".parse().unwrap(), session: SessionSource::SameStream, conn: None, _permit: None },
-                AdmittedStreamMember { stream: s2, req: r2, operator: op2, noise: None, attest: None, observed: "203.0.113.2:2222".parse().unwrap(), session: SessionSource::SameStream, conn: None, _permit: None },
+                AdmittedStreamMember { stream: s1, req: r1, operator: op1, noise: None, attest: None, observed: "203.0.113.1:1111".parse().unwrap(), session: SessionSource::SameStream, conn: None, leg: None, _permit: None },
+                AdmittedStreamMember { stream: s2, req: r2, operator: op2, noise: None, attest: None, observed: "203.0.113.2:2222".parse().unwrap(), session: SessionSource::SameStream, conn: None, leg: None, _permit: None },
                 500,
             )
             .await
@@ -7368,6 +7597,7 @@ mod tests {
             observed: "203.0.113.9:9999".parse().unwrap(),
             session: SessionSource::SameStream,
             conn: None,
+            leg: None,
             _permit: None,
         }
     }
@@ -8447,6 +8677,7 @@ mod tests {
             observed: "203.0.113.9:9999".parse().unwrap(),
             session: SessionSource::SameStream,
             conn: None,
+            leg: None,
             _permit: None,
         };
         let b = AdmittedStreamMember {
@@ -8461,6 +8692,7 @@ mod tests {
             observed: "203.0.113.9:9999".parse().unwrap(),
             session: SessionSource::SameStream,
             conn: None,
+            leg: None,
             _permit: None,
         };
 
@@ -9541,7 +9773,7 @@ mod tests {
                         admit_channel_join_on_duplex(stream, observed, 500, BOUND, &authorize)
                             .await
                             .expect("the real edge admits the shared relay-leg client");
-                    members.push(AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, _permit: None });
+                    members.push(AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, leg: None, _permit: None });
                 }
                 let b = members.pop().unwrap();
                 let a = members.pop().unwrap();
@@ -9672,7 +9904,7 @@ mod tests {
                         admit_channel_join_on_duplex(tls, peer, 500, BOUND, &authorize)
                             .await
                             .expect("the real edge admits the shared relay-leg client over TLS-TCP");
-                    members.push(AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, _permit: None });
+                    members.push(AdmittedStreamMember { stream, req, operator, noise, attest, observed, session: SessionSource::SameStream, conn: None, leg: None, _permit: None });
                 }
                 let b = members.pop().unwrap();
                 let a = members.pop().unwrap();
@@ -9946,6 +10178,7 @@ mod tests {
                 &shared,
                 None,
                 false,
+                None,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -10144,6 +10377,7 @@ mod tests {
                     attest: None,
                     observed: "127.0.0.1:1".parse().unwrap(),
                     session: SessionSource::QuicNextBiStream,
+                    leg: None,
                     _permit: None,
                 };
                 member.notify_park_expired().await;

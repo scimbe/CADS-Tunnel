@@ -346,15 +346,33 @@ pub fn build_server_endpoint() -> Result<Endpoint, BoxError> {
 
 /// Build a QUIC client [`Endpoint`] that trusts exactly `server_cert`.
 pub fn build_client_endpoint(server_cert: CertificateDer<'static>) -> Result<Endpoint, BoxError> {
+    client_endpoint_with(server_cert, quinn::TransportConfig::default())
+}
+
+/// [`build_client_endpoint`] for a reader that grants `window` bytes per stream beyond what it
+/// has read. `Connection::set_receive_window` would not do: it cannot take back the credit
+/// already granted.
+#[cfg(test)]
+pub(crate) fn build_client_endpoint_with_window(server_cert: CertificateDer<'static>, window: u32) -> Result<Endpoint, BoxError> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(window.into());
+    client_endpoint_with(server_cert, transport)
+}
+
+fn client_endpoint_with(
+    server_cert: CertificateDer<'static>,
+    transport: quinn::TransportConfig,
+) -> Result<Endpoint, BoxError> {
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server_cert)?;
     let client_crypto = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let client_config = quinn::ClientConfig::new(Arc::new(
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)?,
     ));
+    client_config.transport_config(Arc::new(transport));
     let mut endpoint = Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     endpoint.set_default_client_config(client_config);
     Ok(endpoint)
