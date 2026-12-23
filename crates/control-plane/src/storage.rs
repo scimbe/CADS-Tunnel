@@ -3818,6 +3818,14 @@ impl SqliteTunnelStore {
         Ok(n > 0)
     }
 
+    /// Unlink every tunnel of `subject` from a topology that is gone.
+    pub fn clear_topology_links(&self, subject: &str, topology_id: &str) -> rusqlite::Result<usize> {
+        self.writer.lock_safe().execute(
+            "UPDATE subject_tunnels SET topology_id = NULL WHERE subject = ?1 AND topology_id = ?2",
+            params![subject, topology_id],
+        )
+    }
+
     /// The topology id a tunnel the caller owns is linked to, if any. `None` also
     /// for an unknown/foreign tunnel id -- same "existence leaks nothing" posture
     /// as `require_login`.
@@ -8559,16 +8567,16 @@ impl SqliteTopologyStore {
     }
 
     /// Attach (`Some`) or clear (`None`) an edge's explicit **channel id** (#107-complex link
-    /// info) — owner-or-collaborator scoped like `add_edge_collab`. Does not validate that
+    /// info) — **owner-only**: a shared collaborator may wire edges (`add_edge_collab`) but
+    /// not re-point which channel an edge is associated with. Does not validate that
     /// `channel_id` is a real, existing channel or that the caller owns/is a member of it —
     /// that validation belongs to the HTTP layer (service.rs), which has `SqliteChannelStore`
-    /// in scope; this method's job is purely "is the caller allowed to edit this topology's
-    /// edges." Purely informational either way (see the `channel_id` column's own doc
-    /// comment) — never a new authorization path.
+    /// in scope; this method's job is purely "is the caller the topology's owner." Purely
+    /// informational either way (see the `channel_id` column's own doc comment) — never a
+    /// new authorization path.
     pub fn set_edge_channel(
         &self,
         subject: &str,
-        subject_email: Option<&str>,
         topology: &str,
         a: &str,
         b: &str,
@@ -8579,13 +8587,41 @@ impl SqliteTopologyStore {
         let b = b.to_ascii_lowercase();
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         let conn = self.writer.lock_safe();
-        if !Self::can_collaborate(&conn, subject, subject_email, topology)? {
+        if !Self::owns_topology(&conn, subject, topology)? {
             return Ok(false);
         }
         let n = conn.execute(
             "UPDATE topology_edges SET channel_id = ?4 WHERE topology = ?1 AND a = ?2 AND b = ?3",
             params![topology, a, b, channel_id.map(|c| c.to_vec())],
         )?;
+        Ok(n > 0)
+    }
+
+    /// Take `agent` out of `owner`'s topology `topology` (owner-only): the agent returns to
+    /// "unassigned" under its own registered owner (its row and `kind`/`label` survive, like
+    /// [`revoke`](Self::revoke)), and every edge in this topology that touches it is dropped
+    /// in the same transaction, so no drawn link keeps pointing at a node that is gone.
+    /// `false` (no-op) if the caller does not own the topology or `agent` is not assigned
+    /// into it.
+    pub fn remove_agent_from_topology(&self, owner: &str, topology: &str, agent: &str) -> rusqlite::Result<bool> {
+        let mut guard = self.writer.lock_safe();
+        let tx = write_tx(&mut guard)?;
+        if !Self::owns_topology(&tx, owner, topology)? {
+            return Ok(false);
+        }
+        let n = tx.execute(
+            "UPDATE topology_agents SET topology = NULL WHERE agent = ?1 AND topology = ?2",
+            params![agent, topology],
+        )?;
+        if n > 0 {
+            // Edge endpoints are stored lower-cased (#405).
+            let lower = agent.to_ascii_lowercase();
+            tx.execute(
+                "DELETE FROM topology_edges WHERE topology = ?1 AND (a = ?2 OR b = ?2)",
+                params![topology, lower],
+            )?;
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 

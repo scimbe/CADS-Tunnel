@@ -125,6 +125,32 @@ impl AgentAssignment {
     }
 }
 
+/// Longest agent id the editor accepts. A real holder key is 64 hex characters; the
+/// headroom admits the longer plain-string ids test fixtures and older callers use.
+pub const MAX_AGENT_ID_LEN: usize = 128;
+
+/// Check an agent id supplied to the topology editor API before it is stored.
+///
+/// Real ids are 64-hex holder public keys (any case); older callers and fixtures also use
+/// short plain tokens such as `agent-1`. So the accepted set is deliberately wider than
+/// hex: 1..=[`MAX_AGENT_ID_LEN`] ASCII letters, digits and `-` `_` `.` `:`. Anything else
+/// (quotes, angle brackets, whitespace, control or non-ASCII characters) is refused, so an
+/// id can never carry markup into the pages that render it. Only writes are validated:
+/// ids already stored stay readable and removable.
+pub fn validate_agent_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_AGENT_ID_LEN {
+        return Err(format!("agent id must be 1 to {MAX_AGENT_ID_LEN} characters"));
+    }
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')) {
+        return Err("agent id may only contain letters, digits and - _ . :".to_string());
+    }
+    // "." and ".." vanish from a URL path, so such an agent could not be removed again.
+    if !id.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return Err("agent id needs at least one letter or digit".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +219,17 @@ mod tests {
         let json = serde_json::to_string(&a).unwrap();
         let back: AgentAssignment = serde_json::from_str(&json).unwrap();
         assert_eq!(a, back, "assignment state survives a JSON round-trip (REST surface)");
+    }
+
+    #[test]
+    fn agent_id_validation_accepts_real_and_legacy_ids_and_refuses_markup() {
+        let hex = "ab".repeat(32);
+        for ok in [hex.as_str(), "AB12", "agent-1", "net_2", "a.b:c", "t1"] {
+            assert!(validate_agent_id(ok).is_ok(), "{ok}");
+        }
+        let long = "a".repeat(MAX_AGENT_ID_LEN + 1);
+        for bad in ["", "a\"b", "x\" onmouseover=\"alert(1)", "<img>", "a b", "it's", "a/b", ".", "..", "-", "\u{e9}", long.as_str()] {
+            assert!(validate_agent_id(bad).is_err(), "{bad:?}");
+        }
     }
 }
