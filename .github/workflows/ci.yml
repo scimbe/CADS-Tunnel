@@ -23,7 +23,7 @@ jobs:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # This job is the workspace WITHOUT a cargo feature: the configuration docker/Dockerfile
       # builds by default and every production image had so far. The ct-wrap code is not in
@@ -48,6 +48,11 @@ jobs:
         # missed when production pinned edge and control-plane; the proxy ran an old image
         # with critical CVEs for weeks. Our own images take a required ${CT_TESTBED_TAG:?...}.
         run: python3 scripts/check-pinned-images.py
+
+      - name: CI actions, base images and tools are pinned to exact content and covered by Dependabot
+        run: |
+          python3 scripts/check-pinned-ci.py
+          bash scripts/check-pinned-ci.test.sh
 
       - name: apply-realm-trustemail.sh is idempotent and follows the realm file (#857)
         run: bash scripts/apply-realm-trustemail.test.sh
@@ -153,7 +158,7 @@ jobs:
 
       - name: Dependency audit
         run: |
-          cargo install cargo-audit --locked || true
+          cargo install cargo-audit --locked --version 0.22.2
           cargo audit
 
   # The same suite with the cargo feature `ct-wrap`: the build of an edge and a control
@@ -166,7 +171,7 @@ jobs:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build (workspace, --features ct-wrap, -D warnings)
         run: cargo build --workspace --locked --features ct-wrap
@@ -189,7 +194,7 @@ jobs:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Add wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - name: Build ct-common for wasm32-unknown-unknown (-D warnings)
@@ -212,7 +217,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Production dependency edges unchanged against the base
@@ -228,7 +233,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Changed?
@@ -256,7 +261,7 @@ jobs:
     env:
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Changed?
@@ -284,7 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Mutations of the classical wire are caught by the golden test
         run: bash scripts/ct-wrap-e2e/golden-mutations.sh
 
@@ -296,7 +301,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Mutations of the classic tunnel/mesh plane and of profile mesh-pq are caught
         run: bash scripts/ct-wrap-e2e/mesh-mutations.sh
 
@@ -313,14 +318,14 @@ jobs:
     # docker compose v2 plugin this needs.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Every compose service has a bounded log (effective config)
         run: bash scripts/check-compose-logging.sh
 
   realm-import:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Der Standard ist ein flacher Klon (Tiefe 1) -- darin existiert die
           # Vergleichsbasis nicht, `git diff` scheitert, und die Erkennung

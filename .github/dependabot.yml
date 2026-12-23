@@ -1,0 +1,63 @@
+# Keeps every pin current (scripts/check-pinned-ci.py fails when something pinned is not covered).
+# Dependabot opens a pull request with the new SHA/digest/version; CI decides, a person merges.
+# `cooldown`: a release has to be public for a week first, so a hijacked one is usually pulled
+# before it reaches us. Security fixes do not wait here: security-audit.yml checks daily.
+#
+# What CI does NOT prove on such a PR: the images under docker/deploy (Keycloak database, proxy,
+# coturn, relay node, backup helper) are built on the host. They need the rollout checks.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly, day: monday, time: "05:00", timezone: Europe/Berlin }
+    cooldown: { default-days: 7 }
+    groups:
+      actions: { patterns: ["*"] }
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /docker
+      - /docker/deploy
+      - /docker/deploy/k8s/components/sso
+      - /examples/help-site
+      - /examples/ops-docs-site
+      - /formal/ct-wrap
+      - /scripts/ct-wrap-e2e/gates/net
+      - /scripts/ct-wrap-e2e/gates/rdp
+      - /scripts/topology-lab/measure
+    schedule: { interval: weekly, day: monday, time: "05:00", timezone: Europe/Berlin }
+    cooldown: { default-days: 7 }
+    groups:
+      base-images: { patterns: ["*"] }
+    ignore:
+      # A new PostgreSQL major version cannot read the old data directory: a migration, not a bump.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: docker-compose
+    directories:
+      - /docker
+      - /docker/deploy
+    schedule: { interval: weekly, day: monday, time: "05:00", timezone: Europe/Berlin }
+    cooldown: { default-days: 7 }
+    groups:
+      compose-images: { patterns: ["*"] }
+
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /scripts/ct-wrap-e2e/wasm-interop
+    schedule: { interval: weekly, day: monday, time: "05:00", timezone: Europe/Berlin }
+    cooldown: { default-days: 7 }
+    open-pull-requests-limit: 5
+    groups:
+      rust-compatible:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # Own repositories, pinned together by tag and raised deliberately.
+      - dependency-name: ct-agent
+      - dependency-name: manifest-core
+      - dependency-name: installer-engine
+      - dependency-name: harness-core
