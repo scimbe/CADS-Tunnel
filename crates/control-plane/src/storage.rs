@@ -142,6 +142,45 @@ pub(crate) fn tune_connection(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// ADR-0030, the pair rule: why `subject` may not claim `host` as a tunnel hostname, or `None`.
+/// A host pairs with its key origin and, if it is one, with its application host
+/// (`ct_common::keyhost`); nobody claims a name whose partner belongs to another account, so
+/// neither half of a pair can be taken from under the other's owner. `with_key_host` is a claim
+/// of the pair itself: `host` must have a key origin, and that name must be free. The caller
+/// holds the writer lock, which is what makes the answer hold until its insert.
+fn host_claim_refusal(conn: &Connection, subject: &str, host: &str, with_key_host: bool) -> rusqlite::Result<Option<String>> {
+    use ct_common::keyhost::{app_host, key_host, key_host_checked};
+    for partner in key_host(host).into_iter().chain(app_host(host)) {
+        let foreign = conn
+            .query_row(
+                "SELECT 1 FROM subject_tunnels WHERE hostname = ?1 COLLATE NOCASE AND subject != ?2",
+                params![partner, subject],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if foreign {
+            return Ok(Some(format!(
+                "{host} is paired with {partner} (a web application host and its key origin), which belongs to another account"
+            )));
+        }
+    }
+    if with_key_host {
+        let key = match key_host_checked(host) {
+            Ok(k) => k,
+            Err(why) => return Ok(Some(format!("{host} cannot be a web application host: {why}"))),
+        };
+        let exists = conn
+            .query_row("SELECT 1 FROM subject_tunnels WHERE hostname = ?1 COLLATE NOCASE", params![key], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if exists {
+            return Ok(Some(format!("the key origin {key} of {host} is already the hostname of a tunnel")));
+        }
+    }
+    Ok(None)
+}
+
 /// The transaction every write method of this file runs in (#1180): it takes SQLite's
 /// write lock at `BEGIN` (`BEGIN IMMEDIATE`) and waits up to `busy_timeout` for it.
 ///
@@ -2537,6 +2576,22 @@ pub enum CreateTunnelOutcome {
     Created(SubjectTunnel),
     OverLimit,
     HostnameTaken,
+    /// ADR-0030: the hostname, or its key origin, collides with a name of another account, or
+    /// a web application host cannot have a key origin. Carries the reason for the caller.
+    HostnameRefused(String),
+}
+
+/// How [`SqliteTunnelStore::add_key_host`] resolved.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddKeyHost {
+    /// The key origin (this name) was claimed now.
+    Added(String),
+    /// The tunnel already had it (this name); nothing written.
+    AlreadyHad(String),
+    /// No such tunnel, or not the caller's.
+    NotFound,
+    /// It cannot have one (the reason).
+    Refused(String),
 }
 
 /// How [`SqliteTunnelStore::transfer_tunnel`] resolved.
@@ -2554,6 +2609,9 @@ pub enum TransferTunnelOutcome {
     /// The `target_exists` check, evaluated inside the transaction, said the target
     /// account does not exist. Nothing written.
     TargetMissing,
+    /// ADR-0030: the move would split a web application host from its key origin (or an
+    /// ordinary `x` / `x-keys` pair) between two accounts. Nothing written.
+    PairConflict,
 }
 
 /// What a successful [`SqliteTunnelStore::transfer_tunnel`] changed.
@@ -3421,6 +3479,45 @@ impl SqliteTunnelStore {
                 dup_hostnames
             );
         }
+        // ADR-0030: a ct-wrap web application host has a key origin K = `<label>-keys.<zone>`
+        // (`ct_common::keyhost`), claimed together with it: same row, so the same owner and
+        // routing token, released with the row. NULL = this tunnel has none (every tunnel that
+        // is not a ct-wrap web application, and the wrap hosts that predate it; see
+        // `add_key_host`). The claim paths check the rule under the writer lock; the unique index
+        // and the two triggers are the backstop for anything that writes the table another way: a
+        // key host is never the hostname of any row, and no two rows share one.
+        ensure_column(&conn, "subject_tunnels", "key_host", "TEXT")?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_tunnels_key_host_unique
+                 ON subject_tunnels (key_host) WHERE key_host IS NOT NULL;
+             CREATE TRIGGER IF NOT EXISTS trg_subject_tunnels_hostname_not_a_key_host
+                 BEFORE INSERT ON subject_tunnels
+                 WHEN (NEW.hostname IS NOT NULL AND EXISTS (SELECT 1 FROM subject_tunnels WHERE key_host = NEW.hostname))
+                   OR (NEW.key_host IS NOT NULL AND EXISTS (SELECT 1 FROM subject_tunnels WHERE hostname = NEW.key_host))
+                 BEGIN SELECT RAISE(ABORT, 'ADR-0030: hostname and key host collide'); END;
+             CREATE TRIGGER IF NOT EXISTS trg_subject_tunnels_key_host_not_a_hostname
+                 BEFORE UPDATE OF key_host ON subject_tunnels
+                 WHEN NEW.key_host IS NOT NULL AND EXISTS (SELECT 1 FROM subject_tunnels WHERE hostname = NEW.key_host)
+                 BEGIN SELECT RAISE(ABORT, 'ADR-0030: hostname and key host collide'); END;",
+        )?;
+        // Tunnels whose first label already ends in `-keys` keep working (nothing here changes
+        // them); only the report says that the name they sit on is a key origin's. Non-fatal,
+        // the same shape as the #406 report above.
+        let keys_named: Vec<String> = conn
+            .prepare("SELECT hostname FROM subject_tunnels WHERE hostname LIKE '%-keys.%' ORDER BY hostname")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|h| ct_common::keyhost::app_host(h).is_some())
+            .collect();
+        if !keys_named.is_empty() {
+            eprintln!(
+                "ct-cp: NOTICE -- ADR-0030: {} tunnel hostname(s) are names of a key origin and keep working, but their \
+                 application host cannot be claimed by another account, nor get a key origin of its own: {:?}",
+                keys_named.len(),
+                keys_named
+            );
+        }
         // ===== #777 dead-man alerts (begin) =====
         // Owner-configured webhook per tunnel plus a bounded delivery log (the last
         // `ALERT_DELIVERY_KEEP` rows per tunnel, pruned on insert). `secret_hex` is the
@@ -3530,38 +3627,7 @@ impl SqliteTunnelStore {
         name: &str,
         hostname: Option<&str>,
     ) -> Result<CreateTunnelOutcome, rusqlite::Error> {
-        let mut idb = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut idb);
-        let id: String = idb.iter().map(|b| format!("{b:02x}")).collect();
-        let mut tokb = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut tokb);
-        let routing_token: String = tokb.iter().map(|b| format!("{b:02x}")).collect();
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let conn = self.writer.lock_safe();
-        if let Some(h) = hostname {
-            let taken: bool = conn
-                .query_row("SELECT 1 FROM subject_tunnels WHERE hostname = ?1", params![h], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if taken {
-                return Ok(CreateTunnelOutcome::HostnameTaken);
-            }
-        }
-        conn.execute(
-            "INSERT INTO subject_tunnels (id, subject, name, hostname, created_at, routing_token)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, subject, name, hostname, created_at, routing_token],
-        )?;
-        Ok(CreateTunnelOutcome::Created(SubjectTunnel {
-            id,
-            name: name.to_string(),
-            hostname: hostname.map(str::to_string),
-            created_at,
-            routing_token,
-        }))
+        self.insert_tunnel(subject, name, hostname, None, false)
     }
 
     /// Like [`Self::create`], but the owned-tunnel-count check and the insert run
@@ -3580,31 +3646,64 @@ impl SqliteTunnelStore {
         hostname: Option<&str>,
         max: u32,
     ) -> rusqlite::Result<CreateTunnelOutcome> {
+        self.insert_tunnel(subject, name, hostname, Some(max), false)
+    }
+
+    /// [`Self::create`] / [`Self::create_if_under_owned_limit`] (`max`: `Some` = the limit,
+    /// `None` = the operator's path that bypasses it) for a ct-wrap web application host
+    /// (ADR-0030): the row also claims the key origin of `hostname`, in the same insert, so
+    /// either both names are claimed or neither. A host that cannot have one is refused with the
+    /// reason ([`CreateTunnelOutcome::HostnameRefused`]).
+    pub fn create_wrap_host(
+        &self,
+        subject: &str,
+        name: &str,
+        hostname: &str,
+        max: Option<u32>,
+    ) -> rusqlite::Result<CreateTunnelOutcome> {
+        self.insert_tunnel(subject, name, Some(hostname), max, true)
+    }
+
+    /// The one insert behind every tunnel claim, under the writer lock: the owned-tunnel limit
+    /// (when `max` is given), an exact hostname taken, the ADR-0030 pair rule (see
+    /// [`host_claim_refusal`]), then the row. `with_key_host` claims the key origin with it.
+    fn insert_tunnel(
+        &self,
+        subject: &str,
+        name: &str,
+        hostname: Option<&str>,
+        max: Option<u32>,
+        with_key_host: bool,
+    ) -> rusqlite::Result<CreateTunnelOutcome> {
         let conn = self.writer.lock_safe();
-        let owned_count: u32 = conn.query_row(
-            "SELECT COUNT(*) FROM subject_tunnels WHERE subject = ?1",
-            params![subject],
-            |r| r.get(0),
-        )?;
-        if owned_count >= max {
-            return Ok(CreateTunnelOutcome::OverLimit);
+        if let Some(max) = max {
+            let owned_count: u32 =
+                conn.query_row("SELECT COUNT(*) FROM subject_tunnels WHERE subject = ?1", params![subject], |r| r.get(0))?;
+            if owned_count >= max {
+                return Ok(CreateTunnelOutcome::OverLimit);
+            }
         }
-        // Operator bug report (15.08.): re-creating a name whose derived hostname
-        // already exists surfaced as a 500 "internal error" in the portal.
-        // The constraint referred to is `idx_subject_tunnels_hostname_unique` (a partial
-        // UNIQUE index, not a column constraint -- easy to miss when reading only the
-        // table definition). This check exists to turn that error into a clean answer,
-        // not to be the only thing preventing duplicates. auto_hostname is deterministic per
-        // (name, account), so the same account re-using a name ALWAYS collides --
-        // checked here under the same writer lock the insert runs under, so the
-        // answer can't race a concurrent create.
+        // Operator bug report (15.08.): re-creating a name whose derived hostname already
+        // exists surfaced as a 500 "internal error" in the portal. The constraint is
+        // `idx_subject_tunnels_hostname_unique` (a partial UNIQUE index, not a column
+        // constraint -- easy to miss when reading only the table definition). This check turns
+        // that error into a clean answer, not the only thing preventing duplicates (#432, #545):
+        // it runs under the same writer lock the insert runs under, so it cannot race a
+        // concurrent create.
+        let mut key_host = None;
         if let Some(h) = hostname {
             let taken: bool = conn
-                .query_row("SELECT 1 FROM subject_tunnels WHERE hostname = ?1", params![h], |_| Ok(()))
+                .query_row("SELECT 1 FROM subject_tunnels WHERE hostname = ?1 OR key_host = ?1", params![h], |_| Ok(()))
                 .optional()?
                 .is_some();
             if taken {
                 return Ok(CreateTunnelOutcome::HostnameTaken);
+            }
+            if let Some(why) = host_claim_refusal(&conn, subject, h, with_key_host)? {
+                return Ok(CreateTunnelOutcome::HostnameRefused(why));
+            }
+            if with_key_host {
+                key_host = ct_common::keyhost::key_host(h);
             }
         }
         let mut idb = [0u8; 16];
@@ -3618,9 +3717,9 @@ impl SqliteTunnelStore {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         conn.execute(
-            "INSERT INTO subject_tunnels (id, subject, name, hostname, created_at, routing_token)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, subject, name, hostname, created_at, routing_token],
+            "INSERT INTO subject_tunnels (id, subject, name, hostname, created_at, routing_token, key_host)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, subject, name, hostname, created_at, routing_token, key_host],
         )?;
         Ok(CreateTunnelOutcome::Created(SubjectTunnel {
             id,
@@ -3629,6 +3728,147 @@ impl SqliteTunnelStore {
             created_at,
             routing_token,
         }))
+    }
+
+    /// ADR-0030: give the tunnel `tunnel_id` the key origin of its hostname, if it has none
+    /// (`owner`: `Some(subject)` for the owner's own request, `None` for the operator's). The
+    /// way to add it to a web application host that predates the pair. Idempotent: a tunnel that
+    /// has one answers [`AddKeyHost::AlreadyHad`] and nothing is written.
+    pub fn add_key_host(&self, tunnel_id: &str, owner: Option<&str>) -> rusqlite::Result<AddKeyHost> {
+        let conn = self.writer.lock_safe();
+        let row: Option<(String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT subject, hostname, key_host FROM subject_tunnels WHERE id = ?1",
+                params![tunnel_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((subject, hostname, key_host)) = row.filter(|(subject, _, _)| owner.map_or(true, |o| o == subject)) else {
+            return Ok(AddKeyHost::NotFound);
+        };
+        if let Some(k) = key_host {
+            return Ok(AddKeyHost::AlreadyHad(k));
+        }
+        let Some(hostname) = hostname else {
+            return Ok(AddKeyHost::Refused("the tunnel has no hostname".to_string()));
+        };
+        if let Some(why) = host_claim_refusal(&conn, &subject, &hostname, true)? {
+            return Ok(AddKeyHost::Refused(why));
+        }
+        let Some(key) = ct_common::keyhost::key_host(&hostname) else {
+            return Ok(AddKeyHost::Refused(format!("{hostname} has no key origin")));
+        };
+        conn.execute("UPDATE subject_tunnels SET key_host = ?1 WHERE id = ?2", params![key, tunnel_id])?;
+        Ok(AddKeyHost::Added(key))
+    }
+
+    /// Take the key origin off a tunnel again (the undo of a [`Self::add_key_host`] whose edge or
+    /// DNS half failed). The tunnel and its hostname are untouched.
+    pub fn clear_key_host(&self, tunnel_id: &str) -> rusqlite::Result<()> {
+        self.writer.lock_safe().execute("UPDATE subject_tunnels SET key_host = NULL WHERE id = ?1", params![tunnel_id])?;
+        Ok(())
+    }
+
+    /// ADR-0030: why `host` may not be given to anyone but the account that holds the name it
+    /// is paired with, or `None`. For a claim that is not a tunnel's, such as a certificate for a
+    /// name in a managed zone: no tunnel's key origin (or application host) is theirs to take.
+    pub fn pair_refusal(&self, host: &str) -> rusqlite::Result<Option<String>> {
+        host_claim_refusal(&self.read(), "", host, false)
+    }
+
+    /// The key origin claimed together with tunnel `tunnel_id`'s hostname, if any.
+    pub fn key_host_of(&self, tunnel_id: &str) -> rusqlite::Result<Option<String>> {
+        Ok(self
+            .read()
+            .query_row("SELECT key_host FROM subject_tunnels WHERE id = ?1", params![tunnel_id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// The key origin claimed with the application host `hostname`, if any.
+    pub fn key_host_for_hostname(&self, hostname: &str) -> rusqlite::Result<Option<String>> {
+        Ok(self
+            .read()
+            .query_row("SELECT key_host FROM subject_tunnels WHERE hostname = ?1 COLLATE NOCASE", params![hostname], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// The application host `key_host` is the claimed key origin of, if it is one.
+    pub fn app_host_of_key_host(&self, key_host: &str) -> rusqlite::Result<Option<String>> {
+        self.read()
+            .query_row("SELECT hostname FROM subject_tunnels WHERE key_host = ?1 COLLATE NOCASE", params![key_host], |r| r.get(0))
+            .optional()
+    }
+
+    /// The application host whose tunnel serves `name`: `name` itself, or the application host
+    /// if `name` is its claimed key origin. What the certificate admission and the ACME
+    /// ownership checks look a name up under (one tunnel has one certificate slot, ADR-0030).
+    pub fn tunnel_host_of_name(&self, name: &str) -> rusqlite::Result<String> {
+        Ok(self.app_host_of_key_host(name)?.unwrap_or_else(|| name.to_string()))
+    }
+
+    /// `routing token -> key origin` for every tunnel that has one: what a restarting edge is
+    /// told in addition to the (token, hostname) pairs of the mesh registry, which holds one
+    /// hostname per token.
+    pub fn key_hosts_by_token(&self) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+        let conn = self.read();
+        let mut stmt = conn.prepare("SELECT routing_token, key_host FROM subject_tunnels WHERE key_host IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect()
+    }
+
+    /// The routing token of the tunnel that has `name` as its hostname or as its key origin.
+    /// What [`Self::routing_token_for_hostname`] answers for the names a tunnel is served under,
+    /// not only the one it is billed under.
+    pub fn routing_token_for_name(&self, name: &str) -> rusqlite::Result<Option<String>> {
+        self.read()
+            .query_row(
+                "SELECT routing_token FROM subject_tunnels WHERE hostname = ?1 OR key_host = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// The web application host and key origin of the tunnel that holds `name` as either, with
+    /// its routing token: `(token, hostname, key_host)`; `None` for a tunnel without a key origin.
+    pub fn pair_of_name(&self, name: &str) -> rusqlite::Result<Option<(String, String, String)>> {
+        self.read()
+            .query_row(
+                "SELECT routing_token, hostname, key_host FROM subject_tunnels
+                 WHERE key_host IS NOT NULL AND hostname IS NOT NULL AND (hostname = ?1 COLLATE NOCASE OR key_host = ?1 COLLATE NOCASE)",
+                params![name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+    }
+
+    /// The routing tokens of the tunnels that hold `name` or its partner (ADR-0030, see
+    /// [`host_claim_refusal`]): what the registry's authorize-host proxy compares the caller's
+    /// token with, so a token cannot be authorized for a name that is paired with another tunnel's.
+    pub fn routing_tokens_pairing(&self, name: &str) -> rusqlite::Result<Vec<String>> {
+        use ct_common::keyhost::{app_host, key_host};
+        let conn = self.read();
+        let by = |n: &str| -> rusqlite::Result<Vec<String>> {
+            let mut stmt =
+                conn.prepare("SELECT routing_token FROM subject_tunnels WHERE hostname = ?1 COLLATE NOCASE OR key_host = ?1 COLLATE NOCASE")?;
+            let rows = stmt.query_map(params![n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        // A name with a row of its own is decided by that row alone (an account may hold an
+        // ordinary pair `x` / `x-keys` as two tunnels with two tokens, each authorizing its own).
+        let own = by(name)?;
+        if !own.is_empty() {
+            return Ok(own);
+        }
+        let mut out = Vec::new();
+        for n in key_host(name).into_iter().chain(app_host(name)) {
+            out.extend(by(&n)?);
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
     /// List `subject`'s own tunnels, newest first.
@@ -3847,6 +4087,11 @@ impl SqliteTunnelStore {
         // right before the write).
         if !target_exists()? {
             return Ok(TransferTunnelOutcome::TargetMissing);
+        }
+        if let Some(host) = &tunnel.hostname {
+            if host_claim_refusal(&tx, to_subject, host, false)?.is_some() {
+                return Ok(TransferTunnelOutcome::PairConflict);
+            }
         }
         tx.execute(
             "UPDATE subject_tunnels SET subject = ?1, topology_id = NULL WHERE id = ?2 AND subject = ?3",
@@ -15471,5 +15716,279 @@ mod tests {
         assert!(s.remove_member(&ch, "owner", &k3).unwrap());
         assert!(s.removal_blocks_claim(&ch, &k3, None, None, Some(1)).unwrap());
         assert!(!s.removal_blocks_claim(&ch, &k3, None, None, Some(u32::MAX as u64)).unwrap());
+    }
+}
+
+/// ADR-0030: the key origin of a ct-wrap web application host, claimed with it.
+#[cfg(test)]
+mod key_host_tests {
+    use super::*;
+
+    fn created(o: rusqlite::Result<CreateTunnelOutcome>) -> SubjectTunnel {
+        o.unwrap().created().expect("claimed")
+    }
+
+    fn refused(o: rusqlite::Result<CreateTunnelOutcome>) -> String {
+        match o.unwrap() {
+            CreateTunnelOutcome::HostnameRefused(why) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_web_application_host_claims_its_key_host_in_the_same_row_and_releases_it_with_the_row() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let t = created(s.create_wrap_host("alice", "app", "app.example.org", Some(1)));
+        // Same row: same owner, same routing token, same lifetime.
+        assert_eq!(s.key_host_of(&t.id).unwrap().as_deref(), Some("app-keys.example.org"));
+        assert_eq!(s.routing_token_for_name("app-keys.example.org").unwrap().as_deref(), Some(t.routing_token.as_str()));
+        assert_eq!(s.routing_token_for_name("app.example.org").unwrap(), s.routing_token_for_name("app-keys.example.org").unwrap());
+        assert_eq!(s.app_host_of_key_host("app-keys.example.org").unwrap().as_deref(), Some("app.example.org"));
+        assert_eq!(s.tunnel_host_of_name("app-keys.example.org").unwrap(), "app.example.org");
+        assert_eq!(s.tunnel_host_of_name("app.example.org").unwrap(), "app.example.org");
+        assert_eq!(s.key_hosts_by_token().unwrap().get(&t.routing_token).map(String::as_str), Some("app-keys.example.org"));
+        // The limit still counts one tunnel, not two.
+        assert!(matches!(s.create_wrap_host("alice", "b", "b.example.org", Some(1)), Ok(CreateTunnelOutcome::OverLimit)));
+        // Nobody can take the name, as an ordinary tunnel either, even its own owner.
+        for who in ["alice", "bob"] {
+            assert!(matches!(s.create(who, "x", Some("app-keys.example.org")), Ok(CreateTunnelOutcome::HostnameTaken)), "{who}");
+        }
+        // Revoke releases both: the names are free again, for another account.
+        s.revoke("alice", &t.id, 1).unwrap().unwrap();
+        assert!(s.key_hosts_by_token().unwrap().is_empty());
+        assert_eq!(s.app_host_of_key_host("app-keys.example.org").unwrap(), None);
+        created(s.create_wrap_host("bob", "app", "app.example.org", None));
+    }
+
+    #[test]
+    fn nobody_claims_the_key_origin_of_somebody_elses_host_or_the_host_of_somebody_elses_key_origin() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        created(s.create("alice", "x", Some("x.example.org")));
+        // <x>-keys while <x> belongs to somebody else: as an ordinary tunnel, as an application host.
+        assert!(refused(s.create("bob", "k", Some("x-keys.example.org"))).contains("x.example.org"));
+        assert!(refused(s.create_if_under_owned_limit("bob", "k", Some("x-keys.example.org"), 5)).contains("another account"));
+        assert!(refused(s.create_wrap_host("bob", "k", "x-keys.example.org", None)).contains("another account"));
+        // The reverse: <x> while <x>-keys belongs to somebody else (nothing on the owner's side
+        // needs to be a web application host: the name is what is reserved).
+        created(s.create("bob", "y-k", Some("y-keys.example.org")));
+        assert!(refused(s.create("alice", "y", Some("y.example.org"))).contains("y-keys.example.org"));
+        assert!(refused(s.create_wrap_host("alice", "y", "y.example.org", None)).contains("another account"));
+        // The key origin of a claimed wrap host, claimed by a third account: refused as a
+        // pair, not only as a taken name.
+        created(s.create_wrap_host("alice", "w", "w.example.org", None));
+        assert!(matches!(s.create("bob", "k", Some("w-keys.example.org")), Ok(CreateTunnelOutcome::HostnameTaken)));
+        // The managed-domain path (no tunnel claim) asks the same question.
+        assert!(s.pair_refusal("x-keys.example.org").unwrap().is_some());
+        assert!(s.pair_refusal("w-keys.example.org").unwrap().is_some());
+        assert!(s.pair_refusal("unrelated.example.org").unwrap().is_none());
+        // Other zones and other labels are unaffected.
+        created(s.create("bob", "z", Some("x-keys.example.net")));
+        created(s.create("bob", "z2", Some("xx-keys.example.org")));
+    }
+
+    #[test]
+    fn the_same_account_may_hold_both_names_of_an_ordinary_pair_but_not_make_one_a_key_origin() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        created(s.create("alice", "k", Some("x-keys.example.org")));
+        // x cannot be claimed as a web application host: its key origin is a tunnel's hostname.
+        let why = refused(s.create_wrap_host("alice", "x2", "x.example.org", None));
+        assert!(why.contains("x-keys.example.org"), "{why}");
+        assert_eq!(s.list_for_subject("alice").unwrap().len(), 1, "nothing was claimed");
+        // As an ordinary tunnel it is fine for the same account, and cannot become one afterwards.
+        created(s.create("alice", "x", Some("x.example.org")));
+        let id = s.list_for_subject("alice").unwrap().iter().find(|t| t.hostname.as_deref() == Some("x.example.org")).unwrap().id.clone();
+        match s.add_key_host(&id, Some("alice")).unwrap() {
+            AddKeyHost::Refused(why) => assert!(why.contains("already the hostname of a tunnel"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.key_host_of(&id).unwrap(), None);
+    }
+
+    #[test]
+    fn labels_that_cannot_have_a_key_origin_are_refused_for_web_application_hosts_with_the_reason() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let why = refused(s.create_wrap_host("alice", "k", "my-keys.example.org", None));
+        assert!(why.contains("-keys"), "{why}");
+        let long = format!("{}.example.org", "a".repeat(59));
+        let why = refused(s.create_wrap_host("alice", "l", &long, None));
+        assert!(why.contains("58"), "{why}");
+        let why = refused(s.create_wrap_host("alice", "s", "localhost", None));
+        assert!(why.contains("parent domain"), "{why}");
+        assert_eq!(s.list_for_subject("alice").unwrap().len(), 0, "nothing was claimed");
+        // 58 characters is the longest that fits; an ordinary tunnel is not subject to the rule.
+        created(s.create_wrap_host("alice", "ok", &format!("{}.example.org", "a".repeat(58)), None));
+        created(s.create("alice", "long", Some(&long)));
+    }
+
+    #[test]
+    fn a_tunnel_that_is_already_called_keys_keeps_working_and_only_its_partner_name_is_reserved() {
+        let dir = std::env::temp_dir().join(format!("ct-keyhost-{}-{:x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let token = {
+            let s = SqliteTunnelStore::open(path.to_str().unwrap()).unwrap();
+            // A row from before the rule: written without it (the same INSERT the old code ran).
+            s.writer
+                .lock_safe()
+                .execute(
+                    "INSERT INTO subject_tunnels (id, subject, name, hostname, created_at, routing_token)
+                     VALUES ('old', 'alice', 'old-keys', 'old-keys.example.org', 1, 'tok-old')",
+                    [],
+                )
+                .unwrap();
+            "tok-old".to_string()
+        };
+        // Reopened (the boot report runs, non-fatal): the tunnel is untouched and resolves as before.
+        let s = SqliteTunnelStore::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(s.routing_token_for_hostname("old-keys.example.org").unwrap(), Some(token.clone()));
+        assert_eq!(s.require_login_for_hostname("old-keys.example.org").unwrap(), false);
+        assert_eq!(s.key_host_of("old").unwrap(), None);
+        assert_eq!(s.tunnel_host_of_name("old-keys.example.org").unwrap(), "old-keys.example.org");
+        // Its partner name is reserved for its owner.
+        assert!(refused(s.create("bob", "o", Some("old.example.org"))).contains("old-keys.example.org"));
+        created(s.create("alice", "o", Some("old.example.org")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_the_key_origin_to_an_existing_host_is_owner_scoped_and_idempotent() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let t = created(s.create("alice", "app", Some("app.example.org")));
+        assert_eq!(s.key_host_of(&t.id).unwrap(), None);
+        assert_eq!(s.add_key_host(&t.id, Some("bob")).unwrap(), AddKeyHost::NotFound, "not the owner's");
+        assert_eq!(s.add_key_host("nope", None).unwrap(), AddKeyHost::NotFound);
+        assert_eq!(s.add_key_host(&t.id, Some("alice")).unwrap(), AddKeyHost::Added("app-keys.example.org".into()));
+        assert_eq!(s.add_key_host(&t.id, Some("alice")).unwrap(), AddKeyHost::AlreadyHad("app-keys.example.org".into()));
+        assert_eq!(s.add_key_host(&t.id, None).unwrap(), AddKeyHost::AlreadyHad("app-keys.example.org".into()), "the operator's repeat too");
+        assert_eq!(s.key_host_of(&t.id).unwrap().as_deref(), Some("app-keys.example.org"));
+        // Taken in between by somebody else: the name was reserved by the pair rule all along.
+        let u = created(s.create("alice", "b", Some("b.example.org")));
+        assert!(matches!(s.create("bob", "k", Some("b-keys.example.org")), Ok(CreateTunnelOutcome::HostnameRefused(_))));
+        assert_eq!(s.add_key_host(&u.id, None).unwrap(), AddKeyHost::Added("b-keys.example.org".into()));
+        s.clear_key_host(&u.id).unwrap();
+        assert_eq!(s.key_host_of(&u.id).unwrap(), None);
+        // A tunnel without a hostname, and one whose label cannot have a key origin.
+        let m = created(s.create("alice", "mesh", None));
+        assert!(matches!(s.add_key_host(&m.id, None).unwrap(), AddKeyHost::Refused(_)));
+        let k = created(s.create("alice", "k", Some("c-keys.example.org")));
+        assert!(matches!(s.add_key_host(&k.id, None).unwrap(), AddKeyHost::Refused(why) if why.contains("-keys")));
+    }
+
+    #[test]
+    fn transfer_and_rename_keep_the_key_origin_with_its_tunnel() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let t = created(s.create_wrap_host("alice", "app", "app.example.org", None));
+        // Rename is the display name only: the hostname and the key origin do not move.
+        assert!(s.rename("alice", &t.id, "renamed").unwrap());
+        assert_eq!(s.key_host_of(&t.id).unwrap().as_deref(), Some("app-keys.example.org"));
+        // Transfer moves the owner and nothing the data plane keys on: the key origin follows
+        // (it is the same row), the token is the same, so both names serve the new owner.
+        let moved = s.transfer_tunnel(&t.id, "alice", "bob", || Ok(true)).unwrap();
+        assert!(matches!(moved, TransferTunnelOutcome::Transferred(_)));
+        assert!(s.owns("bob", &t.id).unwrap() && !s.owns("alice", &t.id).unwrap());
+        assert_eq!(s.key_host_of(&t.id).unwrap().as_deref(), Some("app-keys.example.org"));
+        assert_eq!(s.routing_token_for_name("app-keys.example.org").unwrap().as_deref(), Some(t.routing_token.as_str()));
+        // The previous owner gets nothing back by claiming the pair: it is bob's.
+        assert!(matches!(s.create("alice", "x", Some("app-keys.example.org")), Ok(CreateTunnelOutcome::HostnameTaken)));
+    }
+
+    #[test]
+    fn the_registry_compares_tokens_over_the_whole_pair() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let t = created(s.create_wrap_host("alice", "app", "app.example.org", None));
+        let other = created(s.create("bob", "o", Some("o.example.org")));
+        for name in ["app.example.org", "app-keys.example.org"] {
+            assert_eq!(s.routing_tokens_pairing(name).unwrap(), vec![t.routing_token.clone()], "{name}");
+        }
+        // A name that is not registered as a key origin but pairs with a host is covered too.
+        assert_eq!(s.routing_tokens_pairing("o-keys.example.org").unwrap(), vec![other.routing_token.clone()]);
+        assert!(s.routing_tokens_pairing("free.example.org").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_schema_refuses_what_the_claim_paths_would_have_refused() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        created(s.create_wrap_host("alice", "app", "app.example.org", None));
+        created(s.create("alice", "o", Some("o.example.org")));
+        let w = s.writer.lock_safe();
+        // A hostname equal to a key origin; a key origin equal to a hostname; two equal key origins.
+        for sql in [
+            "INSERT INTO subject_tunnels (id, subject, name, hostname, created_at, routing_token) VALUES ('1','m','n','app-keys.example.org',1,'t1')",
+            "INSERT INTO subject_tunnels (id, subject, name, hostname, created_at, routing_token, key_host) VALUES ('2','m','n','p.example.org',1,'t2','o.example.org')",
+            "INSERT INTO subject_tunnels (id, subject, name, hostname, created_at, routing_token, key_host) VALUES ('3','m','n','q.example.org',1,'t3','app-keys.example.org')",
+            "UPDATE subject_tunnels SET key_host = 'o.example.org' WHERE hostname = 'app.example.org'",
+        ] {
+            let e = w.execute(sql, []).unwrap_err().to_string();
+            assert!(e.contains("collide") || e.contains("UNIQUE"), "{sql}: {e}");
+        }
+        assert_eq!(w.query_row("SELECT COUNT(*) FROM subject_tunnels", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn two_claimants_of_one_pair_have_exactly_one_winner() {
+        let dir = std::env::temp_dir().join(format!("ct-keyhost-race-{}-{:x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = std::sync::Arc::new(SqliteTunnelStore::open(dir.join("t.db").to_str().unwrap()).unwrap());
+        // Each round: A claims <x> as a web application host, B claims <x>-keys as an ordinary
+        // tunnel, C claims <x> too; started together. One may win, the rest are refused, and the
+        // names end up with one owner.
+        for round in 0..40 {
+            let (app, keys) = (format!("r{round}.example.org"), format!("r{round}-keys.example.org"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let spawn = |who: &'static str, host: String, wrap: bool| {
+                let (s, b) = (s.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    let o = if wrap { s.create_wrap_host(who, "n", &host, None) } else { s.create(who, "n", Some(&host)) };
+                    (who, o.unwrap())
+                })
+            };
+            let hs = [spawn("alice", app.clone(), true), spawn("bob", keys.clone(), false), spawn("carol", app.clone(), false)];
+            let results: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            let winners: Vec<_> = results.iter().filter(|(_, o)| matches!(o, CreateTunnelOutcome::Created(_))).map(|(w, _)| *w).collect();
+            // bob and alice's (or carol's) pair collide; alice and carol take the same name.
+            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+            let owners: std::collections::HashSet<String> = ["alice", "bob", "carol"]
+                .iter()
+                .filter(|who| s.list_for_subject(who).unwrap().iter().any(|t| t.hostname.as_deref() == Some(app.as_str()) || t.hostname.as_deref() == Some(keys.as_str())))
+                .map(|w| w.to_string())
+                .collect();
+            assert_eq!(owners.len(), 1, "round {round}: the pair has one owner");
+            // A web application host that won has its key origin; nobody else holds a name of the pair.
+            let rows: Vec<_> = s.all().unwrap().into_iter().filter(|t| t.hostname.as_deref().is_some_and(|h| h == app || h == keys)).collect();
+            assert_eq!(rows.len(), 1, "round {round}: one row for the whole pair");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_account_with_an_ordinary_pair_authorizes_each_name_by_its_own_token_and_a_transfer_cannot_split_it() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let x = created(s.create("alice", "x", Some("x.example.org")));
+        let k = created(s.create("alice", "k", Some("x-keys.example.org")));
+        assert_eq!(s.routing_tokens_pairing("x.example.org").unwrap(), vec![x.routing_token.clone()]);
+        assert_eq!(s.routing_tokens_pairing("x-keys.example.org").unwrap(), vec![k.routing_token.clone()]);
+        let ok = || Ok(true);
+        assert_eq!(s.transfer_tunnel(&x.id, "alice", "bob", ok).unwrap(), TransferTunnelOutcome::PairConflict);
+        assert_eq!(s.list_for_subject("alice").unwrap().len(), 2, "nothing moved");
+        // Both together are fine, one after the other only if the partner is not left behind.
+        let y = created(s.create("alice", "y", Some("y.example.org")));
+        assert!(matches!(s.transfer_tunnel(&y.id, "alice", "bob", ok).unwrap(), TransferTunnelOutcome::Transferred(_)));
+    }
+
+    #[test]
+    fn the_pair_of_a_name_is_known_under_either_name_and_only_for_a_key_host_tunnel() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let w = created(s.create_wrap_host("alice", "app", "app.example.org", None));
+        created(s.create("alice", "o", Some("o.example.org")));
+        for name in ["app.example.org", "app-keys.example.org", "APP.example.org"] {
+            assert_eq!(
+                s.pair_of_name(name).unwrap(),
+                Some((w.routing_token.clone(), "app.example.org".to_string(), "app-keys.example.org".to_string())),
+                "{name}"
+            );
+        }
+        assert_eq!(s.pair_of_name("o.example.org").unwrap(), None, "an ordinary tunnel has no pair");
+        assert_eq!(s.pair_of_name("nothing.example.org").unwrap(), None);
     }
 }

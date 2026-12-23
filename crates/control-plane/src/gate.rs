@@ -2753,6 +2753,45 @@ mod tests {
         assert_eq!(redeem(&app, DEMO, &token, "").await.status(), StatusCode::SEE_OTHER);
     }
 
+    /// ADR-0030: the key origin of a web application host is never a gated page. The gate decides
+    /// per exact hostname; the key origin is no row of its own, so its answer is "not gated" for
+    /// ever, whatever the application host asks for. That is the rule, not an accident: K serves
+    /// only the signed bundle of ct-wrap and the tunnel socket (every operation needs a member's
+    /// keys), it is framed by a page of the application, and a login redirect in that frame
+    /// (no gate cookie of its own, a login page that refuses to be framed) would only break the
+    /// application. A session or share link of the application host passes for that host only.
+    #[tokio::test]
+    async fn the_key_origin_of_a_gated_web_application_host_is_never_gated_itself() {
+        let tunnels = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+        let t = tunnels.create_wrap_host("alice", "demo", DEMO, None).unwrap().created().expect("claimed");
+        assert!(tunnels.set_require_login("alice", &t.id, true).unwrap());
+        let keys = ct_common::keyhost::key_host(DEMO).unwrap();
+        assert_eq!(tunnels.key_host_of(&t.id).unwrap().as_deref(), Some(keys.as_str()));
+        let app = gate_router_with(
+            tunnels.clone(),
+            Some(cfg()),
+            TEST_KEY,
+            stub_exchanger("alice@example.com"),
+            Some(Arc::from(".bunsenbrenner.org")),
+            OidcVerifierHandle::empty(),
+        );
+        let bare = |host: &str| {
+            let app = app.clone();
+            let req = Request::get("/gate/check").header("x-forwarded-host", host.to_string()).body(Body::empty()).unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        assert_eq!(bare(DEMO).await.status(), StatusCode::FOUND, "the application host is gated");
+        let k = bare(&keys).await;
+        assert_eq!(k.status(), StatusCode::OK, "its key origin is not");
+        assert_eq!(k.headers().get(GATE_EMAIL_HEADER).unwrap(), "", "and carries no identity");
+        // Not by a session of the application host either way round, and not by a share link:
+        // a link is redeemable only on the host that has a login requirement of its own.
+        let (_, token) = mint(&tunnels, &t.id, 3600, false, now_secs());
+        assert_eq!(redeem(&app, &keys, &token, "").await.status(), StatusCode::NOT_FOUND);
+        let session = sign_gate_session(TEST_KEY, DEMO, "alice@example.com", now_secs() + 3600);
+        assert_eq!(check(&app, &keys, &format!("{GATE_SESSION_COOKIE}={session}")).await.status(), StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn gate_share_return_path_defaults_to_root_and_never_leaves_the_gated_host_780() {
         let (app, tunnels, tid) = share_app();

@@ -1667,7 +1667,16 @@ impl<H: Clone> EdgeState<H> {
     /// Resolve a public hostname (from the TLS SNI) to its routing token.
     pub fn route_host(&self, host: &str) -> Option<RoutingToken> {
         let key = ct_common::normalize_hostname(host)?;
-        self.hosts.read_safe().get(&key).cloned()
+        if let Some(token) = self.hosts.read_safe().get(&key) {
+            return Some(token.clone());
+        }
+        // ADR-0030: the key origin of a web application host is authorized by the control plane
+        // for the application host's token, but the agent binds only the application host. It is
+        // served by the agent that holds its application host, and by nobody else.
+        let app = ct_common::keyhost::app_host(&key)?;
+        let bound = self.hosts.read_safe().get(&app)?.clone();
+        let authorized = self.host_auth.read_safe().as_ref()?.get(&key)? == &bound;
+        authorized.then_some(bound)
     }
 
     /// Set whether `host` is currently in the **Gelb** certificate tier
@@ -4224,6 +4233,49 @@ mod tests {
         let mut dump = state.dump_host_auth().unwrap();
         dump.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(dump, vec![("a.test".to_string(), token(1)), ("b.test".to_string(), token(2))]);
+    }
+
+    /// ADR-0030: a web application host and its key origin are two hostnames of one token, as
+    /// two replayed (token, hostname) pairs; revoking the token ends both.
+    #[test]
+    fn two_hostnames_of_one_token_replay_side_by_side_and_one_revoke_ends_both() {
+        let state = EdgeState::<u32>::new();
+        state.require_host_auth();
+        state.authorize_host("app.test", token(7));
+        state.authorize_host("app-keys.test", token(7));
+        state.authorize_host("other.test", token(8));
+        assert!(state.host_bind_allowed("app.test", &token(7)) && state.host_bind_allowed("app-keys.test", &token(7)));
+        assert!(!state.host_bind_allowed("app-keys.test", &token(8)), "not by another token");
+        state.revoke_token(&token(7));
+        assert!(!state.host_bind_allowed("app.test", &token(7)) && !state.host_bind_allowed("app-keys.test", &token(7)));
+        assert!(state.host_bind_allowed("other.test", &token(8)));
+        assert_eq!(state.dump_host_auth().unwrap(), vec![("other.test".to_string(), token(8))]);
+    }
+
+    /// ADR-0030: a key origin, which no agent binds itself, is routed to the agent that has bound its
+    /// application host, if both are authorized for the same token. No other unbound name is.
+    #[test]
+    fn a_key_origin_routes_to_the_agent_of_its_application_host_adr_0030() {
+        let state = EdgeState::<u32>::new();
+        state.require_host_auth();
+        state.authorize_host("app.test", token(7));
+        state.authorize_host("app-keys.test", token(7));
+        state.authorize_host("other-keys.test", token(8));
+        assert_eq!(state.route_host("app-keys.test"), None, "no agent has bound anything yet");
+        state.register_host("app.test", token(7)).unwrap();
+        assert_eq!(state.route_host("app.test"), Some(token(7)));
+        assert_eq!(state.route_host("app-keys.test"), Some(token(7)), "the key origin follows the agent of its token");
+        assert_eq!(state.route_host("other-keys.test"), None, "another token has no agent");
+        state.authorize_host("second.test", token(7));
+        assert_eq!(state.route_host("second.test"), None, "only a key origin follows, not any authorized name");
+        state.authorize_host("mixed.test", token(7));
+        state.authorize_host("mixed-keys.test", token(8));
+        state.register_host("mixed.test", token(7)).unwrap();
+        assert_eq!(state.route_host("mixed-keys.test"), None, "authorized for another token than its application host");
+        assert_eq!(state.route_host("never-authorized.test"), None);
+        state.revoke_token(&token(7));
+        assert_eq!(state.route_host("app-keys.test"), None, "revoke ends both names");
+        assert_eq!(state.route_host("app.test"), None);
     }
 
     #[test]

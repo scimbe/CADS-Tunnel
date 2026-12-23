@@ -969,16 +969,26 @@ async fn rehydrate(
         }
         None => std::collections::HashMap::new(),
     };
-    let pairs = st
-        .store
-        .owned_by(&edge_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .into_iter()
-        .map(|(token, hostname)| {
-            let policy = policies.remove(&token);
-            OwnedPair { token, hostname, policy }
-        })
-        .collect();
+    // ADR-0030: the registry holds one hostname per token, so the key origin of a web
+    // application host is not in it; the edge is told it as a second pair of the same token
+    // (with the same access window), or it would serve the application and refuse its keys
+    // after every restart. A failed read is loud: the edge would come up without them.
+    let mut key_hosts = match st.tunnels.as_ref().map(|t| t.key_hosts_by_token()) {
+        Some(Ok(map)) => map,
+        Some(Err(e)) => {
+            eprintln!("ct-cp: rehydrate for {edge_id}: key hosts unreadable ({e}) -- replayed without them (ADR-0030)");
+            std::collections::HashMap::new()
+        }
+        None => std::collections::HashMap::new(),
+    };
+    let mut pairs = Vec::new();
+    for (token, hostname) in st.store.owned_by(&edge_id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+        let policy = policies.remove(&token);
+        if let Some(key_host) = key_hosts.remove(&token) {
+            pairs.push(OwnedPair { token: token.clone(), hostname: Some(key_host), policy: policy.clone() });
+        }
+        pairs.push(OwnedPair { token, hostname, policy });
+    }
     Ok(Json(pairs))
 }
 
@@ -1839,6 +1849,44 @@ mod tests {
         assert!(by_token(&open.routing_token).get("policy").is_none(), "unrestricted -> no key, not null");
         let pairs: Vec<OwnedPair> = serde_json::from_slice(&body).unwrap();
         assert_eq!(pairs.iter().find(|p| p.token == limited.routing_token).unwrap().policy, Some(policy));
+    }
+
+    #[tokio::test]
+    async fn rehydrate_endpoint_replays_the_key_host_of_a_web_application_host_as_a_second_pair_of_the_token() {
+        // ADR-0030: the registry holds one hostname per token (the application host's), so
+        // without this a restarted edge would serve the application and refuse its key origin.
+        use ct_common::access_window::AccessPolicy;
+        let store = store();
+        let tunnels = Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap());
+        let app = edge_mesh_router_with_policies(store.clone(), Some([7u8; 32]), Some(tunnels.clone()));
+        let wrap = tunnels.create_wrap_host("alice", "app", "app.example.com", None).unwrap().created().unwrap();
+        let plain = tunnels.create("alice", "plain", Some("plain.example.com")).unwrap().created().unwrap();
+        let policy = AccessPolicy { expires_at: Some(1_789_084_800), schedule: None };
+        assert!(tunnels.set_access_policy("alice", &wrap.id, &policy, 1_000).unwrap());
+        store.record_ownership(&wrap.routing_token, Some("app.example.com"), "edge-1", now_secs()).unwrap();
+        store.record_ownership(&plain.routing_token, Some("plain.example.com"), "edge-1", now_secs()).unwrap();
+
+        let resp = app
+            .oneshot(Request::get("/internal/edges/rehydrate/edge-1").header("x-ct-admin-token", hex32(&[7u8; 32])).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let pairs: Vec<OwnedPair> = serde_json::from_slice(&body).unwrap();
+        let mut hosts: Vec<_> = pairs.iter().map(|p| (p.hostname.clone().unwrap(), p.token.clone())).collect();
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            [
+                ("app-keys.example.com".to_string(), wrap.routing_token.clone()),
+                ("app.example.com".to_string(), wrap.routing_token.clone()),
+                ("plain.example.com".to_string(), plain.routing_token.clone()),
+            ],
+            "the key origin with the same token; an ordinary tunnel has no second pair"
+        );
+        for p in pairs.iter().filter(|p| p.token == wrap.routing_token) {
+            assert_eq!(p.policy.as_ref(), Some(&policy), "{:?}: both names carry the access window", p.hostname);
+        }
+        assert!(store.lookup_by_host("app-keys.example.com").unwrap().is_none(), "the registry itself stays one hostname per token");
     }
 
     /// #936: the mesh lookup takes the routing token in `x-ct-routing-token`; the old `?token=`

@@ -1,0 +1,46 @@
+# kind<TAB>input<TAB>output ('-' = none)  |  collides<TAB>a<TAB>b<TAB>true|false
+# Identical to the tests of wasm/shell/src/keyhost.rs in ct-agent; keep both in step.
+key_host	app.example.org	app-keys.example.org
+key_host	App.Example.org:8443	app-keys.example.org:8443
+key_host	a.b.c.example.org	a-keys.b.c.example.org
+key_host	app.t.localhost:8443	app-keys.t.localhost:8443
+key_host	a1.test.localhost	a1-keys.test.localhost
+key_host	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-keys.example.org
+key_host	localhost	-
+key_host	127.0.0.1	-
+key_host	10.0.0.1:8080	-
+key_host		-
+key_host	.example.org	-
+key_host	app-keys.example.org	-
+key_host	x-keys.y.example.org	-
+key_host	-a.example.org	-
+key_host	a-.example.org	-
+key_host	a_b.example.org	-
+key_host	app..example.org	-
+key_host	app.	-
+key_host	app	-
+key_host	app.-x.org	-
+key_host	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org	-
+app_host	app-keys.example.org	app.example.org
+app_host	x-keys.y.example.org:8080	x.y.example.org:8080
+app_host	A1-Keys.test.localhost	a1.test.localhost
+app_host	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-keys.example.org	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org
+app_host	app.example.org	-
+app_host	-keys.example.org	-
+app_host	app-keys-keys.example.org	-
+app_host	localhost	-
+app_host	app-keys	-
+app_host	a-keys.	-
+app_host	a_b-keys.example.org	-
+app_host	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-keys.example.org	-
+collides	app.example.org	app-keys.example.org	true
+collides	app-keys.example.org	app.example.org	true
+collides	app.example.org	APP.example.org	true
+collides	app.example.org	other.example.org	false
+collides	app.example.org	app.example.net	false
+collides	app-keys.example.org	app-keys.example.org	true
+collides	app-keys.example.org	other-keys.example.org	false
+collides	app.example.org	app-keys.example.net	false
+collides	a.b.example.org	a-keys.b.example.org	true
+collides	a.b.example.org	a-keys.example.org	false
+collides	app-keys-keys.example.org	app-keys.example.org	false
