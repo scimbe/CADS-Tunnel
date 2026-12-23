@@ -41,6 +41,48 @@ where
     copy_bidirectional(a, b).await
 }
 
+/// Longest silence (no byte in either direction) a browser-plane relay may have. It exists so that
+/// a forgotten or parked connection does not hold its slot for ever, not to end quiet sessions:
+/// SSH runs over this path too (TLS with the hostname as SNI), an idle shell without keepalives
+/// sends nothing for hours, and cutting it would look like a broken network. Every byte in either
+/// direction restarts it. `CT_EDGE_BROWSER_RELAY_IDLE_SECS` overrides it (`0` = no bound).
+pub(crate) const BROWSER_RELAY_IDLE_DEFAULT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+pub(crate) fn browser_relay_idle() -> Option<std::time::Duration> {
+    match std::env::var("CT_EDGE_BROWSER_RELAY_IDLE_SECS").ok().as_deref().map(str::trim) {
+        Some("0") => None,
+        Some(v) => Some(v.parse::<u64>().map(std::time::Duration::from_secs).unwrap_or(BROWSER_RELAY_IDLE_DEFAULT)),
+        None => Some(BROWSER_RELAY_IDLE_DEFAULT),
+    }
+}
+
+/// [`relay`] for the browser plane: the same splice with an activity-reset idle bound
+/// ([`browser_relay_idle`]). Returns `(bytes a->b, bytes b->a)`.
+pub async fn relay_browser<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_browser_with(a, b, browser_relay_idle()).await
+}
+
+pub(crate) async fn relay_browser_with<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle: Option<std::time::Duration>,
+) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    match idle {
+        None => relay(a, b).await,
+        Some(idle) => crate::relay_gate::copy_bidirectional_with_idle_timeout(a, b, idle)
+            .await
+            .map_err(std::io::Error::other),
+    }
+}
+
 /// Pump one direction: read from `r`, write each chunk to `w`, flushing only
 /// on a **short** read, until `r` reaches EOF, then shut `w` down. The
 /// per-direction byte count + trace make a stalled direction visible in real
@@ -1121,6 +1163,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_browser_relay_is_ended_after_the_idle_bound_and_activity_resets_it_7() {
+        use tokio::io::AsyncWriteExt;
+        let idle = std::time::Duration::from_secs(900);
+        // Silent from the start: ended at the bound.
+        let (mut a_edge, _a_peer) = tokio::io::duplex(1024);
+        let (mut b_edge, _b_peer) = tokio::io::duplex(1024);
+        let t0 = tokio::time::Instant::now();
+        let r = relay_browser_with(&mut a_edge, &mut b_edge, Some(idle)).await;
+        assert!(r.is_err(), "a silent relay ends with an error");
+        assert!(t0.elapsed() >= idle && t0.elapsed() < idle + std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+
+        // Quiet but alive (a byte every 10 minutes, as a WebSocket ping would): never cut.
+        let (mut a_edge, mut a_peer) = tokio::io::duplex(1024);
+        let (mut b_edge, b_peer) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move { relay_browser_with(&mut a_edge, &mut b_edge, Some(idle)).await });
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            a_peer.write_all(b"x").await.unwrap();
+        }
+        assert!(!task.is_finished(), "periodic traffic keeps the relay open for far longer than the bound");
+        drop((a_peer, b_peer));
+        let _ = task.await;
+    }
 
     /// #338: a writer double that mimics a writer with **real internal
     /// buffering** (like tokio-rustls's TLS record layer under socket

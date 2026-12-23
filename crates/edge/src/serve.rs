@@ -516,7 +516,7 @@ where
             // The buffered ClientHello replays from the Prepend wrapper on first
             // read, so the browser<->origin TLS handshake completes end-to-end.
             let mut agent = join(agent_recv, agent_send);
-            let (a, b) = until_revoked(state, &token, relay(&mut stream, &mut agent)).await?; // #554
+            let (a, b) = until_revoked(state, &token, crate::relay::relay_browser(&mut stream, &mut agent)).await?; // #554
             state.note_relay(&token, a, b, crate::state::RelayKind::Browser);
             Ok(())
         }
@@ -620,7 +620,7 @@ where
     match open_agent_stream(state, &token).await {
         Ok((agent_send, agent_recv, _inflight)) => {
             let mut agent = join(agent_recv, agent_send);
-            let (a, b) = until_revoked(state, &token, relay(&mut stream, &mut agent)).await?; // #554
+            let (a, b) = until_revoked(state, &token, crate::relay::relay_browser(&mut stream, &mut agent)).await?; // #554
             state.note_relay(&token, a, b, crate::state::RelayKind::Browser);
             Ok(())
         }
@@ -1797,7 +1797,12 @@ fn log_front_door_error_on(
         return FrontDoorErrorLog::RefusalAggregated;
     }
     let Some(class) = classify_client_abort(e) else {
-        eprintln!("ct-edge: {leg} connection error: {e}");
+        // Anonymous input drives this line (TLS failures, unknown role bytes, malformed
+        // hellos), so it is budgeted and the peer-supplied text is made log-safe (#17).
+        static UNCLASSIFIED: crate::log_throttle::LineBudget = crate::log_throttle::LineBudget::new(30, 60);
+        UNCLASSIFIED.eprintln(now, "connection error", || {
+            format!("ct-edge: {leg} connection error: {}", crate::sni::log_safe(&e.to_string()))
+        });
         return FrontDoorErrorLog::Loud;
     };
     // #779: an access-window refusal is the edge's own decision, not a client abort --
@@ -2310,9 +2315,117 @@ pub(crate) async fn serve_connection_guarded(
     // registrations: a further 'A'/'V' is answered `NO` and registers nothing.
     allow_register: bool,
 ) -> Result<Option<(RoutingToken, u64)>, BoxError> {
-    let (mut send, mut recv) = tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, conn.accept_bi())
+    let (send, recv) = tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, conn.accept_bi())
         .await
         .map_err(|_| "serve_connection: no stream opened within the admission timeout (#449)")??;
+    let reg_count = std::sync::atomic::AtomicUsize::new(if allow_register { 0 } else { MAX_REGISTRATIONS_PER_CONNECTION });
+    let client_served = std::sync::atomic::AtomicBool::new(false);
+    let registered = RegisteredList::new(state);
+    let res = serve_stream(conn, state, challenge, source, &reg_count, &client_served, &registered, send, recv).await;
+    // The caller of this single-stream form owns what it registered; anything registered
+    // before a failure is evicted here (the list's drop), a returned registration is handed over.
+    let handed_over = res.as_ref().ok().and_then(|r| r.clone());
+    for (token, reg) in registered.take() {
+        if Some((token.clone(), reg)) != handed_over {
+            state.remove_registration(&token, reg);
+        }
+    }
+    res
+}
+
+/// Every registration a connection has made, recorded the moment `state.register_*` returns, so
+/// that no exit path (a failed or blocked `OK` write, an erroring first stream, a closing
+/// connection, a dropped future) can leave a token registered against a dead connection.
+/// Dropping it evicts whatever is still in it; `take` hands the entries to the caller, which
+/// then owns the eviction.
+struct RegisteredList<'a> {
+    state: &'a EdgeState<Connection>,
+    list: std::sync::Mutex<Vec<(RoutingToken, u64)>>,
+}
+
+impl<'a> RegisteredList<'a> {
+    fn new(state: &'a EdgeState<Connection>) -> Self {
+        Self { state, list: std::sync::Mutex::new(Vec::new()) }
+    }
+    fn record(&self, token: &RoutingToken, reg: u64) {
+        self.list.lock().unwrap_or_else(|p| p.into_inner()).push((token.clone(), reg));
+    }
+    /// Evict one registration now (its `OK` could not be delivered) and forget it.
+    fn evict(&self, token: &RoutingToken, reg: u64) {
+        self.list.lock().unwrap_or_else(|p| p.into_inner()).retain(|(t, r)| !(t == token && *r == reg));
+        self.state.remove_registration(token, reg);
+    }
+    fn take(&self) -> Vec<(RoutingToken, u64)> {
+        std::mem::take(&mut *self.list.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+impl Drop for RegisteredList<'_> {
+    fn drop(&mut self) {
+        for (token, reg) in self.take() {
+            self.state.remove_registration(&token, reg);
+        }
+    }
+}
+
+/// How long the `OK` of a registration may take to be written (a peer that grants no receive
+/// window must not hold the stream, or the first-stream slot, for ever).
+const REGISTRATION_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One reserved registration of a connection (`'A'`/`'V'`): released again unless
+/// [`commit`](Self::commit)ted, so a refused registration does not use up the allowance.
+struct RegReservation<'a> {
+    count: &'a std::sync::atomic::AtomicUsize,
+    committed: bool,
+}
+
+impl<'a> RegReservation<'a> {
+    fn take(count: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if count.fetch_add(1, SeqCst) >= MAX_REGISTRATIONS_PER_CONNECTION {
+            count.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(Self { count, committed: false })
+    }
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RegReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+async fn write_registration_ack(send: &mut quinn::SendStream) -> Result<(), BoxError> {
+    tokio::time::timeout(REGISTRATION_ACK_TIMEOUT, async {
+        send.write_all(b"OK").await?;
+        send.finish()?;
+        Ok::<(), BoxError>(())
+    })
+    .await
+    .map_err(|_| -> BoxError { "registration: OK not delivered within the timeout (peer grants no receive window)".into() })?
+}
+
+/// Serve ONE already-accepted stream by its role byte (the body of [`serve_connection_guarded`]).
+/// `reg_count` is the connection's registration allowance (shared by its concurrent streams);
+/// `client_served` is set once a `'C'` stream passed its proof of work and rate limit.
+#[allow(clippy::too_many_arguments)]
+async fn serve_stream(
+    conn: &Connection,
+    state: &EdgeState<Connection>,
+    challenge: &Challenge,
+    source: Option<&crate::source_guard::SourceSlot>,
+    reg_count: &std::sync::atomic::AtomicUsize,
+    client_served: &std::sync::atomic::AtomicBool,
+    registered: &RegisteredList<'_>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) -> Result<Option<(RoutingToken, u64)>, BoxError> {
     // One deadline for everything this stream has to say before it is admitted. Roles
     // that need a proof of work get the longer PoW budget, measured from the same start.
     let started = tokio::time::Instant::now();
@@ -2325,11 +2438,11 @@ pub(crate) async fn serve_connection_guarded(
             let mut token = [0u8; 32];
             read_exact_by(&mut recv, &mut token, deadline, "token").await?;
             let token = RoutingToken(token);
-            if !allow_register {
+            let Some(mut reservation) = RegReservation::take(reg_count) else {
                 send.write_all(b"NO").await?;
                 send.finish()?;
                 return Ok(None);
-            }
+            };
             // #27 RB3 / #421: a revoked token stays down even though the agent
             // keeps reconnecting — refuse the registration instead of accepting
             // it. Checked-and-registered atomically (one `registration_lock`
@@ -2363,8 +2476,13 @@ pub(crate) async fn serve_connection_guarded(
             for old in removed {
                 old.close(0u32.into(), b"agent key repinned");
             }
-            send.write_all(b"OK").await?;
-            send.finish()?;
+            // Recorded for eviction the moment it exists, before anything that can fail.
+            registered.record(&token, reg);
+            reservation.commit();
+            if let Err(e) = write_registration_ack(&mut send).await {
+                registered.evict(&token, reg);
+                return Err(e);
+            }
             // Registered: this agent no longer counts as an unproven connection.
             if let Some(slot) = source {
                 slot.admit();
@@ -2375,10 +2493,15 @@ pub(crate) async fn serve_connection_guarded(
             {
                 let mut th_buf = [0u8; 8];
                 let th = token_hex(&token, &mut th_buf);
-                eprintln!(
-                    "ct-edge: agent registered token={th} reg={reg} remote={:?} (#583)",
-                    conn.remote_address()
-                );
+                // One line per registration is a gift to anyone who registers in a loop (#17):
+                // tokens the edge has standing with always log, the rest share a budget.
+                static ANON_REGISTERED: crate::log_throttle::LineBudget = crate::log_throttle::LineBudget::new(20, 60);
+                let line = || format!("ct-edge: agent registered token={th} reg={reg} remote={:?} (#583)", conn.remote_address());
+                if state.is_established(&token) {
+                    eprintln!("{}", line());
+                } else {
+                    ANON_REGISTERED.eprintln(unix_now(), "agent registered", line);
+                }
             }
             // #603: durable record of this registration's source IP -- a real
             // Agent (holder of the routing token), not a rendezvous client.
@@ -2419,11 +2542,11 @@ pub(crate) async fn serve_connection_guarded(
             let mut token = [0u8; 32];
             read_exact_by(&mut recv, &mut token, deadline, "'V' token").await?;
             let token = RoutingToken(token);
-            if !allow_register {
+            let Some(mut reservation) = RegReservation::take(reg_count) else {
                 send.write_all(b"NO").await?;
                 send.finish()?;
                 return Ok(None);
-            }
+            };
             let mode = state.agent_key_mode_for(&token);
             let issuers = state.agent_key_issuers();
             let remote = conn.remote_address();
@@ -2478,8 +2601,13 @@ pub(crate) async fn serve_connection_guarded(
             for old in removed {
                 old.close(0u32.into(), b"agent key repinned");
             }
-            send.write_all(b"OK").await?;
-            send.finish()?;
+            // Recorded for eviction the moment it exists, before anything that can fail.
+            registered.record(&token, reg);
+            reservation.commit();
+            if let Err(e) = write_registration_ack(&mut send).await {
+                registered.evict(&token, reg);
+                return Err(e);
+            }
             if let Some(slot) = source {
                 slot.admit();
             }
@@ -2523,6 +2651,7 @@ pub(crate) async fn serve_connection_guarded(
             if let Some(slot) = source {
                 slot.admit();
             }
+            client_served.store(true, std::sync::atomic::Ordering::SeqCst);
 
             // #603: durable record of this rendezvous client's source IP -- PoW
             // solved, token resolvable, rate limit clear, i.e. a real client about
@@ -2769,6 +2898,17 @@ pub const MAX_REGISTRATIONS_PER_CONNECTION: usize = 8;
 /// edge's own keep-alives would otherwise keep it open for as long as the peer likes.
 pub const UNREGISTERED_LINGER: Duration = Duration::from_secs(3);
 
+/// How many streams of one QUIC connection are served at the same time (#1259). A forward-mode
+/// client opens one per local connection; every one runs the full admission (proof of work,
+/// rate limit, accounting). Beyond this the edge stops accepting more until one ends, which
+/// the peer sees as stream credit running out. Well below quinn's default of 100 granted streams.
+pub const MAX_CONCURRENT_STREAMS_PER_CONNECTION: usize = 64;
+
+/// How long a connection that carried a Client but has no stream running and no registration
+/// is kept for the client's next local connection. Nothing breaks when it is closed sooner: the
+/// client dials again.
+pub const CLIENT_CONNECTION_IDLE: Duration = Duration::from_secs(60);
+
 /// What one QUIC connection did, for [`run_edge`]'s cleanup.
 pub struct AgentConnectionOutcome {
     /// Every registration made on this connection; all of them are evicted when it ends.
@@ -2793,30 +2933,89 @@ pub async fn serve_agent_connection(
     serve_agent_connection_guarded(conn, state, challenge, None).await
 }
 
+fn registered_empty(r: &RegisteredList<'_>) -> bool {
+    r.list.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
 pub(crate) async fn serve_agent_connection_guarded(
     conn: &Connection,
     state: &EdgeState<Connection>,
     challenge: &Challenge,
     source: Option<&crate::source_guard::SourceSlot>,
 ) -> AgentConnectionOutcome {
-    let mut registrations = Vec::new();
-    match serve_connection_guarded(conn, state, challenge, source, true).await {
-        Err(e) => return AgentConnectionOutcome { registrations, result: Err(e) },
-        Ok(Some(reg)) => registrations.push(reg),
-        Ok(None) => return AgentConnectionOutcome { registrations, result: Ok(()) },
-    }
-    // Keep accepting the Agent's further streams ('H' bind, re-register); the loop ends
-    // when accept_bi errors as the connection closes. Every registration made here is
-    // kept, so it is evicted with the first one.
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let reg_count = AtomicUsize::new(0);
+    let client_served = AtomicBool::new(false);
+    let registered = RegisteredList::new(state);
+    // Every stream of the connection runs as one future in this set, so a Client's
+    // relay (which lasts as long as its session) never keeps the connection from
+    // accepting its next stream (#1259), and an Agent's control streams ('H' bind,
+    // re-register) are accepted for as long as the connection lives (#11).
+    let mut streams = FuturesUnordered::new();
+    let mut first = true;
+    let mut idle_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     loop {
-        let allow = registrations.len() < MAX_REGISTRATIONS_PER_CONNECTION;
-        match serve_connection_guarded(conn, state, challenge, source, allow).await {
-            Ok(Some(reg)) => registrations.push(reg),
-            Ok(None) => {}
-            Err(_) => break,
+        // A connection that registered nothing and has no stream running is closed after a
+        // short linger (a reply was served and nothing else is expected), or after
+        // `CLIENT_CONNECTION_IDLE` if it carried a Client (a forward-mode client keeps one
+        // connection across its local connections and redials if it was closed).
+        let idle_deadline = match idle_since {
+            Some(t) if registered_empty(&registered) && streams.is_empty() && !first => {
+                let linger = if client_served.load(Ordering::SeqCst) { CLIENT_CONNECTION_IDLE } else { UNREGISTERED_LINGER };
+                Some(t + linger)
+            }
+            _ => None,
+        };
+        tokio::select! {
+            biased;
+            Some(res) = streams.next(), if !streams.is_empty() => {
+                match res {
+                    // Registrations are recorded in `registered` by the stream itself.
+                    (_, Ok(_)) => {}
+                    // The connection's first stream failing admission ends the connection (the
+                    // caller closes it after a short grace). Later streams failing end only themselves.
+                    (true, Err(e)) => return AgentConnectionOutcome { registrations: registered.take(), result: Err(e) },
+                    (false, Err(_)) => {}
+                }
+                if streams.is_empty() {
+                    idle_since = Some(tokio::time::Instant::now());
+                }
+            }
+            accepted = async {
+                if first {
+                    tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, conn.accept_bi())
+                        .await
+                        .map_err(|_| -> BoxError {
+                            "serve_connection: no stream opened within the admission timeout (#449)".into()
+                        })?
+                        .map_err(BoxError::from)
+                } else {
+                    conn.accept_bi().await.map_err(BoxError::from)
+                }
+            }, if streams.len() < MAX_CONCURRENT_STREAMS_PER_CONNECTION => {
+                match accepted {
+                    Ok((send, recv)) => {
+                        let is_first = first;
+                        first = false;
+                        idle_since = None;
+                        let (reg_count, client_served, registered_ref) = (&reg_count, &client_served, &registered);
+                        streams.push(async move {
+                            (is_first, serve_stream(conn, state, challenge, source, reg_count, client_served, registered_ref, send, recv).await)
+                        });
+                    }
+                    Err(e) if first => return AgentConnectionOutcome { registrations: registered.take(), result: Err(e) },
+                    Err(_) => break, // the connection closed
+                }
+            }
+            _ = async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if idle_deadline.is_some() => {
+                conn.close(0u32.into(), b"nothing further served on this connection");
+                break;
+            }
         }
     }
-    AgentConnectionOutcome { registrations, result: Ok(()) }
+    AgentConnectionOutcome { registrations: registered.take(), result: Ok(()) }
 }
 
 /// Write one [`TCP_PING_MAGIC`] frame carrying `counter`, then read back
@@ -2907,6 +3106,8 @@ async fn admit_tcp_agent_a<S>(
     state: &EdgeState<Connection>,
     tcp_agent_cap: Option<&ConnectionCap>,
     role_label: &'static str,
+    // The one deadline of this connection's whole admission, role byte included.
+    deadline: tokio::time::Instant,
     // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N3): the
     // connecting socket's source IP, already at hand in `serve_tcp_connection`
     // for #603's audit record, so the agent-key observation on the fallback can
@@ -2932,7 +3133,7 @@ where
     // exactly as before; an `Enforce` tunnel gets `None` and answers `NO`, which
     // the `else` branch below already writes.
     let state = &TcpParkWithAgentKey { state, peer_ip };
-    let (_token, parked, sub_permit) = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+    let (_token, parked, sub_permit) = tokio::time::timeout_at(deadline, async {
         let mut token_buf = [0u8; 32];
         stream.read_exact(&mut token_buf).await?;
         let token = RoutingToken(token_buf);
@@ -2998,6 +3199,8 @@ async fn admit_tcp_agent_b<S>(
     state: &EdgeState<Connection>,
     tcp_agent_cap: Option<&ConnectionCap>,
     role_label: &'static str,
+    // The one deadline of this connection's whole admission, role byte included.
+    deadline: tokio::time::Instant,
     // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N3), as in
     // [`admit_tcp_agent_a`].
     peer_ip: std::net::IpAddr,
@@ -3012,7 +3215,7 @@ async fn admit_tcp_agent_b<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let admitted = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+    let admitted = tokio::time::timeout_at(deadline, async {
         let mut token_buf = [0u8; 32];
         stream.read_exact(&mut token_buf).await?;
         let token = RoutingToken(token_buf);
@@ -3418,9 +3621,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut role = [0u8; 1];
+    // ONE deadline for the whole admission of this connection (role byte and the role's own
+    // reads and checks): the role byte and each role's exchange used to have a 10 s bound
+    // of their own, so a peer could spend 20 s -- and trickle inside each -- before being cut.
+    let deadline = tokio::time::Instant::now() + TCP_FALLBACK_ADMISSION_TIMEOUT;
     // A peer that completes TLS and then sends nothing would otherwise hold a
     // shared connection-cap slot until TCP keepalive gives up.
-    tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, stream.read_exact(&mut role))
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut role))
         .await
         .map_err(|_| "timed out waiting for the TCP role byte")??;
     match role[0] {
@@ -3451,7 +3658,7 @@ where
             // #410's bound only means anything while the registration is still
             // parked, so the permit has to outlive admission.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "A", peer_ip).await?
+                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "A", deadline, peer_ip).await?
             else {
                 let _ = stream.shutdown().await;
                 return Ok(());
@@ -3495,7 +3702,7 @@ where
             // Held for the whole parked-and-relaying life of this connection,
             // exactly as in the 'A' arm -- see `admit_tcp_agent_a`'s doc.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "K", peer_ip).await?
+                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "K", deadline, peer_ip).await?
             else {
                 let _ = stream.shutdown().await;
                 return Ok(());
@@ -3572,7 +3779,7 @@ where
             // poisoned the first PING round trip ("malformed PONG"), driving an
             // endless redial loop.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "F", peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "F", deadline, peer_ip).await?
             else {
                 return Ok(());
             };
@@ -3626,7 +3833,7 @@ where
         }
         b'B' => {
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "B", peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "B", deadline, peer_ip).await?
             else {
                 return Ok(());
             };
@@ -3673,7 +3880,7 @@ where
             // so it can never reach this arm -- zero behavior change for any
             // already-deployed client.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "L", peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "L", deadline, peer_ip).await?
             else {
                 return Ok(());
             };
@@ -3716,7 +3923,7 @@ where
         b'C' => {
             // #258: bound the challenge/PoW admission exchange; the deliver/relay
             // dispatch below is left unbounded (park/relay-wait, same as elsewhere).
-            let token = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+            let token = tokio::time::timeout_at(deadline, async {
                 let mut chal = [0u8; 17];
                 chal[..16].copy_from_slice(&challenge.nonce);
                 chal[16] = challenge.difficulty;
@@ -3807,7 +4014,7 @@ where
             // through this phase.
             // ct-agent#329: the hostname comes out too, so a deliver-wait timeout below
             // can name it like the SNI/Gelb legs do.
-            let (token, host) = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, async {
+            let (token, host) = tokio::time::timeout_at(deadline, async {
                 let mut admin_token = [0u8; 32];
                 stream.read_exact(&mut admin_token).await?;
                 let mut hl = [0u8; 2];
@@ -4314,7 +4521,15 @@ pub(crate) async fn quic_accept_loop(
                     // log line in `serve_connection`'s `'A'` branch.
                     let mut th_buf = [0u8; 8];
                     let th = token_hex(&token, &mut th_buf);
-                    eprintln!("ct-edge: agent deregistered token={th} reg={reg} (#583)");
+                    static ANON_DEREGISTERED: crate::log_throttle::LineBudget = crate::log_throttle::LineBudget::new(20, 60);
+                    let line = || format!("ct-edge: agent deregistered token={th} reg={reg} (#583)");
+                    // `remove_registration` has run: a token that held a long session is already
+                    // marked established, a flood token is not.
+                    if state.is_established(&token) {
+                        eprintln!("{}", line());
+                    } else {
+                        ANON_DEREGISTERED.eprintln(unix_now(), "agent deregistered", line);
+                    }
                 }
             }
         });
@@ -6810,6 +7025,7 @@ mod tests {
             deadline: 100,
             liveness: crate::channel_broker::ParkLiveness::default(),
             phase: crate::channel_broker::ParkPhase::Unmarked,
+            direction: None,
             payload: 0u8,
         });
         assert_eq!(pairer.lock().unwrap().len(), 1, "parked before the reaper ticks");
@@ -7170,6 +7386,29 @@ mod tests {
         let (res, elapsed) = server_task.await.unwrap();
         assert!(res.is_err(), "a silent connection must be dropped");
         assert!(elapsed >= TCP_FALLBACK_ADMISSION_TIMEOUT, "elapsed {elapsed:?}");
+        drop(attacker_side);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_fallback_admission_has_one_deadline_for_the_role_byte_and_the_role_exchange() {
+        // The role byte and each role's reads used to have 10 s of their own, so a peer could
+        // spend 9 s on the role byte and 9 more trickling the token: nearly twice the bound.
+        let state: Arc<EdgeState<Connection>> = Arc::new(EdgeState::new());
+        let (edge_side, mut attacker_side) = tokio::io::duplex(64);
+        let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+        let server_task = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let res = serve_tcp_connection(edge_side, &state, &challenge, None, test_peer_ip()).await;
+            (res, start.elapsed())
+        });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        attacker_side.write_all(b"A").await.unwrap(); // the role byte, late
+        let (res, elapsed) = server_task.await.unwrap();
+        assert!(res.is_err());
+        assert!(
+            elapsed <= TCP_FALLBACK_ADMISSION_TIMEOUT + Duration::from_secs(1),
+            "the whole admission ends at one deadline, elapsed {elapsed:?}"
+        );
         drop(attacker_side);
     }
 
@@ -7783,7 +8022,7 @@ mod tests {
             .split(';')
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|s| {
-                ["relay(", "framed_relay(", "relay_quic("]
+                ["relay(", "framed_relay(", "relay_quic(", "relay_browser("]
                     .iter()
                     .any(|f| s.contains(&format!(" {f}")) || s.contains(&format!("={f}")) || s.contains(&format!("= {f}")))
             })

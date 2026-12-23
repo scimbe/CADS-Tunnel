@@ -808,6 +808,8 @@ default (**4096**) so no single listener can consume the whole budget:
 | `CT_EDGE_MAX_WS_CHANNEL_CONNECTIONS` | browser WebSocket channel joins (`:4437`) | #451 |
 | `CT_EDGE_MAX_CHANNEL_BROKER_CONNECTIONS` | `:443` front-door channel-broker arm | #450 |
 | `CT_EDGE_MAX_UNADMITTED_PER_IP` | connections of one source IP (IPv6: one /64) that are **not yet admitted**, on the QUIC port, `:443` and the TCP fallback. Default 256. Registered agents and established relays do not count, so a site behind one NAT address is not limited by it | -- |
+| `CT_EDGE_BROWSER_RELAY_IDLE_SECS` | seconds without a byte in either direction after which a browser-plane relay (SNI passthrough, Gelb-terminated) is ended. Default 86400 (one day, so that an idle SSH session is not cut); any traffic restarts it; `0` = no bound | -- |
+| `CT_EDGE_REVOCATION_REQUIRE_LIST` | `1`: a classic (v1) channel join is refused while the control plane's revocation endpoint answers 404/405. A `legacy-forward` (v2) join is always refused in that state. Default off (an older control plane has no such endpoint) | -- |
 
 Related, not a cap: `CT_EDGE_QUIC_RETRY_ABOVE_PCT` (default `10`) makes the QUIC listeners demand
 address validation (one extra round trip for peers without a token from an earlier connection)

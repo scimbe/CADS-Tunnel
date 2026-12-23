@@ -405,3 +405,105 @@ async fn established_relays_do_not_count_even_with_a_tiny_allowance() {
     assert_eq!(source.shed_total(), 0);
     assert_eq!(source.held_by(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
 }
+
+// ---- #1259 / #11: further streams on one connection ----------------------------------
+
+/// One more client stream on an existing connection, up to a held echo round trip.
+async fn client_stream(
+    conn: &Connection,
+    token: &RoutingToken,
+    wait: Duration,
+) -> Option<(quinn::SendStream, quinn::RecvStream)> {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"C").await.unwrap();
+    let mut chal = [0u8; 17];
+    tokio::time::timeout(wait, recv.read_exact(&mut chal)).await.ok()?.ok()?;
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&chal[..16]);
+    let ch = Challenge { nonce, difficulty: chal[16] };
+    send.write_all(&build_request(&ch, token).unwrap()).await.unwrap();
+    send.write_all(b"ping").await.unwrap();
+    let mut echo = [0u8; 4];
+    tokio::time::timeout(wait, recv.read_exact(&mut echo)).await.ok()?.ok()?;
+    (&echo == b"ping").then_some((send, recv))
+}
+
+#[tokio::test]
+async fn a_client_connection_serves_further_streams_while_the_first_is_still_relaying_1259() {
+    let edge = start_edge(64, None, RetryPolicy::Off);
+    let token = tok(40);
+    let _agent = start_echo_agent(&edge, &token).await;
+    let (_ep, conn) = connect(&edge).await;
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        held.push(client_stream(&conn, &token, Duration::from_secs(10)).await.expect("stream served"));
+    }
+    // And after the others have ended and the linger of a non-client connection has passed.
+    drop(held);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(conn.close_reason().is_none(), "a connection that carried a client is kept for its next stream");
+    assert!(client_stream(&conn, &token, Duration::from_secs(10)).await.is_some());
+}
+
+#[tokio::test]
+async fn streams_per_connection_are_limited_and_the_limit_frees_up_again_1259() {
+    let edge = start_edge(64, None, RetryPolicy::Off);
+    let token = tok(41);
+    let _agent = start_echo_agent(&edge, &token).await;
+    let (_ep, conn) = connect(&edge).await;
+    let mut held = Vec::new();
+    for i in 0..crate::serve::MAX_CONCURRENT_STREAMS_PER_CONNECTION {
+        held.push(client_stream(&conn, &token, Duration::from_secs(20)).await.unwrap_or_else(|| panic!("stream {i}")));
+    }
+    assert!(
+        client_stream(&conn, &token, Duration::from_secs(2)).await.is_none(),
+        "the stream above the per-connection limit is not served while the others run"
+    );
+    held.pop(); // one ends ...
+    assert!(client_stream(&conn, &token, Duration::from_secs(10)).await.is_some(), "... and the limit frees up");
+}
+
+#[tokio::test]
+async fn a_registered_agent_can_still_open_control_streams_after_a_long_idle_time_11() {
+    let edge = start_edge(64, None, RetryPolicy::Off);
+    let (_ep, conn) = connect(&edge).await;
+    assert_eq!(register(&conn, &tok(42)).await, b"OK");
+    // Longer than the admission timeout the accept used to be bounded by.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(register(&conn, &tok(43)).await, b"OK", "a second registration is still accepted");
+    assert!(edge.state.is_known(&tok(43)));
+}
+
+// ---- no registration outlives its connection -------------------------------------------
+
+#[tokio::test]
+async fn a_registration_whose_ok_cannot_be_delivered_is_evicted() {
+    let edge = start_edge(64, None, RetryPolicy::Off);
+    // A peer that grants no receive window: the edge registers it, then cannot write `OK`.
+    let ep = crate::transport::build_client_endpoint_with_window(edge.cert.clone(), 0).expect("client");
+    let conn = ep.connect(edge.addr, "localhost").unwrap().await.expect("connect");
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let mut msg = vec![b'A'];
+    msg.extend_from_slice(&tok(60).0);
+    send.write_all(&msg).await.unwrap();
+    send.finish().unwrap();
+    wait_until("registered", 5, || edge.state.is_known(&tok(60))).await;
+    // The connection stays open (this peer is alive and just does not read); the registration
+    // must still go once the OK could not be delivered.
+    wait_until("evicted after the OK timed out", 20, || !edge.state.is_known(&tok(60))).await;
+    drop(conn);
+}
+
+#[tokio::test]
+async fn a_registration_on_a_later_stream_is_evicted_when_the_first_stream_fails() {
+    let edge = start_edge(64, None, RetryPolicy::Off);
+    let (_ep, conn) = connect(&edge).await;
+    // First stream: a role byte and then silence -- fails at the admission deadline.
+    let (mut s1, _r1) = conn.open_bi().await.unwrap();
+    s1.write_all(b"D").await.unwrap();
+    // Second stream registers at once.
+    assert_eq!(register(&conn, &tok(61)).await, b"OK");
+    assert!(edge.state.is_known(&tok(61)));
+    // The first stream's failure ends the connection; nothing may stay registered against it.
+    wait_until("evicted", 25, || !edge.state.is_known(&tok(61))).await;
+}

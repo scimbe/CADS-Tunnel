@@ -114,6 +114,27 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 type CacheKey = (ChannelId, [u8; 32]);
 
+/// Most entries either cache holds. A join with an invented `(channel, holder)` costs one
+/// control-plane lookup and one negative entry, so without a bound an anonymous peer grows
+/// both maps as fast as it can connect. At the bound the oldest entry makes room.
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+/// Most control-plane membership lookups in flight at once. Beyond it a lookup is not sent
+/// and counts as "unresolved" (the last successful answer is used if one is fresh, otherwise
+/// the join is refused and the agent retries): a flood of invented pairs can no longer put
+/// the control plane, or the admission of real members behind it, under unbounded load.
+const MAX_INFLIGHT_LOOKUPS: usize = 32;
+
+/// Insert, evicting the oldest entry first when the map is at [`MAX_CACHE_ENTRIES`].
+fn insert_bounded<V>(map: &mut HashMap<CacheKey, V>, key: CacheKey, value: V, stamp: impl Fn(&V) -> Instant) {
+    if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&key) {
+        if let Some(oldest) = map.iter().min_by_key(|(_, v)| stamp(v)).map(|(k, _)| *k) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, value);
+}
+
 /// Resolves channel-join authorization by querying the control plane's c-i endpoint.
 #[derive(Clone)]
 pub struct ChannelAuthorizer {
@@ -133,6 +154,8 @@ pub struct ChannelAuthorizer {
     /// when [`Self::maybe_sweep_expired`] last ran a full pass.
     last_swept: Arc<Mutex<Instant>>,
     sweep_interval: Duration,
+    /// Bounds the lookups in flight ([`MAX_INFLIGHT_LOOKUPS`]).
+    lookups: Arc<tokio::sync::Semaphore>,
 }
 
 /// How the CP responded, coarsened to the three cases [`ChannelAuthorizer::resolve`]
@@ -234,6 +257,7 @@ impl ChannelAuthorizer {
             // just-created authorizer under sustained load from the very first request).
             last_swept: Arc::new(Mutex::new(Instant::now() - sweep_interval)),
             sweep_interval,
+            lookups: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_LOOKUPS)),
         }
     }
 
@@ -268,6 +292,15 @@ impl ChannelAuthorizer {
     /// carries the member's Noise key.
     pub async fn authorize(&self, channel: &ChannelId, holder: &[u8; 32]) -> Option<[u8; 32]> {
         self.resolve(channel, holder).await.map(|m| m.operator_pubkey)
+    }
+
+    /// [`Self::query`] under the in-flight bound: no permit means no lookup (`Unresolved`).
+    async fn query_bounded(&self, channel: &ChannelId, holder: &[u8; 32]) -> Outcome {
+        let Ok(_permit) = self.lookups.clone().try_acquire_owned() else {
+            eprintln!("ct-edge: channel authorize: {MAX_INFLIGHT_LOOKUPS} control-plane lookups already in flight; not asking for another");
+            return Outcome::Unresolved;
+        };
+        self.query(channel, holder).await
     }
 
     async fn query(&self, channel: &ChannelId, holder: &[u8; 32]) -> Outcome {
@@ -397,7 +430,7 @@ impl ChannelAuthorizer {
                 return true;
             }
         }
-        let refused = matches!(self.query(channel, holder).await, Outcome::Refused);
+        let refused = matches!(self.query_bounded(channel, holder).await, Outcome::Refused);
         // #696 follow-up (item 3): this authoritative refusal must evict the positive
         // `cache` entry too, not just record the negative one -- `resolve()`'s own
         // Refused branch does this (see above), but this call path bypassed it. Without
@@ -410,7 +443,7 @@ impl ChannelAuthorizer {
                 cache.remove(&key);
             }
             if let Ok(mut neg) = self.negative_cache.lock() {
-                neg.insert(key, Instant::now());
+                insert_bounded(&mut neg, key, Instant::now(), |at| *at);
             }
         }
         refused
@@ -442,10 +475,10 @@ impl ChannelAuthorizer {
                 return None;
             }
         }
-        match self.query(channel, holder).await {
+        match self.query_bounded(channel, holder).await {
             Outcome::Authorized(m) => {
                 if let Ok(mut cache) = self.cache.lock() {
-                    cache.insert(key, (m.clone(), Instant::now()));
+                    insert_bounded(&mut cache, key, (m.clone(), Instant::now()), |(_, at)| *at);
                 }
                 // A holder that just resolved successfully must never be shadowed by a
                 // stale refusal from before it was added as a member.
@@ -459,7 +492,7 @@ impl ChannelAuthorizer {
                     cache.remove(&key);
                 }
                 if let Ok(mut neg) = self.negative_cache.lock() {
-                    neg.insert(key, Instant::now());
+                    insert_bounded(&mut neg, key, Instant::now(), |at| *at);
                 }
                 None
             }
@@ -891,6 +924,68 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (count, format!("http://{addr}"))
+    }
+
+    #[tokio::test]
+    async fn invented_pairs_cannot_grow_either_cache_past_its_bound_12() {
+        let (_count, base) = spawn_counting_refusal_cp().await;
+        let auth = ChannelAuthorizer::with_ttls(
+            &base,
+            &[0x7au8; 32],
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        for n in 0..(MAX_CACHE_ENTRIES as u32 + 300) {
+            let mut holder = [0u8; 32];
+            holder[..4].copy_from_slice(&n.to_be_bytes());
+            assert!(auth.resolve(&ChannelId([0xC6u8; 32]), &holder).await.is_none());
+        }
+        assert_eq!(auth.negative_cache.lock().unwrap().len(), MAX_CACHE_ENTRIES, "bounded, oldest evicted");
+    }
+
+    #[tokio::test]
+    async fn control_plane_lookups_in_flight_are_bounded_12() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let current = Arc::new(AtomicU32::new(0));
+        let peak = Arc::new(AtomicU32::new(0));
+        async fn slow(
+            axum::extract::State((cur, peak)): axum::extract::State<(Arc<AtomicU32>, Arc<AtomicU32>)>,
+            Json(_b): Json<Value>,
+        ) -> Result<Json<Value>, axum::http::StatusCode> {
+            let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            cur.fetch_sub(1, Ordering::SeqCst);
+            Err(axum::http::StatusCode::NOT_FOUND)
+        }
+        let app = Router::new()
+            .route("/internal/channel/authorize", post(slow))
+            .with_state((current.clone(), peak.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let auth = ChannelAuthorizer::with_ttls(
+            &format!("http://{addr}"),
+            &[0x7au8; 32],
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        let mut set = tokio::task::JoinSet::new();
+        for n in 0..200u32 {
+            let auth = auth.clone();
+            set.spawn(async move {
+                let mut holder = [0u8; 32];
+                holder[..4].copy_from_slice(&n.to_be_bytes());
+                auth.resolve(&ChannelId([0xC7u8; 32]), &holder).await
+            });
+        }
+        while set.join_next().await.is_some() {}
+        assert!(peak.load(Ordering::SeqCst) as usize <= MAX_INFLIGHT_LOOKUPS, "peak {}", peak.load(Ordering::SeqCst));
+        assert!(peak.load(Ordering::SeqCst) > 0);
     }
 
     #[tokio::test]

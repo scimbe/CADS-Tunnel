@@ -88,7 +88,10 @@ pub fn admin_router_with_warn(state: Arc<EdgeState<Connection>>, warn: Arc<Legac
         // Static route, same path prefix as the `:token` one above -- axum/matchit
         // prefers an exact literal match over a same-position dynamic segment, so
         // this never collides with a (63-hex-char-short, in any case) real token.
-        .route("/admin/tunnel-status/bulk", post(tunnel_status_bulk))
+        .route(
+            "/admin/tunnel-status/bulk",
+            post(tunnel_status_bulk).route_layer(axum::middleware::from_fn_with_state(state.clone(), admin_first_mw)),
+        )
         // #763: read-only channel presence for the portal's Agent-bridges card. Served
         // on THIS (admin-token-gated, private-interface) listener -- the path keeps the
         // `/internal/channel/...` prefix the control plane's own edge<->CP channel
@@ -110,7 +113,10 @@ pub fn admin_router_with_warn(state: Arc<EdgeState<Connection>>, warn: Arc<Legac
         .route("/internal/tunnel/history/:token_hex", get(tunnel_history))
         .route("/internal/tunnel/history", get(tunnel_history_via_header))
         // Operator overview (`/admin-ui/agents`): 24 h summaries for many tokens in one call.
-        .route("/admin/tunnel-history/bulk", post(tunnel_history_bulk))
+        .route(
+            "/admin/tunnel-history/bulk",
+            post(tunnel_history_bulk).route_layer(axum::middleware::from_fn_with_state(state.clone(), admin_first_mw)),
+        )
         // #782: signed forensic receipts -- the edge's receipts public key and a token's
         // receipt chain page, for the control plane's `receipts.jsonl` export. Same
         // listener, gate and `/internal/...` naming as the history route above.
@@ -121,9 +127,25 @@ pub fn admin_router_with_warn(state: Arc<EdgeState<Connection>>, warn: Arc<Legac
         // (and alongside a fresh hostname authorization); boot-time state comes from the
         // rehydrate replay instead. Routing token via the `x-ct-routing-token` header,
         // never the path (#666) -- same posture as the `:host`-only authorize-host route.
-        .route("/internal/tunnel/access-policy", post(set_access_policy))
+        .route(
+            "/internal/tunnel/access-policy",
+            post(set_access_policy).route_layer(axum::middleware::from_fn_with_state(state.clone(), admin_first_mw)),
+        )
         .with_state(state)
         .route_layer(axum::middleware::from_fn_with_state(warn, legacy_token_layer))
+}
+
+/// The admin-token check as a layer that runs BEFORE the handler's extractors: the routes that
+/// take a JSON body used to parse it (up to the body limit) before their handler looked at the
+/// token, so an unauthenticated caller was answered 415/422 after the work instead of 401
+/// before it. The handlers keep their own check (one source of truth for the result).
+async fn admin_first_mw(State(state): State<Arc<EdgeState<Connection>>>, req: Request, next: Next) -> Response {
+    if !admin_authed(&state, req.headers()) {
+        let mut r = Response::new(axum::body::Body::empty());
+        *r.status_mut() = StatusCode::UNAUTHORIZED;
+        return r;
+    }
+    next.run(req).await
 }
 
 /// Constant-time check of the `x-ct-admin-token` header against the shared secret.
@@ -2432,6 +2454,41 @@ mod header_forms_936_tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let l2 = lines.clone();
         (Arc::new(LegacyTokenWarn::with_sink("ct-edge", move |s| l2.lock().unwrap().push(s.to_string()))), lines)
+    }
+
+    /// #13: the routes with a JSON body answer an unauthenticated caller 401 BEFORE parsing the
+    /// body: a malformed or oversized body used to earn 415/422 (and the parse) first.
+    #[tokio::test]
+    async fn body_routes_authenticate_before_they_parse_the_body_13() {
+        let st = state();
+        let tok = "ab".repeat(32);
+        for path in ["/admin/tunnel-status/bulk", "/admin/tunnel-history/bulk", "/internal/tunnel/access-policy"] {
+            let (w, _) = captured();
+            for body in ["not json at all", "{\"tokens\": 12"] {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("x-ct-routing-token", &tok)
+                    .header("content-type", "application/json") // the shape that reaches the extractor
+                    .body(Body::from(body))
+                    .unwrap();
+                let status = admin_router_with_warn(st.clone(), w.clone()).oneshot(req).await.unwrap().status();
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with body {body:?}");
+            }
+            // With a wrong token (right shape, not the secret) the same.
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("x-ct-admin-token", "00".repeat(32))
+                .header("content-type", "application/json")
+                .body(Body::from("garbage"))
+                .unwrap();
+            assert_eq!(
+                admin_router_with_warn(st.clone(), w).oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} with a wrong admin token"
+            );
+        }
     }
 
     /// Every header route: no admin token -> 401, admin token but no/garbled routing token
