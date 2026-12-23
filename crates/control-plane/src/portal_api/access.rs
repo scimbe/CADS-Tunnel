@@ -24,7 +24,7 @@ use ct_common::access_window::{
     days_from_civil, format_utc_ymd_hm, AccessPolicy, Slot, WeeklySchedule, MINUTES_PER_DAY,
 };
 
-use super::{edge_admin_http_client, human_duration, internal_error, ApiState};
+use super::{human_duration, internal_error, ApiState};
 use crate::portal::session_subject_for;
 
 /// Audit action recorded when a policy is saved (detail = the policy JSON).
@@ -302,9 +302,8 @@ async fn push_for_tunnel(st: &ApiState, subject: &str, id: &str, policy: Option<
 /// Hand one tunnel's access window (or its removal, `None`) to the edge's admin
 /// listener -- the same push shape as `authorize_hostname`'s authorize-host call
 /// (shared admin secret, routing token in `x-ct-routing-token`, never the URL), and
-/// the same best-effort contract: logged, never fails the caller. The edge evaluates
-/// the policy locally from then on; a push that fails leaves the edge on whatever it
-/// last had until the next push or its next boot-time rehydration.
+/// never fails the caller. The edge evaluates the policy locally from then on; a push
+/// that fails is recorded and retried until the edge acknowledges it (`edge_push`).
 pub(super) async fn push_access_policy(st: &ApiState, routing_token: &str, policy: Option<&AccessPolicy>) {
     let Some(edge) = &st.edge_admin else {
         eprintln!(
@@ -313,19 +312,14 @@ pub(super) async fn push_access_policy(st: &ApiState, routing_token: &str, polic
         );
         return;
     };
-    let endpoint = format!("{}/internal/tunnel/access-policy", edge.url.trim_end_matches('/'));
     let what = if policy.is_some() { "set" } else { "clear" };
-    match edge_admin_http_client()
-        .post(&endpoint)
-        .header("x-ct-admin-token", edge.token.as_ref())
-        .header("x-ct-routing-token", routing_token)
-        .json(&policy)
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => eprintln!("ct-cp: access-window {what} pushed to the edge (#779)"),
-        Ok(r) => eprintln!("ct-cp: access-window {what} push returned {} from the edge (#779)", r.status()),
-        Err(e) => eprintln!("ct-cp: access-window {what} push to the edge failed: {e} (#779)"),
+    match crate::edge_push::send_access(&edge.url, edge.token.as_ref(), routing_token, policy).await {
+        Ok(()) => eprintln!("ct-cp: access-window {what} pushed to the edge (#779)"),
+        Err(why) => {
+            // Recorded and retried (`edge_push`); the tunnels page tells the owner it is pending.
+            eprintln!("ct-cp: access-window {what} push to the edge failed: {why} -- queued for retry (#779)");
+            crate::edge_push::remember_failed(&st.tunnels, crate::storage::EDGE_PUSH_ACCESS, routing_token, "", None);
+        }
     }
 }
 

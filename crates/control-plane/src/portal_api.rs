@@ -979,7 +979,7 @@ async fn delete_account(State(st): State<AccountDeleteState>, headers: HeaderMap
         for t in owned {
             match st.tunnels.revoke(subject, &t.id, now) {
                 Ok(Some(token)) => {
-                    teardown_revoked_tunnel(st.edge_admin.as_ref(), st.edge_mesh.as_ref(), &token, &t.id).await
+                    teardown_revoked_tunnel(st.edge_admin.as_ref(), st.edge_mesh.as_ref(), &st.tunnels, subject, &token, &t.id).await
                 }
                 Ok(None) => {}
                 Err(e) => eprintln!("ct-cp: account deletion for {subject}: revoking tunnel {} failed: {e}", t.id),
@@ -1851,7 +1851,7 @@ async fn cascade_delete_account(st: &AdminUiState, subject: &str) -> Result<(), 
             match st.tunnels.revoke(subject, &t.id, now) {
                 Ok(Some(token)) => {
                     let edge_admin = st.domain_admin.edge_admin.as_ref();
-                    teardown_revoked_tunnel(edge_admin, st.observability.edge_mesh.as_ref(), &token, &t.id).await
+                    teardown_revoked_tunnel(edge_admin, st.observability.edge_mesh.as_ref(), &st.tunnels, subject, &token, &t.id).await
                 }
                 Ok(None) => {}
                 Err(e) => eprintln!("ct-cp: admin account deletion for {subject}: revoking tunnel {} failed: {e}", t.id),
@@ -4743,6 +4743,7 @@ async fn tunnels_page(State(st): State<ApiState>, headers: HeaderMap) -> Respons
                 is_business_plan,
                 &alert_blocks,
                 &share_blocks,
+                &crate::edge_push::pending_notice(st.tunnels.pending_edge_push_count(&subject).unwrap_or(0)),
             ))
             .into_response()
         }
@@ -5375,6 +5376,8 @@ reviews each request.</p>
 async fn teardown_revoked_tunnel(
     edge_admin: Option<&(String, String)>,
     edge_mesh: Option<&EdgeMeshHandle>,
+    tunnels: &SqliteTunnelStore,
+    subject: &str,
     routing_token: &str,
     tunnel_id: &str,
 ) {
@@ -5384,22 +5387,11 @@ async fn teardown_revoked_tunnel(
     let Some((edge_url, edge_token)) = edge_admin else {
         return;
     };
-    // #936: token in the `x-ct-routing-token` header, not the URL.
-    match crate::edge_admin_route::send_edge_admin(
-        &edge_admin_http_client(),
-        reqwest::Method::POST,
-        edge_url,
-        "/admin/revoke",
-        routing_token,
-        edge_token.as_str(),
-        &[],
-        true,
-    )
-    .await
-    {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => eprintln!("ct-cp: edge revoke for tunnel {tunnel_id} returned {}", r.status()),
-        Err(e) => eprintln!("ct-cp: edge revoke for tunnel {tunnel_id} failed: {}", redact_routing_tokens(&e.to_string())),
+    // #936: token in the `x-ct-routing-token` header, not the URL. A push that does not get
+    // through is recorded and retried (`edge_push`), not just logged.
+    if let Err(why) = crate::edge_push::send_revoke(edge_url, edge_token, routing_token).await {
+        eprintln!("ct-cp: edge revoke for tunnel {tunnel_id} failed: {why} -- queued for retry");
+        crate::edge_push::remember_failed(tunnels, crate::storage::EDGE_PUSH_REVOKE, routing_token, tunnel_id, Some(subject));
     }
 }
 
@@ -5434,29 +5426,12 @@ async fn delete_tunnel(
             }
         }
         if let Some(edge) = &st.edge_admin {
-            // Best-effort: the DB row is already gone; log if the edge call fails
-            // so an operator can see a tunnel that may still be serving.
-            // #936: token in the `x-ct-routing-token` header, not the URL.
-            match crate::edge_admin_route::send_edge_admin(
-                &edge_admin_http_client(),
-                reqwest::Method::POST,
-                &edge.url,
-                "/admin/revoke",
-                &routing_token,
-                edge.token.as_ref(),
-                &[],
-                true,
-            )
-            .await
-            {
-                Ok(r) if r.status().is_success() => {}
-                Ok(r) => eprintln!("ct-cp: edge revoke for tunnel {id} returned {}", r.status()),
-                // #90: the reqwest error's Display embeds the request URL, which
-                // carries the routing token — redact it before logging.
-                Err(e) => eprintln!(
-                    "ct-cp: edge revoke for tunnel {id} failed: {}",
-                    redact_routing_tokens(&e.to_string())
-                ),
+            // The DB row is already gone. A push that does not get through is recorded and
+            // retried (`edge_push`) -- until it lands the tunnel may still be serving, which
+            // the tunnels page says. #936: token in the `x-ct-routing-token` header.
+            if let Err(why) = crate::edge_push::send_revoke(&edge.url, edge.token.as_ref(), &routing_token).await {
+                eprintln!("ct-cp: edge revoke for tunnel {id} failed: {why} -- queued for retry");
+                crate::edge_push::remember_failed(&st.tunnels, crate::storage::EDGE_PUSH_REVOKE, &routing_token, &id, Some(&subject));
             }
         }
     }
@@ -6296,6 +6271,10 @@ pub(crate) fn edge_host_port(portal_base: &str) -> String {
     format!("{}:{}", portal_host(portal_base), crate::service::NetworkInfoResp::from_env().mesh_edge_port)
 }
 
+/// How many unredeemed join tokens the Install page leaves outstanding per account: each view
+/// mints a fresh one, so older ones are dropped beyond this many.
+const INSTALL_PAGE_PENDING_JOIN_TOKENS: u32 = 10;
+
 async fn install_page(State(st): State<ApiState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let Some(claims) = session_claims_for(&st.session_key, &headers) else {
         return Redirect::to("/portal").into_response();
@@ -6313,12 +6292,15 @@ async fn install_page(State(st): State<ApiState>, headers: HeaderMap, Path(id): 
     // env block's CT_AGENT_HOSTNAME line is affected, not the tunnel's
     // actual tokens above.
     let hostname = st.tunnels.hostname_if_authorized(&subject, &id).ok().flatten();
+    if let Some((status, msg)) = crate::service::blocked_account_refusal(&st.ledger, &subject) {
+        return (status, msg).into_response();
+    }
     // Mint a fresh single-use join token bound to the customer (subject as tenant).
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let token = match st.enrollment.issue_join_token(&TenantId(subject.clone()), now) {
+    let token = match st.enrollment.issue_join_token_keeping_newest(&TenantId(subject.clone()), now, INSTALL_PAGE_PENDING_JOIN_TOKENS) {
         Ok(t) => hex(&t.0),
         Err(e) => return internal_error("install_page/issue_join_token", e).into_response(),
     };
@@ -6495,6 +6477,9 @@ async fn add_grant(
     let Some(subject) = session_subject_for(&st.session_key, &headers) else {
         return Redirect::to("/portal").into_response();
     };
+    if let Some((status, msg)) = crate::service::blocked_account_refusal(&st.ledger, &subject) {
+        return (status, msg).into_response();
+    }
     let grantee = form.grantee.trim();
     if grantee.is_empty() {
         return (StatusCode::BAD_REQUEST, "grantee required").into_response();
@@ -6502,8 +6487,18 @@ async fn add_grant(
     if !crate::portal::is_safe_identifier(grantee) {
         return (StatusCode::BAD_REQUEST, "malformed grantee").into_response();
     }
-    match st.tunnels.grant(&subject, &id, grantee) {
-        Ok(()) => Redirect::to(&format!("/portal/tunnels/{id}/grants")).into_response(),
+    match st.tunnels.grant_capped(
+        &subject,
+        &id,
+        grantee,
+        crate::service::owner_cap("CT_CP_MAX_GRANTS_PER_TUNNEL", crate::service::DEFAULT_MAX_GRANTS_PER_TUNNEL),
+    ) {
+        Ok(crate::storage::AddOutcome::Added) => Redirect::to(&format!("/portal/tunnels/{id}/grants")).into_response(),
+        // Unknown tunnel and not-the-owner stay indistinguishable (404), as before.
+        Ok(crate::storage::AddOutcome::NotOwner) => grant_err(GrantError::NotOwner),
+        Ok(crate::storage::AddOutcome::OverLimit) => {
+            (StatusCode::FORBIDDEN, "this tunnel is already shared with the maximum number of subjects").into_response()
+        }
         Err(e) => grant_err(e),
     }
 }
@@ -6898,6 +6893,8 @@ fn tunnels_html(
     alert_blocks: &HashMap<String, String>,
     // #780: pre-rendered share-link block per tunnel id (`share::card_blocks`).
     share_blocks: &HashMap<String, String>,
+    // Pre-rendered notice about edge pushes not yet confirmed (empty = none).
+    pending_notice: &str,
 ) -> String {
     // #439 follow-up: owned_count is derived from the SAME rows the page just
     // fetched live from the store (list_authorized_for_subject), not a cached
@@ -7199,6 +7196,7 @@ this.textContent=willExpand?'Collapse all':'Expand all';
     };
     let body = format!(
         r#"<h1>Your tunnels</h1>
+{pending_notice}
 {quota_bar}
 {create_form}
 <p class="help">Included in every tier: <strong>one</strong> tunnel with an automatically
@@ -7231,7 +7229,7 @@ use ct_common::hex::encode as hex;
 /// it into control-plane logs. Replace any maximal run of ≥64 lowercase-hex chars
 /// with a marker before logging, so the secret never reaches the log regardless of
 /// where in the error chain the URL surfaces.
-fn redact_routing_tokens(s: &str) -> String {
+pub(crate) fn redact_routing_tokens(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut run = String::new();
     let flush = |run: &mut String, out: &mut String| {
@@ -8040,8 +8038,9 @@ async fn login_allowlist_add_route(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    match st.tunnels.login_allowlist_add(&subject, &id, email, now) {
-        Ok(true) => {
+    let (per_tunnel, per_owner) = crate::service::login_allowlist_caps();
+    match st.tunnels.login_allowlist_add_capped(&subject, &id, email, now, per_tunnel, per_owner) {
+        Ok(crate::storage::AddOutcome::Added) => {
             // Self-service access requests (#382-follow, issue #18): once this
             // email is actually granted access, its pending request (if any)
             // is satisfied -- clear it so it doesn't linger in the "pending"
@@ -8064,21 +8063,29 @@ async fn login_allowlist_add_route(
             // they have. An earlier version of this comment claimed the realm had
             // "no outbound-email mechanism"; that stopped being true once SMTP was
             // configured, and the claim outlived its truth for a while.
-            if let Some(kc) = &st.kc_admin {
+            // Only for an e-mail address: a service-account id is no person to create an
+            // account for. The number of entries (and so of accounts this can create) is
+            // capped per tunnel and per owner above. The temporary password is never
+            // written to a log: nobody could pass it on from there (the invitee signs in
+            // through an identity provider or Keycloak's own password reset).
+            if let Some(kc) = st.kc_admin.as_ref().filter(|_| email.contains('@')) {
                 let client = keycloak_admin_http_client();
                 match crate::keycloak_admin::ensure_user(&client, kc, email).await {
-                    Ok(result) if !result.already_existed => eprintln!(
-                        "ct-cp: provisioned a new Keycloak account for {email} (tunnel {id}) -- \
-                         one-time temporary password, relay to them out of band: {}",
-                        result.temporary_password.unwrap_or_default()
-                    ),
+                    Ok(result) if !result.already_existed => {
+                        eprintln!("ct-cp: provisioned a new Keycloak account for {email} (tunnel {id})")
+                    }
                     Ok(_) => {}
                     Err(e) => eprintln!("ct-cp: Keycloak account provisioning for {email} failed: {e}"),
                 }
             }
             Redirect::to("/portal/tunnels").into_response()
         }
-        Ok(false) => (StatusCode::NOT_FOUND, "unknown tunnel or no hostname assigned yet".to_string()).into_response(),
+        Ok(crate::storage::AddOutcome::NotOwner) => {
+            (StatusCode::NOT_FOUND, "unknown tunnel or no hostname assigned yet".to_string()).into_response()
+        }
+        Ok(crate::storage::AddOutcome::OverLimit) => {
+            (StatusCode::FORBIDDEN, crate::service::LOGIN_ALLOWLIST_FULL.to_string()).into_response()
+        }
         Err(e) => internal_error("login_allowlist_add", e).into_response(),
     }
 }
@@ -8835,7 +8842,14 @@ async fn manage_allowlist_add(
         return Redirect::to(&format!("{manage_url}?error=malformed+email")).into_response();
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    match st.channels.allowlist_add(&ct_common::channel::ChannelId(channel), &claims.subject, req.email.trim(), now) {
+    match st.channels.allowlist_add_capped(
+        &ct_common::channel::ChannelId(channel),
+        &claims.subject,
+        req.email.trim(),
+        now,
+        crate::service::owner_cap("CT_CP_MAX_CHANNEL_ALLOWLIST", crate::service::DEFAULT_MAX_CHANNEL_ALLOWLIST),
+    ) {
+        Ok(crate::storage::AddOutcome::OverLimit) => Redirect::to(&format!("{manage_url}?error=the+allow-list+is+full")).into_response(),
         Ok(_) => Redirect::to(&manage_url).into_response(),
         Err(e) => internal_error("manage_allowlist_add/allowlist_add", e).into_response(),
     }
@@ -17020,9 +17034,10 @@ mod tests {
     async fn teardown_revoke_uses_the_header_route_and_falls_back_for_an_old_edge_936() {
         use crate::edge_admin_route::test_support::recording_edge;
         let tok = "3c".repeat(32);
+        let store = SqliteTunnelStore::open_in_memory().unwrap();
 
         let (base, seen) = recording_edge(|_| StatusCode::OK).await;
-        teardown_revoked_tunnel(Some(&(base, "edge-secret".to_string())), None, &tok, "t1").await;
+        teardown_revoked_tunnel(Some(&(base, "edge-secret".to_string())), None, &store, "alice", &tok, "t1").await;
         {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), 1, "{seen:?}");
@@ -17033,12 +17048,71 @@ mod tests {
         // Old edge: only `/admin/revoke/:token` exists.
         let (base, seen) =
             recording_edge(|p| if p.starts_with("/admin/revoke/") { StatusCode::OK } else { StatusCode::NOT_FOUND }).await;
-        teardown_revoked_tunnel(Some(&(base, "edge-secret".to_string())), None, &tok, "t2").await;
+        teardown_revoked_tunnel(Some(&(base, "edge-secret".to_string())), None, &store, "alice", &tok, "t2").await;
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2, "header route first, then the URL-form fallback: {seen:?}");
         assert_eq!(seen[0].0, "/admin/revoke");
         assert_eq!(seen[1].0, format!("/admin/revoke/{tok}"));
     }
+
+    /// A revoke the edge did not take is remembered and retried until it lands; the owner's
+    /// tunnels page says so meanwhile. Fails without the queue: the push was only logged.
+    #[tokio::test]
+    async fn a_revoke_the_edge_refused_is_queued_retried_and_shown_to_the_owner() {
+        use crate::edge_admin_route::test_support::recording_edge;
+        let tok = "5d".repeat(32);
+        let store = SqliteTunnelStore::open_in_memory().unwrap();
+        let (base, seen) = recording_edge(|_| StatusCode::SERVICE_UNAVAILABLE).await;
+        let edge = (base, "edge-secret".to_string());
+
+        teardown_revoked_tunnel(Some(&edge), None, &store, "alice", &tok, "t9").await;
+        assert_eq!(store.pending_edge_push_count("alice").unwrap(), 1);
+        assert_eq!(store.pending_edge_push_count("bob").unwrap(), 0, "only the owner is told");
+        assert!(crate::edge_push::pending_notice(1).contains("could not be delivered"));
+        assert!(crate::edge_push::pending_notice(0).is_empty());
+
+        // Still failing: stays queued, backs off (not due again immediately).
+        assert_eq!(crate::edge_push::deliver_due(&store, &edge, 1_000).await, 0);
+        assert_eq!(store.pending_edge_push_count("alice").unwrap(), 1);
+        assert!(store.due_edge_pushes(1_000, 10).unwrap().is_empty(), "backed off");
+        let before = seen.lock().unwrap().len();
+
+        // The edge is back: the retry delivers and the entry goes away.
+        let (base_ok, seen_ok) = recording_edge(|_| StatusCode::OK).await;
+        let edge_ok = (base_ok, "edge-secret".to_string());
+        assert_eq!(crate::edge_push::deliver_due(&store, &edge_ok, 1_000 + 3_600).await, 1);
+        assert_eq!(store.pending_edge_push_count("alice").unwrap(), 0);
+        assert_eq!(seen_ok.lock().unwrap().len(), 1);
+        assert_eq!(seen_ok.lock().unwrap()[0].1.as_deref(), Some(tok.as_str()));
+        assert!(before >= 1);
+    }
+
+    /// An access-window push that failed is retried from the CURRENT state, and one for a
+    /// tunnel that has been revoked since is dropped (the revoke entry covers it).
+    #[tokio::test]
+    async fn a_failed_access_window_push_is_retried_with_the_current_policy() {
+        use crate::edge_admin_route::test_support::recording_edge;
+        let store = SqliteTunnelStore::open_in_memory().unwrap();
+        let t = store.create("alice", "site", Some("a.example")).unwrap().created().unwrap();
+        let policy = ct_common::access_window::AccessPolicy { expires_at: Some(5), schedule: None };
+        assert!(store.set_access_policy("alice", &t.id, &policy, 1).unwrap());
+        crate::edge_push::remember_failed(&store, crate::storage::EDGE_PUSH_ACCESS, &t.routing_token, "", None);
+        assert_eq!(store.pending_edge_push_count("alice").unwrap(), 1, "owner found through the tunnel");
+
+        let (base, seen) = recording_edge(|_| StatusCode::OK).await;
+        let edge = (base, "edge-secret".to_string());
+        assert_eq!(crate::edge_push::deliver_due(&store, &edge, 10).await, 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(store.pending_edge_push_count("alice").unwrap(), 0);
+
+        // Revoked in the meantime: nothing is sent, the entry is dropped.
+        crate::edge_push::remember_failed(&store, crate::storage::EDGE_PUSH_ACCESS, &t.routing_token, &t.id, Some("alice"));
+        store.revoke("alice", &t.id, 20).unwrap();
+        assert_eq!(crate::edge_push::deliver_due(&store, &edge, 30).await, 1);
+        assert_eq!(seen.lock().unwrap().len(), 1, "no push for a revoked tunnel");
+        assert_eq!(store.pending_edge_push_count("alice").unwrap(), 0);
+    }
+
     // ---- URL path-segment hardening: values that come from users (an anonymous visitor
     // for access requests) are percent-encoded in the form actions, so the click lands on
     // the intended route whatever the value contains.

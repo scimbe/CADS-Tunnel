@@ -10,6 +10,7 @@
 pub mod accounts;
 pub mod acme_broker;
 pub mod alerts;
+pub mod edge_push;
 pub mod ai_usage;
 #[cfg(test)]
 mod ai_billing_tests;
