@@ -27,6 +27,15 @@ keys share a channel, IP addresses, times, volumes, and whether an agent
 reports. It can store this. Direct paths and an own edge reduce it, never to
 zero.
 
+Sealed objects (ADR-0029 D20) hide their content from whoever stores them, not their
+existence: the provider still sees how big each object is (to a bucket of 16, 64, 256
+or 1 024 KiB), how many recipients it has and which pseudonymous keys they are, which
+key wrote it, which topology, kind, epoch and serial it belongs to, and when it is
+stored and fetched. An object recorded today opens later if a recipient's keys leak
+(no forward secrecy). Removing a recipient does not take back what it read. The format
+`ct-seal/1` has had no independent review yet: say nothing about it beyond this until
+it has.
+
 A reader's time comes only from signed dates, never from its own clock; a clock held back inside the window of the last freshness proof keeps that proof alive, which only whoever controls the machine's clock can do, not a provider. A reader that has seen nothing starts from an owner's checkpoint no older than a limit
 its caller sets (default 30 days); a provider can hand it any checkpoint inside that
 age, so a new reader may start up to that far behind until a proof for the current

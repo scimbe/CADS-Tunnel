@@ -230,6 +230,28 @@ emptied by the owner's checkpoint. Whether a place name is *valid* is known only
 to a reader that holds the topology in clear (`check_content`); the provider and
 the bounded state cannot tell, and need not.
 
+**D20. Sealed objects (`ct-seal/1`, AP-12).** A sealed object is one envelope: the
+author encrypts the content once under a fresh content key, wraps that key once per
+recipient (one entry each, 1 200 bytes) and signs the whole envelope with the hybrid
+signature of the signed objects. The wrap is the construction of `ct-e2e/1`
+(`Noise_Npsk0_25519_ChaChaPoly_BLAKE2s` with an ML-KEM-768 secret as the PSK), so no new
+primitive and no new combiner exists; the body uses the ChaCha20-Poly1305 of the same
+library. **This replaces the plan's wish for a hybrid HPKE:** no HPKE crate is in the
+repository, a new one needs a decision, and the suite byte lets the format move to the
+final draft later. Until an independent review the format carries no promise of its own
+(the claims rest on the review, ADR-0028). Header, author and all entries are bound into
+the body; header and author into every wrap; a reader states which topology, kind,
+object, epoch and serial it asked for and gets a refusal by name if the envelope says
+another. The signature is checked before any key operation. Padding to 16, 64, 256 or
+1 024 KiB, canonical (zero padding, smallest bucket, recipients ascending).
+*Not hidden:* the sizes (to the bucket), the number of recipients and their key
+fingerprints, the author's fingerprint, topology id, kind, epoch, serial, and when
+objects are stored and fetched. *Not provided:* forward secrecy (a recorded object
+opens if a recipient's static keys leak later); retraction (a removed recipient keeps
+what it read, only later objects exclude it); authorisation of the author (the caller
+checks the author key against the chain); freshness (the caller compares serial and
+epoch).
+
 ## Consequences
 
 - AP-11 and AP-12 (model, validation, diff, translator, sealing) can start;
