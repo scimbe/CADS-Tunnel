@@ -323,6 +323,9 @@ services:
       # trusting the deploy (`docker exec ... echo $CT_EDGE_KA_PARK_TTL_SECS` came back empty).
       CT_EDGE_KA_PARK_TTL_SECS: "${CT_EDGE_KA_PARK_TTL_SECS:-}"
       CT_EDGE_AGENT_KEY_STATE_FILE:
+      # Operator's decision to accept a control plane that was rebuilt on purpose (database id, hex);
+      # unset normally (docs/ops/runbook.md, "After a restore: agent keys").
+      CT_EDGE_AGENT_KEY_ACCEPT_DB:
       # Extra DNS SANs on every edge leaf (see docs/ops/runbook.md); empty = unchanged.
       CT_EDGE_EXTRA_SANS: "${CT_EDGE_EXTRA_SANS:-}"
       # #589 follow-up (PR#637): wait window for a TCP-fallback agent to redeliver before

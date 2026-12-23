@@ -94,6 +94,9 @@ pub fn render_edge_metrics<H: Clone>(
          # TYPE ct_edge_registrations_total counter\n\
          ct_edge_registrations_total {registrations}\n\
          {agent_key_violations}\
+         # HELP ct_edge_agent_key_authority_refused_total Agent-key states refused because they came from another control-plane database or under another note key than this Edge accepts.\n\
+         # TYPE ct_edge_agent_key_authority_refused_total counter\n\
+         ct_edge_agent_key_authority_refused_total {authority_refused}\n\
          # HELP ct_edge_relays_total Client relays served since start.\n\
          # TYPE ct_edge_relays_total counter\n\
          ct_edge_relays_total {relays}\n\
@@ -210,6 +213,7 @@ completely, while both at 0 means nothing was measured, not that offload succeed
         agents = state.total_registrations(),
         registrations = state.registrations_total(),
         agent_key_violations = agent_key_violations,
+        authority_refused = state.agent_key_authority_refused(),
         relays = state.relays_total(),
         relay_bytes = state.relay_bytes_total(),
         relay_bytes_browser = relay_bytes_browser,

@@ -617,7 +617,7 @@ async fn edge_state(State(st): State<EdgeState>, headers: HeaderMap, body: Optio
         st.issuer.rejected.fetch_add(rejected, Ordering::Relaxed);
         eprintln!("ct-cp: WARNING -- agent-key: ignored {rejected} report(s) from an edge that were not signed by this database or not credible");
     }
-    match st.tunnels.agent_key_reconcile_edge(edge_counter, &edge_floors) {
+    match st.tunnels.agent_key_reconcile_edge(edge_counter, &edge_floors, now) {
         Ok(Some(r)) => {
             let detail = format!(
                 "database behind an edge: {} tunnel(s) changed after the restored copy, {} without a key row put under the owner's reset code",
@@ -1441,6 +1441,13 @@ mod tests {
         edge_posts(&restored, edge).await;
         let row = restored.tunnels.agent_key_row(&id_b).unwrap().unwrap();
         assert!(row.needs_code, "B is under the owner's code");
+        // Burned as of now, not as of the (older) floor the edge held: the first comer's binding was
+        // issued after that floor and would otherwise stay valid at the edges for its whole life.
+        assert!(row.floor + 5 >= now_secs(), "the floor is now ({}), not the edge's old one", row.floor);
+        let at_edges = edge_posts(&restored, serde_json::json!({})).await;
+        let h = hex_encode(&Sha256::digest(token_b));
+        let note = at_edges["floors"].as_array().unwrap().iter().find(|f| f["token_hash"] == h.as_str()).expect("B's note");
+        assert!(note["floor"].as_u64().unwrap() + 5 >= now_secs(), "and the edges are told so");
         assert_eq!(bind_req(&restored.app, &token_b, &key(9), None).await.0, StatusCode::FORBIDDEN, "the first comer's key is burned");
         assert!(restored.audit.recent(10).unwrap().iter().any(|e| e.action == "agent_key_restore_detected"));
         // The honest edge's next poll (the new notes are above what it held) changes nothing more.

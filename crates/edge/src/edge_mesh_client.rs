@@ -400,51 +400,130 @@ fn agent_key_snapshot(state: &crate::state::EdgeState<quinn::Connection>) -> Age
     }
 }
 
+/// Where a state came from: a control plane that answered just now, or the state file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StateSource {
+    Live,
+    File,
+}
+
+/// An operator's decision to accept the control plane that now answers, named by its database id
+/// (hex): the Edge has held floors of another database and refuses notes of this one until told.
+/// Needed after a control plane was rebuilt on purpose; harmless to leave set (it names one id).
+pub const AGENT_KEY_ACCEPT_DB_ENV: &str = "CT_EDGE_AGENT_KEY_ACCEPT_DB";
+
+fn accepted_db_from_env() -> Option<[u8; 16]> {
+    std::env::var(AGENT_KEY_ACCEPT_DB_ENV).ok().and_then(|v| ct_common::hex::decode(v.trim())).and_then(|v| <[u8; 16]>::try_from(v).ok())
+}
+
 /// Merge a state (a control-plane answer or the state file) into `state`: issuer keys replace the
 /// announced ones, a floor note replaces the held one only with a higher `seq`, the database note
-/// only with a higher counter. Every note is verified against the note key of the same document
-/// first and dropped when it does not verify (a damaged or edited file keeps nothing it cannot
-/// prove); without a note key or a verifying database note no note is taken at all.
-fn apply_agent_key_state(body: &str, state: &crate::state::EdgeState<quinn::Connection>) -> Result<AgentKeySync, String> {
+/// only with a higher counter. Notes are verified against the PINNED note key -- the one of the
+/// first control plane this Edge reached, never one that arrives in the document it checks -- and
+/// dropped when they do not verify. A document of another database or under another note key is
+/// refused (counted and logged, the floors held stay) unless the operator named that database in
+/// [`AGENT_KEY_ACCEPT_DB_ENV`]. Without a pin only a live answer can establish one: a state file
+/// alone proves nothing about itself, so no note is taken from it.
+fn apply_agent_key_state(body: &str, state: &crate::state::EdgeState<quinn::Connection>, source: StateSource) -> Result<AgentKeySync, String> {
+    apply_agent_key_state_with(body, state, source, accepted_db_from_env())
+}
+
+fn apply_agent_key_state_with(
+    body: &str,
+    state: &crate::state::EdgeState<quinn::Connection>,
+    source: StateSource,
+    accepted_db: Option<[u8; 16]>,
+) -> Result<AgentKeySync, String> {
     let body: AgentKeyStateResp = serde_json::from_str(body).map_err(|e| format!("answer unreadable: {e}"))?;
     let issuers: Vec<[u8; 32]> = body.issuers.iter().filter_map(|k| hex_decode_32(k)).collect();
-    let note_key = body.note_key.as_deref().and_then(hex_decode_32);
-    let db: Option<crate::state::DbNote> = (|| {
-        let d = body.db.as_ref()?;
-        let note = crate::state::DbNote {
+    let doc_key = body.note_key.as_deref().and_then(hex_decode_32);
+    let parse_db = |d: &AgentKeyDbNote| -> Option<crate::state::DbNote> {
+        Some(crate::state::DbNote {
             id: ct_common::hex::decode(&d.id).and_then(|v| <[u8; 16]>::try_from(v).ok())?,
             counter: d.counter,
             sig: ct_common::hex::decode(&d.sig).and_then(|v| <[u8; 64]>::try_from(v).ok())?,
-        };
-        ct_common::agent_binding::verify_note(&[note_key?], &ct_common::agent_binding::db_note_bytes(&note.id, note.counter), &note.sig)
-            .then_some(note)
+        })
+    };
+    let db_note_ok = |note: &crate::state::DbNote, key: &[u8; 32]| {
+        ct_common::agent_binding::verify_note(&[*key], &ct_common::agent_binding::db_note_bytes(&note.id, note.counter), &note.sig)
+    };
+    // What the document says about itself: which database, under which key.
+    let candidate: Option<crate::state::AuthorityPin> = (|| {
+        let note = parse_db(body.db.as_ref()?)?;
+        let key = doc_key?;
+        db_note_ok(&note, &key).then_some(crate::state::AuthorityPin { db: note.id, key })
     })();
-    let mut dropped = body.db.is_some() as usize - db.is_some() as usize;
-    let mut floors: std::collections::HashMap<[u8; 32], crate::state::FloorNote> = std::collections::HashMap::new();
-    for f in &body.floors {
-        let note = (|| {
-            let h = hex_decode_32(&f.token_hash)?;
-            let n = crate::state::FloorNote {
-                floor: f.floor,
-                seq: f.seq,
-                change: ct_common::hex::decode(&f.change).and_then(|v| <[u8; 16]>::try_from(v).ok())?,
-                sig: ct_common::hex::decode(&f.sig).and_then(|v| <[u8; 64]>::try_from(v).ok())?,
-            };
-            let bytes = ct_common::agent_binding::floor_note_bytes(&db.as_ref()?.id, &h, n.floor, n.seq, &n.change);
-            ct_common::agent_binding::verify_note(&[note_key?], &bytes, &n.sig).then_some((h, n))
-        })();
-        match note {
-            Some((h, n)) => {
-                floors.insert(h, n);
+    // The key notes are verified against: the pin, or a first contact that becomes the pin.
+    let trusted: Option<crate::state::AuthorityPin> = match (state.agent_key_pin(), candidate) {
+        (Some(pin), Some(c)) if pin == c => Some(pin),
+        (Some(pin), Some(c)) => {
+            if accepted_db == Some(c.db) {
+                eprintln!(
+                    "ct-edge: agent-key: the control plane's database changed and {AGENT_KEY_ACCEPT_DB_ENV} names it: accepted;                      the floors of the previous database ({}) are dropped",
+                    hex(&pin.db)
+                );
+                state.adopt_agent_key_authority(c);
+                Some(c)
+            } else {
+                state.note_agent_key_authority_refused();
+                eprintln!(
+                    "ct-edge: WARNING -- agent-key: {} names database {} under note key {}, but this Edge accepts notes of database {}                      under {}: its notes are refused and the floors held stay. If the control plane was rebuilt on purpose, set                      {AGENT_KEY_ACCEPT_DB_ENV}={} and restart the Edge",
+                    match source {
+                        StateSource::Live => "the control plane",
+                        StateSource::File => "the state file",
+                    },
+                    hex(&c.db),
+                    hex(&c.key),
+                    hex(&pin.db),
+                    hex(&pin.key),
+                    hex(&c.db),
+                );
+                None
             }
-            None => dropped += 1,
+        }
+        (Some(pin), None) => Some(pin),
+        (None, Some(c)) if source == StateSource::Live => {
+            state.pin_agent_key_authority(c);
+            Some(c)
+        }
+        (None, _) => {
+            if body.db.is_some() || !body.floors.is_empty() {
+                eprintln!("ct-edge: agent-key: no control plane has been reached yet, so the notes in the state file cannot be checked; none is taken");
+            }
+            None
+        }
+    };
+    let db: Option<crate::state::DbNote> = (|| {
+        let pin = trusted?;
+        let note = parse_db(body.db.as_ref()?)?;
+        (note.id == pin.db && db_note_ok(&note, &pin.key)).then_some(note)
+    })();
+    let mut floors: std::collections::HashMap<[u8; 32], crate::state::FloorNote> = std::collections::HashMap::new();
+    let mut dropped = 0usize;
+    if trusted.is_some() {
+        dropped += body.db.is_some() as usize - db.is_some() as usize;
+        for f in &body.floors {
+            let note = (|| {
+                let h = hex_decode_32(&f.token_hash)?;
+                let n = crate::state::FloorNote {
+                    floor: f.floor,
+                    seq: f.seq,
+                    change: ct_common::hex::decode(&f.change).and_then(|v| <[u8; 16]>::try_from(v).ok())?,
+                    sig: ct_common::hex::decode(&f.sig).and_then(|v| <[u8; 64]>::try_from(v).ok())?,
+                };
+                let bytes = ct_common::agent_binding::floor_note_bytes(&db.as_ref()?.id, &h, n.floor, n.seq, &n.change);
+                ct_common::agent_binding::verify_note(&[trusted?.key], &bytes, &n.sig).then_some((h, n))
+            })();
+            match note {
+                Some((h, n)) => {
+                    floors.insert(h, n);
+                }
+                None => dropped += 1,
+            }
         }
     }
     if dropped > 0 {
-        eprintln!("ct-edge: agent-key state: dropped {dropped} note(s) that do not verify against the control plane's note key");
-    }
-    if let (Some(key), Some(_)) = (note_key, &db) {
-        state.set_agent_key_note_key(key);
+        eprintln!("ct-edge: agent-key state: dropped {dropped} note(s) that do not verify against the pinned note key");
     }
     let n_issuers = issuers.len();
     state.set_agent_key_cp_issuers(issuers);
@@ -457,6 +536,43 @@ fn apply_agent_key_state(body: &str, state: &crate::state::EdgeState<quinn::Conn
         conn.close(0u32.into(), b"agent key reset");
     }
     Ok(AgentKeySync::Applied { issuers: n_issuers, floors: state.agent_key_floors_snapshot().len(), closed })
+}
+
+/// The pin lives next to the state file, in a file of its own: the one thing the state file's
+/// notes are checked against must not travel inside it.
+fn pin_file_of(state_file: &std::path::Path) -> std::path::PathBuf {
+    state_file.with_extension("pin")
+}
+
+fn load_pin(state_file: &std::path::Path, state: &crate::state::EdgeState<quinn::Connection>) {
+    let Ok(text) = std::fs::read_to_string(pin_file_of(state_file)) else { return };
+    let parsed: Option<crate::state::AuthorityPin> = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| {
+        Some(crate::state::AuthorityPin {
+            db: ct_common::hex::decode(v.get("db")?.as_str()?).and_then(|b| <[u8; 16]>::try_from(b).ok())?,
+            key: hex_decode_32(v.get("note_key")?.as_str()?)?,
+        })
+    });
+    match parsed {
+        Some(pin) => state.pin_agent_key_authority(pin),
+        None => eprintln!("ct-edge: {} is unreadable; the next control plane reached becomes the pin", pin_file_of(state_file).display()),
+    }
+}
+
+fn save_pin(state_file: &std::path::Path, state: &crate::state::EdgeState<quinn::Connection>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Some(pin) = state.agent_key_pin() else { return Ok(()) };
+    let path = pin_file_of(state_file);
+    let body = serde_json::json!({ "db": hex(&pin.db), "note_key": hex(&pin.key) }).to_string();
+    if std::fs::read_to_string(&path).is_ok_and(|have| have == body) {
+        return Ok(());
+    }
+    let tmp = path.with_extension("pin.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Write what `state` holds to the state file, atomically and owner-only. Best effort: a failure
@@ -512,9 +628,12 @@ async fn sync_agent_key_state_with(
         Ok(t) => t,
         Err(e) => return AgentKeySync::Unavailable(format!("answer unreadable: {e}")),
     };
-    match apply_agent_key_state(&text, state) {
+    match apply_agent_key_state(&text, state, StateSource::Live) {
         Ok(applied) => {
             if let Some(path) = state_file {
+                if let Err(e) = save_pin(path, state) {
+                    eprintln!("ct-edge: could not write {}: {e}", pin_file_of(path).display());
+                }
                 if let Err(e) = save_agent_key_state(path, state) {
                     eprintln!("ct-edge: could not write {AGENT_KEY_STATE_FILE_ENV} {}: {e}", path.display());
                 }
@@ -542,8 +661,11 @@ async fn boot_agent_key_state_with(
     state: &crate::state::EdgeState<quinn::Connection>,
     state_file: Option<&std::path::Path>,
 ) -> AgentKeySync {
+    if let Some(path) = state_file {
+        load_pin(path, state);
+    }
     let from_file = state_file.and_then(|path| match std::fs::read_to_string(path) {
-        Ok(text) => match apply_agent_key_state(&text, state) {
+        Ok(text) => match apply_agent_key_state(&text, state, StateSource::File) {
             Ok(applied) => Some(applied),
             Err(why) => {
                 eprintln!("ct-edge: {AGENT_KEY_STATE_FILE_ENV} {} is unreadable ({why}); ignoring it", path.display());
@@ -764,9 +886,12 @@ mod tests {
     /// A control-plane answer: `floors` are `(token, floor, seq)`, signed as the control plane
     /// does (database id 07..07, the change id is `seq` repeated).
     fn state_body(issuer: &str, counter: u64, floors: &[([u8; 32], u64, u64)]) -> String {
+        state_body_as(issuer, counter, floors, &note_signer(), [7u8; 16])
+    }
+
+    /// The same, as another control plane would sign it (its own note key and database id).
+    fn state_body_as(issuer: &str, counter: u64, floors: &[([u8; 32], u64, u64)], key: &ed25519_dalek::SigningKey, id: [u8; 16]) -> String {
         use ct_common::agent_binding::{db_note_bytes, floor_note_bytes, sign_note};
-        let key = note_signer();
-        let id = [7u8; 16];
         let f: Vec<String> = floors
             .iter()
             .map(|(t, f, q)| {
@@ -921,7 +1046,9 @@ mod tests {
             let state: crate::state::EdgeState<quinn::Connection> = crate::state::EdgeState::new();
             let file = dir.join("s.json");
             std::fs::write(&file, text).unwrap();
-            let _ = apply_agent_key_state(&std::fs::read_to_string(&file).unwrap(), &state);
+            // The pin a first contact with the control plane left (a file of its own).
+            state.pin_agent_key_authority(crate::state::AuthorityPin { db: [7; 16], key: note_signer().verifying_key().to_bytes() });
+            let _ = apply_agent_key_state_with(&std::fs::read_to_string(&file).unwrap(), &state, StateSource::File, None);
             state
         };
         let s = load(good.clone());
@@ -933,13 +1060,104 @@ mod tests {
         let s = load(good.replace("\"counter\":4", "\"counter\":9"));
         assert_eq!((s.agent_key_floor_for(&t), s.agent_key_floor_for(&u)), (0, 0));
         assert!(s.agent_key_db_note().is_none());
-        // A note key that is not the one the notes were signed with.
+        // A note key written into the file that is not the one the notes were signed with: the
+        // pin is what checks, the notes were signed by it, so what the file says about the key is
+        // beside the point (a forger cannot gain from it: see `a_state_file_is_not_checked_...`).
         let other = hex(&ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes());
         let s = load(good.replace(&hex(&note_signer().verifying_key().to_bytes()), &other));
-        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_floor_for(&u)), (0, 0), "notes of another key are not taken");
-        // No note key at all.
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_floor_for(&u)), (777, 55));
+        // No note key in the file: the pin is what checks, so the notes still verify.
         let none = good.replacen(&format!(r#""note_key":"{}","#, hex(&note_signer().verifying_key().to_bytes())), "", 1);
-        assert_eq!(load(none).agent_key_floor_for(&t), 0);
+        assert_eq!(load(none).agent_key_floor_for(&t), 777);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_state() -> crate::state::EdgeState<quinn::Connection> {
+        crate::state::EdgeState::new()
+    }
+
+    /// Finding 4: a state file alone proves nothing about itself. Without a pin from a control plane
+    /// reached before, a file whose notes are perfectly signed under the note key written INSIDE
+    /// it is not believed (whoever can write the file can write that key too).
+    #[test]
+    fn a_state_file_is_not_checked_against_a_key_it_carries_524() {
+        let t = ct_common::RoutingToken([0xcd; 32]);
+        let file = state_body(&"ab".repeat(32), 4, &[([0xcd; 32], 777, 4)]);
+        let s = dummy_state();
+        apply_agent_key_state_with(&file, &s, StateSource::File, None).unwrap();
+        assert_eq!(s.agent_key_floor_for(&t), 0, "no pin, no note");
+        assert!(s.agent_key_db_note().is_none() && s.agent_key_pin().is_none());
+        // The same document from a control plane that answered becomes the pin ...
+        apply_agent_key_state_with(&file, &s, StateSource::Live, None).unwrap();
+        assert_eq!(s.agent_key_floor_for(&t), 777);
+        assert_eq!(s.agent_key_pin().unwrap().key, note_signer().verifying_key().to_bytes());
+        // ... and from then on a forged file under another key (own key inside, own signatures,
+        // even a higher counter and floor) is refused, not believed.
+        let forger = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let forged = state_body_as(&"ab".repeat(32), 99, &[([0xcd; 32], 5, 9)], &forger, [7; 16]);
+        apply_agent_key_state_with(&forged, &s, StateSource::File, None).unwrap();
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_db_note().unwrap().counter), (777, 4));
+        assert_eq!(s.agent_key_authority_refused(), 1);
+    }
+
+    /// Finding 3: another database id never clears the floors silently. They stay, the refusal is
+    /// counted, and only an operator naming that database lets the Edge move over (which then
+    /// drops the old floors, taking the new ones).
+    #[test]
+    fn another_database_is_refused_until_an_operator_accepts_it_524() {
+        let t = ct_common::RoutingToken([0xcd; 32]);
+        let first = state_body(&"ab".repeat(32), 4, &[([0xcd; 32], 777, 4)]);
+        let s = dummy_state();
+        apply_agent_key_state_with(&first, &s, StateSource::Live, None).unwrap();
+        assert_eq!(s.agent_key_floor_for(&t), 777);
+        // A rebuilt control plane: other database, other note key, no floors of the old one.
+        let rebuilt_key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let rebuilt = state_body_as(&"ab".repeat(32), 1, &[([0xee; 32], 9, 1)], &rebuilt_key, [8; 16]);
+        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, None).unwrap();
+        assert_eq!(s.agent_key_floor_for(&t), 777, "the floors held stay");
+        assert_eq!(s.agent_key_db_note().unwrap().id, [7; 16]);
+        assert_eq!(s.agent_key_authority_refused(), 1);
+        // Same database id under another key is no different.
+        let swapped = state_body_as(&"ab".repeat(32), 9, &[([0xcd; 32], 1, 9)], &rebuilt_key, [7; 16]);
+        apply_agent_key_state_with(&swapped, &s, StateSource::Live, None).unwrap();
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_authority_refused()), (777, 2));
+        // Naming some other database accepts nothing.
+        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, Some([1; 16])).unwrap();
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_authority_refused()), (777, 3));
+        // The operator names it.
+        let rebuilt = state_body_as(&"ab".repeat(32), 1, &[([0xcd; 32], 30, 1)], &rebuilt_key, [8; 16]);
+        apply_agent_key_state_with(&rebuilt, &s, StateSource::Live, Some([8; 16])).unwrap();
+        assert_eq!(s.agent_key_db_note().unwrap().id, [8; 16]);
+        assert_eq!(s.agent_key_floor_for(&t), 30, "the new database's floor, not the old one's");
+        assert_eq!(s.agent_key_pin().unwrap().key, rebuilt_key.verifying_key().to_bytes());
+    }
+
+    /// The pin is written on first contact, next to the state file, and read at boot: a restart
+    /// while the control plane is away still checks the file's notes against it.
+    #[tokio::test]
+    async fn the_pin_survives_a_restart_and_checks_the_state_file_524() {
+        let secret = [0x22u8; 32];
+        let t = ct_common::RoutingToken([0xcd; 32]);
+        let body = Arc::new(Mutex::new(state_body(&"ab".repeat(32), 4, &[([0xcd; 32], 777, 4)])));
+        let base = spawn_mock_agent_key_state(secret, body.clone(), no_cp()).await;
+        let dir = std::env::temp_dir().join(format!("agentkey-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.json");
+        let first = dummy_state();
+        boot_agent_key_state_with(&base, &secret, &first, Some(&file)).await;
+        assert!(pin_file_of(&file).exists());
+        // Restart with the control plane away: pin + file give the floor.
+        let dead = "http://127.0.0.1:9";
+        let again = dummy_state();
+        boot_agent_key_state_with(dead, &secret, &again, Some(&file)).await;
+        assert_eq!(again.agent_key_floor_for(&t), 777);
+        // The same file without its pin (deleted, or an Edge from before the pin) is believed by nobody.
+        std::fs::remove_file(pin_file_of(&file)).unwrap();
+        let unpinned = dummy_state();
+        boot_agent_key_state_with(dead, &secret, &unpinned, Some(&file)).await;
+        assert_eq!(unpinned.agent_key_floor_for(&t), 0);
+        // And a file rewritten by someone with their own key is refused against the pin.
         let _ = std::fs::remove_dir_all(&dir);
     }
 
