@@ -8,6 +8,7 @@ members = [
     "crates/client",
     "crates/dns",
     "crates/masque-proxy",
+    "crates/topology",
 ]
 
 [workspace.package]

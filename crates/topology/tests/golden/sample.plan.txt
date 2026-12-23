@@ -1,0 +1,12 @@
+channel api-db accepts db#0 opened-by api#0 builders=1 path=Any services=["postgres=127.0.0.1:5432"]
+channel api-db accepts db#0 opened-by api#1 builders=1 path=Any services=["postgres=127.0.0.1:5432"]
+channel api-db accepts db#0 opened-by api#2 builders=1 path=Any services=["postgres=127.0.0.1:5432"]
+channel partner-db accepts db#0 opened-by partner#0 builders=1 path=Any services=["postgres=127.0.0.1:5432"]
+admission api-db api#0 Initiate
+admission api-db db#0 Accept
+admission api-db api#1 Initiate
+admission api-db db#0 Accept
+admission api-db api#2 Initiate
+admission api-db db#0 Accept
+admission partner-db db#0 Accept
+admission partner-db partner#0 Initiate
