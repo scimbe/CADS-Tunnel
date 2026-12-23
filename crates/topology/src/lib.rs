@@ -20,7 +20,7 @@
 //! encoding per value, trailing bytes and unsorted keys are errors, and each error names the
 //! element it is about.
 //!
-//! **Not here.** Sealing (AP-12), storage and routes (AP-13), keys on disk, the agent's
+//! **Not here.** Storage and routes (AP-13), keys on disk, the agent's
 //! consent (AP-19), reports and health (AP-22). The plan's TOML syntax is not here either: it
 //! needs a parser dependency and is the same [`file`] schema; add it where the editor needs it.
 
@@ -38,5 +38,7 @@ pub mod genesis;
 pub mod lease;
 #[cfg(feature = "ct-wrap")]
 pub mod revision;
+#[cfg(feature = "ct-wrap")]
+pub mod seal;
 
 pub use model::{limits, Name, Topology, FORMAT};

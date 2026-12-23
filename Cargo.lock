@@ -820,9 +820,14 @@ name = "ct-topology"
 version = "0.0.0"
 dependencies = [
  "ct-common",
+ "rand 0.8.8",
+ "rand_chacha 0.3.1",
  "serde",
  "serde_json",
  "sha2",
+ "snow",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

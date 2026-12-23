@@ -12,17 +12,29 @@ description = "Signed topology (format ct-topology/2): model, validation, diff, 
 # feature. Model, validation, diff and translator do not need it, so without the feature this
 # crate depends on serde, serde_json and sha2 only (no tokio, no quinn): the build a browser
 # editor wants. Off by default, like in ct-common.
-ct-wrap = ["dep:ct-common", "ct-common/ct-wrap"]
+ct-wrap = ["dep:ct-common", "ct-common/ct-wrap", "dep:snow", "dep:rand", "dep:rand_chacha", "dep:x25519-dalek", "dep:zeroize"]
 
 [dependencies]
 ct-common = { path = "../common", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Sealing (src/seal.rs, ct-wrap only): the same crates, versions and features as ct-common
+# uses for ct-e2e/1, already in Cargo.lock. No new crate, no new version.
+snow = { version = "0.9", optional = true }
+rand = { version = "0.8", optional = true }
+rand_chacha = { version = "0.3", default-features = false, optional = true }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"], optional = true }
+zeroize = { version = "1", optional = true }
 
 # The signed-chain tests and the fuzz test of its decoders need the feature; without it cargo
 # skips them in a workspace run instead of building the crate with a feature it was not asked for.
 [[test]]
 name = "chain"
 path = "tests/chain.rs"
+required-features = ["ct-wrap"]
+
+[[test]]
+name = "seal_vectors"
+path = "tests/seal_vectors.rs"
 required-features = ["ct-wrap"]
