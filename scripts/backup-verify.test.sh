@@ -14,7 +14,7 @@ check() { local d="$1"; shift; if "$@"; then echo "ok   - $d"; else echo "FAIL -
 mkbin() { # mkbin <dir> [werkzeug...]  -- Systemwerkzeuge verlinken, Rest nur auf Wunsch
   mkdir -p "$1"
   local u
-  for u in seq cp mktemp rm date tr head grep cut chmod ls sort tail basename dirname cat sed awk tar mkdir touch env python3 wc id bash sh printf; do
+  for u in gzip seq cp mktemp rm date tr head grep cut chmod ls sort tail basename dirname cat sed awk tar mkdir touch env python3 wc id bash sh printf; do
     p="$(command -v "$u" 2>/dev/null)" && [ -n "$p" ] && ln -sf "$p" "$1/$u"
   done
 }
