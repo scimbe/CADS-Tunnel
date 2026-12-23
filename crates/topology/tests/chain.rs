@@ -1035,6 +1035,24 @@ fn two_readers_compare_positions_and_equivocation_has_a_proof() {
         prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&forged.revision, &forged.delegation)),
         Err(EquivocationError::NotAValidRevision(1, ChainErrorKind::BadSignature))
     );
+    // Each other way a revision can fail to be one of the issuer's: another topology, an epoch
+    // its delegation does not carry, a delegation that had run out when it was dated.
+    type Tweak = fn(&mut Draft, &World);
+    let kinds: [(&str, Tweak, ChainErrorKind); 3] = [
+        ("another topology", |d, _| d.body.topology = TopologyId([0x42; 32]), ChainErrorKind::WrongTopology),
+        ("epoch of another delegation", |d, _| d.body.epoch = 2, ChainErrorKind::EpochNotDelegation),
+        ("delegation run out", |d, w| d.delegation = deleg(w, KeyRole::Issuer, 1, 2, 1, NOW - 1), ChainErrorKind::Delegation(DelegationError::Expired)),
+    ];
+    for (name, tweak, kind) in kinds {
+        let mut d = draft(&w, &s1);
+        tweak(&mut d, &w);
+        let odd = d.seal();
+        assert_eq!(
+            prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&odd.revision, &odd.delegation)),
+            Err(EquivocationError::NotAValidRevision(1, kind)),
+            "{name}"
+        );
+    }
     let mut stranger = d_sign_with(&w, &s1, 6);
     stranger.delegation = a.delegation.clone();
     assert_eq!(
