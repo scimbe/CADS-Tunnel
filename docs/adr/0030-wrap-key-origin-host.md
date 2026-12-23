@@ -1,4 +1,4 @@
-# ADR-0029: The key origin of a ct-wrap web application host
+# ADR-0030: The key origin of a ct-wrap web application host
 
 trace: ct-agent `docs/wrap-key-origin.md` (separate key origin), ADR-0028 N14
 
@@ -37,7 +37,7 @@ ownership of the pair, and its lifecycle.
    managed-domain hostnames, registry authorize-host). The same account may
    hold an ordinary pair. The check and the insert run under the single
    writer lock; SQLite triggers and a unique partial index repeat the rule
-   for anything that bypasses the Rust path (`ADR-0029: hostname and key host
+   for anything that bypasses the Rust path (`ADR-0030: hostname and key host
    collide`).
 4. **Refused for web application hosts:** a label ending in `-keys`, a label
    over 58 characters, a single-label name (409, with the reason).

@@ -1,4 +1,4 @@
-//! Names of the key origin of a ct-wrap web application (ADR-0029, `docs/wrap-key-origin.md`
+//! Names of the key origin of a ct-wrap web application (ADR-0030, `docs/wrap-key-origin.md`
 //! in ct-agent).
 //!
 //! The application's host `app.example.org` has the key origin `app-keys.example.org`: the

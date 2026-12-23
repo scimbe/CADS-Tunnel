@@ -969,14 +969,14 @@ async fn rehydrate(
         }
         None => std::collections::HashMap::new(),
     };
-    // ADR-0029: the registry holds one hostname per token, so the key origin of a web
+    // ADR-0030: the registry holds one hostname per token, so the key origin of a web
     // application host is not in it; the edge is told it as a second pair of the same token
     // (with the same access window), or it would serve the application and refuse its keys
     // after every restart. A failed read is loud: the edge would come up without them.
     let mut key_hosts = match st.tunnels.as_ref().map(|t| t.key_hosts_by_token()) {
         Some(Ok(map)) => map,
         Some(Err(e)) => {
-            eprintln!("ct-cp: rehydrate for {edge_id}: key hosts unreadable ({e}) -- replayed without them (ADR-0029)");
+            eprintln!("ct-cp: rehydrate for {edge_id}: key hosts unreadable ({e}) -- replayed without them (ADR-0030)");
             std::collections::HashMap::new()
         }
         None => std::collections::HashMap::new(),
@@ -1853,7 +1853,7 @@ mod tests {
 
     #[tokio::test]
     async fn rehydrate_endpoint_replays_the_key_host_of_a_web_application_host_as_a_second_pair_of_the_token() {
-        // ADR-0029: the registry holds one hostname per token (the application host's), so
+        // ADR-0030: the registry holds one hostname per token (the application host's), so
         // without this a restarted edge would serve the application and refuse its key origin.
         use ct_common::access_window::AccessPolicy;
         let store = store();

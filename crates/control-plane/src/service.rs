@@ -1838,7 +1838,7 @@ async fn authorize_host_proxy_inner(
     // was definitively refused after the next edge restart). Answering 409 makes the
     // conflict visible at call time instead: whoever really wants to move the hostname
     // must change or delete the portal tunnel, not race its re-authorize loop.
-    // ADR-0029: the same holds for the name a hostname is paired with (a web application host
+    // ADR-0030: the same holds for the name a hostname is paired with (a web application host
     // and its key origin): a token that is not the tunnel's own is never authorized for either.
     match state.tunnels.routing_tokens_pairing(&host) {
         Ok(tokens) if tokens.iter().any(|canonical| !canonical.eq_ignore_ascii_case(&token)) => {
@@ -1876,7 +1876,7 @@ async fn authorize_host_proxy_inner(
     if resp.status().is_success() {
         // edge_mesh Phase 0: record that this deployment's local edge now owns
         // this (token, hostname) pair -- best-effort, never blocks the caller.
-        // (ADR-0029: not for a key origin: the registry holds one hostname per token, the
+        // (ADR-0030: not for a key origin: the registry holds one hostname per token, the
         // application host's, and the key origin is replayed from the tunnel row.)
         if !matches!(state.tunnels.app_host_of_key_host(&host), Ok(Some(_))) {
             state.edge_mesh.record(&token, Some(&host));
@@ -12093,7 +12093,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorize_host_proxy_covers_both_names_of_a_web_application_host_adr_0029() {
+    async fn authorize_host_proxy_covers_both_names_of_a_web_application_host_adr_0030() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;

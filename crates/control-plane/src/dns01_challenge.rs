@@ -168,7 +168,7 @@ fn dns01_record_name(hostname: &str) -> String {
 }
 
 async fn authorize(state: &Dns01State, token: &str, hostname: &str) -> Result<(), (StatusCode, String)> {
-    // ADR-0029: the key origin of a web application host is served by the same tunnel and token.
+    // ADR-0030: the key origin of a web application host is served by the same tunnel and token.
     let hostname = &state
         .tunnels
         .tunnel_host_of_name(hostname)
@@ -219,7 +219,7 @@ async fn publish(
     // `_acme-challenge` record for this hostname is through this endpoint,
     // and this endpoint now refuses outside an admitted window.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    // ADR-0029: the key origin is admitted with its application host (one slot per tunnel).
+    // ADR-0030: the key origin is admitted with its application host (one slot per tunnel).
     let slot_host = state.tunnels.tunnel_host_of_name(&req.hostname).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     match state.tunnels.cert_admission_for_hostname(&slot_host) {
         Ok(Some(admission)) if admission.may_issue_now(now) => {}
@@ -451,7 +451,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_key_host_of_a_web_application_host_is_published_for_by_the_same_token_and_follows_its_admission() {
-        // ADR-0029: ACME per host needs both names; one tunnel has one certificate slot.
+        // ADR-0030: ACME per host needs both names; one tunnel has one certificate slot.
         let edge_mesh = store();
         let tunnels = tunnels();
         let wrap = tunnels.create_wrap_host("subject", "app", "app.example.com", None).unwrap().created().unwrap();

@@ -1045,7 +1045,7 @@ hostname authorisation from the control plane at startup (56 of them on 2026-08-
 routing lives in `mesh_ownership` and survives both the bind refusal and an edge restart.
 Verify with a real request rather than reacting to the log line.
 
-## Key origin of a web application host (ADR-0029)
+## Key origin of a web application host (ADR-0030)
 
 A ct-wrap web application host `<x>.<zone>` has a key origin `<x>-keys.<zone>`; the
 control plane claims, publishes, replays and releases both as one.

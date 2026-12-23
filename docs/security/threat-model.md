@@ -381,7 +381,7 @@ The list is identical, byte for byte, to the one in ADR-0028
 - **N14 Browser path.** The client is loaded over ordinary web TLS. An XSS flaw
   in the legacy application shares the origin with the service worker. For a
   high need for protection only the native path applies. A web application host
-  has a second hostname, its key origin (ADR-0029); the login of the application
+  has a second hostname, its key origin (ADR-0030); the login of the application
   host does not apply to it, only the ct-wrap grant does.
 - **N15 Other modes of operation.** Browser-plane passthrough, the libp2p direct
   path and every classical channel are outside the commitment. The mesh plane

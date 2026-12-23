@@ -142,7 +142,7 @@ pub(crate) fn tune_connection(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// ADR-0029, the pair rule: why `subject` may not claim `host` as a tunnel hostname, or `None`.
+/// ADR-0030, the pair rule: why `subject` may not claim `host` as a tunnel hostname, or `None`.
 /// A host pairs with its key origin and, if it is one, with its application host
 /// (`ct_common::keyhost`); nobody claims a name whose partner belongs to another account, so
 /// neither half of a pair can be taken from under the other's owner. `with_key_host` is a claim
@@ -2576,7 +2576,7 @@ pub enum CreateTunnelOutcome {
     Created(SubjectTunnel),
     OverLimit,
     HostnameTaken,
-    /// ADR-0029: the hostname, or its key origin, collides with a name of another account, or
+    /// ADR-0030: the hostname, or its key origin, collides with a name of another account, or
     /// a web application host cannot have a key origin. Carries the reason for the caller.
     HostnameRefused(String),
 }
@@ -2609,7 +2609,7 @@ pub enum TransferTunnelOutcome {
     /// The `target_exists` check, evaluated inside the transaction, said the target
     /// account does not exist. Nothing written.
     TargetMissing,
-    /// ADR-0029: the move would split a web application host from its key origin (or an
+    /// ADR-0030: the move would split a web application host from its key origin (or an
     /// ordinary `x` / `x-keys` pair) between two accounts. Nothing written.
     PairConflict,
 }
@@ -3479,7 +3479,7 @@ impl SqliteTunnelStore {
                 dup_hostnames
             );
         }
-        // ADR-0029: a ct-wrap web application host has a key origin K = `<label>-keys.<zone>`
+        // ADR-0030: a ct-wrap web application host has a key origin K = `<label>-keys.<zone>`
         // (`ct_common::keyhost`), claimed together with it: same row, so the same owner and
         // routing token, released with the row. NULL = this tunnel has none (every tunnel that
         // is not a ct-wrap web application, and the wrap hosts that predate it; see
@@ -3494,11 +3494,11 @@ impl SqliteTunnelStore {
                  BEFORE INSERT ON subject_tunnels
                  WHEN (NEW.hostname IS NOT NULL AND EXISTS (SELECT 1 FROM subject_tunnels WHERE key_host = NEW.hostname))
                    OR (NEW.key_host IS NOT NULL AND EXISTS (SELECT 1 FROM subject_tunnels WHERE hostname = NEW.key_host))
-                 BEGIN SELECT RAISE(ABORT, 'ADR-0029: hostname and key host collide'); END;
+                 BEGIN SELECT RAISE(ABORT, 'ADR-0030: hostname and key host collide'); END;
              CREATE TRIGGER IF NOT EXISTS trg_subject_tunnels_key_host_not_a_hostname
                  BEFORE UPDATE OF key_host ON subject_tunnels
                  WHEN NEW.key_host IS NOT NULL AND EXISTS (SELECT 1 FROM subject_tunnels WHERE hostname = NEW.key_host)
-                 BEGIN SELECT RAISE(ABORT, 'ADR-0029: hostname and key host collide'); END;",
+                 BEGIN SELECT RAISE(ABORT, 'ADR-0030: hostname and key host collide'); END;",
         )?;
         // Tunnels whose first label already ends in `-keys` keep working (nothing here changes
         // them); only the report says that the name they sit on is a key origin's. Non-fatal,
@@ -3512,7 +3512,7 @@ impl SqliteTunnelStore {
             .collect();
         if !keys_named.is_empty() {
             eprintln!(
-                "ct-cp: NOTICE -- ADR-0029: {} tunnel hostname(s) are names of a key origin and keep working, but their \
+                "ct-cp: NOTICE -- ADR-0030: {} tunnel hostname(s) are names of a key origin and keep working, but their \
                  application host cannot be claimed by another account, nor get a key origin of its own: {:?}",
                 keys_named.len(),
                 keys_named
@@ -3651,7 +3651,7 @@ impl SqliteTunnelStore {
 
     /// [`Self::create`] / [`Self::create_if_under_owned_limit`] (`max`: `Some` = the limit,
     /// `None` = the operator's path that bypasses it) for a ct-wrap web application host
-    /// (ADR-0029): the row also claims the key origin of `hostname`, in the same insert, so
+    /// (ADR-0030): the row also claims the key origin of `hostname`, in the same insert, so
     /// either both names are claimed or neither. A host that cannot have one is refused with the
     /// reason ([`CreateTunnelOutcome::HostnameRefused`]).
     pub fn create_wrap_host(
@@ -3665,7 +3665,7 @@ impl SqliteTunnelStore {
     }
 
     /// The one insert behind every tunnel claim, under the writer lock: the owned-tunnel limit
-    /// (when `max` is given), an exact hostname taken, the ADR-0029 pair rule (see
+    /// (when `max` is given), an exact hostname taken, the ADR-0030 pair rule (see
     /// [`host_claim_refusal`]), then the row. `with_key_host` claims the key origin with it.
     fn insert_tunnel(
         &self,
@@ -3730,7 +3730,7 @@ impl SqliteTunnelStore {
         }))
     }
 
-    /// ADR-0029: give the tunnel `tunnel_id` the key origin of its hostname, if it has none
+    /// ADR-0030: give the tunnel `tunnel_id` the key origin of its hostname, if it has none
     /// (`owner`: `Some(subject)` for the owner's own request, `None` for the operator's). The
     /// way to add it to a web application host that predates the pair. Idempotent: a tunnel that
     /// has one answers [`AddKeyHost::AlreadyHad`] and nothing is written.
@@ -3769,7 +3769,7 @@ impl SqliteTunnelStore {
         Ok(())
     }
 
-    /// ADR-0029: why `host` may not be given to anyone but the account that holds the name it
+    /// ADR-0030: why `host` may not be given to anyone but the account that holds the name it
     /// is paired with, or `None`. For a claim that is not a tunnel's, such as a certificate for a
     /// name in a managed zone: no tunnel's key origin (or application host) is theirs to take.
     pub fn pair_refusal(&self, host: &str) -> rusqlite::Result<Option<String>> {
@@ -3803,7 +3803,7 @@ impl SqliteTunnelStore {
 
     /// The application host whose tunnel serves `name`: `name` itself, or the application host
     /// if `name` is its claimed key origin. What the certificate admission and the ACME
-    /// ownership checks look a name up under (one tunnel has one certificate slot, ADR-0029).
+    /// ownership checks look a name up under (one tunnel has one certificate slot, ADR-0030).
     pub fn tunnel_host_of_name(&self, name: &str) -> rusqlite::Result<String> {
         Ok(self.app_host_of_key_host(name)?.unwrap_or_else(|| name.to_string()))
     }
@@ -3831,7 +3831,7 @@ impl SqliteTunnelStore {
             .optional()
     }
 
-    /// The routing tokens of the tunnels that hold `name` or its partner (ADR-0029, see
+    /// The routing tokens of the tunnels that hold `name` or its partner (ADR-0030, see
     /// [`host_claim_refusal`]): what the registry's authorize-host proxy compares the caller's
     /// token with, so a token cannot be authorized for a name that is paired with another tunnel's.
     pub fn routing_tokens_pairing(&self, name: &str) -> rusqlite::Result<Vec<String>> {
@@ -15706,7 +15706,7 @@ mod tests {
     }
 }
 
-/// ADR-0029: the key origin of a ct-wrap web application host, claimed with it.
+/// ADR-0030: the key origin of a ct-wrap web application host, claimed with it.
 #[cfg(test)]
 mod key_host_tests {
     use super::*;

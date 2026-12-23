@@ -384,7 +384,7 @@ struct ProvisionTunnelReq {
     subject: String,
     name: String,
     hostname: String,
-    /// ADR-0029: the hostname is a ct-wrap web application host; its key origin is claimed
+    /// ADR-0030: the hostname is a ct-wrap web application host; its key origin is claimed
     /// with it, or nothing is.
     #[serde(default)]
     wrap_web: bool,
@@ -4416,7 +4416,7 @@ detail (ADR-0025 Decision 6). The most recent {count} entries, newest first.</p>
 #[derive(Deserialize)]
 struct CreateTunnelForm {
     name: String,
-    /// ADR-0029: a checked box (any value): the hostname is a ct-wrap web application host,
+    /// ADR-0030: a checked box (any value): the hostname is a ct-wrap web application host,
     /// its key origin is claimed with it.
     wrap_web: Option<String>,
 }
@@ -5104,7 +5104,7 @@ async fn authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectTunne
 
 /// [`authorize_hostname`] that also says whether every step that was attempted worked (the first
 /// failure, already logged). Not configured is not a failure. A claim that must not leave half of
-/// itself behind (ADR-0029, [`claim_names`]) needs the answer.
+/// itself behind (ADR-0030, [`claim_names`]) needs the answer.
 async fn try_authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectTunnel) -> Result<(), String> {
     let Some(host) = tunnel.hostname.as_deref() else {
         return Ok(());
@@ -5197,7 +5197,7 @@ async fn try_authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectT
     failed.map_or(Ok(()), Err)
 }
 
-/// ADR-0029: the edge and DNS half of the key origin of a web application host, for the
+/// ADR-0030: the edge and DNS half of the key origin of a web application host, for the
 /// tunnel's own routing token: an A record, then `authorize-host` at the edge, the step that
 /// cannot be undone per host last; if it fails the A record is taken away again. `gelb`: the
 /// application host is in the Gelb tier, so its key origin is authorized as Gelb too (the next
@@ -5246,7 +5246,7 @@ async fn publish_key_host(st: &ApiState, key_host: &str, routing_token: &str, ge
     sent
 }
 
-/// ADR-0029: publish the names of a freshly created web application host (the application host
+/// ADR-0030: publish the names of a freshly created web application host (the application host
 /// and its key origin), or leave nothing: if either half fails, the tunnel is revoked again
 /// ([`revoke_tunnel_everywhere`]: row, edge registration, DNS of both names) and the reason is the
 /// answer. The key origin goes first, so that the application host's own promotion to the Gelb
@@ -5268,7 +5268,7 @@ async fn claim_names(st: &ApiState, subject: &str, tunnel: &crate::storage::Subj
     Ok(())
 }
 
-/// ADR-0029, for a web application host that has none yet or whose key origin may be half
+/// ADR-0030, for a web application host that has none yet or whose key origin may be half
 /// published: claim it (when missing) and publish it. Idempotent -- a repeat re-publishes, which
 /// repairs a half that did not make it. `owner`: the caller's subject, `None` for the operator.
 /// Returns the key origin; `Err((status, why))` otherwise. A key origin claimed here and not
@@ -5294,7 +5294,7 @@ async fn add_key_host_flow(st: &ApiState, owner: Option<&str>, tunnel_id: &str) 
     Ok(key_host)
 }
 
-/// `POST /portal/tunnels/:id/key-host` (ADR-0029): the owner of a web application host that
+/// `POST /portal/tunnels/:id/key-host` (ADR-0030): the owner of a web application host that
 /// predates the key origin adds it. Owner-scoped and idempotent, see [`add_key_host_flow`].
 async fn add_tunnel_key_host(State(st): State<ApiState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let Some(subject) = session_subject_for(&st.session_key, &headers) else {
@@ -5452,7 +5452,7 @@ struct MeSignupReq {
     /// caller that isn't ct-agent's new signup flow; the cap simply doesn't apply then
     /// (`account_for_subject_with_device_cap`'s own fail-open behavior).
     device_fingerprint: Option<String>,
-    /// ADR-0029: the hostname is a ct-wrap web application host (`ct-agent expose --web`); its
+    /// ADR-0030: the hostname is a ct-wrap web application host (`ct-agent expose --web`); its
     /// key origin is claimed with it, or nothing is.
     #[serde(default)]
     wrap_web: bool,
@@ -5624,7 +5624,7 @@ async fn delete_tunnel(
 }
 
 /// Revoke `subject`'s tunnel `id` and everything the control plane pushed for it: the row (with
-/// the key origin claimed in it, ADR-0029), the edge registration, DNS of the application host
+/// the key origin claimed in it, ADR-0030), the edge registration, DNS of the application host
 /// and of its key origin. Idempotent; `false` when there was nothing to revoke.
 async fn revoke_tunnel_everywhere(st: &ApiState, subject: &str, id: &str) -> bool {
     // #38 DL2: grab the hostnames before revoke so we can clear their DNS afterward.
@@ -17669,7 +17669,7 @@ mod tests {
         assert!(channels.is_member(&ch, &holder).unwrap());
     }
 
-    // ===== ADR-0029: the key origin of a ct-wrap web application host =====
+    // ===== ADR-0030: the key origin of a ct-wrap web application host =====
 
     type DnsLog = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
 

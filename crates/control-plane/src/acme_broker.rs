@@ -140,7 +140,7 @@ async fn push_channel_tier(
     hostname: &str,
     gelb: bool,
 ) -> bool {
-    // ADR-0029: the key origin of a web application host is served under the same tunnel and
+    // ADR-0030: the key origin of a web application host is served under the same tunnel and
     // follows its tier (the wildcard certificate of Gelb covers both names; in Gruen the agent
     // holds a certificate for both), so one push is two. Both are always attempted; the answer
     // is whether both landed, which is what a Gruen revert needs to confirm.
@@ -228,7 +228,7 @@ async fn push_channel_tier_one(
 }
 
 async fn authorize(state: &AcmeBrokerState, token: &str, hostname: &str) -> Result<(), (StatusCode, String)> {
-    // ADR-0029: the key origin of a web application host is served by the same tunnel and token.
+    // ADR-0030: the key origin of a web application host is served by the same tunnel and token.
     let hostname = &state
         .tunnels
         .tunnel_host_of_name(hostname)
@@ -346,7 +346,7 @@ async fn issuance_complete_inner(
     hostname: String,
 ) -> Result<StatusCode, (StatusCode, String)> {
     authorize(&state, &token, &hostname).await?;
-    // ADR-0029: a completion for the key origin completes the one slot of its tunnel.
+    // ADR-0030: a completion for the key origin completes the one slot of its tunnel.
     let hostname = state.tunnels.tunnel_host_of_name(&hostname).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // #261: a valid routing token for this hostname is who-can-call, not
     // what-they-can-claim -- reject completion outright unless this hostname
@@ -1120,7 +1120,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_key_host_of_a_web_application_host_follows_the_tier_and_shares_the_one_certificate_slot() {
-        // ADR-0029: Gelb terminates with the wildcard certificate for both names, Gruen needs
+        // ADR-0030: Gelb terminates with the wildcard certificate for both names, Gruen needs
         // the agent's own certificate for both; the tier pushes, the admission poll and the
         // completion are the one slot of the tunnel, asked under either name.
         let (edge_url, calls) = spawn_mock_edge_admin().await;

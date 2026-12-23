@@ -2753,7 +2753,7 @@ mod tests {
         assert_eq!(redeem(&app, DEMO, &token, "").await.status(), StatusCode::SEE_OTHER);
     }
 
-    /// ADR-0029: the key origin of a web application host is never a gated page. The gate decides
+    /// ADR-0030: the key origin of a web application host is never a gated page. The gate decides
     /// per exact hostname; the key origin is no row of its own, so its answer is "not gated" for
     /// ever, whatever the application host asks for. That is the rule, not an accident: K serves
     /// only the signed bundle of ct-wrap and the tunnel socket (every operation needs a member's

@@ -4226,7 +4226,7 @@ mod tests {
         assert_eq!(dump, vec![("a.test".to_string(), token(1)), ("b.test".to_string(), token(2))]);
     }
 
-    /// ADR-0029: a web application host and its key origin are two hostnames of one token, as
+    /// ADR-0030: a web application host and its key origin are two hostnames of one token, as
     /// two replayed (token, hostname) pairs; revoking the token ends both.
     #[test]
     fn two_hostnames_of_one_token_replay_side_by_side_and_one_revoke_ends_both() {

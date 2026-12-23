@@ -57,7 +57,7 @@ pub mod delivery;
 pub mod edge_heartbeat;
 pub mod fallback_framing;
 pub mod hex;
-/// ADR-0029: the key origin (`<label>-keys.<zone>`) of a ct-wrap web application host.
+/// ADR-0030: the key origin (`<label>-keys.<zone>`) of a ct-wrap web application host.
 pub mod keyhost;
 /// #936: once-per-caller deprecation notices for the token-in-URL request forms.
 pub mod legacy_token;
