@@ -376,3 +376,14 @@ there is no release workflow.
   existed twice, deliberately, with the parity test as the bridge; it was retired with #154.
 - Any future change to the exchange lands in `ct-common` first, with its guard test, and
   reaches ct-agent through a tag bump — never as a patch on top of a re-export.
+
+## Addendum 2026-12-23 (ADR-0029): signed topologies
+
+- For channels of a signed topology (format 2) membership is the only source of admission; the
+  topology's `operator_pubkey` stays empty, so the second path of `topology_authorizes` is not used.
+  Classic topologies keep both paths.
+- A member that was removed explicitly stays removed, also where an old topology still draws an
+  edge to it (`67e032e4`). Re-adding it clears the mark.
+- The pairer only pairs members with complementary directions (`channel_broker.rs`).
+- In new topologies the peer is always checked against its grant. Existing channels stay voluntary;
+  both ends must switch at the same time.
