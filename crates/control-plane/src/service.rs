@@ -15278,6 +15278,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         }
     }
 

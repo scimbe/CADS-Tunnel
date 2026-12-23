@@ -8,9 +8,14 @@
 //!
 //! Auth follows the exact pattern `scripts/apply-realm-theme.sh` already uses in
 //! production: an admin-cli password-grant token against the `master` realm, then
-//! bearer-authenticated calls against `/admin/realms/:realm/*`. No new auth
-//! mechanism invented -- this is the first Rust-side caller of that same,
-//! already-proven path.
+//! bearer-authenticated calls against `/admin/realms/:realm/*`.
+//!
+//! Optionally (`KEYCLOAK_ADMIN_CLIENT_ID` + `KEYCLOAK_ADMIN_CLIENT_SECRET`) the control plane
+//! authenticates with its own confidential client instead: a `client_credentials` grant in the
+//! app realm for a service account that holds only the `realm-management` roles [`REQUIRED_REALM_ROLES`]
+//! lists. That removes the master-realm `admin` password from the running service and keeps a
+//! stranger's wrong guesses at that account (brute-force protection locks it) from locking the
+//! portal's own automation out. `scripts/apply-realm-service-account.sh` creates the client.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,7 +30,32 @@ pub struct KeycloakAdminConfig {
     pub realm: String,
     pub admin_user: String,
     pub admin_password: String,
+    /// A dedicated confidential client; when set it is used instead of `admin_user`/`admin_password`.
+    pub service_account: Option<ServiceAccount>,
 }
+
+/// The control plane's own Keycloak client (`client_credentials`). No `Debug`: it holds a secret.
+#[derive(Clone)]
+pub struct ServiceAccount {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+/// The `realm-management` client roles the service account needs, derived from the admin calls in
+/// this file and measured against a real Keycloak 26.8.4 (each call with the set, and with each role
+/// taken away in turn; every one of the four is the only thing that lets some call through):
+///
+/// * `manage-users`: `GET users?email=&exact=true`, `POST users` with the temporary password
+///   (`ensure_user`), `GET users/:id` (`get_user_email`, `user_exists`) -- it also covers viewing users,
+///   so `view-users` is not listed
+/// * `manage-clients`: `POST clients`, `GET`/`POST clients/:id/client-secret`, `DELETE clients/:id`
+///   (self-service service-account clients)
+/// * `view-realm`: `GET authentication/required-actions` (startup enforcement check; plain `GET :realm` is
+///   also allowed by the roles above)
+/// * `view-identity-providers`: `GET identity-provider/instances` (same check)
+///
+/// Not enough to make itself a realm admin: granting `realm-admin` to its own service account answers 403.
+pub const REQUIRED_REALM_ROLES: [&str; 4] = ["manage-users", "manage-clients", "view-realm", "view-identity-providers"];
 
 /// Realm used when neither `CT_OIDC_REALM` nor `CT_OIDC_ISSUER` yields one -- the
 /// realm this project's own deploy manifests originally shipped. Kept only as the
@@ -54,11 +84,22 @@ impl KeycloakAdminConfig {
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
         let nonempty = |k: &str| get(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        // Both halves or neither: a lone id or secret is a half-written .env, not a service account.
+        let service_account = match (nonempty("KEYCLOAK_ADMIN_CLIENT_ID"), nonempty("KEYCLOAK_ADMIN_CLIENT_SECRET")) {
+            (Some(client_id), Some(client_secret)) => Some(ServiceAccount { client_id, client_secret }),
+            _ => None,
+        };
+        let (admin_user, admin_password) = (nonempty("KC_ADMIN_USER"), nonempty("KC_ADMIN_PASSWORD"));
+        // Without a service account the old admin pair is required, as before.
+        if service_account.is_none() && (admin_user.is_none() || admin_password.is_none()) {
+            return None;
+        }
         Some(Self {
             base_url: nonempty("KEYCLOAK_PUBLIC_URL")?,
             realm: nonempty("CT_OIDC_REALM").unwrap_or_else(|| default_realm(&get)),
-            admin_user: nonempty("KC_ADMIN_USER")?,
-            admin_password: nonempty("KC_ADMIN_PASSWORD")?,
+            admin_user: admin_user.unwrap_or_default(),
+            admin_password: admin_password.unwrap_or_default(),
+            service_account,
         })
     }
 }
@@ -99,20 +140,32 @@ async fn admin_token(client: &reqwest::Client, cfg: &KeycloakAdminConfig) -> Res
         #[serde(default)]
         expires_in: u64,
     }
-    let resp = client
-        .post(format!(
-            "{}/realms/master/protocol/openid-connect/token",
-            cfg.base_url.trim_end_matches('/')
-        ))
-        .form(&[
-            ("username", cfg.admin_user.as_str()),
-            ("password", cfg.admin_password.as_str()),
-            ("grant_type", "password"),
-            ("client_id", "admin-cli"),
-        ])
-        .send()
-        .await
-        .map_err(|e| KcError::Http(e.to_string()))?;
+    let base = cfg.base_url.trim_end_matches('/');
+    let resp = match &cfg.service_account {
+        // Its own client in the app realm: nothing a stranger types at the `admin` login can lock it.
+        Some(sa) => client
+            .post(format!("{base}/realms/{}/protocol/openid-connect/token", cfg.realm))
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", sa.client_id.as_str()),
+                ("client_secret", sa.client_secret.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| KcError::Http(e.to_string()))?,
+        // The old way, unchanged: the master-realm admin account.
+        None => client
+            .post(format!("{base}/realms/master/protocol/openid-connect/token"))
+            .form(&[
+                ("username", cfg.admin_user.as_str()),
+                ("password", cfg.admin_password.as_str()),
+                ("grant_type", "password"),
+                ("client_id", "admin-cli"),
+            ])
+            .send()
+            .await
+            .map_err(|e| KcError::Http(e.to_string()))?,
+    };
     if !resp.status().is_success() {
         return Err(KcError::Auth);
     }
@@ -936,7 +989,7 @@ pub fn spawn_startup_keycloak_enforcement_check() {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_realm(&|k| std::env::var(k).ok()));
         let check = RealmEnforcementCheck::NotChecked(
-            "no Keycloak admin configuration (KEYCLOAK_PUBLIC_URL / KC_ADMIN_USER / KC_ADMIN_PASSWORD)"
+            "no Keycloak admin configuration (KEYCLOAK_PUBLIC_URL and KEYCLOAK_ADMIN_CLIENT_ID / KEYCLOAK_ADMIN_CLIENT_SECRET, or KC_ADMIN_USER / KC_ADMIN_PASSWORD)"
                 .to_string(),
         );
         let scope = EnforcementScope {
@@ -1120,6 +1173,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let client = reqwest::Client::new();
 
@@ -1195,6 +1249,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let client = reqwest::Client::new();
 
@@ -1261,6 +1316,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let client = reqwest::Client::new();
 
@@ -1320,6 +1376,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let client = reqwest::Client::new();
 
@@ -1355,6 +1412,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let client = reqwest::Client::new();
 
@@ -1416,6 +1474,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let client = reqwest::Client::new();
 
@@ -1782,6 +1841,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let check = check_realm_enforcement(&reqwest::Client::new(), &cfg).await;
         assert_eq!(
@@ -1845,6 +1905,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let check = check_realm_enforcement(&reqwest::Client::new(), &cfg).await;
         assert_eq!(
@@ -1899,6 +1960,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let lines = check_realm_enforcement(&reqwest::Client::new(), &cfg)
             .await
@@ -1932,6 +1994,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let check = check_realm_enforcement(&reqwest::Client::new(), &cfg).await;
         match &check {
@@ -1951,6 +2014,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let lines = check_realm_enforcement(&reqwest::Client::new(), &cfg)
             .await
@@ -1990,6 +2054,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let email = get_user_email(&reqwest::Client::new(), &cfg, "user-abc-123").await.unwrap();
         assert_eq!(email.as_deref(), Some("alice@example.com"));
@@ -2022,6 +2087,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         let email = get_user_email(&reqwest::Client::new(), &cfg, "long-gone").await.unwrap();
         assert_eq!(email, None);
@@ -2054,6 +2120,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         assert!(user_exists(&reqwest::Client::new(), &cfg, "no-email-user-id").await.unwrap());
     }
@@ -2081,6 +2148,7 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         assert!(!user_exists(&reqwest::Client::new(), &cfg, "long-gone").await.unwrap());
     }
@@ -2110,7 +2178,154 @@ mod tests {
             realm: "ct-demo".to_string(),
             admin_user: "admin".to_string(),
             admin_password: "pw".to_string(),
+            service_account: None,
         };
         assert!(user_exists(&reqwest::Client::new(), &cfg, "whoever").await.is_err());
+    }
+
+    fn lookup_with<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn config_uses_a_service_account_alone_or_in_front_of_the_admin_password_and_never_half_of_one() {
+        let sa = [("KEYCLOAK_ADMIN_CLIENT_ID", "ct-cp-admin"), ("KEYCLOAK_ADMIN_CLIENT_SECRET", "shh")];
+        // Only the service account, no admin password anywhere: enough.
+        let pairs: Vec<_> = [("KEYCLOAK_PUBLIC_URL", "https://kc.example")].into_iter().chain(sa).collect();
+        let cfg = KeycloakAdminConfig::from_lookup(lookup_with(&pairs)).expect("service account alone is a configuration");
+        let acct = cfg.service_account.expect("service account read");
+        assert_eq!((acct.client_id.as_str(), acct.client_secret.as_str()), ("ct-cp-admin", "shh"));
+        assert!(cfg.admin_user.is_empty() && cfg.admin_password.is_empty());
+        // Both set: the service account is what gets used (the password stays only as the old way's data).
+        let pairs: Vec<_> = [("KEYCLOAK_PUBLIC_URL", "https://kc.example"), ("KC_ADMIN_USER", "admin"), ("KC_ADMIN_PASSWORD", "pw")]
+            .into_iter()
+            .chain(sa)
+            .collect();
+        assert!(KeycloakAdminConfig::from_lookup(lookup_with(&pairs)).unwrap().service_account.is_some());
+        // Half a service account, nothing else: not configured. With the admin pair: the old way.
+        let half = [("KEYCLOAK_PUBLIC_URL", "https://kc.example"), ("KEYCLOAK_ADMIN_CLIENT_ID", "ct-cp-admin")];
+        assert!(KeycloakAdminConfig::from_lookup(lookup_with(&half)).is_none());
+        let half_with_admin = [
+            ("KEYCLOAK_PUBLIC_URL", "https://kc.example"),
+            ("KEYCLOAK_ADMIN_CLIENT_SECRET", "shh"),
+            ("KC_ADMIN_USER", "admin"),
+            ("KC_ADMIN_PASSWORD", "pw"),
+        ];
+        assert!(KeycloakAdminConfig::from_lookup(lookup_with(&half_with_admin)).unwrap().service_account.is_none());
+        // Neither: unchanged -- not configured.
+        assert!(KeycloakAdminConfig::from_lookup(lookup_with(&[("KEYCLOAK_PUBLIC_URL", "https://kc.example")])).is_none());
+    }
+
+    /// Which token endpoint a request hit, and with which grant.
+    async fn token_endpoint_mock(sa_ok: bool) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::extract::{Form, Path, State};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        async fn token(
+            State((seen, sa_ok)): State<(Arc<Mutex<Vec<String>>>, bool)>,
+            Path(realm): Path<String>,
+            Form(f): Form<HashMap<String, String>>,
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let grant = f.get("grant_type").cloned().unwrap_or_default();
+            seen.lock().unwrap().push(format!("{realm}:{grant}:{}", f.get("client_id").cloned().unwrap_or_default()));
+            let good = match grant.as_str() {
+                "client_credentials" => sa_ok && f.get("client_secret").map(String::as_str) == Some("shh"),
+                "password" => f.get("password").map(String::as_str) == Some("pw"),
+                _ => false,
+            };
+            if good {
+                Json(json!({ "access_token": format!("tok-{grant}"), "expires_in": 60 })).into_response()
+            } else {
+                axum::http::StatusCode::UNAUTHORIZED.into_response()
+            }
+        }
+        let app = Router::new().route("/realms/:realm/protocol/openid-connect/token", post(token)).with_state((seen.clone(), sa_ok));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn cfg_for(base_url: String, sa: bool) -> KeycloakAdminConfig {
+        KeycloakAdminConfig {
+            base_url,
+            realm: "ct-demo".to_string(),
+            admin_user: "admin".to_string(),
+            admin_password: "pw".to_string(),
+            service_account: sa.then(|| ServiceAccount { client_id: "ct-cp-admin".to_string(), client_secret: "shh".to_string() }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_service_account_gets_its_token_by_client_credentials_in_the_app_realm_never_from_master() {
+        let (base, seen) = token_endpoint_mock(true).await;
+        let (token, ttl) = admin_token(&reqwest::Client::new(), &cfg_for(base, true)).await.unwrap();
+        assert_eq!(token, "tok-client_credentials");
+        assert_eq!(ttl, 60);
+        assert_eq!(*seen.lock().unwrap(), vec!["ct-demo:client_credentials:ct-cp-admin".to_string()], "one call, app realm, no master/admin");
+    }
+
+    #[tokio::test]
+    async fn without_a_service_account_the_master_password_grant_is_used_as_before() {
+        let (base, seen) = token_endpoint_mock(true).await;
+        let (token, _) = admin_token(&reqwest::Client::new(), &cfg_for(base, false)).await.unwrap();
+        assert_eq!(token, "tok-password");
+        assert_eq!(*seen.lock().unwrap(), vec!["master:password:admin-cli".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_service_account_is_an_auth_error_and_does_not_quietly_retry_the_admin_password() {
+        // A silent fallback would send the very password guesses the service account exists to avoid.
+        let (base, seen) = token_endpoint_mock(false).await;
+        let err = admin_token(&reqwest::Client::new(), &cfg_for(base, true)).await.unwrap_err();
+        assert!(matches!(err, KcError::Auth), "{err:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "no second attempt against master");
+    }
+
+    /// The script `scripts/apply-realm-service-account.sh` grants exactly the roles the code needs.
+    #[test]
+    fn the_setup_script_grants_exactly_the_roles_this_module_lists() {
+        let script = include_str!("../../../scripts/apply-realm-service-account.sh");
+        let line = script.lines().find(|l| l.starts_with("ROLES=")).expect("a ROLES= line");
+        let in_script: std::collections::BTreeSet<&str> = line.trim_start_matches("ROLES=").trim_matches('"').split_whitespace().collect();
+        let in_code: std::collections::BTreeSet<&str> = REQUIRED_REALM_ROLES.iter().copied().collect();
+        assert_eq!(in_script, in_code, "REQUIRED_REALM_ROLES and the script's ROLES drifted apart");
+    }
+
+    /// Every admin call of this module, with the service account, against a REAL Keycloak. Not part of
+    /// the normal run: `scripts/apply-realm-service-account.sh` first, then
+    /// `KEYCLOAK_PUBLIC_URL=... CT_OIDC_REALM=... KEYCLOAK_ADMIN_CLIENT_ID=... KEYCLOAK_ADMIN_CLIENT_SECRET=...
+    ///  cargo test -p ct-control-plane --lib lab_service_account -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs a real Keycloak and the service account the setup script creates"]
+    async fn lab_service_account_makes_every_admin_call_against_a_real_keycloak() {
+        let cfg = KeycloakAdminConfig::from_env().expect("lab environment");
+        assert!(cfg.service_account.is_some(), "this test is for the service account path");
+        let client = bounded_admin_http_client();
+        // users: query + create (view-users, manage-users)
+        let email = format!("lab-{}@example.test", random_temp_password().chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>().to_lowercase());
+        let first = ensure_user(&client, &cfg, &email).await.expect("ensure_user create");
+        assert!(!first.already_existed && first.temporary_password.is_some());
+        assert!(ensure_user(&client, &cfg, &email).await.expect("ensure_user again").already_existed);
+        // user by id (view-users): an unknown id is a clean "no such user", not a permission error
+        let unknown = "00000000-0000-4000-8000-000000000000";
+        assert_eq!(get_user_email(&client, &cfg, unknown).await.expect("get_user_email"), None);
+        assert!(!user_exists(&client, &cfg, unknown).await.expect("user_exists"));
+        // clients (manage-clients): create with secret, rotate, delete
+        let cid = format!("lab-sa-{}", email.trim_start_matches("lab-").split('@').next().unwrap());
+        let made = create_service_account_client(&client, &cfg, &cid, "lab").await.expect("create client");
+        assert!(!made.secret.is_empty());
+        let rotated = rotate_client_secret(&client, &cfg, &made.internal_id).await.expect("rotate");
+        assert_ne!(rotated, made.secret);
+        delete_client(&client, &cfg, &made.internal_id).await.expect("delete client");
+        // realm + identity providers (view-realm, view-identity-providers)
+        match check_realm_enforcement(&client, &cfg).await {
+            RealmEnforcementCheck::Checked(_) => {}
+            RealmEnforcementCheck::NotChecked(why) => panic!("the startup check could not run: {why}"),
+        }
     }
 }

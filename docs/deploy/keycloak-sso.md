@@ -212,6 +212,30 @@ Or by hand with kcadm (inside the Keycloak container, `/opt/keycloak/bin/kcadm.s
     kcadm.sh update identity-provider/instances/haw-gitlab -r ct-demo -s trustEmail=true
     for a in google github gitlab haw-gitlab; do kcadm.sh get identity-provider/instances/$a -r ct-demo --fields alias,trustEmail; done
 
+## Control plane access to the Admin API: its own client
+
+By default the control plane reaches the Admin API (account provisioning, self-service
+service-account clients, the startup checks) as the master-realm `admin` user, with a password
+grant. With brute-force protection on that realm, wrong guesses by anyone at the `admin` login lock
+the account -- and the portal's own automation with it. A dedicated confidential client has no
+login to guess at:
+
+    ./scripts/apply-realm-service-account.sh --dry-run   # shows what would change
+    ./scripts/apply-realm-service-account.sh             # creates/repairs the client, writes .env
+    ./scripts/apply-realm-service-account.sh --rotate    # also issues a new secret
+
+It creates `ct-cp-admin` (client_credentials only, no browser login), gives its service account
+exactly the `realm-management` roles `manage-users`, `manage-clients`, `view-realm` and
+`view-identity-providers` (the set the calls in `keycloak_admin.rs` need; none can be left out, none is
+spare, and it cannot make itself a realm admin) and writes `KEYCLOAK_ADMIN_CLIENT_ID` /
+`KEYCLOAK_ADMIN_CLIENT_SECRET` to `docker/deploy/.env` without printing them. Restart the control plane
+afterwards; with both set it uses the client, otherwise it falls back to `KC_ADMIN_USER` /
+`KC_ADMIN_PASSWORD`. A refused client is an error, not a silent retry with the password.
+
+Keycloak 26.8 and newer (the CVE-2026-19688 fix) reject Admin API tokens that lack the realm's admin
+audience with 401; only clients that carry the built-in `kc-admin-api` client scope get it. The script
+adds that scope as a default scope of the client (older releases have no such scope and need nothing).
+
 ## Login look per client: `ct-mydailyidea`
 
 `docker/deploy/keycloak/themes/ct-mydailyidea` is a second login theme with the look of the

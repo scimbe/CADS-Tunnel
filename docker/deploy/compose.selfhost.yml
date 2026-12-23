@@ -202,6 +202,8 @@ services:
       DESEC_TOKEN:
       KC_ADMIN_PASSWORD:
       KC_ADMIN_USER:
+      KEYCLOAK_ADMIN_CLIENT_ID:
+      KEYCLOAK_ADMIN_CLIENT_SECRET:
       KEYCLOAK_PUBLIC_URL:
     env_file:
       # (.env is no longer an env_file here: the variables are named under `environment:` above.)
