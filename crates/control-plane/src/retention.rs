@@ -187,6 +187,9 @@ fn tick(s: &RetentionStores, now: u64) {
         s.enrollment.prune_batch_issuance(now, BATCH_ISSUANCE_MAX_AGE_SECS),
     );
     log_pruned("bootstrap_tokens", s.bootstrap.prune(now));
+    // Share links that expired or were revoked long ago are dead whatever happens next, so
+    // dropping them cannot revive anything (they were only ever pruned when someone minted).
+    log_pruned("share_links", s.tunnels.prune_share_links(now));
     let now_i = now as i64;
     log_pruned(
         "mesh_edges",
@@ -235,6 +238,18 @@ fn maintain_db(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tick_prunes_long_dead_share_links_but_not_live_or_recent_ones() {
+        let s = RetentionStores::open_in_memory(None);
+        let now = 1_700_000_000u64;
+        let t = s.tunnels.create("alice", "demo", Some("demo.example")).unwrap().created().unwrap();
+        s.tunnels.mint_share_link("alice", &t.id, Some("dead"), 60, false, now).unwrap();
+        s.tunnels.mint_share_link("alice", &t.id, Some("live"), 60 + 30 * 24 * 3600, false, now).unwrap();
+        tick(&s, now + 60 + 8 * 24 * 3600);
+        let labels: Vec<_> = s.tunnels.share_links_for("alice", &t.id).unwrap().into_iter().map(|l| l.label).collect();
+        assert_eq!(labels, vec![Some("live".to_string())], "{labels:?}");
+    }
 
     #[test]
     fn tick_prunes_all_four_dead_retention_tables_775() {
