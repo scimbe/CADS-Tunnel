@@ -16,7 +16,7 @@ host, no network latency, one run per cell) supports no sentence on its own.
 |---|---|---|---|---|---|
 | A1 | The provider cannot read or change the data between two agents. | active provider | peer keys come from the signed part, mode `pq-required`; not for the admission window of browser host names (ADR-0002). The handshake has a symbolic proof and no computational proof (ADR-0028 N13); say so when asked for the basis | AP-13, AP-16 | AP-09: 18 of 18 cells, 8 of 8 refusals; keys from the signed part are not built yet |
 | A2 | The provider cannot add a machine or a connection. | active control plane, edge, database, login service | the agent was not installed by a script of the provider; the code came from the keeper, or the fingerprint was compared on another path | AP-15, AP-16, AP-23 | design; to be shown by the adversary test AP-23 |
-| A3 | A removed machine stops working at the latest when the freshness proof of the topology expires. The period is shown next to it. | active provider | the number is the configured period (`lease_secs`, default 24 hours, at most 7 days); only for readers that follow the chain and act on a head only with a valid proof | AP-16 | design; AP-09 measured no removal time |
+| A3 | A removed machine stops working at the latest when the freshness proof of the topology expires. The period is shown next to it. | active provider | the number is the configured period (`lease_secs`, default 24 hours, at most 7 days); only for readers that follow the chain and act on a head only with a valid proof; the proof also ends with the delegation of the key that signed the head | AP-16 | design; AP-09 measured no removal time |
 | A4 | Names, services, rules, tests and measured values are not visible to the provider. | active provider | only with the local editor; a draft kept at the provider is opaque | AP-20, AP-22 | design |
 | A5 | A connection uses a hybrid handshake (X25519 and ML-KEM-768); a classical handshake is refused, not downgraded. | recorder today, quantum computer later | mode `pq-required` on both ends; always with the reservation of A1 | AP-13 | AP-09: classical initiator against `pq-required` refused (2 of 2 edges) |
 
@@ -27,8 +27,11 @@ keys share a channel, IP addresses, times, volumes, and whether an agent
 reports. It can store this. Direct paths and an own edge reduce it, never to
 zero.
 
-A stolen key of the issuer can change the topology, within the limits the owner's
-delegation gives it, until the owner replaces it. The owner's checkpoint ends that
+A reader that has seen nothing starts from an owner's checkpoint no older than a limit
+its caller sets (default 30 days); a provider can hand it any checkpoint inside that
+age, so a new reader may start up to that far behind until a proof for the current
+head reaches it. A stolen key of the issuer can change the topology, within the limits
+the owner's delegation gives it, until the owner replaces it. The owner's checkpoint ends that
 for every reader that receives it; a reader it is kept from is bounded by the end of
 the delegation and by the freshness proof, nothing sooner (ADR-0029 D11, D13).
 

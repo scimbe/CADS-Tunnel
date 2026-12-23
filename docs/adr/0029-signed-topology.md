@@ -11,8 +11,9 @@ that the code exists: every statement of the form "the provider cannot ..." is
 a **target**, and `docs/security/topology-claims.md` says from which work
 package on each sentence may be used.
 
-Amended on 2026-12-23 after an independent attack on the AP-11 code: D9 and
-D11 to D19 were added; D1 to D8 and D10 stand. The format of the signed
+Amended on 2026-12-23 after two independent attacks on the AP-11 code: D9 and
+D11 to D19 were added and then tightened (head currency, recovery key, split
+views, one checkpoint per epoch, clock); D1 to D8 and D10 stand. The format of the signed
 objects was not frozen before this review and is now fixed by the golden files
 of `crates/topology`.
 
@@ -131,6 +132,15 @@ a reader that joins late or was away long, which then replays only later
 revisions; and it is the only way to make room when the places a reader keeps
 (D19) are full. Rotating an issuer key without a fork needs none: a revision
 under a delegation of a higher epoch continues from the head as before.
+**One checkpoint per epoch (rule).** The owner's side signs at most one
+checkpoint for an epoch; the signer helper in the crate refuses a second and keeps
+the highest epoch signed, which the caller stores before it publishes. A reader that
+holds a checkpoint of an epoch and is shown another of the same epoch with different
+content keeps what it has and reports a conflict; the pair is proof that the owner's
+key signed twice. The only correction is a checkpoint of a higher epoch. A reader
+that has seen nothing takes a checkpoint only if it is not older than a limit its
+caller sets (default 30 days); a checkpoint also states until when its head counts
+as current (`current_until`), as an issuer's delegation does for a revision.
 *Limit:* "what the stolen key widened ends" holds for readers that receive the
 checkpoint. A reader the provider keeps it from stays bounded only by the
 delegation period and the freshness proof (D13); a late joiner that is handed an
@@ -143,28 +153,37 @@ does not hash to it. The id must come from a path the provider does not control
 (the owner, an invitation). The fields of the state are private, so there is no
 way to build one without it.
 
-**D13. Delegations are checked as of the date of what they signed; only the
-freshness proof speaks about now.** A revision is accepted if its delegation
-was valid at the revision's own `issued_at`, and dates may not fall behind the
-revision before it (beyond 300 s of clock difference), so a reader that replays
-history later accepts what was valid when signed and an old key cannot slip a
-backdated revision in after newer ones. *Residual risk:* a key whose delegation
-ran out can still extend a head that was itself issued inside that delegation,
-with a date inside it. Such a revision is valid as a step of the chain and not
-current: nothing acts on it without a freshness proof signed by a lease key of
-the current epoch. A reader remembers the highest time it was given and never
-uses a lower one.
+**D13. Delegations are checked as of the date of what they signed; a head is
+current only while its issuer has a delegation in force and a proof says so.** A
+revision is accepted if its delegation was valid at the revision's own
+`issued_at`, and dates may not fall behind the revision before it (beyond 300 s of
+clock difference), so a reader that replays history later accepts what was valid
+when signed. That makes a back-dated revision of an expired key a valid *step*
+and nothing more: a head counts as current only until the end of the delegation of
+the key that signed it, whatever a freshness proof says, and a proof is needed on
+top. The owner can renew the delegation of the same key and epoch (a proof may be
+presented with the renewal), or the owner or a new issuer signs the next revision,
+or the owner a checkpoint. Late joiners are not affected: history is still checked
+as of its place. A reader remembers the highest time it was given. A call whose
+clock is up to 24 hours behind that does not take it back (a stepped clock does not
+revive an old proof); a call further behind is taken as the truth, so one call with
+a time far ahead cannot pin a state for good. The price is that a clock moved back by
+more than a day is believed: this is protection against glitches, not against an
+attacker who controls the clock of the reader.
 
 **D14. Every signed object carries a version, the oldest reader that can read
 it, and a bounded extension block.** An object whose `min_reader` is above the
 reader's version is refused with "newer version needed" and never partly read;
 what a newer writer marks as ignorable goes into the extension block, which is
 kept as received so that signatures and hashes still check, and which must be
-empty in an object of the current version. The genesis reserves what the id
-cannot change later: a threshold (must be 1; another value is refused as
+empty in an object of the current version. A writer raises `min_reader` for any content an
+older reader must not ignore, and puts only ignorable content into the extension
+block; the header type has no constructor that does otherwise. The genesis reserves
+what the id cannot change later: a threshold (must be 1; another value is refused as
 "newer version needed" because an owner who wants two signatures must not be
-read as one) and a recovery key (carried, covered by the id, not used in this
-version).
+read as one) and a recovery key (refused like a threshold other than 1 until a version
+defines it; the field is in the encoding so that the id of such a topology can
+cover it).
 
 **D15. The head of a revision is the hash of its body, without the signature.**
 ML-DSA signatures are randomized; if the head covered them, two signatures over
@@ -175,16 +194,21 @@ a place to a new holder key; the revision that carries it must list the old key
 as revoked, and a revoked key is never admitted again, also not by a later
 repair.
 
-**D17. Readers compare positions; two signed revisions are the proof of a split
-view.** What two readers exchange is `{topology, epoch, number, head}`. Same
-number and different heads means a split view: they exchange the signed
-revisions and either hold proof (same epoch, same number, different bodies, both
-signed by an issuer delegated for that epoch and valid when dated) or the
-branches are of different epochs and the owner's checkpoint settles it. A
-position that is ahead is answered with the bundles after the other's number: a
-head that is not on the chain fails `PrevMismatch`, which is the fork. Binding
-the value into the session so that a provider cannot show each peer a different
-chain without both noticing follows with AP-17.
+**D17. Readers compare positions; two signed revisions of one number are
+equivocation or a race.** What two readers exchange is `{topology, epoch, number,
+head}`. Same number and different heads means a split view: they exchange the signed
+revisions. If both are signed by **one and the same** issuer key for the same epoch
+and number, with different bodies, that is equivocation, and the pair is proof that
+names the key. If two *different* delegated keys of one epoch signed them, two
+keepers raced: a conflict for the owner to settle with a checkpoint of a higher
+epoch, and no proof against either key. One keeper that signs different content
+after a lost upload is equivocation by this definition, so **a keeper must store
+what it signed before it uploads it** (requirement for AP-15). Revisions of
+different epochs are the abandoned branch of an earlier key set, settled by the
+owner's checkpoint. A position that is ahead is answered with the bundles after the
+other's number: a head that is not on the chain fails `PrevMismatch`, which is the
+fork. Binding the value into the session so that a provider cannot show each peer a
+different chain without both noticing follows with AP-17.
 
 **D18. Names and the provider list.** The opaque names of places and channels
 come from one key per place and one per channel, derived from a naming secret
