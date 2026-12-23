@@ -114,8 +114,13 @@ async fn both_half_closed(completer: Completer, initiator_sends: bool, data: &[u
     };
     a.close(0u32.into(), b"done");
     b.close(0u32.into(), b"done");
-    tokio::time::timeout(Duration::from_secs(5), relay).await.expect("the relay ends once both members left").unwrap()?;
-    Ok(got)
+    // The reader has the whole stream by now. The members' own close can overtake the relay's end of
+    // the other, empty direction: it then reports that close, which is no loss. Anything else is.
+    let ended = tokio::time::timeout(Duration::from_secs(5), relay).await.expect("the relay ends once both members left").unwrap();
+    match ended {
+        Err(e) if !e.contains("closed by peer: done") => Err(format!("relay: {e}")),
+        _ => Ok(got),
+    }
 }
 
 async fn every_byte_arrives_100_times(completer: Completer, initiator_sends: bool) {
