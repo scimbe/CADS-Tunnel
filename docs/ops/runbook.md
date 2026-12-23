@@ -1456,3 +1456,36 @@ docker inspect <edge-container> --format '{{index .Config.Labels "com.docker.com
 ```
 
 The site files themselves are not in the snapshot: copy them to the new host before restoring.
+
+### After a restore: agent keys (scimbe/ct-agent#524)
+
+A restore puts the control plane's database back to the time of the snapshot. Whatever happened to
+agent keys after that time is not in it: a key that was bound for the first time, one the owner
+reset, a tunnel handed to another account. Left alone, that would let whoever knows a tunnel's
+routing token bind a key of their own first -- and let a key the owner had reset away renew.
+
+Edges only ever raise what they hold (the per-tunnel floors and a generation, in
+`CT_EDGE_AGENT_KEY_STATE_FILE` and in memory) and tell the control plane at every poll (30 s). A
+control plane that finds an edge ahead of it puts the tunnels it cannot vouch for under the owner's
+reset code, logs `agent-key: database behind an edge: N tunnel(s) changed after the restored copy, M
+without a key row ...` and writes the audit entry `agent_key_restore_detected`:
+
+* a tunnel the edge has a higher floor for (reset, rotated or transferred after the snapshot): its
+  bound key is burned, no key is bound without the owner's code;
+* a tunnel that has no key row in the snapshot: no key is bound for it without the owner's code
+  (it may have been bound after the snapshot -- it is not left to the first comer). Tunnels created
+  afterwards are first-key-wins as before.
+
+Nothing stops a running tunnel at that moment: bindings that are out verify at the edge until they
+expire (14 days by default). **What the owner does**, per tunnel, on the tunnel's "Agent key" page:
+press *Reset the agent key*, copy the one-time code (shown once, valid 24 hours), then on the
+agent's machine `ct-agent agent-key init --force` and `ct-agent agent-key enrol --reset-code-file
+<file>` (a container: mount the file and set `CT_AGENT_KEY_RESET_CODE_FILE`). Say so in the
+restore announcement; the audit entries name the tunnels.
+
+Do this after a restore, in this order: restore, start the control plane, **keep at least one edge
+running with its state file** (do not delete `CT_EDGE_AGENT_KEY_STATE_FILE` on the edges), wait one
+poll (30 s) and look for the log line above. Limits: an edge that was off, or whose state file is
+gone, knows nothing the control plane does not; a change the edges did not yet see (the last 30 s
+before the loss) is not detectable. A restore that goes back only a few minutes is covered by the
+bindings' own 14-day lifetime and the edges' floors, not by the generation.

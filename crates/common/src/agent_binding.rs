@@ -370,6 +370,9 @@ pub enum EnrolPurpose {
     Bind,
     /// Signed by the key currently bound, over the new key: "replace me with that one".
     RotateFromOld,
+    /// Like `Bind`, and the signature also covers the digest of the owner's one-time reset code
+    /// ([`reset_code_digest`]): the code is not a loose field that could be swapped or replayed.
+    BindWithCode,
 }
 
 impl EnrolPurpose {
@@ -377,8 +380,20 @@ impl EnrolPurpose {
         match self {
             EnrolPurpose::Bind => b"bind",
             EnrolPurpose::RotateFromOld => b"rotate-from-old",
+            EnrolPurpose::BindWithCode => b"bind-with-reset-code",
         }
     }
+}
+
+/// A reset code as typed: case and any separator or blank do not matter.
+pub fn normalize_reset_code(code: &str) -> String {
+    code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// What a `BindWithCode` signature covers of the code.
+pub fn reset_code_digest(code: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest([b"ct-agent-reset-code-digest:v1".as_slice(), normalize_reset_code(code).as_bytes()].concat()).into()
 }
 
 fn enrol_mac(secret: &[u8; 32], issued_at: u64, nonce: &[u8; 16]) -> [u8; 32] {
@@ -424,12 +439,59 @@ pub fn enrol_signing_bytes(
     purpose: EnrolPurpose,
     new_pubkey: &[u8; 32],
 ) -> Vec<u8> {
-    Preimage::new(b"ct-agent-enrol:v1")
+    enrol_signing_bytes_with_code(challenge, token_hash, purpose, new_pubkey, None)
+}
+
+/// [`enrol_signing_bytes`] plus, for `BindWithCode`, the digest of the reset code.
+pub fn enrol_signing_bytes_with_code(
+    challenge: &EnrolChallenge,
+    token_hash: &[u8; 32],
+    purpose: EnrolPurpose,
+    new_pubkey: &[u8; 32],
+    code: Option<&str>,
+) -> Vec<u8> {
+    let p = Preimage::new(b"ct-agent-enrol:v1")
         .fixed(challenge)
         .fixed(token_hash)
         .var_bytes(purpose.label())
-        .fixed(new_pubkey)
-        .finish()
+        .fixed(new_pubkey);
+    match (purpose, code) {
+        (EnrolPurpose::BindWithCode, Some(c)) => p.fixed(&reset_code_digest(c)).finish(),
+        // A code-less BindWithCode signs a digest nobody can match.
+        (EnrolPurpose::BindWithCode, None) => p.fixed(&[0u8; 32]).finish(),
+        _ => p.finish(),
+    }
+}
+
+/// Sign a `BindWithCode` request as the new key.
+pub fn sign_enrol_with_code(
+    signing_key: &SigningKey,
+    challenge: &EnrolChallenge,
+    token_hash: &[u8; 32],
+    new_pubkey: &[u8; 32],
+    code: &str,
+) -> [u8; 64] {
+    signing_key
+        .sign(&enrol_signing_bytes_with_code(challenge, token_hash, EnrolPurpose::BindWithCode, new_pubkey, Some(code)))
+        .to_bytes()
+}
+
+/// Whether `signature` is the new key's `BindWithCode` signature for exactly this request and code.
+pub fn verify_enrol_with_code(
+    new_pubkey: &[u8; 32],
+    challenge: &EnrolChallenge,
+    token_hash: &[u8; 32],
+    code: &str,
+    signature: &[u8; 64],
+) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(new_pubkey) else {
+        return false;
+    };
+    vk.verify_strict(
+        &enrol_signing_bytes_with_code(challenge, token_hash, EnrolPurpose::BindWithCode, new_pubkey, Some(code)),
+        &Signature::from_bytes(signature),
+    )
+    .is_ok()
 }
 
 /// Sign an enrolment request as `signing_key` (the new key for `Bind`, the old one for
@@ -506,6 +568,21 @@ mod enrol_tests {
         let elsewhere = key(2).verifying_key().to_bytes();
         assert!(!verify_enrol(&new_pub, &c, &th, EnrolPurpose::Bind, &elsewhere, &sig), "another key to bind");
         assert!(!verify_enrol(&elsewhere, &c, &th, EnrolPurpose::Bind, &new_pub, &sig), "another signer");
+    }
+
+    #[test]
+    fn a_code_signature_covers_the_code_and_normalises_its_spelling() {
+        let k = key(4);
+        let pubkey = k.verifying_key().to_bytes();
+        let c = enrol_challenge_mint(&SECRET, 1_000, &[1; 16]);
+        let th = token_hash(b"token-a");
+        let sig = sign_enrol_with_code(&k, &c, &th, &pubkey, "abcd-efgh-2345");
+        assert!(verify_enrol_with_code(&pubkey, &c, &th, "ABCD EFGH 2345", &sig), "case and separators do not matter");
+        assert!(!verify_enrol_with_code(&pubkey, &c, &th, "ABCD-EFGH-2346", &sig), "another code");
+        // A plain Bind signature is not a code signature, and the other way round.
+        let plain = sign_enrol(&k, &c, &th, EnrolPurpose::Bind, &pubkey);
+        assert!(!verify_enrol_with_code(&pubkey, &c, &th, "ABCD-EFGH-2345", &plain));
+        assert!(!verify_enrol(&pubkey, &c, &th, EnrolPurpose::Bind, &pubkey, &sig));
     }
 
     #[test]

@@ -7662,7 +7662,7 @@ pub fn persistent_control_plane_router(
             .merge(internal_revoked_tokens_router(tunnels.clone(), admin_tok));
         // scimbe/ct-agent#524: the issuer keys and reset floors the edges verify against.
         if let Some(issuer) = &agent_key_issuer {
-            app = app.merge(crate::agent_key_issuer::internal_agent_key_router(issuer.clone(), tunnels.clone(), admin_tok));
+            app = app.merge(crate::agent_key_issuer::internal_agent_key_router(issuer.clone(), tunnels.clone(), Some(admin_audit.clone()), admin_tok));
         }
     }
     // Signature-authenticated grant status / operator revoke. Always mounted: the

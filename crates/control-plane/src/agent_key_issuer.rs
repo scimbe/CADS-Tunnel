@@ -14,27 +14,39 @@
 //!   (`ct_common::agent_binding::sign_enrol`). Knowing the token alone gets nothing; neither
 //!   does a key without the token.
 //! * **First key wins.** The first key to enrol for a tunnel is bound. The same key asking again
-//!   is a renewal. A different key is refused -- there is no "newer wins" -- unless
-//!   * it comes with a signature by the bound key (`old_signature`, purpose `rotate-from-old`),
-//!     or
-//!   * the tunnel's owner reset the key in the portal (`POST /portal/tunnels/:id/agent-key/reset`,
-//!     session + the portal's cross-site guard) and the reset window (one hour) is still open.
+//!   is a renewal. A different key is refused -- there is no "newer wins" -- unless it comes with a
+//!   signature by the bound key (`old_signature`, purpose `rotate-from-old`), or the tunnel's
+//!   owner reset the key in the portal (`POST /portal/tunnels/:id/agent-key/reset`, session + the
+//!   portal's cross-site guard) and the request carries the one-time **reset code** the owner was
+//!   shown. A reset acts at once: the key that was bound is burned for this tunnel (no renewal, no
+//!   rotation by it, ever), the floor rises, and no key is bound until the owner's code arrives.
+//!   The code is shown once, kept only as a hash bound to the tunnel, single use, valid 24 hours;
+//!   a cancelled or expired code does not revive the old key (the owner issues a new one). The
+//!   code is covered by the new key's signature (`BindWithCode`), not a loose field. Moving the
+//!   tunnel to another account does the same.
 //! * **Nothing leaks.** An unknown token, a revoked or deleted tunnel, a token bound to another
 //!   key, a bad signature: one and the same `403 {"error":"refused"}`. Only the request's own
 //!   shape (400), an expired challenge (422) and the rate limit (429) answer differently, and
 //!   none of them depends on the token. Registry-only tokens (no owner who could reset) get
 //!   nothing.
-//! * **Rate limits**, always on (not the opt-in per-IP writer limit): per source address and per
-//!   token hash.
+//! * **Rate limits**, always on (not the opt-in per-IP writer limit): per source address (the
+//!   connection's, like the other public routes; unknown counts in one shared bucket, never
+//!   skipped), per `(token, key)` for every request whose signature is valid, and per token only
+//!   for requests that do NOT authenticate as the tunnel's owner (a valid signature by a key
+//!   other than the bound one, without a valid code or the old key's consent): whoever knows the
+//!   token cannot use up the owner's renewals.
 //! * **Stateless challenges** (`enrol_challenge_mint`): no row per call.
 //! * **Lifetime**: a binding lives [`BINDING_LIFETIME_SECS`] (14 days). The edge verifies it
 //!   locally at registration, so the control plane may be gone for as long as agents keep their
 //!   bindings valid: agents renew from day 4 on (10 days left), so a control-plane outage of
 //!   10 days takes no tunnel down, and a reconnect during it still works.
 //! * **Reset and delete do not wait for expiry.** A reset or a key change raises the tunnel's
-//!   *floor*; the edges poll `GET /internal/agent-key/state` (issuer keys and floors) and refuse
-//!   any binding issued before it, also after they restart. Deleting the tunnel deletes the row
-//!   and revokes the token.
+//!   *floor*; the edges post to `POST /internal/agent-key/state` (their generation and floors; the
+//!   answer is the issuer keys and floors, tunnels named by `sha256(token)`) and refuse any
+//!   binding issued at or before it, also after they restart. Floors only ever rise on an edge.
+//!   Deleting the tunnel deletes the row and revokes the token.
+//! * **A restored older database** is detected by the edges' generation and floors being ahead of
+//!   it; the tunnels it cannot vouch for need their owner's reset code (see the restore runbook).
 //!
 //! Mail to the owner on a reset is not sent: the control plane has no mailer. The reset is
 //! audited (`agent_key_reset`: old fingerprint, bound since) and the tunnel page shows the same.
@@ -49,7 +61,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ct_common::agent_binding::{
-    enrol_challenge_check, enrol_challenge_mint, token_hash, verify_enrol, AgentBinding, EnrolChallenge,
+    enrol_challenge_check, enrol_challenge_mint, token_hash, verify_enrol, verify_enrol_with_code, AgentBinding, EnrolChallenge,
     EnrolPurpose, SignedAgentBinding, ENROL_CHALLENGE_LEN,
 };
 use ct_common::hex::{decode as hex_decode, decode_32 as hex_decode_32, encode as hex_encode};
@@ -60,7 +72,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::audit_log::SqliteAuditLog;
-use crate::storage::{AgentKeyBind, SqliteTunnelStore};
+use crate::storage::{reset_code_hash, AgentKeyBind, AgentKeyRow, SqliteTunnelStore, AGENT_KEY_RESET_CODE_TTL_SECS};
 
 /// Env var: the issuer's signing key, 64 hex characters (`openssl rand -hex 32`). Unset or
 /// malformed disables issuing (the endpoints are not mounted, so agents see "not offered").
@@ -75,13 +87,15 @@ pub const LIFETIME_ENV: &str = "CT_CP_AGENT_BINDING_LIFETIME_SECS";
 
 /// How long a binding is valid.
 pub const BINDING_LIFETIME_SECS: u64 = 14 * 24 * 3600;
-/// How long after an owner's reset one other key may take the tunnel over.
-pub const RESET_WINDOW_SECS: u64 = 3600;
 
 /// Enrolment requests per source address per minute (challenge + bind).
 const PER_IP_PER_MIN: u32 = 300;
-/// Bind requests per token hash per minute -- far above any agent's renewals, far below a guess.
+/// Requests per token hash per minute that do not authenticate as the owner (see the module doc).
 const PER_TOKEN_PER_MIN: u32 = 20;
+/// Requests per `(token, key)` per minute: far above any agent's renewals.
+const PER_KEY_PER_MIN: u32 = 30;
+/// Reset-code attempts per tunnel per minute that are wrong; a right code is never counted.
+const WRONG_CODE_PER_MIN: u32 = 10;
 /// Distinct keys each limiter tracks (memory bound).
 const LIMITER_KEYS: usize = 4096;
 
@@ -183,6 +197,8 @@ struct IssuerState {
     audit: Option<Arc<SqliteAuditLog>>,
     per_ip: Arc<Mutex<KeyedRateLimiter<IpAddr>>>,
     per_token: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
+    per_key: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
+    wrong_code: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
 }
 
 #[derive(Serialize)]
@@ -197,6 +213,9 @@ struct BindReq {
     signature: String,
     #[serde(default)]
     old_signature: Option<String>,
+    /// The owner's one-time reset code; with it `signature` is the `BindWithCode` signature.
+    #[serde(default)]
+    reset_code: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -229,14 +248,25 @@ pub fn agent_key_router(issuer: Arc<AgentKeyIssuer>, tunnels: Arc<SqliteTunnelSt
             audit,
             per_ip: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_IP_PER_MIN, LIMITER_KEYS))),
             per_token: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_TOKEN_PER_MIN, LIMITER_KEYS))),
+            per_key: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_KEY_PER_MIN, LIMITER_KEYS))),
+            wrong_code: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(WRONG_CODE_PER_MIN, LIMITER_KEYS))),
         })
 }
 
+/// The source address is the connection's, like the other public routes (`ConnectInfo`): the edge
+/// in front of the control plane is a pipe and passes no client address on, and a header would be
+/// the client's to write. When the connection's address is unknown the request is counted in one
+/// shared bucket -- never skipped.
 fn ip_allowed(st: &IssuerState, peer: Option<ConnectInfo<SocketAddr>>) -> bool {
-    match peer {
-        Some(ConnectInfo(addr)) => st.per_ip.lock_safe().allow(&addr.ip(), minute_window()),
-        None => true,
-    }
+    let ip = match peer {
+        Some(ConnectInfo(addr)) => addr.ip(),
+        None => IpAddr::from([0u8; 4]),
+    };
+    st.per_ip.lock_safe().allow(&ip, minute_window())
+}
+
+fn key_bucket(th: &[u8; 32], pubkey: &[u8; 32]) -> [u8; 32] {
+    Sha256::digest([b"ct-agent-enrol-key-bucket:v1".as_slice(), th, pubkey].concat()).into()
 }
 
 async fn challenge(State(st): State<IssuerState>, peer: Option<ConnectInfo<SocketAddr>>) -> Response {
@@ -285,9 +315,9 @@ async fn bind(
     let Ok(old_signature) = old_signature else {
         return (StatusCode::BAD_REQUEST, "malformed enrolment request\n").into_response();
     };
-    // 2. Rate limits, by source and by token hash (independent of whether the token exists).
+    // 2. Rate limit by source address (the same whatever the token is).
     let th = token_hash(&token);
-    if !ip_allowed(&st, peer) || !st.per_token.lock_safe().allow(&th, minute_window()) {
+    if !ip_allowed(&st, peer) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     // 3. The challenge: ours, and fresh. Says nothing about the token.
@@ -296,26 +326,65 @@ async fn bind(
     if !enrol_challenge_check(&st.issuer.challenge_secret, &challenge, now) {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({ "error": "challenge" }))).into_response();
     }
-    // 4. Possession of the key to bind. Needs no database, so a bad signature costs nothing.
-    if !verify_enrol(&pubkey, &challenge, &th, EnrolPurpose::Bind, &pubkey, &signature) {
+    // 4. Possession of the key to bind (and, with a reset code, the code is covered by it). Needs
+    //    no database, so a bad signature costs nothing.
+    let code = req.reset_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    let signature_ok = match code {
+        Some(c) => verify_enrol_with_code(&pubkey, &challenge, &th, c, &signature),
+        None => verify_enrol(&pubkey, &challenge, &th, EnrolPurpose::Bind, &pubkey, &signature),
+    };
+    if !signature_ok {
         return refused();
     }
-    // 5. The tunnel -- live, with an owner.
+    // 5. The tunnel -- live, with an owner -- and what this key is to it.
     let token_hex = hex_encode(&token);
-    let (tunnel_id, _subject) = match st.tunnels.live_tunnel_by_token(&token_hex) {
-        Ok(Some(t)) => t,
-        Ok(None) => return refused(),
+    let live = match st.tunnels.live_tunnel_by_token(&token_hex) {
+        Ok(t) => t,
         Err(e) => {
             eprintln!("ct-cp: agent-key bind: tunnel lookup failed: {e}");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    // 6. First key wins; the same key renews; another key needs its predecessor's signature or
-    //    the owner's open reset window.
+    let Some((tunnel_id, _subject)) = live else {
+        // Counted like any other key that is not the owner's: an unknown token is not told apart.
+        return if st.per_token.lock_safe().allow(&th, minute_window()) { refused() } else { StatusCode::TOO_MANY_REQUESTS.into_response() };
+    };
+    let row = match st.tunnels.agent_key_row(&tunnel_id) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ct-cp: agent-key bind: store failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let burned = st.tunnels.agent_key_is_burned(&tunnel_id, &pubkey).unwrap_or(true);
+    let code_ok = code.is_some_and(|c| st.tunnels.agent_key_code_valid(&tunnel_id, c, now).unwrap_or(false));
     let consents = |old: &[u8; 32]| {
         old_signature.is_some_and(|sig| verify_enrol(old, &challenge, &th, EnrolPurpose::RotateFromOld, &pubkey, &sig))
     };
-    let decision = match st.tunnels.agent_key_bind(&tunnel_id, &pubkey, now, &consents) {
+    let owner_like = !burned
+        && match &row {
+            None => true, // the first key: it will be the bound one
+            Some(r) if r.needs_code => code_ok,
+            Some(r) => r.pubkey == Some(pubkey) || r.pubkey.as_ref().is_some_and(&consents),
+        };
+    // Every request with a valid signature counts for its own (token, key); only one that does not
+    // authenticate as the owner also counts against the token -- and a wrong code counts per tunnel.
+    if !st.per_key.lock_safe().allow(&key_bucket(&th, &pubkey), minute_window()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if !owner_like {
+        if code.is_some() && !code_ok && !st.wrong_code.lock_safe().allow(&th, minute_window()) {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        if !st.per_token.lock_safe().allow(&th, minute_window()) {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        eprintln!("ct-cp: agent-key bind refused for tunnel {tunnel_id}: key {} is not the bound key", fingerprint(&pubkey));
+        return refused();
+    }
+    // 6. First key wins; the same key renews; another key needs the owner's code or its
+    //    predecessor's signature -- decided again, atomically, with the write.
+    let decision = match st.tunnels.agent_key_bind(&tunnel_id, &pubkey, now, &consents, code) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("ct-cp: agent-key bind: store failed: {e}");
@@ -329,18 +398,12 @@ async fn bind(
         }
         AgentKeyBind::Renewed => "renewed",
         AgentKeyBind::Rotated { by_owner_reset, replaced } => {
-            let how = if *by_owner_reset { "owner-reset" } else { "old-key" };
-            record(
-                &st,
-                "agent_key_rotated",
-                &tunnel_id,
-                &format!("key={} replaced={} by={how}", fingerprint(&pubkey), fingerprint(replaced)),
-            );
+            let how = if *by_owner_reset { "owner-reset-code" } else { "old-key" };
+            let old = replaced.as_ref().map_or_else(|| "none".to_string(), fingerprint);
+            record(&st, "agent_key_rotated", &tunnel_id, &format!("key={} replaced={old} by={how}", fingerprint(&pubkey)));
             "rotated"
         }
         AgentKeyBind::Refused => {
-            // Operator-side only: somebody with this token (and a key of their own) asked for a
-            // tunnel that is bound to another key.
             eprintln!("ct-cp: agent-key bind refused for tunnel {tunnel_id}: key {} is not the bound key", fingerprint(&pubkey));
             return refused();
         }
@@ -382,37 +445,79 @@ fn record(st: &IssuerState, action: &str, tunnel_id: &str, detail: &str) {
 struct EdgeState {
     issuer: Arc<AgentKeyIssuer>,
     tunnels: Arc<SqliteTunnelStore>,
+    audit: Option<Arc<SqliteAuditLog>>,
     admin_token: [u8; 32],
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct FloorEntry {
-    token: String,
+    /// `sha256(routing token)`, hex: the edge needs to match tunnels, not to be handed their tokens.
+    token_hash: String,
     floor: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct EdgeStateReq {
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    floors: Vec<FloorEntry>,
 }
 
 #[derive(Serialize)]
 struct EdgeStateResp {
     issuers: Vec<String>,
+    generation: u64,
     floors: Vec<FloorEntry>,
 }
 
-/// `GET /internal/agent-key/state` + `x-ct-admin-token`: what an edge needs to verify bindings
-/// -- the issuer keys -- and to refuse the ones an owner's reset replaced -- the floors.
-pub fn internal_agent_key_router(issuer: Arc<AgentKeyIssuer>, tunnels: Arc<SqliteTunnelStore>, admin_token: [u8; 32]) -> Router {
+/// `POST /internal/agent-key/state` + `x-ct-admin-token`: what an edge needs to verify bindings
+/// -- the issuer keys -- and to refuse the ones an owner's reset replaced -- the floors. The edge
+/// says what it holds (generation and floors); one that is ahead of this database shows the
+/// database was restored from an older copy (see `agent_key_reconcile_edge`).
+pub fn internal_agent_key_router(
+    issuer: Arc<AgentKeyIssuer>,
+    tunnels: Arc<SqliteTunnelStore>,
+    audit: Option<Arc<SqliteAuditLog>>,
+    admin_token: [u8; 32],
+) -> Router {
     Router::new()
-        .route("/internal/agent-key/state", get(edge_state))
-        .with_state(EdgeState { issuer, tunnels, admin_token })
+        .route("/internal/agent-key/state", post(edge_state))
+        .with_state(EdgeState { issuer, tunnels, audit, admin_token })
 }
 
-async fn edge_state(State(st): State<EdgeState>, headers: HeaderMap) -> Result<Json<EdgeStateResp>, StatusCode> {
+async fn edge_state(State(st): State<EdgeState>, headers: HeaderMap, body: Option<Json<EdgeStateReq>>) -> Result<Json<EdgeStateResp>, StatusCode> {
     if !crate::service::admin_token_ok(&headers, &st.admin_token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let edge_floors: Vec<([u8; 32], u64)> =
+        req.floors.iter().filter_map(|f| hex_decode_32(&f.token_hash).map(|h| (h, f.floor))).collect();
+    match st.tunnels.agent_key_reconcile_edge(req.generation, &edge_floors) {
+        Ok(Some(r)) => {
+            let detail = format!(
+                "database behind an edge: {} tunnel(s) changed after the restored copy, {} without a key row put under the owner's reset code",
+                r.changed_after_copy, r.unbound_in_copy
+            );
+            eprintln!("ct-cp: WARNING -- agent-key: {detail}");
+            if let Some(audit) = &st.audit {
+                if let Err(e) = audit.record("edge", "agent_key_restore_detected", None, Some(&detail)) {
+                    eprintln!("ct-cp: WARNING -- audit write for agent_key_restore_detected failed: {e}");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("ct-cp: agent-key state: reconcile failed: {e}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
     let floors = st.tunnels.agent_key_floors().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let generation = st.tunnels.agent_key_generation().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(EdgeStateResp {
         issuers: st.issuer.accepted_public_keys().iter().map(|k| hex_encode(k)).collect(),
-        floors: floors.into_iter().map(|(token, floor)| FloorEntry { token, floor }).collect(),
+        generation,
+        floors: floors.into_iter().map(|(h, floor)| FloorEntry { token_hash: hex_encode(&h), floor }).collect(),
     }))
 }
 
@@ -434,6 +539,7 @@ pub fn agent_key_portal_router(session_key: &[u8], tunnels: Arc<SqliteTunnelStor
     Router::new()
         .route("/portal/tunnels/:id/agent-key", get(portal_page))
         .route("/portal/tunnels/:id/agent-key/reset", post(portal_reset))
+        .route("/portal/tunnels/:id/agent-key/cancel", post(portal_cancel))
         .with_state(PortalState { session_key: Arc::from(session_key.to_vec()), tunnels, audit })
 }
 
@@ -454,6 +560,18 @@ fn date(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3_600, rem % 3_600 / 60)
 }
 
+/// A fresh reset code: 20 characters of a 32-symbol alphabet without look-alikes (100 bits), in
+/// groups of four.
+fn new_reset_code() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut raw = [0u8; 20];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    raw.chunks(4)
+        .map(|g| g.iter().map(|b| ALPHABET[(*b & 31) as usize] as char).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 async fn portal_page(State(st): State<PortalState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let Some(claims) = crate::portal::session_claims_for(&st.session_key, &headers) else {
         return Redirect::to("/portal").into_response();
@@ -467,41 +585,70 @@ async fn portal_page(State(st): State<PortalState>, headers: HeaderMap, Path(id)
         }
     }
     let row = st.tunnels.agent_key_row(&id).ok().flatten();
+    let body = key_page_body(&id, row.as_ref(), None);
+    Html(crate::portal_api::page("agent key", &body, claims.email.as_deref())).into_response()
+}
+
+fn key_page_body(id: &str, row: Option<&AgentKeyRow>, shown_code: Option<&str>) -> String {
     let now = now_secs();
-    let body = match row {
+    let id_e = crate::portal::escape(id);
+    let code_box = match shown_code {
+        Some(code) => format!(
+            r#"<div class="warn"><p><b>Reset code (shown once):</b></p><p><code style="font-size:1.4em">{}</code></p>
+<p>It works for 24 hours, once, for this tunnel only, and is not stored: copy it now. Put it in a file on the agent's machine and run <code>ct-agent agent-key init --force</code>, then <code>ct-agent agent-key enrol --reset-code-file &lt;file&gt;</code> (for a container: <code>CT_AGENT_KEY_RESET_CODE_FILE</code>). Anyone who has it and the tunnel's token can bind a key, so keep it to yourself.</p></div>"#,
+            crate::portal::escape(code)
+        ),
+        None => String::new(),
+    };
+    let reset_form = format!(
+        r#"<form method="post" action="/portal/tunnels/{id_e}/agent-key/reset">
+ <button type="submit" class="btn">Reset the agent key and get a code</button>
+</form>"#
+    );
+    let main = match row {
         None => format!(
-            r#"<h1>Agent key</h1>
-<p>No agent key is bound to this tunnel yet. An agent that has a control-plane address and a state directory binds its own key the first time it connects; until then anyone who knows the tunnel's token can register for it.</p>
-<p><a class="btn sec" href="/portal/tunnels">Back to tunnels</a></p>"#
+            r#"<p>No agent key is bound to this tunnel yet. An agent that has a control-plane address and a state directory binds its own key the first time it connects; until then anyone who knows the tunnel's token can register for it. A reset closes that gap too: nothing binds without your code afterwards.</p>
+{reset_form}"#
         ),
         Some(r) => {
-            let window = if r.rebind_until > now {
+            let bound = match r.pubkey {
+                Some(k) if !r.needs_code => format!(
+                    r#"<div class="row"><span class="k">Bound key:</span> <code>{}</code></div>
+<div class="row"><span class="k">Bound since:</span> {}</div>
+<div class="row"><span class="k">Last binding issued:</span> {}</div>"#,
+                    crate::portal::escape(&fingerprint(&k)),
+                    crate::portal::escape(&date(r.first_bound_at)),
+                    crate::portal::escape(&date(r.last_issued_at)),
+                ),
+                _ => String::new(),
+            };
+            let state = if r.needs_code && r.code_expires > now {
                 format!(
-                    r#"<div class="warn">Reset: until {} the next key that enrols replaces the bound one. Bindings issued before the reset are already refused.</div>"#,
-                    crate::portal::escape(&date(r.rebind_until))
+                    r#"<div class="warn">A reset code is outstanding until {}. The previously bound key is burned for this tunnel: it can neither renew nor register, and bindings issued before the reset are refused. No new key is bound without the code.</div>
+<form method="post" action="/portal/tunnels/{id_e}/agent-key/cancel"><button type="submit" class="btn sec">Withdraw the code</button></form>"#,
+                    crate::portal::escape(&date(r.code_expires))
+                )
+            } else if r.needs_code {
+                String::from(
+                    r#"<div class="warn">No reset code is outstanding. The previously bound key stays burned, and no new key can be bound until you issue a code.</div>"#,
                 )
             } else {
                 String::new()
             };
             format!(
-                r#"<h1>Agent key</h1>
-<div class="row"><span class="k">Bound key:</span> <code>{fp}</code></div>
-<div class="row"><span class="k">Bound since:</span> {since}</div>
-<div class="row"><span class="k">Last binding issued:</span> {last}</div>
-{window}
-<p class="help">Only an agent that holds this key can register for the tunnel once the edge enforces keys. If the agent's machine is gone or its key may have leaked, reset it: bindings issued so far stop being accepted within a minute, and the next key to enrol within one hour takes over. The agent re-enrols by itself when it still has its key; a new machine needs a few minutes to connect once.</p>
-<form method="post" action="/portal/tunnels/{id}/agent-key/reset">
- <button type="submit" class="btn">Reset the agent key</button>
-</form>
-<p><a class="btn sec" href="/portal/tunnels">Back to tunnels</a></p>"#,
-                fp = crate::portal::escape(&fingerprint(&r.pubkey)),
-                since = crate::portal::escape(&date(r.first_bound_at)),
-                last = crate::portal::escape(&date(r.last_issued_at)),
-                id = crate::portal::escape(&id),
+                r#"{bound}
+{state}
+<p class="help">Only an agent that holds the bound key can register for the tunnel once the edge enforces keys. If the agent's machine is gone or its key may have leaked, reset it: the key is burned at once, bindings issued so far stop being accepted within a minute, and you get a one-time code that binds the next key. An agent that still has its old key must make a new one (<code>agent-key init --force</code>) and enrol with the code.</p>
+{reset_form}"#
             )
         }
     };
-    Html(crate::portal_api::page("agent key", &body, claims.email.as_deref())).into_response()
+    format!(
+        r#"<h1>Agent key</h1>
+{code_box}
+{main}
+<p><a class="btn sec" href="/portal/tunnels">Back to tunnels</a></p>"#
+    )
 }
 
 async fn portal_reset(State(st): State<PortalState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -509,9 +656,18 @@ async fn portal_reset(State(st): State<PortalState>, headers: HeaderMap, Path(id
         return Redirect::to("/portal").into_response();
     };
     let now = now_secs();
-    match st.tunnels.agent_key_reset(&claims.subject, &id, now, RESET_WINDOW_SECS) {
+    let code = new_reset_code();
+    match st.tunnels.agent_key_reset(&claims.subject, &id, now, reset_code_hash(&id, &code), AGENT_KEY_RESET_CODE_TTL_SECS) {
         Ok(Some(before)) => {
-            let detail = format!("key={} bound_since={}", fingerprint(&before.pubkey), date(before.first_bound_at));
+            let detail = match &before {
+                Some(b) => format!(
+                    "key={} bound_since={} burned; code valid until {}",
+                    b.pubkey.as_ref().map_or_else(|| "none".to_string(), fingerprint),
+                    date(b.first_bound_at),
+                    date(now + AGENT_KEY_RESET_CODE_TTL_SECS)
+                ),
+                None => format!("no key was bound; code valid until {}", date(now + AGENT_KEY_RESET_CODE_TTL_SECS)),
+            };
             let actor = claims.email.as_deref().unwrap_or(&claims.subject);
             match &st.audit {
                 Some(audit) => {
@@ -521,12 +677,39 @@ async fn portal_reset(State(st): State<PortalState>, headers: HeaderMap, Path(id
                 }
                 None => eprintln!("ct-cp: agent_key_reset for tunnel {id}: {detail} (no audit log configured)"),
             }
-            Redirect::to(&format!("/portal/tunnels/{id}/agent-key")).into_response()
+            let row = st.tunnels.agent_key_row(&id).ok().flatten();
+            let body = key_page_body(&id, row.as_ref(), Some(&code));
+            let mut resp = Html(crate::portal_api::page("agent key", &body, claims.email.as_deref())).into_response();
+            // The page carries a secret that is shown once: nothing may keep a copy of it.
+            resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            resp
         }
-        // Unknown tunnel, someone else's, or nothing bound: the same answer.
-        Ok(None) => (StatusCode::NOT_FOUND, "unknown tunnel or no agent key bound").into_response(),
+        // Unknown tunnel or someone else's: the same answer.
+        Ok(None) => (StatusCode::NOT_FOUND, "unknown tunnel").into_response(),
         Err(e) => {
             eprintln!("ct-cp: agent-key reset: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn portal_cancel(State(st): State<PortalState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let Some(claims) = crate::portal::session_claims_for(&st.session_key, &headers) else {
+        return Redirect::to("/portal").into_response();
+    };
+    match st.tunnels.agent_key_cancel_code(&claims.subject, &id) {
+        Ok(true) => {
+            let actor = claims.email.as_deref().unwrap_or(&claims.subject);
+            if let Some(audit) = &st.audit {
+                if let Err(e) = audit.record(actor, "agent_key_reset_cancelled", Some(&id), Some("code withdrawn; the reset-away key stays burned")) {
+                    eprintln!("ct-cp: WARNING -- audit write for agent_key_reset_cancelled (tunnel {id}) failed: {e}");
+                }
+            }
+            Redirect::to(&format!("/portal/tunnels/{id}/agent-key")).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "unknown tunnel").into_response(),
+        Err(e) => {
+            eprintln!("ct-cp: agent-key cancel: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -537,7 +720,7 @@ mod tests {
     use super::*;
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
-    use ct_common::agent_binding::{enrol_signing_bytes, verify_binding, EnrolPurpose};
+    use ct_common::agent_binding::{enrol_signing_bytes, sign_enrol_with_code, verify_binding, EnrolPurpose};
     use ed25519_dalek::Signer;
     use tower::ServiceExt;
 
@@ -557,7 +740,7 @@ mod tests {
         let issuer = Arc::new(AgentKeyIssuer::from_seed([5; 32], Some([6; 32])));
         let app = agent_key_router(issuer.clone(), tunnels.clone(), Some(audit.clone()))
             .merge(agent_key_portal_router(SESSION, tunnels.clone(), Some(audit.clone())))
-            .merge(internal_agent_key_router(issuer.clone(), tunnels.clone(), ADMIN));
+            .merge(internal_agent_key_router(issuer.clone(), tunnels.clone(), Some(audit.clone()), ADMIN));
         Rig { app, tunnels, issuer, audit }
     }
 
@@ -612,6 +795,54 @@ mod tests {
         SignedAgentBinding::decode(&hex_decode(v["binding"].as_str().unwrap()).unwrap()).unwrap()
     }
 
+    /// A bind request with the owner's reset code, as `ct-agent agent-key enrol --reset-code-file` sends it.
+    async fn bind_with_code(app: &Router, token: &[u8; 32], new: &SigningKey, code: &str) -> (StatusCode, String) {
+        let c = challenge_of(app).await;
+        let pubkey = new.verifying_key().to_bytes();
+        let sig = sign_enrol_with_code(new, &c, &token_hash(token), &pubkey, code);
+        let body = serde_json::json!({
+            "challenge": hex_encode(&c), "pubkey": hex_encode(&pubkey), "signature": hex_encode(&sig), "reset_code": code,
+        });
+        call(
+            app,
+            Request::post("/agent-key/bind")
+                .header("content-type", "application/json")
+                .header("x-ct-routing-token", hex_encode(token))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    fn portal_post(id: &str, who: &str, action: &str) -> Request<Body> {
+        Request::post(format!("/portal/tunnels/{id}/agent-key/{action}"))
+            .header("cookie", format!("ct_portal_session={}", crate::portal::sign_session_with_email_for_test(SESSION, who, &format!("{who}@example.org"))))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// The owner resets in the portal; the code is what the page shows (once).
+    async fn owner_resets(r: &Rig, id: &str, who: &str) -> String {
+        let (s, html) = call(&r.app, portal_post(id, who, "reset")).await;
+        assert_eq!(s, StatusCode::OK, "{html}");
+        let tail = html.split("font-size:1.4em\">").nth(1).expect("the page shows the code");
+        tail.split("</code>").next().unwrap().to_string()
+    }
+
+    async fn state_of(r: &Rig, generation: u64, floors: serde_json::Value) -> serde_json::Value {
+        let (s, body) = call(
+            &r.app,
+            Request::post("/internal/agent-key/state")
+                .header("x-ct-admin-token", hex_encode(&ADMIN))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"generation": generation, "floors": floors}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
     #[tokio::test]
     async fn the_first_key_gets_a_binding_the_edge_accepts_and_the_same_key_renews() {
         let r = rig();
@@ -662,50 +893,189 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_owners_reset_opens_a_window_for_one_other_key_and_is_audited() {
+    async fn a_reset_burns_the_bound_key_at_once_and_the_code_binds_the_next_one() {
         let r = rig();
         let (id, token) = new_tunnel(&r, "alice");
         bind_req(&r.app, &token, &key(1), None).await;
-        let post = |who: &str| {
-            Request::post(format!("/portal/tunnels/{id}/agent-key/reset"))
-                .header("cookie", format!("ct_portal_session={}", crate::portal::sign_session_with_email_for_test(SESSION, who, &format!("{who}@example.org"))))
-                .body(Body::empty())
-                .unwrap()
-        };
         // Not the owner / not logged in: nothing happens.
-        assert_eq!(call(&r.app, post("mallory")).await.0, StatusCode::NOT_FOUND);
-        assert_eq!(bind_req(&r.app, &token, &key(2), None).await.0, StatusCode::FORBIDDEN, "no window yet");
+        assert_eq!(call(&r.app, portal_post(&id, "mallory", "reset")).await.0, StatusCode::NOT_FOUND);
         assert_eq!(call(&r.app, Request::post(format!("/portal/tunnels/{id}/agent-key/reset")).body(Body::empty()).unwrap()).await.0, StatusCode::SEE_OTHER);
-        // The owner: reset.
-        assert_eq!(call(&r.app, post("alice")).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(bind_req(&r.app, &token, &key(2), None).await.0, StatusCode::FORBIDDEN, "no reset yet: no way in");
+        let code = owner_resets(&r, &id, "alice").await;
         let audit = r.audit.recent(10).unwrap();
         let entry = audit.iter().find(|e| e.action == "agent_key_reset").expect("audit entry");
         assert_eq!(entry.actor_email, "alice@example.org");
-        assert!(entry.detail.as_deref().unwrap().contains(&fingerprint(&key(1).verifying_key().to_bytes())), "names the key that was replaced");
-        // The old key can still renew (an agent that only lost its binding), the new one takes over.
-        assert_eq!(bind_req(&r.app, &token, &key(2), None).await.0, StatusCode::OK);
-        assert_eq!(bind_req(&r.app, &token, &key(3), None).await.0, StatusCode::FORBIDDEN, "the window closes with the first taker");
-        // The floor is what the edges are told.
-        let (s, body) = call(&r.app, Request::get("/internal/agent-key/state").header("x-ct-admin-token", hex_encode(&ADMIN)).body(Body::empty()).unwrap()).await;
-        assert_eq!(s, StatusCode::OK);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["floors"][0]["token"], hex_encode(&token));
-        let floor = v["floors"][0]["floor"].as_u64().unwrap();
+        let detail = entry.detail.as_deref().unwrap();
+        assert!(detail.contains(&fingerprint(&key(1).verifying_key().to_bytes())), "names the key that was burned");
+        assert!(!detail.contains(&code), "the code is not in the audit log");
+        // The old key: no renewal, no rotation by its own consent, not even with the code.
+        assert_eq!(bind_req(&r.app, &token, &key(1), None).await.0, StatusCode::FORBIDDEN, "renewal");
+        assert_eq!(bind_req(&r.app, &token, &key(2), Some(&key(1))).await.0, StatusCode::FORBIDDEN, "rotation signed by the old key");
+        assert_eq!(bind_with_code(&r.app, &token, &key(1), &code).await.0, StatusCode::FORBIDDEN, "the burned key with the owner's code");
+        // The store itself refuses a burned key (the handler's own check is not the only one): with
+        // the owner's valid code, and with the old key's own consent.
+        let burned = key(1).verifying_key().to_bytes();
+        assert!(r.tunnels.agent_key_is_burned(&id, &burned).unwrap());
+        assert!(r.tunnels.agent_key_code_valid(&id, &code, now_secs()).unwrap());
+        assert_eq!(r.tunnels.agent_key_bind(&id, &burned, now_secs(), &|_| true, Some(&code)).unwrap(), AgentKeyBind::Refused);
+        assert_eq!(r.tunnels.agent_key_bind(&id, &burned, now_secs(), &|_| true, None).unwrap(), AgentKeyBind::Refused);
+        // The owner's code binds a new key; a binding is issued above the floor.
+        let floor = r.tunnels.agent_key_row(&id).unwrap().unwrap().floor;
         assert!(floor >= now_secs() - 5);
-        let (_, body) = bind_req(&r.app, &token, &key(2), None).await;
-        assert!(binding_of(&body).binding.issued_at > floor, "the edge refuses issued_at <= floor, so a binding is always minted above it");
+        let (s, body) = bind_with_code(&r.app, &token, &key(2), &code).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("rotated"));
+        assert!(binding_of(&body).binding.issued_at > floor, "the edge refuses issued_at <= floor, so a binding is minted above it");
+        // Single use, and the burned key stays burned for good.
+        assert_eq!(bind_with_code(&r.app, &token, &key(3), &code).await.0, StatusCode::FORBIDDEN, "the code is spent");
+        assert_eq!(bind_req(&r.app, &token, &key(1), None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(bind_req(&r.app, &token, &key(2), Some(&key(1))).await.0, StatusCode::OK, "the new key renews");
+        // What the edges are told: floors by hash, never the token.
+        let v = state_of(&r, 0, serde_json::json!([])).await;
+        assert_eq!(v["floors"][0]["token_hash"], hex_encode(&token_hash(&token)));
+        assert!(v["floors"][0].get("token").is_none() && !v.to_string().contains(&hex_encode(&token)), "the token is not sent to the edge");
         assert_eq!(v["issuers"].as_array().unwrap().len(), 2, "current and previous issuer");
+        assert!(v["generation"].as_u64().unwrap() >= 3);
     }
 
     #[tokio::test]
-    async fn a_reset_window_that_has_passed_does_not_let_a_new_key_in() {
+    async fn a_thief_with_the_token_and_the_old_key_gets_nothing_after_the_reset_and_cannot_race_for_the_code() {
+        let r = rig();
+        let (id, token) = new_tunnel(&r, "alice");
+        let stolen = key(1);
+        bind_req(&r.app, &token, &stolen, None).await;
+        let code = owner_resets(&r, &id, "alice").await;
+        // Right after the reset the thief has token AND the old key: renewal, rotation to its own
+        // new key signed by the old one, the same with a guessed code -- all the same 403.
+        assert_eq!(bind_req(&r.app, &token, &stolen, None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(bind_req(&r.app, &token, &key(9), Some(&stolen)).await.0, StatusCode::FORBIDDEN);
+        let unknown = bind_with_code(&r.app, &[0xee; 32], &key(9), "AAAA-AAAA-AAAA-AAAA-AAAA").await;
+        let wrong = bind_with_code(&r.app, &token, &key(9), "AAAA-AAAA-AAAA-AAAA-AAAA").await;
+        assert_eq!(wrong, unknown, "a wrong code looks like an unknown token");
+        assert_eq!(wrong.0, StatusCode::FORBIDDEN);
+        // Racing: the wrong codes are limited per tunnel...
+        let mut statuses = Vec::new();
+        for i in 0..(WRONG_CODE_PER_MIN + 5) {
+            statuses.push(bind_with_code(&r.app, &token, &key(20 + i as u8), &format!("AAAA-AAAA-AAAA-AAAA-{i:04}")).await.0);
+        }
+        assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS), "{statuses:?}");
+        // ...and the owner, whose code is right, still gets in.
+        let (s, body) = bind_with_code(&r.app, &token, &key(2), &code).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(bind_req(&r.app, &token, &stolen, None).await.0, StatusCode::FORBIDDEN, "and the thief is out");
+    }
+
+    #[tokio::test]
+    async fn the_code_is_covered_by_the_signature_and_never_works_after_cancel_or_expiry() {
         let r = rig();
         let (id, token) = new_tunnel(&r, "alice");
         bind_req(&r.app, &token, &key(1), None).await;
-        // A reset an hour and a bit ago (the route always uses RESET_WINDOW_SECS from now).
-        let long_ago = now_secs() - RESET_WINDOW_SECS - 60;
-        r.tunnels.agent_key_reset("alice", &id, long_ago, RESET_WINDOW_SECS).unwrap().expect("reset");
-        assert_eq!(bind_req(&r.app, &token, &key(2), None).await.0, StatusCode::FORBIDDEN);
+        let code = owner_resets(&r, &id, "alice").await;
+        // A code next to an ordinary Bind signature (a relayed code, a swapped field): refused.
+        let c = challenge_of(&r.app).await;
+        let pubkey = key(2).verifying_key().to_bytes();
+        let th = token_hash(&token);
+        let plain = key(2).sign(&enrol_signing_bytes(&c, &th, EnrolPurpose::Bind, &pubkey)).to_bytes();
+        let with_plain_sig = serde_json::json!({"challenge": hex_encode(&c), "pubkey": hex_encode(&pubkey), "signature": hex_encode(&plain), "reset_code": code});
+        let (s, _) = call(&r.app, Request::post("/agent-key/bind").header("content-type", "application/json").header("x-ct-routing-token", hex_encode(&token)).body(Body::from(with_plain_sig.to_string())).unwrap()).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // The owner withdraws the code: it is dead, and so is the key that was reset away.
+        assert_eq!(call(&r.app, portal_post(&id, "mallory", "cancel")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&r.app, portal_post(&id, "alice", "cancel")).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(bind_with_code(&r.app, &token, &key(2), &code).await.0, StatusCode::FORBIDDEN, "cancelled");
+        assert_eq!(bind_req(&r.app, &token, &key(1), None).await.0, StatusCode::FORBIDDEN, "the old key is not revived");
+        // A new code works again; a code that has expired does not, and does not revive anything either.
+        let code2 = owner_resets(&r, &id, "alice").await;
+        assert_ne!(code, code2);
+        assert_eq!(bind_with_code(&r.app, &token, &key(2), &code).await.0, StatusCode::FORBIDDEN, "the first code stays dead");
+        let h = reset_code_hash(&id, &code2);
+        r.tunnels.agent_key_reset("alice", &id, now_secs() - AGENT_KEY_RESET_CODE_TTL_SECS - 60, h, AGENT_KEY_RESET_CODE_TTL_SECS).unwrap().expect("reset");
+        assert_eq!(bind_with_code(&r.app, &token, &key(2), &code2).await.0, StatusCode::FORBIDDEN, "expired after 24 hours");
+        assert_eq!(bind_req(&r.app, &token, &key(1), None).await.0, StatusCode::FORBIDDEN, "expiry does not revive the old key");
+    }
+
+    #[tokio::test]
+    async fn a_transfer_burns_the_previous_owners_key_and_raises_the_floor() {
+        let r = rig();
+        let (id, token) = new_tunnel(&r, "alice");
+        bind_req(&r.app, &token, &key(1), None).await;
+        r.tunnels.transfer_tunnel(&id, "alice", "bob", || Ok(true)).unwrap();
+        assert_eq!(bind_req(&r.app, &token, &key(1), None).await.0, StatusCode::FORBIDDEN, "the previous owner's key is out");
+        assert_eq!(bind_req(&r.app, &token, &key(2), Some(&key(1))).await.0, StatusCode::FORBIDDEN);
+        assert!(r.tunnels.agent_key_row(&id).unwrap().unwrap().floor >= now_secs() - 5);
+        let code = owner_resets(&r, &id, "bob").await;
+        assert_eq!(bind_with_code(&r.app, &token, &key(2), &code).await.0, StatusCode::OK, "the new owner binds with their own code");
+        // A never-bound tunnel that is transferred is not left to the first comer either.
+        let (id2, token2) = new_tunnel(&r, "alice");
+        r.tunnels.transfer_tunnel(&id2, "alice", "bob", || Ok(true)).unwrap();
+        assert_eq!(bind_req(&r.app, &token2, &key(5), None).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_database_restored_from_an_older_copy_does_not_hand_tunnels_to_the_first_comer() {
+        let r = rig();
+        let (id_bound, token_bound) = new_tunnel(&r, "alice");
+        let (id_open, token_open) = new_tunnel(&r, "alice");
+        bind_req(&r.app, &token_bound, &key(1), None).await;
+        // The edge has seen more than this database (it was restored from a copy taken earlier):
+        // it holds a floor for the bound tunnel (a reset after the copy) and a higher generation.
+        let own = r.tunnels.agent_key_generation().unwrap();
+        let ahead = now_secs() + 100;
+        state_of(&r, own + 7, serde_json::json!([{"token_hash": hex_encode(&token_hash(&token_bound)), "floor": ahead}])).await;
+        // The tunnel that changed after the copy: its key is burned, the owner's code is needed.
+        assert_eq!(bind_req(&r.app, &token_bound, &key(1), None).await.0, StatusCode::FORBIDDEN);
+        assert!(r.tunnels.agent_key_row(&id_bound).unwrap().unwrap().floor >= ahead);
+        // The tunnel without a key row may have been bound after the copy: not for the first comer.
+        assert_eq!(bind_req(&r.app, &token_open, &key(6), None).await.0, StatusCode::FORBIDDEN);
+        let code = owner_resets(&r, &id_open, "alice").await;
+        assert_eq!(bind_with_code(&r.app, &token_open, &key(6), &code).await.0, StatusCode::OK);
+        // It is said once, audited, and a tunnel created afterwards is first-key-wins again.
+        assert!(r.audit.recent(20).unwrap().iter().any(|e| e.action == "agent_key_restore_detected"));
+        let (_id3, token3) = new_tunnel(&r, "alice");
+        assert_eq!(bind_req(&r.app, &token3, &key(7), None).await.0, StatusCode::OK);
+        assert!(r.tunnels.agent_key_generation().unwrap() > own + 7);
+        // An edge that is not ahead changes nothing.
+        let before = r.tunnels.agent_key_row(&id_open).unwrap();
+        state_of(&r, 1, serde_json::json!([])).await;
+        assert_eq!(r.tunnels.agent_key_row(&id_open).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn whoever_knows_the_token_cannot_use_up_the_owners_renewals() {
+        let r = rig();
+        let (_id, token) = new_tunnel(&r, "alice");
+        let owner = key(1);
+        bind_req(&r.app, &token, &owner, None).await;
+        // A token holder with a key of its own (valid signatures, never the bound key) hammers.
+        let mut limited = 0;
+        for i in 0..(PER_TOKEN_PER_MIN + 10) {
+            if bind_req(&r.app, &token, &key(30 + i as u8), None).await.0 == StatusCode::TOO_MANY_REQUESTS {
+                limited += 1;
+            }
+        }
+        assert!(limited >= 10, "the token's foreign-key bucket ran dry ({limited})");
+        // The owner renews all the same: its requests are not charged to that bucket.
+        let (s, body) = bind_req(&r.app, &token, &owner, None).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("renewed"));
+        // ... and the owner's own key has a bucket of its own, so a flood from it is limited too.
+        let mut statuses = Vec::new();
+        for _ in 0..(PER_KEY_PER_MIN + 5) {
+            statuses.push(bind_req(&r.app, &token, &owner, None).await.0);
+        }
+        assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS), "{statuses:?}");
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_known_source_address_are_counted_not_skipped() {
+        // In these tests there is no ConnectInfo at all: the shared bucket must still run dry.
+        let r = rig();
+        let mut limited = false;
+        for _ in 0..(PER_IP_PER_MIN + 5) {
+            let (s, _) = call(&r.app, Request::get("/agent-key/challenge").body(Body::empty()).unwrap()).await;
+            limited |= s == StatusCode::TOO_MANY_REQUESTS;
+        }
+        assert!(limited);
     }
 
     #[tokio::test]
@@ -767,7 +1137,7 @@ mod tests {
         for i in 0..(PER_TOKEN_PER_MIN + 5) {
             statuses.push(bind_req(&r.app, &token, &key(10 + i as u8), None).await.0);
         }
-        assert_eq!(statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 5, "{statuses:?}");
+        assert_eq!(statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 4, "{statuses:?}");
         assert_eq!(statuses[0], StatusCode::OK, "the first key still won");
     }
 
@@ -775,11 +1145,11 @@ mod tests {
     async fn the_edge_state_needs_the_admin_token() {
         let r = rig();
         let get = |tok: Option<&str>| {
-            let mut b = Request::get("/internal/agent-key/state");
+            let mut b = Request::post("/internal/agent-key/state").header("content-type", "application/json");
             if let Some(t) = tok {
                 b = b.header("x-ct-admin-token", t);
             }
-            b.body(Body::empty()).unwrap()
+            b.body(Body::from("{}")).unwrap()
         };
         assert_eq!(call(&r.app, get(None)).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(call(&r.app, get(Some(&hex_encode(&[1u8; 32])))).await.0, StatusCode::UNAUTHORIZED);

@@ -1218,7 +1218,9 @@ pub struct EdgeState<H> {
     /// control plane raises it when the owner resets the agent key, so a binding for the old
     /// key stays refused -- also after an Edge restart, which forgets the pin. Replaced as a
     /// whole by every sync; taken alone, never together with another agent-key lock.
-    agent_key_floors: Mutex<HashMap<RoutingToken, u64>>,
+    agent_key_floors: Mutex<HashMap<[u8; 32], u64>>,
+    /// Highest `generation` the control plane has reported (it only rises; see `merge_agent_key_state`).
+    agent_key_generation: AtomicU64,
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N15): the
     /// agent-key policy -- default mode, the tunnels on `Enforce`, the file
     /// that set is reloaded from and the accepted issuers. Its own mutex, so a
@@ -1301,6 +1303,7 @@ impl<H: Clone> EdgeState<H> {
             agent_pins: Mutex::new(HashMap::new()),
             agent_key_cp_issuers: Mutex::new(Vec::new()),
             agent_key_floors: Mutex::new(HashMap::new()),
+            agent_key_generation: AtomicU64::new(0),
             agent_key_policy: Mutex::new(AgentKeyPolicy::default()),
             agent_key_enforce_proven: AtomicBool::new(false),
             active_tunnels_gauge: AtomicU64::new(0),
@@ -2945,6 +2948,36 @@ impl<H: Clone> EdgeState<H> {
         proof: Option<ProvenKey>,
         remote: Option<std::net::IpAddr>,
     ) -> Result<(u64, Vec<H>), AgentKeyReason> {
+        self.register_checked_inner(token, handle, candidate, mode, proof, None, remote)
+    }
+
+    /// scimbe/ct-agent#524: a registration whose proof FAILED (`failed`: why). In `Log` mode it is
+    /// admitted like any unproven one and counted under the real reason, so that putting proofs in
+    /// front of tunnels never costs one a registration (an unknown issuer, a stale binding, a bad
+    /// signature, a missing issuer key all keep working until `Enforce`); in `Enforce` it is refused.
+    pub fn register_with_failed_proof(
+        &self,
+        token: RoutingToken,
+        handle: H,
+        candidate: SocketAddr,
+        mode: AgentKeyMode,
+        failed: AgentKeyReason,
+        remote: Option<std::net::IpAddr>,
+    ) -> Result<(u64, Vec<H>), AgentKeyReason> {
+        self.register_checked_inner(token, handle, candidate, mode, None, Some(failed), remote)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_checked_inner(
+        &self,
+        token: RoutingToken,
+        handle: H,
+        candidate: SocketAddr,
+        mode: AgentKeyMode,
+        proof: Option<ProvenKey>,
+        failed: Option<AgentKeyReason>,
+        remote: Option<std::net::IpAddr>,
+    ) -> Result<(u64, Vec<H>), AgentKeyReason> {
         // Taken exactly once, like `register_with_candidate_unless_revoked`.
         let _guard = self.registration_lock.lock_safe();
         let mode = self.agent_key_mode_locked(&token, mode);
@@ -2981,7 +3014,7 @@ impl<H: Clone> EdgeState<H> {
                 }
             },
             None => {
-                let reason = self.unproven_reason_locked(&token);
+                let reason = failed.unwrap_or_else(|| self.unproven_reason_locked(&token));
                 self.note_agent_key_violation(&token, reason, action, mode, remote);
                 if refusing {
                     return Err(reason);
@@ -3250,15 +3283,34 @@ impl<H: Clone> EdgeState<H> {
         *self.agent_key_cp_issuers.lock_safe() = issuers;
     }
 
-    /// scimbe/ct-agent#524: put the control plane's per-tunnel binding floors in force. A binding
-    /// issued before its tunnel's floor is refused as `stale_binding`; a registration that is
-    /// proven by a pin older than the floor is dropped (returned for the caller to close), so a
-    /// leaked key stops serving as soon as the owner's reset reaches this Edge.
-    pub fn set_agent_key_floors(&self, floors: HashMap<RoutingToken, u64>) -> Vec<H> {
+    /// scimbe/ct-agent#524: put the control plane's per-tunnel binding floors (`sha256(token)` ->
+    /// floor) in force. A floor only ever RISES here: for every tunnel the larger of what is held
+    /// and what is told wins, an answer with fewer entries lowers nothing, and an entry goes only
+    /// when its tunnel is gone for good (revoked). A control plane restored from an older database
+    /// can therefore not lift a reset. A binding issued at or before its tunnel's floor is refused
+    /// as `stale_binding`; a registration proven by a pin at or below the floor is dropped
+    /// (returned for the caller to close), so a leaked key stops serving as soon as the owner's
+    /// reset reaches this Edge.
+    pub fn merge_agent_key_floors(&self, floors: HashMap<[u8; 32], u64>) -> Vec<H> {
         let _guard = self.registration_lock.lock_safe();
-        *self.agent_key_floors.lock_safe() = floors.clone();
+        {
+            let mut held = self.agent_key_floors.lock_safe();
+            for (hash, floor) in floors {
+                let e = held.entry(hash).or_insert(0);
+                *e = (*e).max(floor);
+            }
+            // Gone for good: a revoked token never registers again, its floor is dead weight.
+            for token in self.revoked.read_safe().iter() {
+                held.remove(&agent_key_token_hash(token));
+            }
+        }
+        let tokens: Vec<RoutingToken> = self.agent_pins.lock_safe().keys().cloned().collect();
         let mut removed: Vec<H> = Vec::new();
-        for (token, floor) in floors {
+        for token in tokens {
+            let floor = self.agent_key_floor_for(&token);
+            if floor == 0 {
+                continue;
+            }
             let stale_ids: HashSet<u64> = {
                 let mut pins = self.agent_pins.lock_safe();
                 match pins.get_mut(&token) {
@@ -3293,7 +3345,26 @@ impl<H: Clone> EdgeState<H> {
 
     /// The floor of `token`'s tunnel, `0` when the control plane set none.
     pub fn agent_key_floor_for(&self, token: &RoutingToken) -> u64 {
-        self.agent_key_floors.lock_safe().get(token).copied().unwrap_or(0)
+        self.agent_key_floors.lock_safe().get(&agent_key_token_hash(token)).copied().unwrap_or(0)
+    }
+
+    /// Every floor held, for the state file and for telling the control plane what this Edge knows.
+    pub fn agent_key_floors_snapshot(&self) -> Vec<([u8; 32], u64)> {
+        self.agent_key_floors.lock_safe().iter().map(|(h, f)| (*h, *f)).collect()
+    }
+
+    /// The highest control-plane generation seen; only rises.
+    pub fn agent_key_generation(&self) -> u64 {
+        self.agent_key_generation.load(Ordering::Relaxed)
+    }
+
+    pub fn note_agent_key_generation(&self, generation: u64) {
+        self.agent_key_generation.fetch_max(generation, Ordering::Relaxed);
+    }
+
+    /// The issuers the control plane announced last (for the state file).
+    pub fn agent_key_cp_issuers(&self) -> Vec<[u8; 32]> {
+        self.agent_key_cp_issuers.lock_safe().clone()
     }
 
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N4) --
@@ -4360,7 +4431,7 @@ mod tests {
             .register_with_candidate_checked(t.clone(), 10, cand(1), AgentKeyMode::Enforce, Some(proof(1, 100)), None)
             .expect("pinned");
         // The owner resets the agent key at 150: the live registration under the old pin goes.
-        let removed = state.set_agent_key_floors(HashMap::from([(t.clone(), 150)]));
+        let removed = state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), 150)]));
         assert_eq!(removed, vec![10], "the registration proven by the old pin is handed back to close");
         assert_eq!(state.route(&t), None);
         // The old key's binding is refused -- the pin is gone, so only the floor says no.
@@ -4383,8 +4454,25 @@ mod tests {
         state
             .register_with_candidate_checked(other.clone(), 20, cand(3), AgentKeyMode::Enforce, Some(proof(3, 100)), None)
             .expect("other tunnel");
-        assert!(state.set_agent_key_floors(HashMap::new()).is_empty());
-        assert_eq!(state.agent_key_floor_for(&t), 0);
+        // An answer without the tunnel, or with a lower floor, lowers nothing (a restored older
+        // control-plane database cannot lift a reset); only a revoked tunnel's entry goes.
+        assert!(state.merge_agent_key_floors(HashMap::new()).is_empty());
+        assert_eq!(state.agent_key_floor_for(&t), 150);
+        assert!(state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), 90)])).is_empty());
+        assert_eq!(state.agent_key_floor_for(&t), 150, "a smaller floor does not lower the held one");
+        assert_eq!(
+            state.register_with_candidate_checked(t.clone(), 14, cand(1), AgentKeyMode::Enforce, Some(proof(1, 100)), None),
+            Err(AgentKeyReason::StaleBinding)
+        );
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), 400)]));
+        assert_eq!(state.agent_key_floor_for(&t), 400, "a larger one raises it");
+        state.revoke_token(&t);
+        state.merge_agent_key_floors(HashMap::new());
+        assert_eq!(state.agent_key_floor_for(&t), 0, "the tunnel is gone for good: its entry goes");
+        assert!(state.agent_key_floor_for(&other) == 0);
+        state.note_agent_key_generation(5);
+        state.note_agent_key_generation(3);
+        assert_eq!(state.agent_key_generation(), 5, "the generation only rises");
     }
 
     #[test]
