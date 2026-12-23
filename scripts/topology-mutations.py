@@ -55,7 +55,7 @@ for old in [
 ]:
     m(rev, old, "if false {")
 m(rev, "let Some(next) = state.number.checked_add(1) else { return Err(ChainError::NumberOverflow) };", "let next = state.number.wrapping_add(1);")
-m(rev, "let now = state.clock(now);\n\n    // Who signed", "let now = now;\n\n    // Who signed", "accept forgets the highest time seen")
+m(rev, "let now = state.clock(now).map_err(ChainError::ClockBehind)?;\n\n    // Who signed", "let now = now;\n\n    // Who signed", "accept forgets the highest time seen")
 m(rev, "if now.saturating_add(MAX_SKEW_SECS) < self.seen {", "if false {", "a clock set back past signed time is served")
 m(rev, "Ok(now.max(self.seen))", "Ok(now)", "the clock may go back inside the skew without a floor")
 m(rev, "seen: state.seen.max(rev.issued_at),", "seen: state.seen,", "revisions do not raise the signed time")
@@ -141,7 +141,7 @@ for old in [
 # lease.rs
 ls = "lease.rs"
 m(ls, "delegation.verify(state.genesis(), KeyRole::Lease, now).map_err(LeaseError::Delegation)?;", "let _ = delegation.verify(state.genesis(), KeyRole::Lease, now);")
-m(ls, "let now = state.clock(now);", "let now = now;", "lease forgets the highest time seen")
+m(ls, "let now = state.clock(now).map_err(|c| LeaseError::ClockBehind(c.seen))?;", "let now = now;", "lease forgets the highest time seen")
 m(ls, "issuer_end = issuer_end.max(r.body.not_after);", "issuer_end = issuer_end;", "renewal does not extend")
 m(ls, "if r.body.key.fingerprint() != *state.issuer() || r.body.epoch != state.epoch() {", "if false {")
 m(ls, "r.verify(state.genesis(), KeyRole::Issuer, now).map_err(LeaseError::Delegation)?;", "let _ = r.verify(state.genesis(), KeyRole::Issuer, now);")

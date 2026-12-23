@@ -853,9 +853,20 @@ fn time_rises_only_from_signed_times_and_a_clock_set_back_past_them_is_refused()
     let (l2, d2) = lease_for(&w, &s2, 4);
     let ok = verify_lease(&s2, &l2, &d2, None, NOW + 10).unwrap();
     assert_eq!(ok.state.seen(), s2.seen().max(l2.body.issued_at));
+    // A proof signed later than anything taken in raises `seen` to its date; an older one does not lower it.
+    let newer = SignedLease::sign(&key(4), Lease { issued_at: NOW + 200, valid_until: NOW + DAY, ..l2.body.clone() }, [6; 32]);
+    let raised = verify_lease(&s2, &newer, &d2, None, NOW + 250).unwrap().state;
+    assert_eq!(raised.seen(), s2.seen().max(NOW + 200));
+    let older = SignedLease::sign(&key(4), Lease { issued_at: NOW - 500, valid_until: NOW + DAY, ..l2.body.clone() }, [6; 32]);
+    assert_eq!(verify_lease(&raised, &older, &d2, None, NOW + 250).unwrap().state.seen(), raised.seen());
     // A call with a far-ahead clock finds the proof expired, and hands back no state with that time.
     assert!(verify_lease(&s2, &l2, &d2, None, far).is_err());
     assert!(verify_lease(&s2, &l2, &d2, None, NOW + 10).is_ok(), "nothing was pinned");
+
+    // A revision dated a little before the newest one (inside the skew) does not lower `seen`.
+    let mut d = draft(&w, &s2);
+    d.body.issued_at = s2.seen().saturating_sub(100);
+    assert_eq!(accept(&s2, &d.seal(), NOW + 60).unwrap().seen(), s2.seen());
 
     // A clock set back past the newest signed time (beyond the skew) is refused everywhere.
     let mut d = draft(&w, &s2);
