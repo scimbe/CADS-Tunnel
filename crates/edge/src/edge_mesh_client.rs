@@ -341,6 +341,10 @@ pub async fn fetch_revoked_tokens(cp_url: &str, admin_token: &[u8; 32]) -> Revoc
 #[derive(Serialize, Deserialize)]
 struct AgentKeyStateResp {
     issuers: Vec<String>,
+    /// The public key the notes are signed with (hex). Not the issuer key: it lives in the control
+    /// plane's database, so notes outlive a change of the issuer key.
+    #[serde(default)]
+    note_key: Option<String>,
     #[serde(default)]
     db: Option<AgentKeyDbNote>,
     floors: Vec<AgentKeyFloorEntry>,
@@ -358,6 +362,7 @@ struct AgentKeyFloorEntry {
     token_hash: String,
     floor: u64,
     seq: u64,
+    change: String,
     sig: String,
 }
 
@@ -384,11 +389,12 @@ fn agent_key_snapshot(state: &crate::state::EdgeState<quinn::Connection>) -> Age
     let mut floors: Vec<AgentKeyFloorEntry> = state
         .agent_key_floors_snapshot()
         .into_iter()
-        .map(|(h, n)| AgentKeyFloorEntry { token_hash: hex(&h), floor: n.floor, seq: n.seq, sig: hex(&n.sig) })
+        .map(|(h, n)| AgentKeyFloorEntry { token_hash: hex(&h), floor: n.floor, seq: n.seq, change: hex(&n.change), sig: hex(&n.sig) })
         .collect();
     floors.sort_by(|a, b| a.token_hash.cmp(&b.token_hash));
     AgentKeyStateResp {
         issuers: state.agent_key_cp_issuers().iter().map(|k| hex(k)).collect(),
+        note_key: state.agent_key_note_key().map(|k| hex(&k)),
         db: state.agent_key_db_note().map(|d| AgentKeyDbNote { id: hex(&d.id), counter: d.counter, sig: hex(&d.sig) }),
         floors,
     }
@@ -396,27 +402,54 @@ fn agent_key_snapshot(state: &crate::state::EdgeState<quinn::Connection>) -> Age
 
 /// Merge a state (a control-plane answer or the state file) into `state`: issuer keys replace the
 /// announced ones, a floor note replaces the held one only with a higher `seq`, the database note
-/// only with a higher counter.
+/// only with a higher counter. Every note is verified against the note key of the same document
+/// first and dropped when it does not verify (a damaged or edited file keeps nothing it cannot
+/// prove); without a note key or a verifying database note no note is taken at all.
 fn apply_agent_key_state(body: &str, state: &crate::state::EdgeState<quinn::Connection>) -> Result<AgentKeySync, String> {
     let body: AgentKeyStateResp = serde_json::from_str(body).map_err(|e| format!("answer unreadable: {e}"))?;
     let issuers: Vec<[u8; 32]> = body.issuers.iter().filter_map(|k| hex_decode_32(k)).collect();
-    let floors: std::collections::HashMap<[u8; 32], crate::state::FloorNote> = body
-        .floors
-        .iter()
-        .filter_map(|f| {
-            let sig = <[u8; 64]>::try_from(ct_common::hex::decode(&f.sig)?).ok()?;
-            Some((hex_decode_32(&f.token_hash)?, crate::state::FloorNote { floor: f.floor, seq: f.seq, sig }))
-        })
-        .collect();
+    let note_key = body.note_key.as_deref().and_then(hex_decode_32);
+    let db: Option<crate::state::DbNote> = (|| {
+        let d = body.db.as_ref()?;
+        let note = crate::state::DbNote {
+            id: ct_common::hex::decode(&d.id).and_then(|v| <[u8; 16]>::try_from(v).ok())?,
+            counter: d.counter,
+            sig: ct_common::hex::decode(&d.sig).and_then(|v| <[u8; 64]>::try_from(v).ok())?,
+        };
+        ct_common::agent_binding::verify_note(&[note_key?], &ct_common::agent_binding::db_note_bytes(&note.id, note.counter), &note.sig)
+            .then_some(note)
+    })();
+    let mut dropped = body.db.is_some() as usize - db.is_some() as usize;
+    let mut floors: std::collections::HashMap<[u8; 32], crate::state::FloorNote> = std::collections::HashMap::new();
+    for f in &body.floors {
+        let note = (|| {
+            let h = hex_decode_32(&f.token_hash)?;
+            let n = crate::state::FloorNote {
+                floor: f.floor,
+                seq: f.seq,
+                change: ct_common::hex::decode(&f.change).and_then(|v| <[u8; 16]>::try_from(v).ok())?,
+                sig: ct_common::hex::decode(&f.sig).and_then(|v| <[u8; 64]>::try_from(v).ok())?,
+            };
+            let bytes = ct_common::agent_binding::floor_note_bytes(&db.as_ref()?.id, &h, n.floor, n.seq, &n.change);
+            ct_common::agent_binding::verify_note(&[note_key?], &bytes, &n.sig).then_some((h, n))
+        })();
+        match note {
+            Some((h, n)) => {
+                floors.insert(h, n);
+            }
+            None => dropped += 1,
+        }
+    }
+    if dropped > 0 {
+        eprintln!("ct-edge: agent-key state: dropped {dropped} note(s) that do not verify against the control plane's note key");
+    }
+    if let (Some(key), Some(_)) = (note_key, &db) {
+        state.set_agent_key_note_key(key);
+    }
     let n_issuers = issuers.len();
     state.set_agent_key_cp_issuers(issuers);
-    if let Some(d) = &body.db {
-        if let (Some(id), Some(sig)) = (
-            ct_common::hex::decode(&d.id).and_then(|v| <[u8; 16]>::try_from(v).ok()),
-            ct_common::hex::decode(&d.sig).and_then(|v| <[u8; 64]>::try_from(v).ok()),
-        ) {
-            state.note_agent_key_db(crate::state::DbNote { id, counter: d.counter, sig });
-        }
+    if let Some(note) = db {
+        state.note_agent_key_db(note);
     }
     let removed = state.merge_agent_key_floors(floors);
     let closed = removed.len();
@@ -723,23 +756,34 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A control-plane answer: `floors` are `(token, floor, seq)`; the signatures are placeholders
-    /// (the Edge keeps them as given, the control plane is the one that checks them).
+    /// The key the test control plane signs its notes with.
+    fn note_signer() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[0x42; 32])
+    }
+
+    /// A control-plane answer: `floors` are `(token, floor, seq)`, signed as the control plane
+    /// does (database id 07..07, the change id is `seq` repeated).
     fn state_body(issuer: &str, counter: u64, floors: &[([u8; 32], u64, u64)]) -> String {
-        let sig = "5a".repeat(64);
+        use ct_common::agent_binding::{db_note_bytes, floor_note_bytes, sign_note};
+        let key = note_signer();
+        let id = [7u8; 16];
         let f: Vec<String> = floors
             .iter()
             .map(|(t, f, q)| {
-                format!(
-                    r#"{{"token_hash":"{}","floor":{f},"seq":{q},"sig":"{sig}"}}"#,
-                    hex(&crate::state::agent_key_token_hash(&ct_common::RoutingToken(*t)))
-                )
+                let h = crate::state::agent_key_token_hash(&ct_common::RoutingToken(*t));
+                let change = [*q as u8; 16];
+                let sig = hex(&sign_note(&key, &floor_note_bytes(&id, &h, *f, *q, &change)));
+                format!(r#"{{"token_hash":"{}","floor":{f},"seq":{q},"change":"{}","sig":"{sig}"}}"#, hex(&h), hex(&change))
             })
             .collect();
+        let dsig = hex(&sign_note(&key, &db_note_bytes(&id, counter)));
+        let junk = "5a".repeat(64);
         format!(
-            r#"{{"issuers":["{issuer}","zz"],"db":{{"id":"{}","counter":{counter},"sig":"{sig}"}},"floors":[{},{{"token_hash":"nothex","floor":9,"seq":1,"sig":"{sig}"}}]}}"#,
-            "07".repeat(16),
-            f.join(",")
+            r#"{{"issuers":["{issuer}","zz"],"note_key":"{}","db":{{"id":"{}","counter":{counter},"sig":"{dsig}"}},"floors":[{},{{"token_hash":"nothex","floor":9,"seq":1,"change":"{}","sig":"{junk}"}}]}}"#,
+            hex(&key.verifying_key().to_bytes()),
+            hex(&id),
+            f.join(","),
+            "00".repeat(16)
         )
     }
 
@@ -772,7 +816,8 @@ mod tests {
         let last = seen.lock().unwrap().last().cloned().unwrap();
         assert_eq!(last["db"]["counter"], 4);
         assert_eq!(last["floors"][0]["floor"], 1234);
-        assert_eq!(last["floors"][0]["sig"], "5a".repeat(64), "reported exactly as it was given");
+        assert_eq!(last["floors"][0]["change"], hex(&[4u8; 16]), "reported exactly as it was given");
+        assert_eq!(last["floors"][0]["sig"].as_str().unwrap().len(), 128);
         assert!(!last.to_string().contains(&"cd".repeat(32)), "hashes, never the token");
         // A restored older database answers with a lower floor, a lower generation and one entry fewer.
         *body.lock().unwrap() = state_body(&issuer, 2, &[([0xee; 32], 10, 2), ([0xcd; 32], 9_999_999, 3)]);
@@ -857,6 +902,44 @@ mod tests {
         std::fs::write(&file, "{not json").unwrap();
         assert!(matches!(boot_agent_key_state_with(dead, &secret, &bare, Some(&file)).await, AgentKeySync::Unavailable(_)));
         assert!(bare.agent_key_issuers().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The state file is read back note by note: what does not verify against the note key in it
+    /// is dropped (an edited floor, a note of another database), and no note is taken without a
+    /// database note that verifies.
+    #[tokio::test]
+    async fn a_state_file_keeps_only_the_notes_that_verify_524() {
+        let issuer = "ab".repeat(32);
+        let t = ct_common::RoutingToken([0xcd; 32]);
+        let u = ct_common::RoutingToken([0xce; 32]);
+        let good = state_body(&issuer, 4, &[([0xcd; 32], 777, 4), ([0xce; 32], 55, 3)]);
+        let dir = std::env::temp_dir().join(format!("agentkey-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |text: String| {
+            let state: crate::state::EdgeState<quinn::Connection> = crate::state::EdgeState::new();
+            let file = dir.join("s.json");
+            std::fs::write(&file, text).unwrap();
+            let _ = apply_agent_key_state(&std::fs::read_to_string(&file).unwrap(), &state);
+            state
+        };
+        let s = load(good.clone());
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_floor_for(&u)), (777, 55));
+        // One floor edited in the file: that note goes, the other stays.
+        let s = load(good.replace("\"floor\":777", "\"floor\":1"));
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_floor_for(&u)), (0, 55), "an edited note does not verify");
+        // The database note edited: no floor can be checked, none is taken.
+        let s = load(good.replace("\"counter\":4", "\"counter\":9"));
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_floor_for(&u)), (0, 0));
+        assert!(s.agent_key_db_note().is_none());
+        // A note key that is not the one the notes were signed with.
+        let other = hex(&ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes());
+        let s = load(good.replace(&hex(&note_signer().verifying_key().to_bytes()), &other));
+        assert_eq!((s.agent_key_floor_for(&t), s.agent_key_floor_for(&u)), (0, 0), "notes of another key are not taken");
+        // No note key at all.
+        let none = good.replacen(&format!(r#""note_key":"{}","#, hex(&note_signer().verifying_key().to_bytes())), "", 1);
+        assert_eq!(load(none).agent_key_floor_for(&t), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

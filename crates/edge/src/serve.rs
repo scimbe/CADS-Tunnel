@@ -12372,7 +12372,7 @@ mod tests {
                     1 => {
                         state.merge_agent_key_floors(std::collections::HashMap::from([(
                             crate::state::agent_key_token_hash(&token),
-                            crate::state::FloorNote { floor: issued_at + 5, seq: 1, sig: [0; 64] },
+                            crate::state::FloorNote { floor: issued_at + 5, seq: 1, change: [0; 16], sig: [0; 64] },
                         )]));
                         (agent_key_wire_049_register_v(&conn, &token, &token, &issuer, &agent, issued_at).await, AgentKeyReason::StaleBinding)
                     }

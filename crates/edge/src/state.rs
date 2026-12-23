@@ -657,6 +657,8 @@ impl AgentKeyAction {
 pub struct FloorNote {
     pub floor: u64,
     pub seq: u64,
+    /// The id of the change of the tunnel's key state this note is of.
+    pub change: [u8; 16],
     pub sig: [u8; 64],
 }
 
@@ -1239,6 +1241,9 @@ pub struct EdgeState<H> {
     agent_key_floors: Mutex<HashMap<[u8; 32], FloorNote>>,
     /// The control plane's last signed database note (see [`DbNote`]); kept and reported as given.
     agent_key_db: Mutex<Option<DbNote>>,
+    /// The public key the notes are signed with, as the control plane announced it (and the state
+    /// file holds it): what the state file's notes are checked against when it is loaded.
+    agent_key_note_key: Mutex<Option<[u8; 32]>>,
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N15): the
     /// agent-key policy -- default mode, the tunnels on `Enforce`, the file
     /// that set is reloaded from and the accepted issuers. Its own mutex, so a
@@ -1322,6 +1327,7 @@ impl<H: Clone> EdgeState<H> {
             agent_key_cp_issuers: Mutex::new(Vec::new()),
             agent_key_floors: Mutex::new(HashMap::new()),
             agent_key_db: Mutex::new(None),
+            agent_key_note_key: Mutex::new(None),
             agent_key_policy: Mutex::new(AgentKeyPolicy::default()),
             agent_key_enforce_proven: AtomicBool::new(false),
             active_tunnels_gauge: AtomicU64::new(0),
@@ -3389,8 +3395,22 @@ impl<H: Clone> EdgeState<H> {
         let mut held = self.agent_key_db.lock_safe();
         match *held {
             Some(have) if have.id == note.id && have.counter >= note.counter => {}
+            Some(have) if have.id != note.id => {
+                // Another database (the control plane was rebuilt): the floor notes of the old one
+                // mean nothing to it and would only be reported back to be ignored.
+                self.agent_key_floors.lock_safe().clear();
+                *held = Some(note);
+            }
             _ => *held = Some(note),
         }
+    }
+
+    pub fn agent_key_note_key(&self) -> Option<[u8; 32]> {
+        *self.agent_key_note_key.lock_safe()
+    }
+
+    pub fn set_agent_key_note_key(&self, key: [u8; 32]) {
+        *self.agent_key_note_key.lock_safe() = Some(key);
     }
 
     /// The issuers the control plane announced last (for the state file).
@@ -4314,7 +4334,7 @@ mod tests {
 
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049
     fn note(floor: u64, seq: u64) -> FloorNote {
-        FloorNote { floor, seq, sig: [0; 64] }
+        FloorNote { floor, seq, change: [0; 16], sig: [0; 64] }
     }
 
     fn proof(key: u8, issued_at: u64) -> ProvenKey {
@@ -4513,8 +4533,11 @@ mod tests {
         state.note_agent_key_db(db(1, 5));
         state.note_agent_key_db(db(1, 3));
         assert_eq!(state.agent_key_db_note().unwrap().counter, 5, "the counter of a database only rises");
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&other), note(50, 9))]));
+        assert_eq!(state.agent_key_floor_for(&other), 50);
         state.note_agent_key_db(db(2, 1));
         assert_eq!(state.agent_key_db_note().unwrap().id, [2; 16], "a rebuilt control plane says so itself");
+        assert_eq!(state.agent_key_floor_for(&other), 0, "and the old database's notes go with it");
     }
 
     #[test]

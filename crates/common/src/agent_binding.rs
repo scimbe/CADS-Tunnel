@@ -513,10 +513,16 @@ pub fn db_note_bytes(db_id: &DbId, counter: u64) -> Vec<u8> {
     Preimage::new(b"ct-agent-db-note:v1").fixed(db_id).u64(counter).finish()
 }
 
-/// "In database `db_id`, tunnel `token_hash` has floor `floor`, set at change number `seq`." A
-/// larger `seq` replaces a smaller one whatever the floors say (that is how a floor is lowered).
-pub fn floor_note_bytes(db_id: &DbId, token_hash: &[u8; 32], floor: u64, seq: u64) -> Vec<u8> {
-    Preimage::new(b"ct-agent-floor-note:v1").fixed(db_id).fixed(token_hash).u64(floor).u64(seq).finish()
+/// One change of a tunnel's key state (a first bind, a rotation, a reset, a transfer, an operator's
+/// floor): a random id the database made for it and remembers.
+pub type ChangeId = [u8; 16];
+
+/// "In database `db_id`, tunnel `token_hash` has floor `floor`; its key state last changed at
+/// change number `seq`, as change `change`." A larger `seq` replaces a smaller one whatever the
+/// floors say (that is how a floor is lowered). `change` is how a restore is proven: a database
+/// that never made that change is not the one that signed this -- whatever its counters say.
+pub fn floor_note_bytes(db_id: &DbId, token_hash: &[u8; 32], floor: u64, seq: u64, change: &ChangeId) -> Vec<u8> {
+    Preimage::new(b"ct-agent-floor-note:v2").fixed(db_id).fixed(token_hash).u64(floor).u64(seq).fixed(change).finish()
 }
 
 pub fn sign_note(signing_key: &SigningKey, bytes: &[u8]) -> [u8; 64] {
@@ -999,17 +1005,18 @@ mod tests {
         let issuers = [k.verifying_key().to_bytes()];
         let db = [7u8; 16];
         let th = [9u8; 32];
-        let f = sign_note(&k, &floor_note_bytes(&db, &th, 100, 5));
-        assert!(verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 5), &f));
-        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 101, 5), &f), "floor");
-        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 6), &f), "seq");
-        assert!(!verify_note(&issuers, &floor_note_bytes(&[8u8; 16], &th, 100, 5), &f), "another database");
-        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &[1u8; 32], 100, 5), &f), "another tunnel");
-        let g = sign_note(&other, &floor_note_bytes(&db, &th, 100, 5));
-        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 5), &g), "another key");
+        let f = sign_note(&k, &floor_note_bytes(&db, &th, 100, 5, &[1; 16]));
+        assert!(verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 5, &[1; 16]), &f));
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 101, 5, &[1; 16]), &f), "floor");
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 6, &[1; 16]), &f), "seq");
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 5, &[2; 16]), &f), "another change");
+        assert!(!verify_note(&issuers, &floor_note_bytes(&[8u8; 16], &th, 100, 5, &[1; 16]), &f), "another database");
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &[1u8; 32], 100, 5, &[1; 16]), &f), "another tunnel");
+        let g = sign_note(&other, &floor_note_bytes(&db, &th, 100, 5, &[1; 16]));
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 5, &[1; 16]), &g), "another key");
         // The two kinds never stand in for each other.
         let d = sign_note(&k, &db_note_bytes(&db, 5));
         assert!(verify_note(&issuers, &db_note_bytes(&db, 5), &d));
-        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 5, 0), &d));
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 5, 0, &[1; 16]), &d));
     }
 }
