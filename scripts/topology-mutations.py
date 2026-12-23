@@ -202,7 +202,7 @@ for old in [
     "if len > size - 4 || padded[4 + len..size].iter().any(|b| *b != 0) {",
     "if bucket_for(len)? != p.bucket {",
     "if recipients.is_empty() {",
-    "if recipients.len() > MAX_RECIPIENTS {\n        return Err(SealError::TooManyRecipients);\n    }\n    let bucket",
+    "if recipients.len() > MAX_RECIPIENTS {\n        return Err(SealError::TooManyRecipients);\n    }\n    if recipients.iter()",
     "if sorted.windows(2).any(|w| w[0].0 == w[1].0) {",
     "if len > MAX_PLAINTEXT {",
 ]:
@@ -211,7 +211,7 @@ for old in [
     m(sl, old, new, "seal: " + old[:60].replace("\n", " "))
 m(sl, "if e[..32] == my_fp {", "if true {", "seal: every entry taken as mine")
 m(sl, "Kind::from_byte(env[5]).ok_or(SealError::UnknownKind(env[5]))?", "Kind::from_byte(env[5]).unwrap_or(Kind::Slice)", "seal: unknown kind taken as slice")
-m(sl, "author.verify(SIG_DOMAIN, p.signed, &sig).map_err(|_| SealError::BadSignature)?;", "let _ = author.verify(SIG_DOMAIN, p.signed, &sig);", "seal: signature not checked")
+m(sl, "author.verify(SIG_DOMAIN, p.signed, &sig).map_err(|_| SealError::BadSignature)", "{ let _ = author.verify(SIG_DOMAIN, p.signed, &sig); Ok(()) }", "seal: signature not checked")
 m(sl, "len > size - 4 || padded", "len > size - 4 || false && padded", "seal: padding not checked")
 m(sl, "sorted.sort_by_key(|a| a.0);", "sorted.reverse();", "seal: recipients not sorted")
 m(sl, "len + 4 <= *b", "len + 4 < *b", "seal: bucket boundary")
@@ -227,6 +227,16 @@ m(sl, "h.update(author);\n    h.update(entries);", "h.update(author);", "seal: b
 m(sl, ".prologue(&binding)\n            .build_initiator()", ".build_initiator()", "seal: wrap without prologue")
 
 
+
+m(sl, "if !same(&key_commitment(&content_key, &p.header[..BASE_LEN]), &committed) {", "if false {", "seal: key commitment not checked")
+m(sl, "acc | (x ^ y)", "acc", "seal: commitment compare ignores the bytes")
+m(sl, "h.update(key);\n    h.update(base);", "h.update(base);", "seal: commitment not over the key")
+m(sl, "h.update(key);\n    h.update(base);", "h.update(key);", "seal: commitment not over the context")
+m(sl, "header[BASE_LEN..].copy_from_slice(&commitment);", "header[BASE_LEN..].copy_from_slice(&[0u8; 32]);", "seal: commitment not written")
+m(sl, "if recipients.iter().any(|r| low_order(&r.x25519)) {", "if false {", "seal: low-order recipient key accepted")
+m(sl, "if low_order(&sender_e) {", "if false {", "seal: low-order sender key accepted")
+m(sl, "!sk.diffie_hellman(&x25519_dalek::PublicKey::from(*pk)).was_contributory()", "false", "seal: no key counts as low order")
+m(sl, "check_signature(&p, author)?;\n    Ok(VerifiedHeader", "Ok(VerifiedHeader", "seal: verified header not verified")
 
 def main():
     only = sys.argv[1] if len(sys.argv) > 1 else ""

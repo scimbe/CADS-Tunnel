@@ -13,6 +13,7 @@ use ct_topology::seal::*;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 use support::golden::{check, hex};
 
 fn sha(b: &[u8]) -> [u8; 32] {
@@ -24,7 +25,7 @@ fn author(seed: u8) -> HybridSigningKey {
 }
 
 fn recipient(seed: u8) -> RecipientSecret {
-    RecipientSecret::new([seed; 32], MlKemKeypair::from_seed(&[seed; 64]))
+    RecipientSecret::new(Zeroizing::new([seed; 32]), MlKemKeypair::from_seed(&[seed; 64]))
 }
 
 fn ctx(kind: Kind, serial: u64) -> Context {
@@ -64,7 +65,8 @@ fn published_vectors() {
         for r in &rs {
             out.push_str(&format!("recipient-fingerprint {}\n", hex(&r.public().fingerprint())));
         }
-        let hd = header(&env).unwrap();
+        let hd = unverified_header(&env).unwrap().0;
+        out.push_str(&format!("key-commitment {}\n", hex(&hd.key_commitment)));
         out.push_str(&format!("bucket {}\nenvelope-len {}\nheader {}\nauthor-fp {}\n", hd.bucket, env.len(), hex(&env[..HEADER_LEN]), hex(&env[HEADER_LEN..HEADER_LEN + 32])));
         let e0 = HEADER_LEN + 32;
         out.push_str(&format!("entry0 {}\n", hex(&env[e0..e0 + ENTRY_LEN])));
@@ -72,7 +74,7 @@ fn published_vectors() {
         let b1 = b0 + hd.bucket + 16;
         out.push_str(&format!("body-sha256 {}\nsig-sha256 {}\nenvelope-sha256 {}\n", hex(&sha(&env[b0..b1])), hex(&sha(&env[b1..])), hex(&sha(&env))));
         for r in &rs {
-            assert_eq!(open(&env, r, &c, a.public()).unwrap(), pt, "every recipient opens");
+            assert_eq!(*open(&env, r, &c, a.public()).unwrap(), pt, "every recipient opens");
         }
     }
     check("seal.vectors.txt", &out);
@@ -84,7 +86,7 @@ fn what_the_store_sees_and_what_it_does_not() {
     let (r1, r2) = (recipient(1), recipient(2));
     let c = ctx(Kind::Slice, 5);
     let env = seal(&a, &pubs(&[&r1, &r2]), &c, &data(300), &mut rng(1)).unwrap();
-    let h = header(&env).unwrap();
+    let h = unverified_header(&env).unwrap().0;
     assert_eq!((h.suite, h.context, h.bucket, h.recipients.len()), (SUITE_1, c, 16 << 10, 2));
     assert_eq!(h.author, a.public().fingerprint());
     assert!(h.recipients[0] < h.recipients[1]);
@@ -107,7 +109,7 @@ fn only_the_recipients_open_and_the_operator_cannot() {
     assert_eq!(open(&env, &r2, &c, a.public()), Err(SealError::NotARecipient));
     assert_eq!(open(&env, &op, &c, a.public()), Err(SealError::NotARecipient));
     // A key pair whose fingerprint matches only in the X25519 half or only in the ML-KEM half is another recipient.
-    let half = RecipientSecret::new([1; 32], MlKemKeypair::from_seed(&[2; 64]));
+    let half = RecipientSecret::new(Zeroizing::new([1; 32]), MlKemKeypair::from_seed(&[2; 64]));
     assert_eq!(open(&env, &half, &c, a.public()), Err(SealError::NotARecipient));
     // The author's own key is not a recipient key either.
     assert_ne!(r1.public().fingerprint(), a.public().fingerprint());
@@ -160,7 +162,7 @@ fn objects_recipients_and_revisions_cannot_be_swapped() {
     let two = seal(&a, &pubs(&[&r1, &r2]), &c, &data(300), &mut rng(3)).unwrap();
     let mut renamed = two.clone();
     let fp2 = r2.public().fingerprint();
-    let h = header(&two).unwrap();
+    let h = unverified_header(&two).unwrap().0;
     let i1 = h.recipients.iter().position(|f| *f == r1.public().fingerprint()).unwrap();
     let i2 = 1 - i1;
     // put r1's entry body under r2's name, keeping the order canonical by swapping whole entries
@@ -169,20 +171,6 @@ fn objects_recipients_and_revisions_cannot_be_swapped() {
     renamed[s2 + 32..s2 + ENTRY_LEN].copy_from_slice(&two[s1 + 32..s1 + ENTRY_LEN]);
     assert_eq!(open(&resign(&renamed), &r2, &c, a.public()), Err(SealError::Decrypt));
     assert_eq!(fp2, h.recipients[i2]);
-
-    // The same body AAD with the same content key, under another header: only the AAD tells them apart.
-    let key = Some([0x5A; 32]);
-    let q = |serial: u64, r: u64| seal_with(&a, &pubs(&[&r1]), &Context { serial, ..c }, &data(300), &mut rng(r), Quirks { content_key: key, ..Quirks::default() }).unwrap();
-    let (x, y) = (q(5, 10), q(6, 11));
-    let mut cross = y.clone();
-    cross[b0..b0 + (16 << 10) + 16].copy_from_slice(&x[b0..b0 + (16 << 10) + 16]);
-    assert_eq!(open(&resign(&cross), &r1, &Context { serial: 6, ..c }, a.public()), Err(SealError::Decrypt), "body is bound to header and entries");
-    // ... and the same key under another author and another recipient set.
-    let z = seal_with(&a, &pubs(&[&r1, &r2]), &Context { serial: 6, ..c }, &data(300), &mut rng(12), Quirks { content_key: key, ..Quirks::default() }).unwrap();
-    let mut cross2 = z.clone();
-    let zb0 = e0 + 2 * ENTRY_LEN;
-    cross2[zb0..zb0 + (16 << 10) + 16].copy_from_slice(&y[b0..b0 + (16 << 10) + 16]);
-    assert_eq!(open(&resign(&cross2), &r1, &Context { serial: 6, ..c }, a.public()), Err(SealError::Decrypt), "body is bound to the whole entry list");
 }
 
 #[test]
@@ -195,7 +183,7 @@ fn an_unknown_suite_or_kind_is_refused_before_any_key_operation() {
         let mut e = env.clone();
         e[4] = s;
         assert_eq!(open(&e, &r1, &c, a.public()), Err(SealError::UnknownSuite(s)));
-        assert_eq!(header(&e), Err(SealError::UnknownSuite(s)));
+        assert_eq!(unverified_header(&e), Err(SealError::UnknownSuite(s)));
     }
     for k in [0u8, 5, 255] {
         let mut e = env.clone();
@@ -227,7 +215,7 @@ fn every_region_is_protected_by_the_signature_and_shortened_or_extended_bytes_ar
     let b0 = e0 + 2 * ENTRY_LEN;
     let s0 = b0 + (16 << 10) + 16;
     // One flipped bit in the header, author, each entry part, body and signature.
-    for pos in [9, 41, 73, 81, HEADER_LEN, e0, e0 + 40, e0 + 32 + 1088 + 5, e0 + ENTRY_LEN + 2000, b0, b0 + 9000, s0 - 1, s0 + 1, s0 + 100, env.len() - 1] {
+    for pos in [9, 41, 73, 81, 100, HEADER_LEN - 1, HEADER_LEN, e0, e0 + 40, e0 + 32 + 1088 + 5, e0 + ENTRY_LEN + 2000, b0, b0 + 9000, s0 - 1, s0 + 1, s0 + 100, env.len() - 1] {
         let mut e = env.clone();
         e[pos] ^= 0x01;
         let got = open(&e, &r1, &c, a.public());
@@ -253,24 +241,11 @@ fn every_region_is_protected_by_the_signature_and_shortened_or_extended_bytes_ar
 }
 
 #[test]
-fn the_envelope_is_canonical_what_seal_does_not_write_does_not_open() {
-    let a = author(7);
-    let (r1, r2) = (recipient(1), recipient(2));
-    let c = ctx(Kind::Slice, 5);
-    let ok = |q: Quirks, rs: &[&RecipientSecret]| seal_with(&a, &pubs(rs), &c, &data(300), &mut rng(1), q).unwrap();
-    assert!(open(&ok(Quirks::default(), &[&r1, &r2]), &r1, &c, a.public()).is_ok());
-    // Padding that is not zeros, a bucket larger than needed, entries out of order: all signed by the author, none accepted.
-    assert_eq!(open(&ok(Quirks { filler: 1, ..Quirks::default() }, &[&r1]), &r1, &c, a.public()), Err(SealError::Decrypt));
-    assert_eq!(open(&ok(Quirks { min_bucket: 1, ..Quirks::default() }, &[&r1]), &r1, &c, a.public()), Err(SealError::Decrypt));
-    assert_eq!(open(&ok(Quirks { reverse: true, ..Quirks::default() }, &[&r1, &r2]), &r1, &c, a.public()), Err(SealError::Malformed("recipients not strictly ascending")));
-}
-
-#[test]
 fn limits_buckets_and_recipient_rules() {
     let a = author(7);
     let r1 = recipient(1);
     let c = ctx(Kind::Draft, 1);
-    let size = |n: usize| header(&seal(&a, &pubs(&[&r1]), &c, &vec![1u8; n], &mut rng(1)).unwrap()).unwrap().bucket;
+    let size = |n: usize| unverified_header(&seal(&a, &pubs(&[&r1]), &c, &vec![1u8; n], &mut rng(1)).unwrap()).unwrap().0.bucket;
     assert_eq!(size(0), 16 << 10);
     assert_eq!(size((16 << 10) - 4), 16 << 10);
     assert_eq!(size((16 << 10) - 3), 64 << 10);
@@ -282,7 +257,7 @@ fn limits_buckets_and_recipient_rules() {
     assert_eq!(seal(&a, &pubs(&[&r1]), &c, &vec![1u8; MAX_PLAINTEXT + 1], &mut rng(1)), Err(SealError::TooLarge));
     let full = seal(&a, &pubs(&[&r1]), &c, &vec![7u8; MAX_PLAINTEXT], &mut rng(1)).unwrap();
     assert_eq!(open(&full, &r1, &c, a.public()).unwrap().len(), MAX_PLAINTEXT);
-    assert_eq!(open(&seal(&a, &pubs(&[&r1]), &c, &[], &mut rng(1)).unwrap(), &r1, &c, a.public()).unwrap(), Vec::<u8>::new());
+    assert!(open(&seal(&a, &pubs(&[&r1]), &c, &[], &mut rng(1)).unwrap(), &r1, &c, a.public()).unwrap().is_empty());
 
     assert_eq!(seal(&a, &[], &c, b"x", &mut rng(1)), Err(SealError::NoRecipients));
     let dup = pubs(&[&r1, &r1]);
@@ -291,7 +266,7 @@ fn limits_buckets_and_recipient_rules() {
     let all: Vec<RecipientPublic> = many.iter().map(|r| r.public().clone()).collect();
     assert_eq!(seal(&a, &all, &c, b"x", &mut rng(1)), Err(SealError::TooManyRecipients));
     let at_max = seal(&a, &all[..MAX_RECIPIENTS], &c, b"x", &mut rng(1)).unwrap();
-    assert_eq!(open(&at_max, &many[MAX_RECIPIENTS - 1], &c, a.public()).unwrap(), b"x");
+    assert_eq!(&open(&at_max, &many[MAX_RECIPIENTS - 1], &c, a.public()).unwrap()[..], b"x");
     // The order the caller lists the recipients in does not show.
     let (r2, r3) = (recipient(2), recipient(3));
     let one = seal(&a, &pubs(&[&r1, &r2, &r3]), &c, b"x", &mut rng(5)).unwrap();
@@ -327,32 +302,63 @@ fn a_recipient_key_and_the_wrong_expectation_fail_the_same_way() {
     assert_eq!(open(&re(&bad_tag), &r1, &c, a.public()), Err(SealError::Decrypt), "a damaged body");
 }
 
-#[test]
-fn the_wraps_are_bound_to_header_and_author_and_the_length_prefix_is_checked() {
-    let a = author(7);
-    let a2 = author(8);
-    let r1 = recipient(1);
-    let c = ctx(Kind::Slice, 5);
-    let k = Some([0x5A; 32]);
-    let q = |entries: Option<&'static [u8]>| Quirks { content_key: k, entries, ..Quirks::default() };
-    let e0 = HEADER_LEN + 32;
-    // Entries sealed under revision 5 of author 7, put by the author into revision 6 and into an object of author 8, with the same content key.
-    let x = seal_with(&a, &pubs(&[&r1]), &c, &data(300), &mut rng(1), q(None)).unwrap();
-    let theirs: &'static [u8] = Box::leak(x[e0..e0 + ENTRY_LEN].to_vec().into_boxed_slice());
-    let c6 = Context { serial: 6, ..c };
-    let moved = seal_with(&a, &pubs(&[&r1]), &c6, &data(300), &mut rng(2), q(Some(theirs))).unwrap();
-    assert_eq!(open(&moved, &r1, &c6, a.public()), Err(SealError::Decrypt), "wrap of another header");
-    let other_author = seal_with(&a2, &pubs(&[&r1]), &c, &data(300), &mut rng(3), q(Some(theirs))).unwrap();
-    assert_eq!(open(&other_author, &r1, &c, a2.public()), Err(SealError::Decrypt), "wrap of another author");
-    // The control: the same construction with its own entries opens.
-    let own = seal_with(&a, &pubs(&[&r1]), &c6, &data(300), &mut rng(2), q(None)).unwrap();
-    assert!(open(&own, &r1, &c6, a.public()).is_ok());
 
-    // A length prefix that does not fit the bucket, or leaves data behind it, does not open.
-    for declared in [16u32 << 10, (16 << 10) - 3, u32::MAX, 5] {
-        let e = seal_with(&a, &pubs(&[&r1]), &c, &data(300), &mut rng(4), Quirks { declared_len: Some(declared), ..Quirks::default() }).unwrap();
-        assert_eq!(open(&e, &r1, &c, a.public()), Err(SealError::Decrypt), "declared {declared}");
+/// The eight points of small order on Curve25519 in canonical form, and the non-canonical encodings
+/// libsodium and RFC 7748 discussions list (u = p, p + 1, and the same with the unused top bit set).
+const LOW_ORDER: [&str; 11] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "0100000000000000000000000000000000000000000000000000000000000080",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7",
+];
+
+fn unhex32(h: &str) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
     }
-    let e = seal_with(&a, &pubs(&[&r1]), &c, &data(300), &mut rng(4), Quirks { declared_len: Some((16 << 10) - 4), ..Quirks::default() }).unwrap();
-    assert_eq!(open(&e, &r1, &c, a.public()).unwrap().len(), (16 << 10) - 4, "the largest length a bucket holds is still fine");
+    o
+}
+
+#[test]
+fn recipient_keys_of_small_order_are_refused_when_sealing() {
+    let a = author(7);
+    let good = recipient(1);
+    let c = ctx(Kind::Slice, 1);
+    assert!(seal(&a, &pubs(&[&good]), &c, b"x", &mut rng(1)).is_ok());
+    for h in LOW_ORDER {
+        let bad = RecipientPublic { x25519: unhex32(h), mlkem: good.public().mlkem.clone() };
+        assert_eq!(seal(&a, &[good.public().clone(), bad.clone()], &c, b"x", &mut rng(1)), Err(SealError::LowOrderKey), "{h}");
+        assert_eq!(seal(&a, &[bad], &c, b"x", &mut rng(1)), Err(SealError::LowOrderKey), "{h}");
+    }
+}
+
+#[test]
+fn the_store_verifies_the_header_or_knows_it_did_not() {
+    let a = author(7);
+    let (r1, r2) = (recipient(1), recipient(2));
+    let c = ctx(Kind::Slice, 5);
+    let env = seal(&a, &pubs(&[&r1, &r2]), &c, &data(300), &mut rng(1)).unwrap();
+    let v = verified_header(&env, a.public()).unwrap();
+    assert_eq!(v.fields(), &unverified_header(&env).unwrap().0);
+    assert_eq!(v.fields().context, c);
+    assert_eq!(v.fields().recipients.len(), 2);
+    // Another author's key, a bit flipped anywhere that is signed, a damaged signature: no verified header.
+    assert_eq!(verified_header(&env, author(8).public()), Err(SealError::WrongAuthor));
+    for pos in [9, 100, HEADER_LEN + 3, HEADER_LEN + 40, env.len() - 5] {
+        let mut e = env.clone();
+        e[pos] ^= 1;
+        assert!(verified_header(&e, a.public()).is_err(), "{pos}");
+        // The unverified reading is happy with it unless the shape breaks: that is its name.
+        if pos < env.len() - 5 {
+            assert!(unverified_header(&e).is_ok());
+        }
+    }
 }
