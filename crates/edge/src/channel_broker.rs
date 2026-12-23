@@ -1022,7 +1022,9 @@ where
     };
     // Per-grant revocation list. Fail-closed: an unreadable list refuses the join (the
     // agent retries), a revoked digest is a definitive refusal.
-    match crate::grant_revocation::admission_verdict(&req.grant.grant.channel, grant_digest).await {
+    // A v2 (`legacy-forward`) join needs a readable list; a v1 join keeps the classic rule.
+    let require_list = wrap.is_some() || crate::grant_revocation::require_list_configured();
+    match crate::grant_revocation::admission_verdict_for(&req.grant.grant.channel, grant_digest, require_list).await {
         crate::grant_revocation::AdmissionVerdict::Allowed => {}
         crate::grant_revocation::AdmissionVerdict::Revoked => {
             return Err(DefinitiveJoinRefusal::boxed(

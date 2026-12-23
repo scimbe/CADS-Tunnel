@@ -75,12 +75,47 @@ pub enum AdmissionVerdict {
     Unreadable,
 }
 
-/// Admission check: is the grant with `digest` on `channel` revoked?
+/// Operator switch: with `CT_EDGE_REVOCATION_REQUIRE_LIST=1` a classic (v1) join is refused
+/// too while the control plane's revocation endpoint answers "not supported" (404/405). Off by
+/// default because an older control plane really has no such endpoint.
+pub(crate) fn require_list_configured() -> bool {
+    require_list_from_env()
+}
+
+fn require_list_from_env() -> bool {
+    std::env::var("CT_EDGE_REVOCATION_REQUIRE_LIST").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+}
+
+/// Admission check: is the grant with `digest` on `channel` revoked? (Classic v1 join: an
+/// endpoint the control plane does not have means there is no list to consult, unless
+/// `CT_EDGE_REVOCATION_REQUIRE_LIST` says otherwise.)
 pub async fn admission_verdict(channel: &ChannelId, digest: [u8; 32]) -> AdmissionVerdict {
-    let Some(src) = current() else { return AdmissionVerdict::Allowed };
-    match src.revoked_among(*channel, vec![digest]).await {
+    admission_verdict_for(channel, digest, require_list_from_env()).await
+}
+
+/// [`admission_verdict`] with the "a list is required" decision made by the caller. A
+/// `legacy-forward` (v2) join passes `true`: it is promised never to be admitted without a
+/// revocation list (wrap_admission.rs), so a control plane that answers "unsupported" -- a rolling
+/// deploy, an older build behind a proxy -- must refuse it instead of letting every digest through
+/// for the next five minutes.
+pub async fn admission_verdict_for(channel: &ChannelId, digest: [u8; 32], require_list: bool) -> AdmissionVerdict {
+    let Some(src) = current() else {
+        return if require_list { AdmissionVerdict::Unreadable } else { AdmissionVerdict::Allowed };
+    };
+    verdict_of(src.revoked_among(*channel, vec![digest]).await, digest, require_list)
+}
+
+/// The verdict for one lookup result (pure).
+fn verdict_of(
+    result: Result<Vec<[u8; 32]>, RevocationLookupError>,
+    digest: [u8; 32],
+    require_list: bool,
+) -> AdmissionVerdict {
+    match result {
         Ok(v) if v.contains(&digest) => AdmissionVerdict::Revoked,
-        Ok(_) | Err(RevocationLookupError::Unsupported) => AdmissionVerdict::Allowed,
+        Ok(_) => AdmissionVerdict::Allowed,
+        Err(RevocationLookupError::Unsupported) if require_list => AdmissionVerdict::Unreadable,
+        Err(RevocationLookupError::Unsupported) => AdmissionVerdict::Allowed,
         Err(RevocationLookupError::Unreadable) => AdmissionVerdict::Unreadable,
     }
 }
@@ -284,6 +319,23 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn a_join_that_requires_the_list_is_refused_while_the_endpoint_is_unsupported_8() {
+        let d = [1u8; 32];
+        assert_eq!(
+            verdict_of(Err(RevocationLookupError::Unsupported), d, false),
+            AdmissionVerdict::Allowed,
+            "a classic join keeps the rule: no endpoint, no list"
+        );
+        assert_eq!(
+            verdict_of(Err(RevocationLookupError::Unsupported), d, true),
+            AdmissionVerdict::Unreadable,
+            "a legacy-forward join is never admitted on the strength of an endpoint that is not there"
+        );
+        assert_eq!(verdict_of(Ok(vec![d]), d, true), AdmissionVerdict::Revoked);
+        assert_eq!(verdict_of(Ok(vec![]), d, true), AdmissionVerdict::Allowed);
     }
 
     #[tokio::test]
