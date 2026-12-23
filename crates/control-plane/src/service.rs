@@ -2412,6 +2412,41 @@ struct EdgeReq {
     b: String,
 }
 
+/// The channel an edge `a`--`b` of topology `id` names (derived from the topology's operator key,
+/// only once one is bound), and the holders among `a`/`b` the channel owner removed from it.
+/// `None` when nothing is removed.
+fn removed_holders_named_by_edge(
+    state: &AuthedTopologyState,
+    id: &str,
+    a: &str,
+    b: &str,
+    channel: Option<ChannelId>,
+) -> Result<Option<(ChannelId, Vec<[u8; 32]>)>, (StatusCode, String)> {
+    let (Some(ha), Some(hb)) = (hex_decode_32(a), hex_decode_32(b)) else {
+        return Ok(None);
+    };
+    let cid = match channel {
+        Some(c) => c,
+        None => {
+            let Some(op) = state
+                .topologies
+                .operator(id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            ct_common::channel::channel_id_for_link(&op, &ha, &hb)
+        }
+    };
+    let mut named = Vec::new();
+    for h in [ha, hb] {
+        if state.channels.is_removed_member(&cid, &h).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+            named.push(h);
+        }
+    }
+    Ok((!named.is_empty()).then_some((cid, named)))
+}
+
 async fn topology_add_edge(
     State(state): State<AuthedTopologyState>,
     headers: HeaderMap,
@@ -2421,6 +2456,19 @@ async fn topology_add_edge(
     let (subject, email) = topology_actor_of(&state.session_key, &state.verifier, &headers)?;
     crate::topology::validate_agent_id(&req.a).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     crate::topology::validate_agent_id(&req.b).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // An edge that names someone the channel owner removed is a decision about that person. Drawn
+    // after the removal by the owner it takes them back; a collaborator may not make it.
+    let removed = removed_holders_named_by_edge(&state, &id, &req.a, &req.b, None)?;
+    let is_owner = state.topologies.topology(&id).ok().flatten().is_some_and(|t| t.owner == subject);
+    if removed.is_some() && !is_owner {
+        // Only people who can see the topology learn this much.
+        if viewable_topology(&state, &subject, email.as_deref(), &id).is_ok() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "this link names a member the channel owner removed; only the topology owner can draw it again".to_string(),
+            ));
+        }
+    }
     // #107-complex: owner OR shared collaborator may wire an edge.
     let added = state
         .topologies
@@ -2428,6 +2476,20 @@ async fn topology_add_edge(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // false → the caller can't edit the topology, a self-loop, or a duplicate edge.
     if added {
+        if let Some((cid, holders)) = removed {
+            if !state
+                .channels
+                .clear_removed_marks(&cid, &subject, &holders)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                // The topology owner is not the channel's owner: the mark stands, and the edge
+                // alone does not admit anyone (the mark is checked first).
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "the link was drawn, but a member on it was removed by the channel owner and stays out until that owner takes them back".to_string(),
+                ));
+            }
+        }
         Ok(StatusCode::OK)
     } else {
         Err((StatusCode::CONFLICT, "edge not added (no edit access, self-loop, or duplicate)".to_string()))
@@ -2522,6 +2584,17 @@ async fn topology_edge_channel(
         .set_edge_channel(&subject, &id, &req.a, &req.b, channel_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if ok {
+        // Re-assigning an edge to a channel is the owner's deliberate act too: it takes back
+        // whoever it names that was removed from that channel (existing edges never do).
+        if let Some(raw) = channel_id {
+            let cid = ChannelId(raw);
+            if let Some((cid, holders)) = removed_holders_named_by_edge(&state, &id, &req.a, &req.b, Some(cid))? {
+                state
+                    .channels
+                    .clear_removed_marks(&cid, &subject, &holders)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+        }
         let detail = format!(
             "edge={}..{} channel={}",
             req.a.to_ascii_lowercase(),
@@ -15539,5 +15612,82 @@ mod tests {
         assert!(channels.add_member(&ab, "owner", &b, &[7u8; 32], &[0u8; 64]).unwrap());
         assert!(!channels.is_removed_member(&ab, &b).unwrap());
         assert!(holder_authorized(&channels, &topologies, &ab, &b).unwrap());
+    }
+
+    #[tokio::test]
+    async fn drawing_an_edge_that_names_a_removed_holder_is_the_owners_readmission_only() {
+        // AP-03: an edge drawn AFTER a removal, by the topology/channel owner, takes the holder
+        // back; a collaborator gets an explanation and changes nothing; existing edges never do.
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use ed25519_dalek::{Signer, SigningKey};
+        use tower::ServiceExt;
+
+        let key = b"test-session-key".as_slice();
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+        let op_key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let op = op_key.verifying_key().to_bytes();
+        let a = SigningKey::from_bytes(&[0x52u8; 32]).verifying_key().to_bytes();
+        let b = SigningKey::from_bytes(&[0x53u8; 32]).verifying_key().to_bytes();
+        let c = SigningKey::from_bytes(&[0x54u8; 32]).verifying_key().to_bytes();
+        let d = SigningKey::from_bytes(&[0x55u8; 32]).verifying_key().to_bytes();
+        let tid = "tap03e";
+        assert!(topologies.create_topology("alice", tid, "net-ap03e").unwrap());
+        for k in [&a, &b, &c, &d] {
+            topologies.assign("alice", &hex_encode(k), tid).unwrap();
+        }
+        assert!(topologies.add_edge("alice", tid, &hex_encode(&a), &hex_encode(&b)).unwrap());
+        let proof = op_key.sign(&ct_common::channel::topology_operator_binding_bytes(tid, &op)).to_bytes();
+        assert!(topologies.set_operator("alice", tid, &op, &proof).unwrap());
+        assert!(topologies.share_add("alice", tid, "sam@example.com", 1).unwrap());
+        // `a` was a member of the channels of a--b, a--c and a--d and was removed from all three.
+        let ch = |x: &[u8; 32], y: &[u8; 32]| ct_common::channel::channel_id_for_link(&op, x, y);
+        for (x, y) in [(&a, &b), (&a, &c), (&a, &d)] {
+            assert!(channels.register_channel(&ch(x, y), &op, "alice").unwrap());
+            assert!(channels.add_member(&ch(x, y), "alice", &a, &[7u8; 32], &[0u8; 64]).unwrap());
+            assert!(channels.remove_member(&ch(x, y), "alice", &a).unwrap());
+        }
+        let app = authed_topology_router(
+            topologies.clone(),
+            OidcVerifierHandle::new(Some(Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct")))),
+            Arc::from(key),
+            channels.clone(),
+            Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap()),
+            None,
+        );
+        let alice = format!("ct_portal_session={}", crate::portal::sign_session_for_test(key, "alice"));
+        let sam = format!("ct_portal_session={}", crate::portal::sign_session_with_email_for_test(key, "sam", "sam@example.com"));
+        let draw = |cookie: &str, x: &[u8; 32], y: &[u8; 32]| {
+            let body = format!(r#"{{"a":"{}","b":"{}"}}"#, hex_encode(x), hex_encode(y));
+            app.clone().oneshot(
+                Request::post(format!("/me/topologies/{tid}/edges"))
+                    .header("content-type", "application/json")
+                    .header("cookie", cookie.to_string())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+
+        // The existing a--b edge does not bring `a` back.
+        assert!(channels.is_removed_member(&ch(&a, &b), &a).unwrap());
+        // A collaborator drawing a--c is told why and nothing changes.
+        let resp = draw(&sam, &a, &c).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let msg = String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 16).await.unwrap()).to_string();
+        assert!(msg.contains("removed") && msg.contains("topology owner"), "{msg}");
+        assert!(channels.is_removed_member(&ch(&a, &c), &a).unwrap());
+        assert!(!topologies.edges(tid).unwrap().iter().any(|(x, y)| x == &hex_encode(&c) || y == &hex_encode(&c)), "no edge was added");
+        // A collaborator may still draw an edge that names nobody removed (b--c).
+        assert_eq!(draw(&sam, &b, &c).await.unwrap().status(), StatusCode::OK);
+        // The owner drawing a--c readmits: that channel's mark is gone, the others stay.
+        assert_eq!(draw(&alice, &a, &c).await.unwrap().status(), StatusCode::OK);
+        assert!(!channels.is_removed_member(&ch(&a, &c), &a).unwrap());
+        assert!(channels.is_removed_member(&ch(&a, &b), &a).unwrap(), "the old edge a--b never cleared it");
+        assert!(channels.is_removed_member(&ch(&a, &d), &a).unwrap());
+        // Re-drawing the same edge again (a duplicate) is not a new decision.
+        assert!(channels.remove_member(&ch(&a, &c), "alice", &a).unwrap());
+        assert_eq!(draw(&alice, &a, &c).await.unwrap().status(), StatusCode::CONFLICT, "a duplicate edge");
+        assert!(channels.is_removed_member(&ch(&a, &c), &a).unwrap(), "a duplicate edge is no new decision");
     }
 }
