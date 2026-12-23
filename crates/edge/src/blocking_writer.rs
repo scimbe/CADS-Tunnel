@@ -14,7 +14,8 @@
 //! That only happens under a flood, and the metric is how an operator sees it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Mutex;
 
@@ -28,6 +29,9 @@ pub struct BlockingWriter<T: Send + 'static> {
     tx: Option<SyncSender<Msg<T>>>,
     name: &'static str,
     dropped: AtomicU64,
+    dropped_low: AtomicU64,
+    depth: Arc<AtomicUsize>,
+    low_limit: usize,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -54,12 +58,17 @@ impl<T: Send + 'static> BlockingWriter<T> {
         mut apply: impl FnMut(T) + Send + 'static,
     ) -> Self {
         let (tx, rx): (SyncSender<Msg<T>>, Receiver<Msg<T>>) = sync_channel(capacity);
+        let depth = Arc::new(AtomicUsize::new(0));
+        let depth_t = depth.clone();
         let handle = std::thread::Builder::new()
             .name(format!("ct-edge-{name}-writer"))
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        Msg::Item(t) => apply(t),
+                        Msg::Item(t) => {
+                            apply(t);
+                            depth_t.fetch_sub(1, Ordering::Relaxed);
+                        }
                         Msg::Barrier(done) => {
                             let _ = done.send(());
                         }
@@ -71,6 +80,9 @@ impl<T: Send + 'static> BlockingWriter<T> {
             tx: Some(tx),
             name,
             dropped: AtomicU64::new(0),
+            dropped_low: AtomicU64::new(0),
+            depth,
+            low_limit: capacity / 2,
             handle: Mutex::new(Some(handle)),
         }
     }
@@ -78,9 +90,11 @@ impl<T: Send + 'static> BlockingWriter<T> {
     /// Queue `item`; never blocks. `false` = the queue was full and the item was dropped.
     pub fn submit(&self, item: T) -> bool {
         let Some(tx) = &self.tx else { return false };
+        self.depth.fetch_add(1, Ordering::Relaxed);
         match tx.try_send(Msg::Item(item)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.depth.fetch_sub(1, Ordering::Relaxed);
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut g) = DROPPED_BY_STORE.lock() {
                     *g.get_or_insert_with(HashMap::new)
@@ -90,6 +104,27 @@ impl<T: Send + 'static> BlockingWriter<T> {
                 false
             }
         }
+    }
+
+    /// Like [`submit`](Self::submit) for items of LOW priority (work for sources the edge has
+    /// no standing with): refused once the queue is half full, so a flood of such items can
+    /// never use the half of the queue that established tunnels' items rely on. Counted in
+    /// the same dropped metric.
+    pub fn submit_low(&self, item: T) -> bool {
+        if self.depth.load(Ordering::Relaxed) >= self.low_limit {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.dropped_low.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut g) = DROPPED_BY_STORE.lock() {
+                *g.get_or_insert_with(HashMap::new).entry(self.name).or_insert(0) += 1;
+            }
+            return false;
+        }
+        self.submit(item)
+    }
+
+    /// Low-priority items dropped by this writer.
+    pub fn dropped_low(&self) -> u64 {
+        self.dropped_low.load(Ordering::Relaxed)
     }
 
     /// Items dropped by this writer.
@@ -135,6 +170,23 @@ mod tests {
         }
         w.flush();
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_flood_of_low_priority_items_cannot_crowd_out_normal_ones() {
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let g = gate.clone();
+        let w = BlockingWriter::new("t-low", 100, move |_: u32| {
+            drop(g.lock());
+        });
+        let low_ok = (0..1000).filter(|n| w.submit_low(*n)).count();
+        assert!(low_ok <= 51, "low items stop at half the queue, got {low_ok}");
+        let normal_ok = (0..40).filter(|n| w.submit(*n)).count();
+        assert_eq!(normal_ok, 40, "the other half stays available for established tunnels");
+        assert!(w.dropped_low() >= 949);
+        drop(held);
+        w.flush();
     }
 
     #[test]

@@ -1155,6 +1155,13 @@ pub struct EdgeState<H> {
     /// Set by [`set_tunnel_history_deferred`](Self::set_tunnel_history_deferred): every write to
     /// the store then goes through one ordered writer thread instead of running inline (on an
     /// async worker, under `registration_lock`). `None` = inline writes (tests).
+    /// Tokens that held a session for at least [`ESTABLISHED_AFTER_SECS`] in this process
+    /// (removed on idle eviction): their history/audit writes use the full queue; everyone
+    /// else's use only its first half, so a registration flood cannot hide itself by
+    /// crowding out real tunnels' rows.
+    established: Mutex<std::collections::HashSet<RoutingToken>>,
+    /// Tokens whose session-open was refused by a full queue (their later close/bytes are skipped).
+    unrecorded: Mutex<std::collections::HashSet<RoutingToken>>,
     history_writer: RwLock<Option<std::sync::Arc<crate::blocking_writer::BlockingWriter<crate::tunnel_history::HistoryOp>>>>,
     /// #776: per token, the `tunnel_bytes` value already written into the session
     /// history -- the flush loop and the close paths write only `tunnel_bytes -
@@ -1268,6 +1275,8 @@ impl<H: Clone> EdgeState<H> {
             connected_since: Mutex::new(HashMap::new()),
             last_seen: Mutex::new(HashMap::new()),
             tunnel_history: RwLock::new(None),
+            established: Mutex::new(std::collections::HashSet::new()),
+            unrecorded: Mutex::new(std::collections::HashSet::new()),
             history_writer: RwLock::new(None),
             flushed_bytes: Mutex::new(HashMap::new()),
             registration_lock: Mutex::new(()),
@@ -2305,17 +2314,36 @@ impl<H: Clone> EdgeState<H> {
         self.connected_since.lock_safe().entry(token.clone()).or_insert(now);
         self.last_seen.lock_safe().insert(token.clone(), now);
         if let Some(w) = self.history_writer() {
-            w.submit(crate::tunnel_history::HistoryOp::Open {
+            let op = crate::tunnel_history::HistoryOp::Open {
                 token_hex: crate::tunnel_history::routing_token_hex(token),
                 transport,
                 now: now as i64,
-            });
+            };
+            let queued = if self.is_established(token) { w.submit(op) } else { w.submit_low(op) };
+            if !queued {
+                self.unrecorded.lock_safe().insert(token.clone());
+            }
         } else if let Some(history) = self.tunnel_history() {
             let hex = crate::tunnel_history::routing_token_hex(token);
             if let Err(e) = history.open_session(&hex, transport, now as i64) {
                 eprintln!("ct-edge: tunnel history: failed to open a session row: {e} (#776)");
             }
         }
+    }
+
+    /// Seconds a session must last before its token counts as established.
+    const ESTABLISHED_AFTER_SECS: u64 = 60;
+
+    fn note_established_if_long(&self, token: &RoutingToken) {
+        let since = self.connected_since.lock_safe().get(token).copied();
+        if since.is_some_and(|t| Self::wall_now().saturating_sub(t) >= Self::ESTABLISHED_AFTER_SECS) {
+            self.established.lock_safe().insert(token.clone());
+        }
+    }
+
+    /// True once this token has held a session for a while: the edge has standing with it.
+    pub fn is_established(&self, token: &RoutingToken) -> bool {
+        self.established.lock_safe().contains(token)
     }
 
     /// Install the session history store AND move every write to it onto one ordered writer
@@ -2383,6 +2411,9 @@ impl<H: Clone> EdgeState<H> {
         if delta_in == 0 && delta_out == 0 {
             return false;
         }
+        if self.unrecorded.lock_safe().contains(token) {
+            return false; // no row to add to: its open was refused
+        }
         let hex = crate::tunnel_history::routing_token_hex(token);
         if let Some(w) = self.history_writer() {
             // Queued in order ahead of any later close of the same row. Marked flushed only
@@ -2420,6 +2451,9 @@ impl<H: Clone> EdgeState<H> {
         self.flush_token_bytes(&history, token, now);
         let hex = crate::tunnel_history::routing_token_hex(token);
         if let Some(w) = self.history_writer() {
+            if self.unrecorded.lock_safe().remove(token) {
+                return; // its open was refused: nothing to close
+            }
             w.submit(crate::tunnel_history::HistoryOp::Close { token_hex: hex, now: now as i64, reason: reason.to_string() });
             return;
         }
@@ -2507,6 +2541,8 @@ impl<H: Clone> EdgeState<H> {
             self.last_seen.lock_safe().remove(&token);
             self.connected_since.lock_safe().remove(&token);
             self.flushed_bytes.lock_safe().remove(&token);
+            self.established.lock_safe().remove(&token);
+            self.unrecorded.lock_safe().remove(&token);
             evicted += 1;
         }
         (flushed, evicted)
@@ -2669,6 +2705,7 @@ impl<H: Clone> EdgeState<H> {
             // while a TCP-fallback registration for the same token is still live,
             // so `connected_since` (which "uptime" is computed from) must not be
             // cleared out from under a tunnel that is still actually serving.
+            self.note_established_if_long(token);
             self.connected_since.lock_safe().remove(token);
             self.close_tunnel_session(token, "registration-closed");
         }
@@ -2711,6 +2748,7 @@ impl<H: Clone> EdgeState<H> {
         // down BOTH transports (the `tcp_agents.remove` above), so unlike that
         // function this needs no #661 has_tcp_agent guard -- it is unconditionally
         // a full disconnect.
+        self.note_established_if_long(token);
         self.connected_since.lock_safe().remove(token);
         self.close_tunnel_session(token, reason);
     }
@@ -5595,6 +5633,34 @@ mod tests {
 
     fn hex_of(t: &RoutingToken) -> String {
         crate::tunnel_history::routing_token_hex(t)
+    }
+
+    #[test]
+    fn a_registration_flood_cannot_crowd_established_tunnels_out_of_the_history_queue() {
+        let state = std::sync::Arc::new(EdgeState::<u32>::new());
+        let history = history_store();
+        state.set_tunnel_history_deferred(history.clone());
+        let real = token(1);
+        state.established.lock_safe().insert(real.clone());
+        let held = history.hold_connection_for_test(); // slow disk: the queue fills
+        // 20 000 fresh tokens register and vanish, as a flood does (each is 2 operations).
+        for n in 0..20_000u32 {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&n.to_be_bytes());
+            b[31] = 0xee;
+            let t = RoutingToken(b);
+            let id = state.register(t.clone(), n);
+            state.remove_registration(&t, id);
+        }
+        assert!(state.history_writes_dropped() > 0, "the flood did overflow its half of the queue");
+        // The real tunnel reconnects while the queue is saturated with flood work.
+        let id = state.register(real.clone(), 7);
+        state.remove_registration(&real, id);
+        drop(held);
+        state.flush_history_writes();
+        let rows = history.sessions_for(&hex_of(&real), 10).unwrap();
+        assert_eq!(rows.len(), 1, "the established tunnel's open was not dropped");
+        assert!(rows[0].disconnected_at.is_some(), "and neither was its close");
     }
 
     #[test]

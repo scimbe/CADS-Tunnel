@@ -2383,7 +2383,8 @@ pub(crate) async fn serve_connection_guarded(
             // #603: durable record of this registration's source IP -- a real
             // Agent (holder of the routing token), not a rendezvous client.
             if let Some(log) = state.audit_log() {
-                if let Err(e) = log.record(
+                if let Err(e) = log.record_class(
+                    state.is_established(&token),
                     crate::audit_log::ConnTransport::QuicRelayAgent,
                     conn.remote_address().ip(),
                     unix_now() as i64,
@@ -3329,7 +3330,8 @@ fn note_parked_fallback_relay(
 /// 'C' rendezvous) instead of duplicating the `state.audit_log()` call five times.
 fn audit_log_tcp_fallback(state: &EdgeState<Connection>, peer_ip: std::net::IpAddr, token: &RoutingToken) {
     if let Some(log) = state.audit_log() {
-        if let Err(e) = log.record(
+        if let Err(e) = log.record_class(
+            state.is_established(token),
             crate::audit_log::ConnTransport::TcpFallback,
             peer_ip,
             unix_now() as i64,

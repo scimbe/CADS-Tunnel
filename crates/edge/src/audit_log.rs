@@ -132,15 +132,37 @@ impl SqliteAuditLog {
         channel: Option<&str>,
         holder: Option<&str>,
     ) -> rusqlite::Result<()> {
+        self.record_class(true, transport, ip, now, token, channel, holder)
+    }
+
+    /// [`record`](Self::record) with a priority: `established == false` rows (registrations of
+    /// tokens the edge has no standing with) use only the first half of the deferred queue, so a
+    /// registration flood cannot push real tunnels' rows out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_class(
+        &self,
+        established: bool,
+        transport: ConnTransport,
+        ip: IpAddr,
+        now: i64,
+        token: Option<&str>,
+        channel: Option<&str>,
+        holder: Option<&str>,
+    ) -> rusqlite::Result<()> {
         if let Some(w) = self.deferred.get() {
-            w.submit(AuditRow {
+            let row = AuditRow {
                 transport: transport.as_str(),
                 ip: ip.to_string(),
                 now,
                 token: token.map(str::to_owned),
                 channel: channel.map(str::to_owned),
                 holder: holder.map(str::to_owned),
-            });
+            };
+            if established {
+                w.submit(row);
+            } else {
+                w.submit_low(row);
+            }
             return Ok(());
         }
         self.conn.lock_safe().execute(
