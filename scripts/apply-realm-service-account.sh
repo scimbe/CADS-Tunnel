@@ -61,18 +61,22 @@ KC="${KEYCLOAK_PUBLIC_URL%/}"
 TMP="$(mktemp -d)"; chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
 
 log "Authenticating to Keycloak admin ($KC)"
+# Password and token go to curl through files (0600 directory), never on a command line others could read.
+printf '%s' "$KC_ADMIN_PASSWORD" > "$TMP/pw"
 TOKEN="$(curl -fsS -X POST "$KC/realms/master/protocol/openid-connect/token" \
   -H 'content-type: application/x-www-form-urlencoded' \
-  --data-urlencode "username=$KC_ADMIN_USER" --data-urlencode "password=$KC_ADMIN_PASSWORD" \
+  --data-urlencode "username=$KC_ADMIN_USER" --data-urlencode "password@$TMP/pw" \
   --data-urlencode 'grant_type=password' --data-urlencode 'client_id=admin-cli' \
   | jq -r '.access_token // empty')"
 [ -n "$TOKEN" ] || die "could not obtain an admin token -- check KC_ADMIN_USER/KC_ADMIN_PASSWORD"
+rm -f "$TMP/pw"
+printf 'Authorization: Bearer %s' "$TOKEN" > "$TMP/auth"
 API="$KC/admin/realms/$REALM"
 
 # kc METHOD PATH [json-file] -> body on stdout, dies on anything but 2xx.
 kc() {
   local method="$1" path="$2" data="${3:-}" code
-  local args=(-sS -o "$TMP/body" -w '%{http_code}' -X "$method" -H "Authorization: Bearer $TOKEN")
+  local args=(-sS -o "$TMP/body" -w '%{http_code}' -X "$method" -H "@$TMP/auth")
   [ -z "$data" ] || args+=(-H 'content-type: application/json' --data-binary "@$data")
   code="$(curl "${args[@]}" "$API$path")" || die "$method $path failed"
   case "$code" in 2??) cat "$TMP/body" ;; *) die "$method $path returned HTTP $code" ;; esac
@@ -199,7 +203,8 @@ if [ -n "$CID" ]; then
       --data-urlencode 'grant_type=client_credentials' --data-urlencode "client_id=$CLIENT_ID" \
       --data-urlencode "client_secret@$TMP/secret" | jq -r '.access_token // empty')" || true
     [ -n "$T2" ] || die "the client's own token request failed"
-    CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $T2" "$API/users?max=1")"
+    printf 'Authorization: Bearer %s' "$T2" > "$TMP/auth2"
+    CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "@$TMP/auth2" "$API/users?max=1")"
     [ "$CODE" = 200 ] || die "admin API with the client's token answered HTTP $CODE"
     ok "client_credentials token works and reads realm $REALM"
   fi
