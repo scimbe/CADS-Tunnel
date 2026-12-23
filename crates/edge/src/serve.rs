@@ -2320,8 +2320,57 @@ pub(crate) async fn serve_connection_guarded(
         .map_err(|_| "serve_connection: no stream opened within the admission timeout (#449)")??;
     let reg_count = std::sync::atomic::AtomicUsize::new(if allow_register { 0 } else { MAX_REGISTRATIONS_PER_CONNECTION });
     let client_served = std::sync::atomic::AtomicBool::new(false);
-    serve_stream(conn, state, challenge, source, &reg_count, &client_served, send, recv).await
+    let registered = RegisteredList::new(state);
+    let res = serve_stream(conn, state, challenge, source, &reg_count, &client_served, &registered, send, recv).await;
+    // The caller of this single-stream form owns what it registered; anything registered
+    // before a failure is evicted here (the list's drop), a returned registration is handed over.
+    let handed_over = res.as_ref().ok().and_then(|r| r.clone());
+    for (token, reg) in registered.take() {
+        if Some((token.clone(), reg)) != handed_over {
+            state.remove_registration(&token, reg);
+        }
+    }
+    res
 }
+
+/// Every registration a connection has made, recorded the moment `state.register_*` returns, so
+/// that no exit path (a failed or blocked `OK` write, an erroring first stream, a closing
+/// connection, a dropped future) can leave a token registered against a dead connection.
+/// Dropping it evicts whatever is still in it; `take` hands the entries to the caller, which
+/// then owns the eviction.
+struct RegisteredList<'a> {
+    state: &'a EdgeState<Connection>,
+    list: std::sync::Mutex<Vec<(RoutingToken, u64)>>,
+}
+
+impl<'a> RegisteredList<'a> {
+    fn new(state: &'a EdgeState<Connection>) -> Self {
+        Self { state, list: std::sync::Mutex::new(Vec::new()) }
+    }
+    fn record(&self, token: &RoutingToken, reg: u64) {
+        self.list.lock().unwrap_or_else(|p| p.into_inner()).push((token.clone(), reg));
+    }
+    /// Evict one registration now (its `OK` could not be delivered) and forget it.
+    fn evict(&self, token: &RoutingToken, reg: u64) {
+        self.list.lock().unwrap_or_else(|p| p.into_inner()).retain(|(t, r)| !(t == token && *r == reg));
+        self.state.remove_registration(token, reg);
+    }
+    fn take(&self) -> Vec<(RoutingToken, u64)> {
+        std::mem::take(&mut *self.list.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+impl Drop for RegisteredList<'_> {
+    fn drop(&mut self) {
+        for (token, reg) in self.take() {
+            self.state.remove_registration(&token, reg);
+        }
+    }
+}
+
+/// How long the `OK` of a registration may take to be written (a peer that grants no receive
+/// window must not hold the stream, or the first-stream slot, for ever).
+const REGISTRATION_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One reserved registration of a connection (`'A'`/`'V'`): released again unless
 /// [`commit`](Self::commit)ted, so a refused registration does not use up the allowance.
@@ -2352,6 +2401,16 @@ impl Drop for RegReservation<'_> {
     }
 }
 
+async fn write_registration_ack(send: &mut quinn::SendStream) -> Result<(), BoxError> {
+    tokio::time::timeout(REGISTRATION_ACK_TIMEOUT, async {
+        send.write_all(b"OK").await?;
+        send.finish()?;
+        Ok::<(), BoxError>(())
+    })
+    .await
+    .map_err(|_| -> BoxError { "registration: OK not delivered within the timeout (peer grants no receive window)".into() })?
+}
+
 /// Serve ONE already-accepted stream by its role byte (the body of [`serve_connection_guarded`]).
 /// `reg_count` is the connection's registration allowance (shared by its concurrent streams);
 /// `client_served` is set once a `'C'` stream passed its proof of work and rate limit.
@@ -2363,6 +2422,7 @@ async fn serve_stream(
     source: Option<&crate::source_guard::SourceSlot>,
     reg_count: &std::sync::atomic::AtomicUsize,
     client_served: &std::sync::atomic::AtomicBool,
+    registered: &RegisteredList<'_>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) -> Result<Option<(RoutingToken, u64)>, BoxError> {
@@ -2416,8 +2476,13 @@ async fn serve_stream(
             for old in removed {
                 old.close(0u32.into(), b"agent key repinned");
             }
-            send.write_all(b"OK").await?;
-            send.finish()?;
+            // Recorded for eviction the moment it exists, before anything that can fail.
+            registered.record(&token, reg);
+            reservation.commit();
+            if let Err(e) = write_registration_ack(&mut send).await {
+                registered.evict(&token, reg);
+                return Err(e);
+            }
             // Registered: this agent no longer counts as an unproven connection.
             if let Some(slot) = source {
                 slot.admit();
@@ -2464,7 +2529,6 @@ async fn serve_stream(
             // keeping this path non-blocking preserves the "register then return"
             // contract the relay harnesses depend on (they serve 'A' then 'C' on
             // one task).
-            reservation.commit();
             Ok(Some((token, reg)))
         }
         // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (B1):
@@ -2537,8 +2601,13 @@ async fn serve_stream(
             for old in removed {
                 old.close(0u32.into(), b"agent key repinned");
             }
-            send.write_all(b"OK").await?;
-            send.finish()?;
+            // Recorded for eviction the moment it exists, before anything that can fail.
+            registered.record(&token, reg);
+            reservation.commit();
+            if let Err(e) = write_registration_ack(&mut send).await {
+                registered.evict(&token, reg);
+                return Err(e);
+            }
             if let Some(slot) = source {
                 slot.admit();
             }
@@ -2549,7 +2618,6 @@ async fn serve_stream(
                     "ct-edge: agent registered (proven key) token={th} reg={reg} remote={remote:?}"
                 );
             }
-            reservation.commit();
             Ok(Some((token, reg)))
         }
         b'C' => {
@@ -2865,6 +2933,10 @@ pub async fn serve_agent_connection(
     serve_agent_connection_guarded(conn, state, challenge, None).await
 }
 
+fn registered_empty(r: &RegisteredList<'_>) -> bool {
+    r.list.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
 pub(crate) async fn serve_agent_connection_guarded(
     conn: &Connection,
     state: &EdgeState<Connection>,
@@ -2876,7 +2948,7 @@ pub(crate) async fn serve_agent_connection_guarded(
 
     let reg_count = AtomicUsize::new(0);
     let client_served = AtomicBool::new(false);
-    let mut registrations = Vec::new();
+    let registered = RegisteredList::new(state);
     // Every stream of the connection runs as one future in this set, so a Client's
     // relay (which lasts as long as its session) never keeps the connection from
     // accepting its next stream (#1259), and an Agent's control streams ('H' bind,
@@ -2890,7 +2962,7 @@ pub(crate) async fn serve_agent_connection_guarded(
         // `CLIENT_CONNECTION_IDLE` if it carried a Client (a forward-mode client keeps one
         // connection across its local connections and redials if it was closed).
         let idle_deadline = match idle_since {
-            Some(t) if registrations.is_empty() && streams.is_empty() && !first => {
+            Some(t) if registered_empty(&registered) && streams.is_empty() && !first => {
                 let linger = if client_served.load(Ordering::SeqCst) { CLIENT_CONNECTION_IDLE } else { UNREGISTERED_LINGER };
                 Some(t + linger)
             }
@@ -2900,11 +2972,11 @@ pub(crate) async fn serve_agent_connection_guarded(
             biased;
             Some(res) = streams.next(), if !streams.is_empty() => {
                 match res {
-                    (_, Ok(Some(reg))) => registrations.push(reg),
-                    (_, Ok(None)) => {}
+                    // Registrations are recorded in `registered` by the stream itself.
+                    (_, Ok(_)) => {}
                     // The connection's first stream failing admission ends the connection (the
                     // caller closes it after a short grace). Later streams failing end only themselves.
-                    (true, Err(e)) => return AgentConnectionOutcome { registrations, result: Err(e) },
+                    (true, Err(e)) => return AgentConnectionOutcome { registrations: registered.take(), result: Err(e) },
                     (false, Err(_)) => {}
                 }
                 if streams.is_empty() {
@@ -2928,12 +3000,12 @@ pub(crate) async fn serve_agent_connection_guarded(
                         let is_first = first;
                         first = false;
                         idle_since = None;
-                        let (reg_count, client_served) = (&reg_count, &client_served);
+                        let (reg_count, client_served, registered_ref) = (&reg_count, &client_served, &registered);
                         streams.push(async move {
-                            (is_first, serve_stream(conn, state, challenge, source, reg_count, client_served, send, recv).await)
+                            (is_first, serve_stream(conn, state, challenge, source, reg_count, client_served, registered_ref, send, recv).await)
                         });
                     }
-                    Err(e) if first => return AgentConnectionOutcome { registrations, result: Err(e) },
+                    Err(e) if first => return AgentConnectionOutcome { registrations: registered.take(), result: Err(e) },
                     Err(_) => break, // the connection closed
                 }
             }
@@ -2943,7 +3015,7 @@ pub(crate) async fn serve_agent_connection_guarded(
             }
         }
     }
-    AgentConnectionOutcome { registrations, result: Ok(()) }
+    AgentConnectionOutcome { registrations: registered.take(), result: Ok(()) }
 }
 
 /// Write one [`TCP_PING_MAGIC`] frame carrying `counter`, then read back

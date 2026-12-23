@@ -473,3 +473,37 @@ async fn a_registered_agent_can_still_open_control_streams_after_a_long_idle_tim
     assert_eq!(register(&conn, &tok(43)).await, b"OK", "a second registration is still accepted");
     assert!(edge.state.is_known(&tok(43)));
 }
+
+// ---- no registration outlives its connection -------------------------------------------
+
+#[tokio::test]
+async fn a_registration_whose_ok_cannot_be_delivered_is_evicted() {
+    let edge = start_edge(64, None, RetryPolicy::Off);
+    // A peer that grants no receive window: the edge registers it, then cannot write `OK`.
+    let ep = crate::transport::build_client_endpoint_with_window(edge.cert.clone(), 0).expect("client");
+    let conn = ep.connect(edge.addr, "localhost").unwrap().await.expect("connect");
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    let mut msg = vec![b'A'];
+    msg.extend_from_slice(&tok(60).0);
+    send.write_all(&msg).await.unwrap();
+    send.finish().unwrap();
+    wait_until("registered", 5, || edge.state.is_known(&tok(60))).await;
+    // The connection stays open (this peer is alive and just does not read); the registration
+    // must still go once the OK could not be delivered.
+    wait_until("evicted after the OK timed out", 20, || !edge.state.is_known(&tok(60))).await;
+    drop(conn);
+}
+
+#[tokio::test]
+async fn a_registration_on_a_later_stream_is_evicted_when_the_first_stream_fails() {
+    let edge = start_edge(64, None, RetryPolicy::Off);
+    let (_ep, conn) = connect(&edge).await;
+    // First stream: a role byte and then silence -- fails at the admission deadline.
+    let (mut s1, _r1) = conn.open_bi().await.unwrap();
+    s1.write_all(b"D").await.unwrap();
+    // Second stream registers at once.
+    assert_eq!(register(&conn, &tok(61)).await, b"OK");
+    assert!(edge.state.is_known(&tok(61)));
+    // The first stream's failure ends the connection; nothing may stay registered against it.
+    wait_until("evicted", 25, || !edge.state.is_known(&tok(61))).await;
+}
