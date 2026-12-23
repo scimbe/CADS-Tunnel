@@ -1796,8 +1796,22 @@ impl<H: Clone> EdgeState<H> {
         let hash = agent_key_token_hash(token);
         let mut counts = self.agent_key_counts.lock_safe();
         if counts.len() >= AGENT_KEY_MAX_TRACKED && !counts.contains_key(&hash) {
-            self.agent_key_untracked.inc();
-            return;
+            // A proof is what makes a tunnel ready for `Enforce`, so it must not be lost
+            // because anonymous registrations filled the table with violation-only rows
+            // (unproven tokens an attacker mints at will): one of those makes room. A tunnel
+            // that has proven a key is never evicted, so the table can only fill with
+            // proven tunnels by real ones proving themselves.
+            let victim = counts.iter().find(|(_, c)| c.proofs_admitted == 0).map(|(k, _)| *k);
+            match victim {
+                Some(v) => {
+                    counts.remove(&v);
+                    self.agent_key_untracked.inc(); // what the evicted row held is no longer kept
+                }
+                None => {
+                    self.agent_key_untracked.inc();
+                    return;
+                }
+            }
         }
         let entry = counts.entry(hash).or_default();
         entry.proofs_admitted = entry.proofs_admitted.saturating_add(1);
@@ -5661,6 +5675,44 @@ mod tests {
         let rows = history.sessions_for(&hex_of(&real), 10).unwrap();
         assert_eq!(rows.len(), 1, "the established tunnel's open was not dropped");
         assert!(rows[0].disconnected_at.is_some(), "and neither was its close");
+    }
+
+    #[test]
+    fn anonymous_tokens_filling_the_agent_key_table_cannot_stop_a_real_tunnel_from_proving_20() {
+        let state: EdgeState<u32> = EdgeState::new();
+        // The table is full of violation-only rows from tokens nobody proved anything for.
+        for n in 0..AGENT_KEY_MAX_TRACKED as u32 {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&n.to_be_bytes());
+            state.note_agent_key_violation(
+                &RoutingToken(b),
+                AgentKeyReason::Unproven,
+                AgentKeyAction::Admitted,
+                AgentKeyMode::Log,
+                None,
+            );
+        }
+        let real = token(200);
+        state.note_agent_key_proven(&real);
+        assert_eq!(
+            state.agent_key_proofs_admitted_for(&agent_key_token_hash(&real)),
+            1,
+            "the real tunnel's proof is kept although the table was full"
+        );
+        // And a flood afterwards can neither evict it nor push another violation row in.
+        for n in 0..(AGENT_KEY_MAX_TRACKED as u32 + 50) {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&n.to_be_bytes());
+            b[31] = 1;
+            state.note_agent_key_violation(
+                &RoutingToken(b),
+                AgentKeyReason::Unproven,
+                AgentKeyAction::Admitted,
+                AgentKeyMode::Log,
+                None,
+            );
+        }
+        assert_eq!(state.agent_key_proofs_admitted_for(&agent_key_token_hash(&real)), 1);
     }
 
     #[test]
