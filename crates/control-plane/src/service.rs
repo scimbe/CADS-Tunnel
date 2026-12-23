@@ -4097,6 +4097,10 @@ fn holder_authorized(
     if channels.authorize_holder(channel, holder)?.is_some() {
         return Ok(true);
     }
+    // Taken out of the channel on purpose: a drawn edge does not bring the holder back.
+    if channels.is_removed_member(channel, holder)? {
+        return Ok(false);
+    }
     Ok(topologies.topology_authorizes(channel, holder)?.is_some())
 }
 
@@ -7845,6 +7849,10 @@ async fn channel_authorize(
         // to authorization, consulted only when the channel-membership registry has no
         // match -- a bound topology never removes an existing channel's authorization,
         // it only ever ADDS one for a channel its own drawn edges name.
+        // A holder the owner removed (or that left) stays out although an edge still names it.
+        if channels.is_removed_member(&cid, &holder)? {
+            return Ok(AuthorizeLookup::NotMember);
+        }
         let Some(operator) = topologies.topology_authorizes(&cid, &holder)? else {
             return Ok(AuthorizeLookup::NotMember);
         };
@@ -15490,5 +15498,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_removed_member_stays_out_although_a_drawn_edge_still_names_it() {
+        // AP-03: `remove_member` deleted the member row, but a bound topology's edge is a second path
+        // in (`topology_authorizes`), so the holder was authorized again right away.
+        use ed25519_dalek::{Signer, SigningKey};
+        let channels = SqliteChannelStore::open_in_memory().unwrap();
+        let topologies = SqliteTopologyStore::open_in_memory().unwrap();
+        let op_key = SigningKey::from_bytes(&[0x41u8; 32]);
+        let op = op_key.verifying_key().to_bytes();
+        let a = SigningKey::from_bytes(&[0x42u8; 32]).verifying_key().to_bytes();
+        let b = SigningKey::from_bytes(&[0x43u8; 32]).verifying_key().to_bytes();
+        let c = SigningKey::from_bytes(&[0x44u8; 32]).verifying_key().to_bytes();
+        let tid = "tap03";
+        assert!(topologies.create_topology("owner", tid, "net-ap03").unwrap());
+        assert!(topologies.add_edge("owner", tid, &hex_encode(&a), &hex_encode(&b)).unwrap());
+        assert!(topologies.add_edge("owner", tid, &hex_encode(&a), &hex_encode(&c)).unwrap());
+        let proof = op_key.sign(&ct_common::channel::topology_operator_binding_bytes(tid, &op)).to_bytes();
+        assert!(topologies.set_operator("owner", tid, &op, &proof).unwrap());
+        let ab = ct_common::channel::channel_id_for_link(&op, &a, &b);
+        assert!(channels.register_channel(&ab, &op, "owner").unwrap());
+        assert!(channels.add_member(&ab, "owner", &b, &[7u8; 32], &[0u8; 64]).unwrap());
+
+        // Only drawn, never a member: admitted through the topology (#235), as before.
+        assert!(holder_authorized(&channels, &topologies, &ab, &a).unwrap(), "topology-only holder keeps working");
+        assert!(holder_authorized(&channels, &topologies, &ab, &b).unwrap());
+
+        // Explicitly removed: the edge does not bring it back.
+        assert!(channels.remove_member(&ab, "owner", &b).unwrap());
+        assert!(channels.is_removed_member(&ab, &b).unwrap());
+        assert!(!holder_authorized(&channels, &topologies, &ab, &b).unwrap(), "removed means removed");
+        assert!(holder_authorized(&channels, &topologies, &ab, &a).unwrap(), "the other endpoint is unaffected");
+        // ... on this channel only.
+        let ac = ct_common::channel::channel_id_for_link(&op, &a, &c);
+        assert!(!channels.is_removed_member(&ac, &b).unwrap());
+
+        // Taking it in again clears the mark.
+        assert!(channels.add_member(&ab, "owner", &b, &[7u8; 32], &[0u8; 64]).unwrap());
+        assert!(!channels.is_removed_member(&ab, &b).unwrap());
+        assert!(holder_authorized(&channels, &topologies, &ab, &b).unwrap());
     }
 }

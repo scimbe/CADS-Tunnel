@@ -1262,6 +1262,10 @@ fn write_member(
         params![&channel.0[..], &holder[..], &grant.grant.noise_pubkey[..], &noise_attestation[..]],
     )?;
     tx.execute(
+        "DELETE FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+        params![&channel.0[..], &holder[..]],
+    )?;
+    tx.execute(
         "INSERT OR REPLACE INTO wrap_grants (channel, holder, grant_bytes, grant_digest, expires_at, issued_at, seed_commit) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![

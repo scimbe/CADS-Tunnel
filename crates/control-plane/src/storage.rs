@@ -6547,7 +6547,8 @@ impl ClaimOutcome {
 
 /// Every table keyed by `channel` that must not outlive its channel row. Constant
 /// names, so interpolating them into SQL carries no injection surface.
-const CHANNEL_DEPENDENT_TABLES: [&str; 6] = [
+const CHANNEL_DEPENDENT_TABLES: [&str; 7] = [
+    "channel_removed_members",
     "channel_grant_revocations",
     "channel_members",
     "channel_allowlist",
@@ -6608,6 +6609,15 @@ impl SqliteChannelStore {
              CREATE TABLE IF NOT EXISTS channel_members (
                  channel BLOB NOT NULL,
                  holder  BLOB NOT NULL,
+                 PRIMARY KEY (channel, holder)
+             );
+             -- Holders the owner (or the holder itself, on leave) explicitly took out of a channel.
+             -- A declared topology edge must not authorize them again behind that decision: see
+             -- `is_removed_member`. Cleared when the holder is admitted again.
+             CREATE TABLE IF NOT EXISTS channel_removed_members (
+                 channel    BLOB NOT NULL,
+                 holder     BLOB NOT NULL,
+                 removed_at INTEGER NOT NULL,
                  PRIMARY KEY (channel, holder)
              );
              CREATE TABLE IF NOT EXISTS consumed_invitations (
@@ -7066,6 +7076,11 @@ impl SqliteChannelStore {
              VALUES (?1, ?2, ?3, ?4)",
             params![&channel.0[..], &holder[..], &noise_pubkey[..], &noise_attestation[..]],
         )?;
+        // Admitted again: the earlier removal no longer stands.
+        conn.execute(
+            "DELETE FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+            params![&channel.0[..], &holder[..]],
+        )?;
         Ok(true)
     }
 
@@ -7424,8 +7439,28 @@ impl SqliteChannelStore {
             "DELETE FROM channel_member_subjects WHERE channel = ?1 AND holder = ?2",
             params![&channel.0[..], &holder[..]],
         )?;
+        // Remember the removal: a drawn topology edge is a second way in (`topology_authorizes`)
+        // and used to let the holder straight back.
+        tx.execute(
+            "INSERT OR REPLACE INTO channel_removed_members (channel, holder, removed_at) VALUES (?1, ?2, ?3)",
+            params![&channel.0[..], &holder[..], ct_common::time::now_secs_i64()],
+        )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Was `holder` explicitly removed from `channel` (and not admitted again since)? Consulted
+    /// before the topology path may authorize it.
+    pub fn is_removed_member(&self, channel: &ChannelId, holder: &[u8; 32]) -> rusqlite::Result<bool> {
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT 1 FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+                params![&channel.0[..], &holder[..]],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Add `email` (case-insensitively) to `channel`'s self-service **allow-list**
@@ -7629,6 +7664,10 @@ impl SqliteChannelStore {
             "INSERT OR REPLACE INTO channel_members (channel, holder, noise_pubkey, noise_attestation) \
              VALUES (?1, ?2, ?3, ?4)",
             params![&channel.0[..], &holder[..], &noise_pubkey[..], &noise_attestation[..]],
+        )?;
+        conn.execute(
+            "DELETE FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+            params![&channel.0[..], &holder[..]],
         )?;
         conn.execute(
             "UPDATE channel_allowlist SET claimed_at = ?3 WHERE channel = ?1 AND email = ?2",
@@ -14384,6 +14423,9 @@ mod tests {
         assert_eq!(s.deposit_grant(&ch, "alice", &m2, "aa", 2_100).unwrap(), GrantDepositOutcome::Deposited);
         assert_eq!(s.revoke_grant(&ch, &[0x77u8; 32], 9_999_999_999, 2_200).unwrap(), Some(true));
         let (token, _) = s.mint_claim_invite(&ch, "alice", &[0xa3u8; 32], &[0xb3u8; 32], &[0u8; 64], Some("l"), 2_300).unwrap().unwrap();
+        // A member taken out again leaves its removal mark behind (the last dependent table).
+        assert!(s.add_member(&ch, "alice", &[0xa5u8; 32], &[0u8; 32], &[0u8; 64]).unwrap());
+        assert!(s.remove_member(&ch, "alice", &[0xa5u8; 32]).unwrap());
         let before = channel_rows(&s, &ch);
         assert!(before.iter().all(|n| *n >= 1), "fixture fills every dependent table: {before:?}");
 
