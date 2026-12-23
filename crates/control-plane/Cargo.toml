@@ -27,7 +27,7 @@ ct-wrap = ["ct-common/ct-wrap"]
 ct-common = { path = "../common" }
 ct-dns = { path = "../dns" }
 rand = "0.8"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 # Agent-bridges-v2: derive the bridge identity's own Noise PUBLIC key from
 # CT_BRIDGE_NOISE_KEY (a raw private scalar) to display alongside the holder
 # pubkey on /portal/agent-bridges -- a tunnel owner needs BOTH to actually use

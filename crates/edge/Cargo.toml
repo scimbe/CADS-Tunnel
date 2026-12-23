@@ -45,7 +45,7 @@ zeroize = "1"
 rustls-pki-types = { version = "1", features = ["std", "alloc"] }
 rand = "0.8"
 # #983: signs the mesh heartbeat (opt-in, CT_EDGE_HEARTBEAT_SIGN).
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 axum = { version = "0.7", features = ["ws"] }
 # Bridges axum's WebSocket (a Stream+Sink of framed Messages) into a plain
 # AsyncRead+AsyncWrite byte stream for the browser channel-join listener

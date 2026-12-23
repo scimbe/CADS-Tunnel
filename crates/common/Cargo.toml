@@ -26,7 +26,7 @@ ct-wrap = ["dep:libcrux-ml-kem", "dep:libcrux-ml-dsa", "dep:rand_chacha", "dep:h
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # #479: generate the Noise static keypair's raw X25519 bytes ourselves, in a type whose
 # own private-key storage zeroizes on drop, instead of trusting snow::Builder's internal
 # keygen path (whose intermediate structures are never zeroized -- see noise.rs).
