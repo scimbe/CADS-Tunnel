@@ -1442,6 +1442,16 @@ mod tests {
         })
         .await
         .expect("the fast receiver is served while the slow one is still being waited on");
+        // The slow alert's own probe and delivery run as a separate task: it has not necessarily
+        // reached its receiver at the instant the fast one was served (asserting that at once failed
+        // about one run in thirty under load). Wait for it -- well inside the 2 s it then holds the tick.
+        tokio::time::timeout(Duration::from_millis(1_000), async {
+            while slow_seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the slow delivery started alongside the fast one, not after it");
         assert!(!tick_task.is_finished(), "the slow delivery is still in flight");
         assert_eq!(slow_seen.lock().unwrap().len(), 1, "both deliveries started together");
 
