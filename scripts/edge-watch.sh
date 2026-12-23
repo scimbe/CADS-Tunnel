@@ -357,9 +357,17 @@ else
   SETTLE_END_EPOCH=$(( STARTED_EPOCH > 0 ? STARTED_EPOCH + SETTLE : 0 ))
   FIFTEEN_MIN_AGO_EPOCH=$(( $(date +%s) - 900 ))
   REFUSED_SINCE_EPOCH=$(( SETTLE_END_EPOCH > FIFTEEN_MIN_AGO_EPOCH ? SETTLE_END_EPOCH : FIFTEEN_MIN_AGO_EPOCH ))
-  REFUSED=$(docker logs --since "@${REFUSED_SINCE_EPOCH}" "$CONTAINER" 2>&1 | grep -ciE "os error 111|connection refused|no live park" || true)
-  [ "${REFUSED:-0}" -gt 0 ] && \
-    ALARMS+=("$REFUSED Zeile(n) mit der refused-111-Signatur in den letzten 15 Minuten (Basiswert 0) -- Browser-Auslieferung an einen toten Park (#522).")
+  # `--since` nimmt einen Unix-Zeitstempel OHNE fuehrendes "@" (Docker 29: `invalid value for
+  # "since"`). Mit dem "@" scheiterte der Aufruf jedes Mal, die Fehlermeldung ging an grep und
+  # der Zaehler blieb 0 -- der Alarm war tot. Ein Fehlschlag von `docker logs` ist jetzt selbst
+  # ein Befund und kein Freispruch.
+  if REFUSED_LOGS=$(docker logs --since "${REFUSED_SINCE_EPOCH}" "$CONTAINER" 2>&1); then
+    REFUSED=$(printf '%s\n' "$REFUSED_LOGS" | grep -ciE "os error 111|connection refused|no live park" || true)
+    [ "${REFUSED:-0}" -gt 0 ] && \
+      ALARMS+=("$REFUSED Zeile(n) mit der refused-111-Signatur in den letzten 15 Minuten (Basiswert 0) -- Browser-Auslieferung an einen toten Park (#522).")
+  else
+    ALARMS+=("refused-111-Pruefung nicht moeglich: docker logs schlug fehl ($(printf '%s' "$REFUSED_LOGS" | head -c 160)) -- ohne diese Pruefung bleibt eine tote Edge-zu-Agent-Strecke unbemerkt (#522).")
+  fi
 
   # 5. Saettigung der Join-Straftabelle (#551). Das Runbook schreibt vor, auf das
   #    VERHAELTNIS zu alarmieren und nicht auf den Shed-Zaehler -- der bleibt in
