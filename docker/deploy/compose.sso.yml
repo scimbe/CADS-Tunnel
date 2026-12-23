@@ -388,7 +388,10 @@ services:
       # not_configured even though the cert genuinely exists and is in use.
       CT_CP_CERT_AUTH_PATH: "/certs/auth/fullchain.pem"
     volumes:
-      - "${AUTH_CERT_DIR:?set AUTH_CERT_DIR=<host dir with auth fullchain.pem+privkey.pem>}:/certs/auth:ro"
+      # Only the certificate: the control plane reads fullchain.pem (CT_CP_CERT_*_PATH) and never needs
+      # privkey.pem -- a file read in this service must not yield the TLS key. (Bind-mounted FILE: the
+      # renewal must rewrite it in place, as acme.sh --install-cert does; check after the first renewal.)
+      - "${AUTH_CERT_DIR:?set AUTH_CERT_DIR=<host dir with auth fullchain.pem+privkey.pem>}/fullchain.pem:/certs/auth/fullchain.pem:ro"
     depends_on:
       keycloak:
         condition: service_healthy
