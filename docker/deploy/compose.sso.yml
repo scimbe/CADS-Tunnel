@@ -150,7 +150,7 @@ services:
     # 2026-12-21: 26.7.3 -> 26.8.4 (critical CVEs), pinned tag@digest. Restore test the same
     # day on a copy of the production DB: migrations 26.8.0/26.8.2/26.8.3 ran without ERROR,
     # 216 users and 27 clients preserved. Digest checked against quay.io and the running image.
-    image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:2fb894a2f22d48cecaf538fa7c552e6cbd8958dbd4f39f5c2718fbdf37778b17
     # No optional client may be imported with an empty secret (anonymous client_credentials token):
     # the wrapper gives each unset `"secret": "${NAME:}"` a random value, then execs kc.sh.
     entrypoint: ["/opt/keycloak/ensure-client-secrets.sh"]
