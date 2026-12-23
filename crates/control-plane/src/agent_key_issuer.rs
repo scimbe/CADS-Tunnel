@@ -52,11 +52,14 @@
 //!   one, and a forged or wrong floor opens nothing. A newer `seq` replaces an older note
 //!   whatever the floors say; that is how an operator lowers a floor that a clock jump pushed
 //!   into the future (`ct-control-plane agent-key-lower-floor`). No floor beyond the clock skew is
-//!   ever signed or accepted.
+//!   ever signed or accepted. The notes are signed with a key pair of their own that lives in the
+//!   database (so they outlive a change of the issuer key and a restore brings the key back); every
+//!   bind, the first included, makes one, and carries a random id of that change, which the database
+//!   remembers: a note of a change it never made proves a restore, whatever the counters say.
 //! * **A restored older database** (same id, lower counter, or a tunnel whose note is newer than
 //!   the row) puts the tunnels it cannot vouch for under their owner's reset code (see the restore
-//!   runbook). Until one edge has reported -- or a short bound has passed -- first binds wait
-//!   (503); renewals and registrations never do.
+//!   runbook). Until one edge has reported to this process, first binds wait (503, and a log line
+//!   says what is waited for); renewals and registrations never do.
 //!
 //! Mail to the owner on a reset is not sent: the control plane has no mailer. The reset is
 //! audited (`agent_key_reset`: old fingerprint, bound since) and the tunnel page shows the same.
@@ -64,7 +67,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -96,12 +99,11 @@ pub const ISSUER_PREVIOUS_PUBKEY_ENV: &str = "CT_CP_AGENT_BINDING_ISSUER_PUBKEY_
 /// five sevenths of whatever it is, so a shorter value shortens the outage a tunnel survives accordingly.
 pub const LIFETIME_ENV: &str = "CT_CP_AGENT_BINDING_LIFETIME_SECS";
 
-/// Env var: how long after a start first binds wait for an edge to report (so a database restored
-/// from an older copy is noticed before a first comer can take a tunnel the copy knows nothing
-/// of). Seconds; `0` = do not wait. Renewals and registrations never wait.
-pub const FIRST_BIND_WAIT_ENV: &str = "CT_CP_AGENT_BINDING_FIRST_BIND_WAIT_SECS";
-/// Three of the edges' polls.
-pub const FIRST_BIND_WAIT_SECS: u64 = 90;
+/// Env var: `0`/`off` lets first binds happen before any edge has reported since this start.
+/// Default: they wait (HTTP 503) until one has -- so a database restored from an older copy is
+/// noticed before a first comer can take a tunnel the copy knows nothing of. A tunnel cannot register
+/// without an edge anyway; renewals and registrations never wait.
+pub const WAIT_FOR_EDGE_ENV: &str = "CT_CP_AGENT_BINDING_WAIT_FOR_EDGE";
 
 /// How long a binding is valid.
 pub const BINDING_LIFETIME_SECS: u64 = 14 * 24 * 3600;
@@ -125,10 +127,11 @@ pub struct AgentKeyIssuer {
     /// there is no second secret to generate, store and back up.
     challenge_secret: [u8; 32],
     lifetime_secs: u64,
-    started: Instant,
-    first_bind_wait: Duration,
+    wait_for_edge: bool,
     /// An edge has reported since this start.
     reported: AtomicBool,
+    /// Unix seconds of the last "first binds are waiting" log line (one a minute).
+    last_wait_log: AtomicU64,
     /// Reports (database notes, floor notes) that were not ours, not valid or not credible.
     rejected: AtomicU64,
 }
@@ -142,22 +145,22 @@ impl AgentKeyIssuer {
             previous_public,
             challenge_secret,
             lifetime_secs: BINDING_LIFETIME_SECS,
-            started: Instant::now(),
-            first_bind_wait: Duration::from_secs(FIRST_BIND_WAIT_SECS),
+            wait_for_edge: true,
             reported: AtomicBool::new(false),
+            last_wait_log: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
     }
 
-    pub fn with_first_bind_wait(mut self, wait: Duration) -> Self {
-        self.first_bind_wait = wait;
+    pub fn with_wait_for_edge(mut self, wait: bool) -> Self {
+        self.wait_for_edge = wait;
         self
     }
 
-    /// May a tunnel without a key get its first one? Not before an edge has reported or the wait
-    /// is over.
+    /// May a tunnel without a key get its first one? Not before an edge has reported to this
+    /// process (unless the operator turned the wait off).
     fn first_binds_open(&self) -> bool {
-        self.reported.load(Ordering::Relaxed) || self.started.elapsed() >= self.first_bind_wait
+        !self.wait_for_edge || self.reported.load(Ordering::Relaxed)
     }
 
     /// How many reports were ignored since the start.
@@ -197,11 +200,9 @@ impl AgentKeyIssuer {
                 _ => eprintln!("ct-control-plane: {LIFETIME_ENV}={raw:?} is not 60..=2592000 seconds -- using the default of {BINDING_LIFETIME_SECS}"),
             }
         }
-        if let Some(raw) = get(FIRST_BIND_WAIT_ENV).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-            match raw.parse::<u64>() {
-                Ok(secs) if secs <= 3600 => issuer.first_bind_wait = Duration::from_secs(secs),
-                _ => eprintln!("ct-control-plane: {FIRST_BIND_WAIT_ENV}={raw:?} is not 0..=3600 seconds -- using {FIRST_BIND_WAIT_SECS}"),
-            }
+        if get(WAIT_FOR_EDGE_ENV).map(|v| v.trim().to_ascii_lowercase()).is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no")) {
+            issuer.wait_for_edge = false;
+            eprintln!("ct-control-plane: {WAIT_FOR_EDGE_ENV} is off -- first agent keys do not wait for an edge to report (a restored older database is not noticed first)");
         }
         eprintln!(
             "ct-control-plane: agent-key binding issuer ready (public key {}); put it in CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS \
@@ -440,7 +441,19 @@ async fn bind(
     // A first key waits until an edge has reported (or the wait is over): a database restored from
     // an older copy must be noticed before a first comer takes a tunnel the copy never heard of.
     if row.is_none() && !st.issuer.first_binds_open() {
-        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "30")], "try again shortly\n").into_response();
+        let last = st.issuer.last_wait_log.load(Ordering::Relaxed);
+        if now >= last + 60 && st.issuer.last_wait_log.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            eprintln!(
+                "ct-cp: agent-key: a first key for tunnel {tunnel_id} waits -- no edge has reported to this control plane since it started \
+                 (an edge's report is how a database restored from an older copy is noticed; {WAIT_FOR_EDGE_ENV}=0 turns the wait off)"
+            );
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "30")],
+            "first agent keys wait until an edge has reported to this control plane (so a restored older database is noticed first); try again shortly\n",
+        )
+            .into_response();
     }
     // 6. First key wins; the same key renews; another key needs the owner's code or its
     //    predecessor's signature -- decided again, atomically, with the write.
@@ -515,6 +528,8 @@ struct FloorEntry {
     token_hash: String,
     floor: u64,
     seq: u64,
+    /// The id of the change of the tunnel's key state this note is of (hex, 16 bytes).
+    change: String,
     sig: String,
 }
 
@@ -536,6 +551,8 @@ struct EdgeStateReq {
 #[derive(Serialize)]
 struct EdgeStateResp {
     issuers: Vec<String>,
+    /// The public key the notes below are signed with (kept in the database, not derived from the issuer key).
+    note_key: String,
     db: DbNote,
     floors: Vec<FloorEntry>,
 }
@@ -569,22 +586,26 @@ async fn edge_state(State(st): State<EdgeState>, headers: HeaderMap, body: Optio
     };
     let db_id = st.tunnels.agent_key_db_id().map_err(internal)?;
     let issuers = st.issuer.accepted_public_keys();
+    let note_key = SigningKey::from_bytes(&st.tunnels.agent_key_note_seed().map_err(internal)?);
+    let note_pub = [note_key.verifying_key().to_bytes()];
     let now = now_secs();
     let mut rejected = 0u64;
     let edge_counter = req.db.as_ref().and_then(|d| {
         // The signature covers OUR database id: a note of another installation (whatever id it
         // says) does not verify.
-        let ok = hex_array::<64>(&d.sig).is_some_and(|sig| verify_note(&issuers, &db_note_bytes(&db_id, d.counter), &sig));
+        let ok = hex_array::<64>(&d.sig).is_some_and(|sig| verify_note(&note_pub, &db_note_bytes(&db_id, d.counter), &sig));
         if !ok {
             rejected += 1;
         }
         ok.then_some(d.counter)
     });
-    let mut edge_floors: Vec<([u8; 32], u64, u64)> = Vec::new();
+    let mut edge_floors: Vec<([u8; 32], u64, u64, [u8; 16])> = Vec::new();
     for f in &req.floors {
-        let ok = match (hex_decode_32(&f.token_hash), hex_array::<64>(&f.sig)) {
-            (Some(h), Some(sig)) if f.floor <= now.saturating_add(CLOCK_SKEW_SECS) => {
-                verify_note(&issuers, &floor_note_bytes(&db_id, &h, f.floor, f.seq), &sig).then(|| edge_floors.push((h, f.floor, f.seq))).is_some()
+        let ok = match (hex_decode_32(&f.token_hash), hex_array::<16>(&f.change), hex_array::<64>(&f.sig)) {
+            (Some(h), Some(change), Some(sig)) if f.floor <= now.saturating_add(CLOCK_SKEW_SECS) => {
+                verify_note(&note_pub, &floor_note_bytes(&db_id, &h, f.floor, f.seq, &change), &sig)
+                    .then(|| edge_floors.push((h, f.floor, f.seq, change)))
+                    .is_some()
             }
             _ => false,
         };
@@ -616,18 +637,20 @@ async fn edge_state(State(st): State<EdgeState>, headers: HeaderMap, body: Optio
     let counter = st.tunnels.agent_key_generation().map_err(internal)?;
     Ok(Json(EdgeStateResp {
         issuers: issuers.iter().map(|k| hex_encode(k)).collect(),
+        note_key: hex_encode(&note_pub[0]),
         db: DbNote {
             id: hex_encode(&db_id),
             counter,
-            sig: hex_encode(&sign_note(&st.issuer.signing, &db_note_bytes(&db_id, counter))),
+            sig: hex_encode(&sign_note(&note_key, &db_note_bytes(&db_id, counter))),
         },
         floors: floors
             .into_iter()
-            .map(|(h, floor, seq)| FloorEntry {
+            .map(|(h, floor, seq, change)| FloorEntry {
                 token_hash: hex_encode(&h),
                 floor,
                 seq,
-                sig: hex_encode(&sign_note(&st.issuer.signing, &floor_note_bytes(&db_id, &h, floor, seq))),
+                change: hex_encode(&change),
+                sig: hex_encode(&sign_note(&note_key, &floor_note_bytes(&db_id, &h, floor, seq, &change))),
             })
             .collect(),
     }))
@@ -636,14 +659,15 @@ async fn edge_state(State(st): State<EdgeState>, headers: HeaderMap, body: Optio
 /// `ct-control-plane agent-key-lower-floor <tunnel-id> <unix-seconds>`: a host command (it needs the
 /// database file; deliberately no endpoint). For a tunnel whose floor a clock jump pushed into the
 /// future, so that no binding could be issued: sets the floor and signs it under a new change
-/// number, which the edges take over the higher floor they hold. Audited.
-pub fn lower_floor_on_host(db_path: &str, tunnel_id: &str, floor: u64) -> Result<String, String> {
+/// number, which the edges take over the higher floor they hold. Audited. It refuses a value below
+/// the current floor unless that one is in the future (`--force` says the operator means it).
+pub fn lower_floor_on_host(db_path: &str, tunnel_id: &str, floor: u64, force: bool) -> Result<String, String> {
     let tunnels = SqliteTunnelStore::open(db_path).map_err(|e| format!("cannot open {db_path}: {e}"))?;
     let audit = SqliteAuditLog::open(db_path).map_err(|e| format!("cannot open the audit log: {e}"))?;
-    let Some(old) = tunnels.agent_key_set_floor(tunnel_id, floor, now_secs())? else {
+    let Some(old) = tunnels.agent_key_set_floor(tunnel_id, floor, now_secs(), force)? else {
         return Err(format!("tunnel {tunnel_id:?} has no agent-key row (nothing to set)"));
     };
-    let detail = format!("floor {old} -> {floor} by the host operator");
+    let detail = format!("floor {old} -> {floor} by the host operator{}", if force { " (--force)" } else { "" });
     audit.record("operator", "agent_key_floor_set", Some(tunnel_id), Some(&detail)).map_err(|e| format!("audit write failed: {e}"))?;
     Ok(format!("ct-cp: NOTICE agent-key floor of tunnel {tunnel_id}: {detail}; the edges take it over at their next poll"))
 }
@@ -862,14 +886,14 @@ mod tests {
     }
 
     fn rig() -> Rig {
-        rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 5, 0)
+        rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 5, false)
     }
 
-    /// A control plane on `tunnels` with issuer seed `seed`, whose first binds wait `wait` seconds
-    /// for an edge to report.
-    fn rig_on(tunnels: Arc<SqliteTunnelStore>, seed: u8, wait: u64) -> Rig {
+    /// A control plane on `tunnels` with issuer seed `seed`, whose first binds wait (`wait`) for an
+    /// edge to report.
+    fn rig_on(tunnels: Arc<SqliteTunnelStore>, seed: u8, wait: bool) -> Rig {
         let audit = Arc::new(SqliteAuditLog::open_in_memory().unwrap());
-        let issuer = Arc::new(AgentKeyIssuer::from_seed([seed; 32], Some([6; 32])).with_first_bind_wait(Duration::from_secs(wait)));
+        let issuer = Arc::new(AgentKeyIssuer::from_seed([seed; 32], Some([6; 32])).with_wait_for_edge(wait));
         let app = agent_key_router(issuer.clone(), tunnels.clone(), Some(audit.clone()))
             .merge(agent_key_portal_router(SESSION, tunnels.clone(), Some(audit.clone())))
             .merge(internal_agent_key_router(issuer.clone(), tunnels.clone(), Some(audit.clone()), ADMIN));
@@ -984,12 +1008,17 @@ mod tests {
     }
 
     /// A floor note as this control plane would sign it (for a test that plays a hostile or stale edge).
-    fn floor_note(r: &Rig, db_id: &[u8; 16], token: &[u8; 32], floor: u64, seq: u64) -> serde_json::Value {
+    fn floor_note(r: &Rig, db_id: &[u8; 16], token: &[u8; 32], floor: u64, seq: u64, change: &[u8; 16]) -> serde_json::Value {
         let th = token_hash(token);
         serde_json::json!({
-            "token_hash": hex_encode(&th), "floor": floor, "seq": seq,
-            "sig": hex_encode(&sign_note(&r.issuer.signing, &floor_note_bytes(db_id, &th, floor, seq))),
+            "token_hash": hex_encode(&th), "floor": floor, "seq": seq, "change": hex_encode(change),
+            "sig": hex_encode(&sign_note(&note_signer(r), &floor_note_bytes(db_id, &th, floor, seq, change))),
         })
+    }
+
+    /// The key a control plane signs its notes with (kept in its database).
+    fn note_signer(r: &Rig) -> SigningKey {
+        SigningKey::from_bytes(&r.tunnels.agent_key_note_seed().unwrap())
     }
 
     #[tokio::test]
@@ -1086,13 +1115,14 @@ mod tests {
         assert_eq!(v["issuers"].as_array().unwrap().len(), 2, "current and previous issuer");
         assert!(v["db"]["counter"].as_u64().unwrap() >= 3);
         // What it hands out is signed by the issuer, for this database and this tunnel.
-        let issuers = r.issuer.accepted_public_keys();
+        let notekey = [note_signer(&r).verifying_key().to_bytes()];
         let db_id = r.tunnels.agent_key_db_id().unwrap();
         let note = &v["floors"][0];
         let sig = hex_array::<64>(note["sig"].as_str().unwrap()).unwrap();
-        assert!(verify_note(&issuers, &floor_note_bytes(&db_id, &token_hash(&token), note["floor"].as_u64().unwrap(), note["seq"].as_u64().unwrap()), &sig));
+        let change = hex_array::<16>(note["change"].as_str().unwrap()).unwrap();
+        assert!(verify_note(&notekey, &floor_note_bytes(&db_id, &token_hash(&token), note["floor"].as_u64().unwrap(), note["seq"].as_u64().unwrap(), &change), &sig));
         let dsig = hex_array::<64>(v["db"]["sig"].as_str().unwrap()).unwrap();
-        assert!(verify_note(&issuers, &db_note_bytes(&db_id, v["db"]["counter"].as_u64().unwrap()), &dsig));
+        assert!(verify_note(&notekey, &db_note_bytes(&db_id, v["db"]["counter"].as_u64().unwrap()), &dsig));
     }
 
     #[tokio::test]
@@ -1176,7 +1206,7 @@ mod tests {
     }
 
     /// The control plane as the live one was at some earlier moment: a restored backup.
-    fn restored_from(live: &Rig, tag: &str, wait: u64) -> Rig {
+    fn restored_from(live: &Rig, tag: &str, wait: bool) -> Rig {
         let path = temp_db(tag);
         live.tunnels.snapshot_for_test(&path);
         rig_on(Arc::new(SqliteTunnelStore::open(&path).unwrap()), 5, wait)
@@ -1189,7 +1219,7 @@ mod tests {
         let (id_open, token_open) = new_tunnel(&live, "alice");
         bind_req(&live.app, &token_bound, &key(1), None).await;
         // The backup is taken here ...
-        let restored = restored_from(&live, "restore", 0);
+        let restored = restored_from(&live, "restore", false);
         // ... and afterwards: the owner resets the bound tunnel, and the other one is first-bound.
         let code = owner_resets(&live, &id_bound, "alice").await;
         bind_with_code(&live.app, &token_bound, &key(2), &code).await;
@@ -1225,8 +1255,8 @@ mod tests {
         let (id_a, token_a) = new_tunnel(&live, "alice");
         bind_req(&live.app, &token_a, &key(1), None).await;
         // Two backups of the same moment: one restored with the wait, one without.
-        let restored = restored_from(&live, "late", 60);
-        let past_wait = restored_from(&live, "late2", 0);
+        let restored = restored_from(&live, "late", true);
+        let past_wait = restored_from(&live, "late2", false);
         // The live one goes on: the owner resets and rebinds. Its edge learns that.
         let code = owner_resets(&live, &id_a, "alice").await;
         bind_with_code(&live.app, &token_a, &key(2), &code).await;
@@ -1257,11 +1287,11 @@ mod tests {
         let (id_a, token_a) = new_tunnel(&live, "alice");
         let (_id_b, token_b) = new_tunnel(&live, "alice");
         bind_req(&live.app, &token_a, &key(1), None).await;
-        let restored = restored_from(&live, "counter", 0);
+        let restored = restored_from(&live, "counter", false);
         // After the copy: the other tunnel is first-bound. No floor anywhere changes.
         bind_req(&live.app, &token_b, &key(2), None).await;
-        let edge = edge_polls(&live).await;
-        assert!(edge["floors"].as_array().unwrap().is_empty());
+        // (The edge's floor notes would show it too -- see the overtaken test; this is the counter alone.)
+        let edge = serde_json::json!({"db": edge_polls(&live).await["db"], "floors": []});
         edge_posts(&restored, edge).await;
         assert_eq!(bind_req(&restored.app, &token_b, &key(3), None).await.0, StatusCode::FORBIDDEN, "not for the first comer");
         assert!(!restored.tunnels.agent_key_row(&id_a).unwrap().unwrap().needs_code, "a tunnel the copy knows keeps its key");
@@ -1283,28 +1313,28 @@ mod tests {
         // 1. Made-up values: a floor three years ahead and a counter of a million, unsigned.
         edge_posts(&r, serde_json::json!({
             "db": {"id": hex_encode(&db_id), "counter": 1_000_000, "sig": junk},
-            "floors": [{"token_hash": th, "floor": far, "seq": 1_000_000, "sig": junk}],
+            "floors": [{"token_hash": th, "floor": far, "seq": 1_000_000, "change": hex_encode(&[0xeeu8; 16]), "sig": junk}],
         })).await;
         // 2. Signed by us for this database, but the floor is beyond the clock skew: never accepted.
-        edge_posts(&r, serde_json::json!({"floors": [floor_note(&r, &db_id, &token_bound, far, counter + 5)]})).await;
+        edge_posts(&r, serde_json::json!({"floors": [floor_note(&r, &db_id, &token_bound, far, counter + 5, &[0xee; 16])]})).await;
         // 3. Signed by another installation: another issuer key (a staging control plane) ...
-        let staging = rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 77, 0);
+        let staging = rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 77, false);
         let (_sid, stoken) = new_tunnel(&staging, "alice");
         bind_req(&staging.app, &stoken, &key(1), None).await;
         let sdb = staging.tunnels.agent_key_db_id().unwrap();
         let theirs = serde_json::json!({
-            "db": {"id": hex_encode(&sdb), "counter": 9_999, "sig": hex_encode(&sign_note(&staging.issuer.signing, &db_note_bytes(&sdb, 9_999)))},
-            "floors": [floor_note(&staging, &sdb, &token_bound, now_secs(), 9_999)],
+            "db": {"id": hex_encode(&sdb), "counter": 9_999, "sig": hex_encode(&sign_note(&note_signer(&staging), &db_note_bytes(&sdb, 9_999)))},
+            "floors": [floor_note(&staging, &sdb, &token_bound, now_secs(), 9_999, &[0xee; 16])],
         });
         edge_posts(&r, theirs).await;
         // 4. ... and the same issuer key on another database (another id).
-        let twin = rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 5, 0);
+        let twin = rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 5, false);
         let (_tid, ttoken) = new_tunnel(&twin, "alice");
         bind_req(&twin.app, &ttoken, &key(1), None).await;
         let tdb = twin.tunnels.agent_key_db_id().unwrap();
         edge_posts(&r, serde_json::json!({
-            "db": {"id": hex_encode(&tdb), "counter": 9_999, "sig": hex_encode(&sign_note(&twin.issuer.signing, &db_note_bytes(&tdb, 9_999)))},
-            "floors": [floor_note(&twin, &tdb, &token_bound, now_secs(), 9_999)],
+            "db": {"id": hex_encode(&tdb), "counter": 9_999, "sig": hex_encode(&sign_note(&note_signer(&twin), &db_note_bytes(&tdb, 9_999)))},
+            "floors": [floor_note(&twin, &tdb, &token_bound, now_secs(), 9_999, &[0xee; 16])],
         })).await;
         // Nothing moved: the bound tunnel keeps its key and floor, the other is first-key-wins.
         assert_eq!(r.tunnels.agent_key_row(&id_bound).unwrap(), before);
@@ -1327,9 +1357,10 @@ mod tests {
         let old_notes = edge_posts(&r, serde_json::json!({})).await;
         assert!(old_notes["floors"].as_array().unwrap().is_empty(), "never signed: {old_notes}");
         // The operator sets it back (host command; refuses a floor beyond the skew).
-        assert!(r.tunnels.agent_key_set_floor(&id, now + 3 * 365 * 24 * 3600, now).is_err());
-        let seq_before = r.tunnels.agent_key_row(&id).unwrap().unwrap().floor_seq;
-        assert!(r.tunnels.agent_key_set_floor(&id, now, now).unwrap().is_some());
+        assert!(r.tunnels.agent_key_set_floor(&id, now + 3 * 365 * 24 * 3600, now, true).is_err());
+        let before = r.tunnels.agent_key_row(&id).unwrap().unwrap();
+        let (seq_before, change_before) = (before.floor_seq, before.change_id.unwrap());
+        assert!(r.tunnels.agent_key_set_floor(&id, now, now, false).unwrap().is_some());
         let row = r.tunnels.agent_key_row(&id).unwrap().unwrap();
         assert_eq!((row.floor, row.floor_seq > seq_before), (now, true));
         let notes = edge_posts(&r, serde_json::json!({})).await;
@@ -1337,23 +1368,36 @@ mod tests {
         assert!(notes["floors"][0]["seq"].as_u64().unwrap() > seq_before, "a newer number, so the edges take it over a higher floor");
         // An edge that still holds the high floor from before replays it: older number, ignored.
         let db_id = r.tunnels.agent_key_db_id().unwrap();
-        let replay = floor_note(&r, &db_id, &token, now + 200, seq_before);
+        let replay = floor_note(&r, &db_id, &token, now + 200, seq_before, &change_before);
         edge_posts(&r, serde_json::json!({"floors": [replay]})).await;
         assert_eq!(r.tunnels.agent_key_row(&id).unwrap().unwrap().floor, now, "the replay does not put the old floor back");
         // The host command does it all, audited.
         let path = temp_db("lower");
         r.tunnels.snapshot_for_test(&path);
-        let line = lower_floor_on_host(&path, &id, now - 10).unwrap();
+        // Below a floor that is not in the future: refused (it would let through bindings a reset cut
+        // off) -- unless the operator says --force; that is audited as such.
+        let err = lower_floor_on_host(&path, &id, now - 3600, false).unwrap_err();
+        assert!(err.contains("--force"), "{err}");
+        let line = lower_floor_on_host(&path, &id, now - 3600, true).unwrap();
         assert!(line.contains(&id));
-        assert!(lower_floor_on_host(&path, "no-such-tunnel", now).is_err());
+        assert!(lower_floor_on_host(&path, "no-such-tunnel", now, false).is_err());
         let audit = SqliteAuditLog::open(&path).unwrap();
-        assert!(audit.recent(10).unwrap().iter().any(|e| e.action == "agent_key_floor_set"));
+        let entries = audit.recent(10).unwrap();
+        assert!(entries.iter().any(|e| e.action == "agent_key_floor_set" && e.detail.as_deref().unwrap_or("").contains("--force")));
+        // Raising is no risk; a floor that IS in the future may be lowered without --force.
+        r.tunnels.agent_key_reset("alice", &id, now + 3 * 365 * 24 * 3600, code_hash, 3600).unwrap();
+        assert!(r.tunnels.agent_key_set_floor(&id, now, now, false).unwrap().is_some());
     }
 
     #[tokio::test]
-    async fn first_binds_wait_for_an_edge_or_the_bound_and_never_the_renewals() {
-        let r = rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 5, 3600);
+    async fn first_binds_wait_for_an_edge_and_never_the_renewals() {
+        let r = rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 5, true);
         let (id, token) = new_tunnel(&r, "alice");
+        let (s, body) = bind_req(&r.app, &token, &key(1), None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("until an edge has reported"), "the answer says what is waited for: {body}");
+        // Time opens nothing (a late edge must still be able to show a restore).
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         assert_eq!(bind_req(&r.app, &token, &key(1), None).await.0, StatusCode::SERVICE_UNAVAILABLE);
         // A key bound by an earlier run renews at once.
         r.tunnels.agent_key_bind(&id, &key(1).verifying_key().to_bytes(), now_secs(), &|_| false, None).unwrap();
@@ -1362,16 +1406,72 @@ mod tests {
         assert_eq!(bind_req(&r.app, &token2, &key(2), None).await.0, StatusCode::SERVICE_UNAVAILABLE);
         edge_posts(&r, serde_json::json!({})).await;
         assert_eq!(bind_req(&r.app, &token2, &key(2), None).await.0, StatusCode::OK, "an edge has reported");
-        // The knob.
+        // The knob: off means off, and by default a start waits.
         let none = AgentKeyIssuer::from_env_with(|k| match k {
             ISSUER_KEY_ENV => Some("11".repeat(32)),
-            FIRST_BIND_WAIT_ENV => Some("0".into()),
+            WAIT_FOR_EDGE_ENV => Some("0".into()),
             _ => None,
         })
         .unwrap();
         assert!(none.first_binds_open());
         let default = AgentKeyIssuer::from_env_with(|k| (k == ISSUER_KEY_ENV).then(|| "11".repeat(32))).unwrap();
         assert!(!default.first_binds_open(), "by default a start waits");
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_bound_after_the_backup_is_found_though_the_counter_was_overtaken() {
+        let live = rig();
+        let (_ida, token_a) = new_tunnel(&live, "alice");
+        let (id_b, token_b) = new_tunnel(&live, "alice");
+        bind_req(&live.app, &token_a, &key(1), None).await;
+        let restored = restored_from(&live, "overtaken", false);
+        // After the backup: B is first-bound by its owner. The edge holds that note.
+        bind_req(&live.app, &token_b, &key(2), None).await;
+        let edge = edge_polls(&live).await;
+        // The restored database makes more first binds than the live one ever did, and hands B to
+        // whoever came first (the gate was off or long over).
+        for n in 0..8 {
+            let (_i, t) = new_tunnel(&restored, "alice");
+            bind_req(&restored.app, &t, &key(30 + n), None).await;
+        }
+        assert_eq!(bind_req(&restored.app, &token_b, &key(9), None).await.0, StatusCode::OK, "the first comer");
+        let own = restored.tunnels.agent_key_generation().unwrap();
+        assert!(own > edge["db"]["counter"].as_u64().unwrap(), "the counter was overtaken");
+        // The late report still shows a bind this database never made.
+        edge_posts(&restored, edge).await;
+        let row = restored.tunnels.agent_key_row(&id_b).unwrap().unwrap();
+        assert!(row.needs_code, "B is under the owner's code");
+        assert_eq!(bind_req(&restored.app, &token_b, &key(9), None).await.0, StatusCode::FORBIDDEN, "the first comer's key is burned");
+        assert!(restored.audit.recent(10).unwrap().iter().any(|e| e.action == "agent_key_restore_detected"));
+        // The honest edge's next poll (the new notes are above what it held) changes nothing more.
+        let again = edge_polls(&restored).await;
+        let before = restored.tunnels.agent_key_row(&id_b).unwrap();
+        edge_posts(&restored, again).await;
+        assert_eq!(restored.tunnels.agent_key_row(&id_b).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_restore_under_a_new_issuer_key_is_still_found_because_the_notes_have_a_key_of_their_own() {
+        let live = rig();
+        let (id_a, token_a) = new_tunnel(&live, "alice");
+        bind_req(&live.app, &token_a, &key(1), None).await;
+        let path = temp_db("newissuer");
+        live.tunnels.snapshot_for_test(&path);
+        let code = owner_resets(&live, &id_a, "alice").await;
+        bind_with_code(&live.app, &token_a, &key(2), &code).await;
+        let edge = edge_polls(&live).await;
+        // Restored -- and the operator has put another issuer key in place meanwhile.
+        let restored = rig_on(Arc::new(SqliteTunnelStore::open(&path).unwrap()), 123, false);
+        assert_ne!(restored.issuer.public_key(), live.issuer.public_key());
+        assert_eq!(edge["db"]["sig"], edge_polls(&live).await["db"]["sig"]);
+        assert_eq!(restored.tunnels.agent_key_note_seed().unwrap(), live.tunnels.agent_key_note_seed().unwrap(), "the key is in the database");
+        edge_posts(&restored, edge).await;
+        assert!(restored.tunnels.agent_key_row(&id_a).unwrap().unwrap().needs_code, "found, though the issuer key is not the one that signed anything");
+        assert_eq!(bind_req(&restored.app, &token_a, &key(1), None).await.0, StatusCode::FORBIDDEN);
+        // What it hands out is signed with the note key, whichever issuer key is in use.
+        let v = edge_posts(&restored, serde_json::json!({})).await;
+        assert_eq!(v["note_key"], hex_encode(&note_signer(&restored).verifying_key().to_bytes()));
+        assert_ne!(v["note_key"].as_str().unwrap(), hex_encode(&restored.issuer.public_key()));
     }
 
     #[tokio::test]

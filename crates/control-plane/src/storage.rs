@@ -2861,6 +2861,8 @@ pub struct AgentKeyRow {
     pub floor: u64,
     /// The change number at which `floor` was last set.
     pub floor_seq: u64,
+    /// The id of the last change of this key state (see `agent_key_changes`).
+    pub change_id: Option<[u8; 16]>,
     /// After a reset (or a transfer, or a restore): a new key needs the owner's one-time code, and
     /// the key that was bound before is burned for this tunnel.
     pub needs_code: bool,
@@ -2909,7 +2911,7 @@ pub fn reset_code_hash(tunnel_id: &str, code: &str) -> [u8; 32] {
 
 fn agent_key_row_in(conn: &Connection, tunnel_id: &str) -> rusqlite::Result<Option<AgentKeyRow>> {
     conn.query_row(
-        "SELECT tunnel_id, pubkey, first_bound_at, last_issued_at, floor, needs_code, code_expires, floor_seq
+        "SELECT tunnel_id, pubkey, first_bound_at, last_issued_at, floor, needs_code, code_expires, floor_seq, change_id
          FROM agent_key_bindings WHERE tunnel_id = ?1",
         params![tunnel_id],
         |r| {
@@ -2930,6 +2932,7 @@ fn agent_key_row_in(conn: &Connection, tunnel_id: &str) -> rusqlite::Result<Opti
                 needs_code: r.get::<_, i64>(5)? != 0,
                 code_expires: r.get::<_, i64>(6)? as u64,
                 floor_seq: r.get::<_, i64>(7)? as u64,
+                change_id: r.get::<_, Option<Vec<u8>>>(8)?.and_then(|v| <[u8; 16]>::try_from(v).ok()),
             })
         },
     )
@@ -2944,11 +2947,18 @@ fn agent_key_bump_generation(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Stamp the tunnel's floor with the current change number (call right after bumping it).
+/// Record a change of the tunnel's key state: stamp the row with the current change number (call
+/// right after bumping it) and a fresh random change id, and remember the id.
 fn agent_key_stamp_floor_seq(conn: &Connection, tunnel_id: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE agent_key_bindings
-         SET floor_seq = (SELECT v FROM agent_key_meta WHERE k = 'generation') WHERE tunnel_id = ?1",
+         SET floor_seq = (SELECT v FROM agent_key_meta WHERE k = 'generation'), change_id = randomblob(16)
+         WHERE tunnel_id = ?1",
+        params![tunnel_id],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_key_changes (change_id, tunnel_id, seq)
+         SELECT change_id, tunnel_id, floor_seq FROM agent_key_bindings WHERE tunnel_id = ?1 AND change_id IS NOT NULL",
         params![tunnel_id],
     )?;
     Ok(())
@@ -3248,6 +3258,8 @@ impl SqliteTunnelStore {
                  -- the change number (`generation`) at which `floor` was last set: it is what the
                  -- floor note the edges hold says, and how a replayed older note is told apart
                  floor_seq      INTEGER NOT NULL DEFAULT 0,
+                 -- the id of the last change of this row's key state (see `agent_key_changes`)
+                 change_id      BLOB,
                  needs_code     INTEGER NOT NULL DEFAULT 0,
                  code_hash      BLOB,
                  code_expires   INTEGER NOT NULL DEFAULT 0
@@ -3265,8 +3277,21 @@ impl SqliteTunnelStore {
              -- The random id of this database, kept by every copy of it: an edge that reports a
              -- change number of THIS id above ours proves a restore; another id is another
              -- installation.
-             CREATE TABLE IF NOT EXISTS agent_key_db (id BLOB NOT NULL);
-             INSERT INTO agent_key_db (id) SELECT randomblob(16) WHERE NOT EXISTS (SELECT 1 FROM agent_key_db);
+             -- `note_seed` is the seed of the key pair that signs the notes the edges hold: it lives
+             -- in the database, so a restore brings it back and notes survive a change of the issuer key.
+             CREATE TABLE IF NOT EXISTS agent_key_db (id BLOB NOT NULL, note_seed BLOB NOT NULL);
+             INSERT INTO agent_key_db (id, note_seed)
+                 SELECT randomblob(16), randomblob(32) WHERE NOT EXISTS (SELECT 1 FROM agent_key_db);
+             -- Every change of a tunnel's key state this database ever made (a first bind, a rotation, a
+             -- reset, a transfer, an operator's floor), by a random id that goes into the signed note
+             -- the edges hold. A note whose change is not here was made by a database that is not this
+             -- one's past -- a restore -- however the counters stand. One row per change.
+             CREATE TABLE IF NOT EXISTS agent_key_changes (
+                 change_id BLOB PRIMARY KEY,
+                 tunnel_id TEXT NOT NULL,
+                 seq       INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_key_changes_tunnel ON agent_key_changes (tunnel_id);
              -- The enrolment endpoint is unauthenticated and looks a tunnel up by its token.
              CREATE INDEX IF NOT EXISTS idx_subject_tunnels_routing_token
                  ON subject_tunnels (routing_token);
@@ -3726,6 +3751,7 @@ impl SqliteTunnelStore {
             // scimbe/ct-agent#524: deleting the tunnel ends its agent-key binding.
             tx.execute("DELETE FROM agent_key_bindings WHERE tunnel_id = ?1", params![id])?;
             tx.execute("DELETE FROM agent_key_burned WHERE tunnel_id = ?1", params![id])?;
+            tx.execute("DELETE FROM agent_key_changes WHERE tunnel_id = ?1", params![id])?;
             // #778: a public badge must not outlive its tunnel.
             tx.execute("DELETE FROM tunnel_badges WHERE tunnel_id = ?1", params![id])?;
             tx.execute("DELETE FROM bridge_probe_cache WHERE tunnel_id = ?1", params![id])?;
@@ -4188,6 +4214,7 @@ impl SqliteTunnelStore {
                     params![tunnel_id, &new_pubkey[..], now as i64],
                 )?;
                 agent_key_bump_generation(&tx)?;
+                agent_key_stamp_floor_seq(&tx, tunnel_id)?;
                 AgentKeyBind::Created
             }
             Some(row) if row.needs_code => {
@@ -4280,28 +4307,31 @@ impl SqliteTunnelStore {
         Ok(n > 0)
     }
 
-    /// `(sha256(routing token), floor, seq)` of every live tunnel whose floor was ever raised --
-    /// what the edges are told (signed, see `ct_common::agent_binding::floor_note_bytes`) so a
-    /// reset also holds after they restart. The token itself is not sent. A floor further in the
-    /// future than the clock skew allows is never handed out (it can only come from a clock that
-    /// jumped; an operator lowers it with `agent-key-lower-floor`).
-    pub fn agent_key_floors(&self, now: u64) -> rusqlite::Result<Vec<([u8; 32], u64, u64)>> {
+    /// `(sha256(routing token), floor, seq, change)` of every live tunnel with a key state -- what
+    /// the edges are told (signed, see `ct_common::agent_binding::floor_note_bytes`) so a reset also
+    /// holds after they restart and a restore is provable. Every bind, the first included, makes a
+    /// note. The token itself is not sent. A floor further in the future than the clock skew allows
+    /// is never handed out (it can only come from a clock that jumped; an operator lowers it with
+    /// `agent-key-lower-floor`).
+    pub fn agent_key_floors(&self, now: u64) -> rusqlite::Result<Vec<([u8; 32], u64, u64, [u8; 16])>> {
         use sha2::{Digest, Sha256};
         let conn = self.read();
         let mut stmt = conn.prepare(
-            "SELECT t.routing_token, b.floor, b.floor_seq FROM agent_key_bindings b
-             JOIN subject_tunnels t ON t.id = b.tunnel_id WHERE b.floor > 0",
+            "SELECT t.routing_token, b.floor, b.floor_seq, b.change_id FROM agent_key_bindings b
+             JOIN subject_tunnels t ON t.id = b.tunnel_id WHERE b.floor_seq > 0 AND b.change_id IS NOT NULL",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64, r.get::<_, Vec<u8>>(3)?))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            let (token, floor, seq) = row?;
+            let (token, floor, seq, change) = row?;
             if floor > now.saturating_add(ct_common::agent_binding::CLOCK_SKEW_SECS) {
                 eprintln!("ct-cp: WARNING -- agent-key: a tunnel's floor is in the future and is not handed out (clock jump? see agent-key-lower-floor)");
                 continue;
             }
-            if let Some(raw) = ct_common::hex::decode_32(&token) {
-                out.push((Sha256::digest(raw).into(), floor, seq));
+            if let (Some(raw), Ok(change)) = (ct_common::hex::decode_32(&token), <[u8; 16]>::try_from(change)) {
+                out.push((Sha256::digest(raw).into(), floor, seq, change));
             }
         }
         Ok(out)
@@ -4328,17 +4358,32 @@ impl SqliteTunnelStore {
         <[u8; 16]>::try_from(raw).map_err(|_| rusqlite::Error::InvalidColumnType(0, "id".into(), rusqlite::types::Type::Blob))
     }
 
+    /// The seed of the key pair that signs this database's notes (made once, kept by every copy).
+    pub fn agent_key_note_seed(&self) -> rusqlite::Result<[u8; 32]> {
+        let raw: Vec<u8> = self.read().query_row("SELECT note_seed FROM agent_key_db LIMIT 1", [], |r| r.get(0))?;
+        <[u8; 32]>::try_from(raw).map_err(|_| rusqlite::Error::InvalidColumnType(0, "note_seed".into(), rusqlite::types::Type::Blob))
+    }
+
     /// Operator command (on the control-plane host): set a tunnel's floor to `floor`, lower or
     /// higher, under a new change number, so the edges take it over the note they hold. For a
-    /// floor that a clock jump pushed into the future. Refuses a floor beyond the clock skew.
+    /// floor that a clock jump pushed into the future. Refuses a floor beyond the clock skew, and a lowering of a floor that is not in the future unless `force`.
     /// Returns the floor it replaced, `None` when the tunnel has no key row.
-    pub fn agent_key_set_floor(&self, tunnel_id: &str, floor: u64, now: u64) -> Result<Option<u64>, String> {
-        if floor > now.saturating_add(ct_common::agent_binding::CLOCK_SKEW_SECS) {
+    pub fn agent_key_set_floor(&self, tunnel_id: &str, floor: u64, now: u64, force: bool) -> Result<Option<u64>, String> {
+        let skew = ct_common::agent_binding::CLOCK_SKEW_SECS;
+        if floor > now.saturating_add(skew) {
             return Err("that floor is in the future".to_string());
         }
         let mut guard = self.writer.lock_safe();
         let tx = write_tx(&mut guard).map_err(|e| e.to_string())?;
         let Some(row) = agent_key_row_in(&tx, tunnel_id).map_err(|e| e.to_string())? else { return Ok(None) };
+        // Lowering a floor lets bindings through that an owner's reset had cut off: only for a floor
+        // that is in the future (a clock jump), or when the operator says so.
+        if floor < row.floor && row.floor <= now.saturating_add(skew) && !force {
+            return Err(format!(
+                "the current floor {} is not in the future: lowering it to {floor} re-admits bindings a reset cut off (--force to do it anyway)",
+                row.floor
+            ));
+        }
         tx.execute("UPDATE agent_key_bindings SET floor = ?2 WHERE tunnel_id = ?1", params![tunnel_id, floor as i64])
             .map_err(|e| e.to_string())?;
         agent_key_bump_generation(&tx).map_err(|e| e.to_string())?;
@@ -4355,9 +4400,10 @@ impl SqliteTunnelStore {
     /// Something this database signed but does not know of means it was restored from an older
     /// copy and what happened after that copy is unknown here:
     ///
-    /// * a floor note with a change number above the tunnel's here: the tunnel changed after the
-    ///   copy (a reset, a rotation, a transfer): its key is burned and the next key needs the
-    ///   owner's code;
+    /// * a floor note of a change this database never made (it is not in `agent_key_changes`): the
+    ///   tunnel was bound, reset, rotated or transferred after the copy, whatever the counters say:
+    ///   its key is burned and the next key needs the owner's code (an older note of a change that
+    ///   IS known is just an edge that has not polled yet);
     /// * a database note above our change number, or any such floor note: every live tunnel
     ///   without a key row may have been bound after the copy and is put under the same rule, so
     ///   the first comer does not get it.
@@ -4368,7 +4414,7 @@ impl SqliteTunnelStore {
     pub fn agent_key_reconcile_edge(
         &self,
         edge_counter: Option<u64>,
-        edge_floors: &[([u8; 32], u64, u64)],
+        edge_floors: &[([u8; 32], u64, u64, [u8; 16])],
     ) -> rusqlite::Result<Option<AgentKeyRestore>> {
         use sha2::{Digest, Sha256};
         let mut guard = self.writer.lock_safe();
@@ -4382,17 +4428,26 @@ impl SqliteTunnelStore {
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let note_of: std::collections::HashMap<[u8; 32], (u64, u64)> =
-            edge_floors.iter().map(|(h, f, q)| (*h, (*f, *q))).collect();
+        let note_of: std::collections::HashMap<[u8; 32], (u64, [u8; 16])> =
+            edge_floors.iter().map(|(h, f, _, c)| (*h, (*f, *c))).collect();
         // Which tunnels the edge knows a newer floor of than this database does.
         let mut ahead: Vec<(String, u64)> = Vec::new();
+        let mut foreign: Vec<(String, [u8; 16], u64)> = Vec::new();
         for (id, token_hex) in &live {
             let Some(raw) = ct_common::hex::decode_32(token_hex) else { continue };
             let hash: [u8; 32] = Sha256::digest(raw).into();
-            if let Some(&(floor, seq)) = note_of.get(&hash) {
-                let own_seq = agent_key_row_in(&tx, id)?.map_or(0, |r| r.floor_seq);
-                if seq > own_seq {
+            if let Some(&(floor, change)) = note_of.get(&hash) {
+                // A change this database never made: the note is from a future it does not have.
+                let known: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM agent_key_changes WHERE tunnel_id = ?1 AND change_id = ?2",
+                        params![id, &change[..]],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if known.is_none() {
                     ahead.push((id.clone(), floor));
+                    foreign.push((id.clone(), change, edge_floors.iter().find(|n| n.3 == change).map_or(0, |n| n.2)));
                 }
             }
         }
@@ -4401,12 +4456,20 @@ impl SqliteTunnelStore {
             return Ok(None);
         }
         // Past everything proven, before anything is stamped with the next number.
-        let proven = edge_floors.iter().map(|(_, _, q)| *q).chain(edge_counter).max().unwrap_or(0);
+        let proven = edge_floors.iter().map(|(_, _, q, _)| *q).chain(edge_counter).max().unwrap_or(0);
         tx.execute(
             "INSERT INTO agent_key_meta (k, v) VALUES ('generation', ?1) ON CONFLICT(k) DO UPDATE SET v = MAX(v, ?1)",
             params![proven as i64],
         )?;
         let mut report = AgentKeyRestore::default();
+        // What was proven is part of this database's history from now on (signed by its own key, so
+        // authentic): the same report again is an edge that has not caught up, not a second restore.
+        for (id, change, seq) in &foreign {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_key_changes (change_id, tunnel_id, seq) VALUES (?1, ?2, ?3)",
+                params![&change[..], id, *seq as i64],
+            )?;
+        }
         for (id, floor) in &ahead {
             agent_key_burn_in(&tx, id, *floor, None)?;
             report.changed_after_copy += 1;

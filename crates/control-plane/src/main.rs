@@ -103,12 +103,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // future. A command on the host, not an endpoint, like edge-unbind.
     if std::env::args().nth(1).as_deref() == Some("agent-key-lower-floor") {
         let (id, floor) = (std::env::args().nth(2), std::env::args().nth(3).and_then(|v| v.parse::<u64>().ok()));
+        let force = std::env::args().skip(4).any(|a| a == "--force");
         let (Some(id), Some(floor)) = (id, floor) else {
-            eprintln!("usage: ct-control-plane agent-key-lower-floor <tunnel-id> <unix-seconds>   (CT_CONTROL_PLANE_DB selects the database)");
+            eprintln!("usage: ct-control-plane agent-key-lower-floor <tunnel-id> <unix-seconds> [--force]   (CT_CONTROL_PLANE_DB selects the database)");
             std::process::exit(2);
         };
         let db = std::env::var("CT_CONTROL_PLANE_DB").unwrap_or_else(|_| "control-plane.db".to_string());
-        return match ct_control_plane::agent_key_issuer::lower_floor_on_host(&db, &id, floor) {
+        return match ct_control_plane::agent_key_issuer::lower_floor_on_host(&db, &id, floor, force) {
             Ok(msg) => {
                 println!("{msg}");
                 Ok(())
