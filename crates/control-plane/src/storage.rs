@@ -330,6 +330,30 @@ impl SqliteEnrollment {
         Ok(JoinToken(bytes))
     }
 
+    /// [`issue_join_token`](Self::issue_join_token) for a page that mints one on every view
+    /// (the portal's Install page): after minting, only the newest `keep` unredeemed tokens of
+    /// the tenant are retained, so reloading the page cannot grow the table without bound.
+    /// A token that is dropped here was by contract "shown once; reopen the page for a fresh
+    /// one"; redeemed rows are not touched.
+    pub fn issue_join_token_keeping_newest(&self, tenant: &TenantId, now: u64, keep: u32) -> rusqlite::Result<JoinToken> {
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let expires_at = now.saturating_add(JOIN_TOKEN_TTL_SECS);
+        let mut conn = self.conn.lock_safe();
+        let tx = write_tx(&mut conn)?;
+        tx.execute(
+            "INSERT INTO join_tokens (token, tenant, redeemed, expires_at) VALUES (?1, ?2, 0, ?3)",
+            params![&bytes[..], tenant.0, expires_at as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM join_tokens WHERE tenant = ?1 AND redeemed = 0 AND rowid NOT IN (
+                 SELECT rowid FROM join_tokens WHERE tenant = ?1 AND redeemed = 0 ORDER BY rowid DESC LIMIT ?2)",
+            params![tenant.0, keep],
+        )?;
+        tx.commit()?;
+        Ok(JoinToken(bytes))
+    }
+
     /// Issue `count` fresh single-use join tokens for `tenant` in one call (#145 bulk provisioning):
     /// each is independently random + persisted + redeemable **exactly once**, so "provision N agents"
     /// becomes one mint instead of N.
@@ -2572,6 +2596,52 @@ pub struct ChannelTransferReport {
     pub target_owned_after: u32,
 }
 
+/// Kinds of [`SqliteTunnelStore::queue_edge_push`] entries.
+pub const EDGE_PUSH_REVOKE: &str = "revoke";
+pub const EDGE_PUSH_ACCESS: &str = "access";
+
+/// One undelivered edge push (see [`SqliteTunnelStore::due_edge_pushes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEdgePush {
+    pub kind: String,
+    pub routing_token: String,
+    pub tunnel_id: String,
+    pub attempts: u32,
+}
+
+/// How a `*_capped` list insert resolved (login allow-list, channel allow-list, grants).
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddOutcome {
+    /// Inserted, or already present (re-adding an existing entry never counts against a cap).
+    Added,
+    /// The tunnel/channel is unknown or not owned by the caller.
+    NotOwner,
+    /// A NEW entry would exceed a cap; nothing was written.
+    OverLimit,
+}
+
+/// How [`SqliteTopologyStore::create_topology_capped`] resolved.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TopologyCreate {
+    Created,
+    /// The id or net uuid is taken (retry with fresh ones).
+    Clash,
+    OverLimit,
+}
+
+/// How [`SqliteChannelStore::register_channels_all_or_nothing`] resolved.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RoomRegisterOutcome {
+    /// Every channel is registered (new ones inserted, existing ones unchanged).
+    Registered,
+    /// Channel `index` of the request is owned by another subject; nothing was written.
+    OwnedByAnother(usize),
+    /// Channel `index` exists under this owner with a different operator; nothing was written.
+    OperatorMismatch(usize),
+    /// The NEW channels of the request would take the owner over the cap; nothing was written.
+    OverLimit,
+}
+
 /// How [`SqliteChannelStore::register_channel_if_under_owned_limit`] resolved.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegisterChannelOutcome {
@@ -3000,6 +3070,22 @@ impl SqliteTunnelStore {
                  token      TEXT PRIMARY KEY,
                  revoked_at INTEGER NOT NULL
              );
+             -- Pushes to the edge (a revoke, an access window) that did not get through.
+             -- One row per (kind, routing token): a newer failure replaces an older one, and
+             -- the retry loop re-derives what to send from the current state, so the edge ends
+             -- up with the latest state rather than a replay of every step. Removed once the
+             -- edge acknowledged it.
+             CREATE TABLE IF NOT EXISTS pending_edge_pushes (
+                 kind          TEXT NOT NULL,
+                 routing_token TEXT NOT NULL,
+                 tunnel_id     TEXT NOT NULL,
+                 subject       TEXT NOT NULL,
+                 created_at    INTEGER NOT NULL,
+                 attempts      INTEGER NOT NULL DEFAULT 0,
+                 next_attempt  INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (kind, routing_token)
+             );
+             CREATE INDEX IF NOT EXISTS idx_pending_edge_pushes_subject ON pending_edge_pushes (subject);
              -- Browser-Plane login gate (#382-follow): same shape as channel_allowlist,
              -- but hostname-keyed -- the gate-check endpoint (GET /gate/check) only ever
              -- knows the visitor's target hostname (from Caddy's forward_auth), never a
@@ -3654,7 +3740,7 @@ impl SqliteTunnelStore {
 
     /// #779: the access window of a tunnel the caller owns, `None` when unrestricted,
     /// unknown, or someone else's. A row whose JSON no longer parses is logged and
-    /// read as `None` (unrestricted) rather than failing the caller's page.
+    /// read as a CLOSED window (see [`Self::parse_access_policy`]) rather than failing the page.
     pub fn access_policy(
         &self,
         subject: &str,
@@ -3749,21 +3835,101 @@ impl SqliteTunnelStore {
         Ok(out)
     }
 
-    /// #779: parse a stored `policy_json`; a row that no longer parses (a future
-    /// schema change, a hand-edited DB) is logged and treated as unrestricted rather
-    /// than failing every caller -- the same fail-open-with-a-loud-line posture the
-    /// portal already takes for a best-effort edge lookup.
+    /// #779: parse a stored `policy_json`. A row that no longer parses (a future schema
+    /// change, a hand-edited DB) FAILS CLOSED: it reads as a window that expired at the epoch,
+    /// so the tunnel is shown as closed (to its owner, who can re-arm or clear it) and pushed to
+    /// the edge as closed, with an error line -- a restriction the owner set must never turn into
+    /// "open to everyone" because its record is damaged. A row that parses but restricts nothing
+    /// is still "no policy".
     fn parse_access_policy(tunnel_id: &str, json: &str) -> Option<ct_common::access_window::AccessPolicy> {
         match serde_json::from_str::<ct_common::access_window::AccessPolicy>(json) {
             Ok(p) if !p.is_unrestricted() => Some(p),
             Ok(_) => None,
             Err(e) => {
                 eprintln!(
-                    "ct-cp: tunnel_access_policies row for {tunnel_id} does not parse ({e}) -- read as unrestricted (#779)"
+                    "ct-cp: ERROR tunnel_access_policies row for {tunnel_id} does not parse ({e}) -- \
+                     treated as CLOSED until the owner re-arms or clears it (#779)"
                 );
-                None
+                Some(ct_common::access_window::AccessPolicy { expires_at: Some(0), schedule: None })
             }
         }
+    }
+
+    /// Remember an edge push that failed (`kind` is [`EDGE_PUSH_REVOKE`] or
+    /// [`EDGE_PUSH_ACCESS`]), so the retry loop delivers it. `subject` is the owner; for an
+    /// access push it is looked up from the tunnel when not given. Replaces an older entry for
+    /// the same (kind, token) and makes it due right away.
+    pub fn queue_edge_push(
+        &self,
+        kind: &str,
+        routing_token: &str,
+        tunnel_id: &str,
+        subject: Option<&str>,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let conn = self.writer.lock_safe();
+        let subject: String = match subject {
+            Some(s) => s.to_string(),
+            None => conn
+                .query_row("SELECT subject FROM subject_tunnels WHERE routing_token = ?1", params![routing_token], |r| r.get(0))
+                .optional()?
+                .unwrap_or_default(),
+        };
+        conn.execute(
+            "INSERT INTO pending_edge_pushes (kind, routing_token, tunnel_id, subject, created_at, attempts, next_attempt)
+             VALUES (?1, ?2, COALESCE(NULLIF(?3, ''), (SELECT id FROM subject_tunnels WHERE routing_token = ?2), ''), ?4, ?5, 0, 0)
+             ON CONFLICT (kind, routing_token) DO UPDATE SET attempts = 0, next_attempt = 0, subject = excluded.subject",
+            params![kind, routing_token, tunnel_id, subject, now],
+        )?;
+        Ok(())
+    }
+
+    /// Pushes due at `now`, oldest first, at most `limit`.
+    pub fn due_edge_pushes(&self, now: i64, limit: u32) -> rusqlite::Result<Vec<PendingEdgePush>> {
+        let conn = self.read();
+        let mut stmt = conn.prepare(
+            "SELECT kind, routing_token, tunnel_id, attempts FROM pending_edge_pushes
+             WHERE next_attempt <= ?1 ORDER BY created_at LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit], |r| {
+            Ok(PendingEdgePush { kind: r.get(0)?, routing_token: r.get(1)?, tunnel_id: r.get(2)?, attempts: r.get(3)? })
+        })?;
+        rows.collect()
+    }
+
+    /// Does a tunnel with this routing token still exist (a revoked one is gone)?
+    pub fn routing_token_is_live(&self, routing_token: &str) -> rusqlite::Result<bool> {
+        Ok(self
+            .read()
+            .query_row("SELECT 1 FROM subject_tunnels WHERE routing_token = ?1", params![routing_token], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// The edge acknowledged (or the push became moot): forget it.
+    pub fn complete_edge_push(&self, kind: &str, routing_token: &str) -> rusqlite::Result<()> {
+        self.writer
+            .lock_safe()
+            .execute("DELETE FROM pending_edge_pushes WHERE kind = ?1 AND routing_token = ?2", params![kind, routing_token])?;
+        Ok(())
+    }
+
+    /// The push failed again: count it and push the next attempt out (exponential, capped).
+    pub fn defer_edge_push(&self, kind: &str, routing_token: &str, now: i64) -> rusqlite::Result<()> {
+        self.writer.lock_safe().execute(
+            "UPDATE pending_edge_pushes
+             SET attempts = attempts + 1,
+                 next_attempt = ?3 + MIN(900, 30 * (1 << MIN(attempts, 5)))
+             WHERE kind = ?1 AND routing_token = ?2",
+            params![kind, routing_token, now],
+        )?;
+        Ok(())
+    }
+
+    /// How many pushes of this owner's tunnels the edge has not confirmed yet, for the portal's
+    /// honest "enforcement pending" notice.
+    pub fn pending_edge_push_count(&self, subject: &str) -> rusqlite::Result<u32> {
+        self.read().query_row("SELECT COUNT(*) FROM pending_edge_pushes WHERE subject = ?1", params![subject], |r| r.get(0))
     }
 
     /// Enable/disable the Browser-Plane login gate for a tunnel the caller owns
@@ -4668,6 +4834,61 @@ impl SqliteTunnelStore {
     /// Add `email` to the login gate's allow-list for a tunnel the caller owns
     /// (#382-follow), keyed by the tunnel's current hostname. `false` if the id
     /// is unknown, owned by someone else, or has no hostname yet.
+    /// [`login_allowlist_add`](Self::login_allowlist_add) with two caps on NEW entries: per
+    /// tunnel (hostname) and per owner (all of the caller's tunnels together). An address that
+    /// is already listed is refreshed without counting, and lists above a cap lowered later
+    /// stay as they are.
+    pub fn login_allowlist_add_capped(
+        &self,
+        subject: &str,
+        tunnel_id: &str,
+        email: &str,
+        now: u64,
+        max_per_tunnel: u32,
+        max_per_owner: u32,
+    ) -> rusqlite::Result<AddOutcome> {
+        let conn = self.writer.lock_safe();
+        let hostname: Option<String> = conn
+            .query_row(
+                "SELECT hostname FROM subject_tunnels WHERE id = ?1 AND subject = ?2",
+                params![tunnel_id, subject],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(hostname) = hostname else { return Ok(AddOutcome::NotOwner) };
+        let email = email.to_ascii_lowercase();
+        let present = conn
+            .query_row(
+                "SELECT 1 FROM tunnel_login_allowlist WHERE hostname = ?1 AND email = ?2",
+                params![hostname, email],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !present {
+            let per_tunnel: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM tunnel_login_allowlist WHERE hostname = ?1",
+                params![hostname],
+                |r| r.get(0),
+            )?;
+            let per_owner: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM tunnel_login_allowlist a
+                 WHERE a.hostname IN (SELECT hostname FROM subject_tunnels WHERE subject = ?1 AND hostname IS NOT NULL)",
+                params![subject],
+                |r| r.get(0),
+            )?;
+            if per_tunnel >= max_per_tunnel || per_owner >= max_per_owner {
+                return Ok(AddOutcome::OverLimit);
+            }
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO tunnel_login_allowlist (hostname, email, added_by, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hostname, email, subject, now as i64],
+        )?;
+        Ok(AddOutcome::Added)
+    }
+
     pub fn login_allowlist_add(
         &self,
         subject: &str,
@@ -5536,6 +5757,28 @@ impl SqliteTunnelStore {
     /// Grant `grantee` access to a tunnel the caller owns (#29). Idempotent —
     /// re-granting the same subject is a no-op. Fails with
     /// [`GrantError::NotOwner`] unless `owner` actually owns `tunnel_id`.
+    /// [`grant`](Self::grant) with a cap on the number of grantees per tunnel. Re-granting an
+    /// existing grantee always passes; grants above a cap that was lowered later stay valid.
+    pub fn grant_capped(&self, owner: &str, tunnel_id: &str, grantee: &str, max: u32) -> Result<AddOutcome, GrantError> {
+        let conn = self.writer.lock_safe();
+        match Self::owner_of(&conn, tunnel_id)? {
+            Some(s) if s == owner => {}
+            _ => return Ok(AddOutcome::NotOwner),
+        }
+        let present = conn
+            .query_row("SELECT 1 FROM tunnel_grants WHERE tunnel_id = ?1 AND grantee = ?2", params![tunnel_id, grantee], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !present {
+            let n: u32 = conn.query_row("SELECT COUNT(*) FROM tunnel_grants WHERE tunnel_id = ?1", params![tunnel_id], |r| r.get(0))?;
+            if n >= max {
+                return Ok(AddOutcome::OverLimit);
+            }
+            conn.execute("INSERT OR IGNORE INTO tunnel_grants (tunnel_id, grantee) VALUES (?1, ?2)", params![tunnel_id, grantee])?;
+        }
+        Ok(AddOutcome::Added)
+    }
+
     pub fn grant(&self, owner: &str, tunnel_id: &str, grantee: &str) -> Result<(), GrantError> {
         let conn = self.writer.lock_safe();
         match Self::owner_of(&conn, tunnel_id)? {
@@ -6527,6 +6770,45 @@ impl SqliteChannelStore {
     ///
     /// Callers that expose `allow_rekey` (`POST /me/channels` with
     /// `confirm_rekey: true`) must record an audit entry on `Rekeyed`.
+    /// Register a whole set of channels (a room's pair channels) for `owner` with `operator`,
+    /// in ONE transaction: all or none. Only channels that do not exist yet count against the
+    /// per-owner cap `max` (a replay of a room that already exists passes even above the cap),
+    /// and the cap is checked against the number of new rows before any is written. Never
+    /// re-keys an existing channel.
+    pub fn register_channels_all_or_nothing(
+        &self,
+        channels: &[ChannelId],
+        operator: &[u8; 32],
+        owner: &str,
+        max: u32,
+    ) -> rusqlite::Result<RoomRegisterOutcome> {
+        let mut conn = self.writer.lock_safe();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut fresh: Vec<&ChannelId> = Vec::new();
+        for (i, ch) in channels.iter().enumerate() {
+            let existing: Option<(String, Vec<u8>)> = tx
+                .query_row("SELECT owner, operator FROM channels WHERE channel = ?1", params![&ch.0[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            match existing {
+                Some((o, _)) if o != owner => return Ok(RoomRegisterOutcome::OwnedByAnother(i)),
+                Some((_, cur)) if cur.as_slice() != &operator[..] => return Ok(RoomRegisterOutcome::OperatorMismatch(i)),
+                Some(_) => {}
+                None => fresh.push(ch),
+            }
+        }
+        if !fresh.is_empty() {
+            let owned: i64 = tx.query_row("SELECT COUNT(*) FROM channels WHERE owner = ?1", params![owner], |r| r.get(0))?;
+            if owned + fresh.len() as i64 > i64::from(max) {
+                return Ok(RoomRegisterOutcome::OverLimit);
+            }
+            for ch in fresh {
+                tx.execute("INSERT INTO channels (channel, operator, owner) VALUES (?1, ?2, ?3)", params![&ch.0[..], &operator[..], owner])?;
+            }
+        }
+        tx.commit()?;
+        Ok(RoomRegisterOutcome::Registered)
+    }
+
     pub fn register_channel_if_under_owned_limit(
         &self,
         channel: &ChannelId,
@@ -7152,6 +7434,42 @@ impl SqliteChannelStore {
     /// owner manually exchanging holder keys over e.g. a GitHub issue. Owner-scoped
     /// like [`add_member`](Self::add_member); idempotent (re-adding just refreshes
     /// `added_at`). Returns `false` if `owner` doesn't own `channel`.
+    /// [`allowlist_add`](Self::allowlist_add) with a cap on the entries per channel (new
+    /// entries only; a listed address is refreshed, lists above a lowered cap stay).
+    pub fn allowlist_add_capped(
+        &self,
+        channel: &ChannelId,
+        owner: &str,
+        email: &str,
+        now: u64,
+        max: u32,
+    ) -> rusqlite::Result<AddOutcome> {
+        let conn = self.writer.lock_safe();
+        let is_owner = conn
+            .query_row("SELECT 1 FROM channels WHERE channel = ?1 AND owner = ?2", params![&channel.0[..], owner], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !is_owner {
+            return Ok(AddOutcome::NotOwner);
+        }
+        let email = email.to_ascii_lowercase();
+        let present = conn
+            .query_row("SELECT 1 FROM channel_allowlist WHERE channel = ?1 AND email = ?2", params![&channel.0[..], email], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !present {
+            let n: u32 = conn.query_row("SELECT COUNT(*) FROM channel_allowlist WHERE channel = ?1", params![&channel.0[..]], |r| r.get(0))?;
+            if n >= max {
+                return Ok(AddOutcome::OverLimit);
+            }
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO channel_allowlist (channel, email, added_by, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![&channel.0[..], email, owner, now as i64],
+        )?;
+        Ok(AddOutcome::Added)
+    }
+
     pub fn allowlist_add(
         &self,
         channel: &ChannelId,
@@ -7681,6 +7999,37 @@ impl SqliteNetworkStore {
         Ok(())
     }
 
+    /// [`put`](Self::put) with a per-owner cap on the NUMBER of networks. Replacing a network
+    /// the owner already has is always allowed (so an owner above the cap, e.g. from before it
+    /// existed, keeps working on what they have); only creating a new one is refused. Returns
+    /// `false` when refused. Count and write happen under the one connection lock.
+    pub fn put_capped(
+        &self,
+        owner: &str,
+        id: &str,
+        network: &ct_common::policy::Network,
+        max: u32,
+    ) -> rusqlite::Result<bool> {
+        let json = serde_json::to_string(network)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let conn = self.conn.lock_safe();
+        let exists = conn
+            .query_row("SELECT 1 FROM networks WHERE owner = ?1 AND id = ?2", params![owner, id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            let n: u32 = conn.query_row("SELECT COUNT(*) FROM networks WHERE owner = ?1", params![owner], |r| r.get(0))?;
+            if n >= max {
+                return Ok(false);
+            }
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO networks (owner, id, json) VALUES (?1, ?2, ?3)",
+            params![owner, id, json],
+        )?;
+        Ok(true)
+    }
+
     /// Load `owner`'s network `id`, or `None` if they own no such network (so another
     /// subject's network id is invisible — owner isolation). A stored blob that no longer
     /// deserializes, OR that fails [`ct_common::policy::Network::validate`] (#478), is treated
@@ -7928,17 +8277,30 @@ impl SqliteTopologyStore {
         // first (keep the row with a non-NULL channel_id if the group has one, otherwise
         // any row — losing a purely-cosmetic duplicate is fine; losing which channel_id
         // was attached is not) via a fresh temp table, then replace the row set atomically.
-        conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS topology_edges_405_dedup AS
-                 SELECT topology, lower(a) AS a, lower(b) AS b,
-                        MAX(channel_id) AS channel_id
-                 FROM topology_edges
-                 GROUP BY topology, lower(a), lower(b);
-             DELETE FROM topology_edges;
-             INSERT INTO topology_edges (topology, a, b, channel_id)
-                 SELECT topology, a, b, channel_id FROM topology_edges_405_dedup;
-             DROP TABLE topology_edges_405_dedup;",
+        //
+        // Runs only when a row actually needs it, and as ONE transaction: the replacement is a
+        // DELETE followed by an INSERT, and a crash between the two (this runs at every start)
+        // used to leave the table empty -- the temp table dies with the connection.
+        let needs_case_migration: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM topology_edges WHERE a <> lower(a) OR b <> lower(b))",
+            [],
+            |r| r.get(0),
         )?;
+        if needs_case_migration {
+            let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS topology_edges_405_dedup AS
+                     SELECT topology, lower(a) AS a, lower(b) AS b,
+                            MAX(channel_id) AS channel_id
+                     FROM topology_edges
+                     GROUP BY topology, lower(a), lower(b);
+                 DELETE FROM topology_edges;
+                 INSERT INTO topology_edges (topology, a, b, channel_id)
+                     SELECT topology, a, b, channel_id FROM topology_edges_405_dedup;
+                 DROP TABLE topology_edges_405_dedup;",
+            )?;
+            tx.commit()?;
+        }
         Ok(Self {
             writer: Mutex::new(conn),
             readers: None,
@@ -8052,6 +8414,32 @@ impl SqliteTopologyStore {
             params![id, owner, net_uuid],
         )?;
         Ok(true)
+    }
+
+    /// [`create_topology`](Self::create_topology) with a per-owner cap on the number of
+    /// topologies; the count and the insert run under the one writer lock. Topologies an owner
+    /// already has above the cap stay usable, only a new one is refused.
+    pub fn create_topology_capped(
+        &self,
+        owner: &str,
+        id: &str,
+        net_uuid: &str,
+        max: u32,
+    ) -> rusqlite::Result<TopologyCreate> {
+        let conn = self.writer.lock_safe();
+        let clash: bool = conn
+            .query_row("SELECT 1 FROM topologies WHERE id = ?1 OR net_uuid = ?2", params![id, net_uuid], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if clash {
+            return Ok(TopologyCreate::Clash);
+        }
+        let n: u32 = conn.query_row("SELECT COUNT(*) FROM topologies WHERE owner = ?1", params![owner], |r| r.get(0))?;
+        if n >= max {
+            return Ok(TopologyCreate::OverLimit);
+        }
+        conn.execute("INSERT INTO topologies (id, owner, net_uuid) VALUES (?1, ?2, ?3)", params![id, owner, net_uuid])?;
+        Ok(TopologyCreate::Created)
     }
 
     fn row_to_topology(id: String, owner: String, net_uuid: String) -> crate::topology::Topology {
@@ -14094,5 +14482,170 @@ mod tests {
         assert_eq!(store.channel_owner(&ch).unwrap().as_deref(), Some(winners[0].as_str()));
         assert!(store.is_member(&ch, &[0xa1u8; 32]).unwrap(), "member untouched");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn topology_edge_db(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("ct-topo-{tag}-{}-{:x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("t.db").to_string_lossy().into_owned()
+    }
+
+    fn edges_of(path: &str) -> Vec<(String, String, String)> {
+        let c = Connection::open(path).unwrap();
+        let mut st = c.prepare("SELECT topology, a, b FROM topology_edges ORDER BY topology, a, b").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// A start with nothing to migrate must not rewrite the edge table (it used to DELETE and
+    /// re-INSERT every row at every start), and a migration that fails halfway must leave the
+    /// edges as they were instead of an empty table.
+    #[test]
+    fn topology_edge_case_migration_runs_only_when_needed_and_is_all_or_nothing() {
+        let path = topology_edge_db("mig");
+        {
+            let s = SqliteTopologyStore::open(&path).unwrap();
+            let w = s.writer.lock_safe();
+            w.execute("INSERT INTO topology_edges (topology, a, b) VALUES ('t1', 'aa', 'bb')", []).unwrap();
+        }
+        // Nothing to migrate: a trigger that aborts every INSERT/DELETE proves the table is not touched.
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TRIGGER no_ins BEFORE INSERT ON topology_edges BEGIN SELECT RAISE(ABORT, 'rewritten'); END;
+                 CREATE TRIGGER no_del BEFORE DELETE ON topology_edges BEGIN SELECT RAISE(ABORT, 'rewritten'); END;",
+            )
+            .unwrap();
+        }
+        SqliteTopologyStore::open(&path).expect("an already-lowercase table is left alone");
+        assert_eq!(edges_of(&path), vec![("t1".into(), "aa".into(), "bb".into())]);
+
+        // Mixed case + a failure inside the migration: nothing is lost.
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "DROP TRIGGER no_del; DROP TRIGGER no_ins;
+                 INSERT INTO topology_edges (topology, a, b) VALUES ('t1', 'Cc', 'dd');
+                 CREATE TRIGGER no_ins BEFORE INSERT ON topology_edges BEGIN SELECT RAISE(ABORT, 'rewritten'); END;",
+            )
+            .unwrap();
+        }
+        assert!(SqliteTopologyStore::open(&path).is_err(), "the INSERT half aborts");
+        assert_eq!(
+            edges_of(&path),
+            vec![("t1".into(), "Cc".into(), "dd".into()), ("t1".into(), "aa".into(), "bb".into())],
+            "rolled back, the edges are all still there"
+        );
+
+        // Without the failure the migration still normalises and de-duplicates.
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("DROP TRIGGER no_ins; INSERT INTO topology_edges (topology, a, b) VALUES ('t1', 'AA', 'BB');").unwrap();
+        }
+        SqliteTopologyStore::open(&path).unwrap();
+        assert_eq!(edges_of(&path), vec![("t1".into(), "aa".into(), "bb".into()), ("t1".into(), "cc".into(), "dd".into())]);
+    }
+
+    /// F19: a damaged policy row must not read as "unrestricted".
+    #[test]
+    fn an_unparsable_access_policy_fails_closed_everywhere_it_is_read() {
+        let t = SqliteTunnelStore::open_in_memory().unwrap();
+        let tun = t.create("alice", "site", Some("a.example")).unwrap().created().unwrap();
+        t.writer
+            .lock_safe()
+            .execute(
+                "INSERT INTO tunnel_access_policies (tunnel_id, subject, policy_json, updated_at) VALUES (?1, 'alice', '{broken', 1)",
+                params![tun.id],
+            )
+            .unwrap();
+        let p = t.access_policy("alice", &tun.id).unwrap().expect("a damaged row is a policy, not an absence");
+        assert!(p.is_expired(1_000_000), "closed: {p:?}");
+        assert!(t.access_policy_batch("alice", &[tun.id.as_str()]).unwrap().get(&tun.id).unwrap().is_expired(1_000_000));
+        assert!(t.access_policy_for_token(&tun.routing_token).unwrap().unwrap().is_expired(1_000_000));
+        assert!(t.access_policies_by_token().unwrap().get(&tun.routing_token).unwrap().is_expired(1_000_000));
+        // The owner can still clear it (and then it is unrestricted again).
+        assert!(t.clear_access_policy("alice", &tun.id).unwrap());
+        assert!(t.access_policy("alice", &tun.id).unwrap().is_none());
+    }
+
+    /// F18: the capped list inserts refuse only NEW entries.
+    #[test]
+    fn allow_list_and_grant_caps_refuse_only_new_entries() {
+        let t = SqliteTunnelStore::open_in_memory().unwrap();
+        let a = t.create("alice", "one", Some("one.example")).unwrap().created().unwrap();
+        let b = t.create("alice", "two", Some("two.example")).unwrap().created().unwrap();
+        // Per tunnel.
+        assert_eq!(t.login_allowlist_add_capped("alice", &a.id, "x@e.com", 1, 2, 10).unwrap(), AddOutcome::Added);
+        assert_eq!(t.login_allowlist_add_capped("alice", &a.id, "y@e.com", 1, 2, 10).unwrap(), AddOutcome::Added);
+        assert_eq!(t.login_allowlist_add_capped("alice", &a.id, "z@e.com", 1, 2, 10).unwrap(), AddOutcome::OverLimit);
+        assert_eq!(t.login_allowlist_add_capped("alice", &a.id, "X@E.com", 2, 2, 10).unwrap(), AddOutcome::Added, "a listed address is refreshed");
+        assert_eq!(t.login_allowlist_add_capped("alice", &a.id, "svc-account", 1, 0, 10).unwrap(), AddOutcome::OverLimit);
+        // Per owner, across tunnels.
+        assert_eq!(t.login_allowlist_add_capped("alice", &b.id, "p@e.com", 1, 5, 2).unwrap(), AddOutcome::OverLimit);
+        assert_eq!(t.login_allowlist_add_capped("alice", &b.id, "x@e.com", 1, 5, 2).unwrap(), AddOutcome::OverLimit, "listed on another tunnel is still new HERE");
+        assert_eq!(t.login_allowlist_add_capped("alice", &b.id, "p@e.com", 1, 5, 3).unwrap(), AddOutcome::Added, "room again under a higher owner cap");
+        // Someone else's tunnel.
+        assert_eq!(t.login_allowlist_add_capped("mallory", &a.id, "m@e.com", 1, 9, 9).unwrap(), AddOutcome::NotOwner);
+
+        // Grants.
+        assert_eq!(t.grant_capped("alice", &a.id, "g1", 2).unwrap(), AddOutcome::Added);
+        assert_eq!(t.grant_capped("alice", &a.id, "g2", 2).unwrap(), AddOutcome::Added);
+        assert_eq!(t.grant_capped("alice", &a.id, "g3", 2).unwrap(), AddOutcome::OverLimit);
+        assert_eq!(t.grant_capped("alice", &a.id, "g1", 0).unwrap(), AddOutcome::Added, "re-granting never counts");
+        assert_eq!(t.grant_capped("mallory", &a.id, "g9", 9).unwrap(), AddOutcome::NotOwner);
+    }
+
+    /// Portal 14: viewing the Install page repeatedly leaves a bounded number of tokens.
+    #[test]
+    fn join_tokens_minted_per_page_view_are_bounded_and_redeemed_ones_untouched() {
+        let e = SqliteEnrollment::open_in_memory().unwrap();
+        let tenant = TenantId("alice".into());
+        let first = e.issue_join_token_keeping_newest(&tenant, 1_000, 3).unwrap();
+        for _ in 0..5 {
+            e.issue_join_token_keeping_newest(&tenant, 1_000, 3).unwrap();
+        }
+        let n: i64 = e.conn.lock_safe().query_row("SELECT COUNT(*) FROM join_tokens WHERE tenant = 'alice'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+        let still_there: i64 = e
+            .conn
+            .lock_safe()
+            .query_row("SELECT COUNT(*) FROM join_tokens WHERE token = ?1", params![&first.0[..]], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still_there, 0, "the oldest unredeemed token was dropped");
+    }
+
+    /// F2/F12: the all-or-nothing room registration and the per-owner caps.
+    #[test]
+    fn room_registration_is_all_or_nothing_and_caps_only_new_rows() {
+        let s = SqliteChannelStore::open_in_memory().unwrap();
+        let op = [7u8; 32];
+        let ids: Vec<ChannelId> = (0..3u8).map(|i| ChannelId([i + 1; 32])).collect();
+        assert_eq!(s.register_channels_all_or_nothing(&ids, &op, "alice", 2).unwrap(), RoomRegisterOutcome::OverLimit);
+        assert!(s.channels_owned_by("alice").unwrap().is_empty(), "nothing written when over the cap");
+        assert_eq!(s.register_channels_all_or_nothing(&ids, &op, "alice", 3).unwrap(), RoomRegisterOutcome::Registered);
+        // Replay above the cap (cap lowered later): nothing is new, so it still passes.
+        assert_eq!(s.register_channels_all_or_nothing(&ids, &op, "alice", 1).unwrap(), RoomRegisterOutcome::Registered);
+        // One pair is foreign: nothing of the request is written.
+        let mixed = vec![ChannelId([9; 32]), ids[0].clone()];
+        assert_eq!(s.register_channels_all_or_nothing(&mixed, &op, "bob", 10).unwrap(), RoomRegisterOutcome::OwnedByAnother(1));
+        assert!(s.channels_owned_by("bob").unwrap().is_empty());
+        assert_eq!(s.register_channels_all_or_nothing(&ids[..1], &[8u8; 32], "alice", 10).unwrap(), RoomRegisterOutcome::OperatorMismatch(0));
+    }
+
+    #[test]
+    fn topologies_and_networks_are_capped_per_owner_but_existing_ones_stay_usable() {
+        let t = SqliteTopologyStore::open_in_memory().unwrap();
+        assert_eq!(t.create_topology_capped("alice", "t1", "n1", 2).unwrap(), TopologyCreate::Created);
+        assert_eq!(t.create_topology_capped("alice", "t2", "n2", 2).unwrap(), TopologyCreate::Created);
+        assert_eq!(t.create_topology_capped("alice", "t3", "n3", 2).unwrap(), TopologyCreate::OverLimit);
+        assert_eq!(t.create_topology_capped("alice", "t1", "n9", 2).unwrap(), TopologyCreate::Clash);
+        assert_eq!(t.create_topology_capped("bob", "t3", "n3", 2).unwrap(), TopologyCreate::Created, "the cap is per owner");
+        assert_eq!(t.list_topologies("alice").unwrap().len(), 2);
+
+        let n = SqliteNetworkStore::open_in_memory().unwrap();
+        let net = ct_common::policy::Network::default();
+        assert!(n.put_capped("alice", "a", &net, 1).unwrap());
+        assert!(!n.put_capped("alice", "b", &net, 1).unwrap(), "a second network is over the cap");
+        assert!(n.put_capped("alice", "a", &net, 1).unwrap(), "replacing the one they have is always allowed");
+        assert!(n.put_capped("alice", "a", &net, 0).unwrap(), "even above a cap lowered later");
     }
 }

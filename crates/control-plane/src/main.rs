@@ -450,6 +450,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         },
         shutdown_fired.clone(),
     ));
+    // Failed pushes to the edge (a revoke, an access window) are recorded and retried here until
+    // the edge confirms them.
+    tokio::spawn(ct_control_plane::edge_push::run_edge_push_loop(
+        ct_control_plane::edge_push::EdgePushLoopConfig {
+            db_path: db.clone(),
+            edge_admin: ct_control_plane::alerts::edge_admin_from_env(),
+        },
+        shutdown_fired.clone(),
+    ));
     // #775 item 2: several housekeeping prune functions (join tokens, batch-issuance
     // idempotency records, bootstrap tokens, stale edge-mesh rows) existed with real,
     // tested implementations but no scheduled caller -- each table grew forever in a

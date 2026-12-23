@@ -1098,6 +1098,61 @@ pub fn authed_network_router(
         .with_state(AuthedNetworkState { networks, verifier })
 }
 
+/// Generous per-owner ceilings on the number of topologies and of declared networks (the
+/// per-account channel limit has its own ledger setting). Both are meant to stop unbounded
+/// growth, not to shape normal use. An owner who already holds more keeps everything they
+/// have: the caps only refuse creating a NEW one.
+pub(crate) const DEFAULT_MAX_TOPOLOGIES_PER_OWNER: u32 = 500;
+pub(crate) const DEFAULT_MAX_NETWORKS_PER_OWNER: u32 = 500;
+
+/// `Some(403)` when the admin console has blocked the caller's account (ADR-0025), `Some(500)`
+/// when that cannot be read (fail closed), `None` when the caller may proceed. The block used
+/// to be enforced only when creating a tunnel; the state-changing handlers that create or share
+/// things call this too.
+pub(crate) fn blocked_account_refusal(
+    ledger: &crate::storage::SqliteLedger,
+    subject: &str,
+) -> Option<(StatusCode, String)> {
+    match ledger.account_for_subject(subject).map(|a| ledger.is_blocked(&a)) {
+        Ok(Ok(false)) => None,
+        Ok(Ok(true)) => Some((StatusCode::FORBIDDEN, "this account is blocked".to_string())),
+        Ok(Err(e)) => {
+            eprintln!("ct-cp: blocked-account check for {subject} failed: {e}");
+            Some((StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()))
+        }
+        Err(e) => {
+            eprintln!("ct-cp: blocked-account check for {subject}: account lookup failed: {e}");
+            Some((StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()))
+        }
+    }
+}
+
+/// Ceilings on the lists an owner can grow: login allow-list entries per tunnel and per owner,
+/// e-mails allow-listed on one channel, grantees of one tunnel. Same rule as the caps above:
+/// only NEW entries are refused, what exists stays.
+pub(crate) const LOGIN_ALLOWLIST_FULL: &str =
+    "the access list is full (CT_CP_MAX_LOGIN_ALLOWLIST_PER_TUNNEL / _PER_OWNER); remove an entry first";
+pub(crate) const DEFAULT_MAX_LOGIN_ALLOWLIST_PER_TUNNEL: u32 = 500;
+pub(crate) const DEFAULT_MAX_LOGIN_ALLOWLIST_PER_OWNER: u32 = 2000;
+pub(crate) const DEFAULT_MAX_CHANNEL_ALLOWLIST: u32 = 500;
+pub(crate) const DEFAULT_MAX_GRANTS_PER_TUNNEL: u32 = 200;
+
+pub(crate) fn login_allowlist_caps() -> (u32, u32) {
+    (
+        owner_cap("CT_CP_MAX_LOGIN_ALLOWLIST_PER_TUNNEL", DEFAULT_MAX_LOGIN_ALLOWLIST_PER_TUNNEL),
+        owner_cap("CT_CP_MAX_LOGIN_ALLOWLIST_PER_OWNER", DEFAULT_MAX_LOGIN_ALLOWLIST_PER_OWNER),
+    )
+}
+
+/// A per-owner cap from the environment: unset, empty or unparsable means `default`.
+pub(crate) fn owner_cap(var: &str, default: u32) -> u32 {
+    parse_owner_cap(std::env::var(var).ok().as_deref(), default)
+}
+
+fn parse_owner_cap(raw: Option<&str>, default: u32) -> u32 {
+    raw.map(str::trim).filter(|s| !s.is_empty()).and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
 async fn network_put(
     State(state): State<AuthedNetworkState>,
     headers: HeaderMap,
@@ -1109,10 +1164,17 @@ async fn network_put(
     // before it's ever stored and silently produces a partitioned overlay plan or
     // a wrong explain() resolution with no diagnostic pointing at the real cause.
     network.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    state
+    // Replacing a network the owner already has is always allowed; only a NEW one counts.
+    let stored = state
         .networks
-        .put(&owner, &id, &network)
+        .put_capped(&owner, &id, &network, owner_cap("CT_CP_MAX_NETWORKS_PER_OWNER", DEFAULT_MAX_NETWORKS_PER_OWNER))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !stored {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "network limit reached for this account (CT_CP_MAX_NETWORKS_PER_OWNER); delete one first".to_string(),
+        ));
+    }
     Ok(StatusCode::OK)
 }
 
@@ -1839,12 +1901,19 @@ async fn topology_create(
     for _ in 0..4 {
         let id = gen_hex_id();
         let net_uuid = gen_hex_id();
-        let created = state
+        match state
             .topologies
-            .create_topology(&owner, &id, &net_uuid)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if created {
-            return Ok(Json(TopologyCreatedResp { id, net_uuid }));
+            .create_topology_capped(&owner, &id, &net_uuid, owner_cap("CT_CP_MAX_TOPOLOGIES_PER_OWNER", DEFAULT_MAX_TOPOLOGIES_PER_OWNER))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            crate::storage::TopologyCreate::Created => return Ok(Json(TopologyCreatedResp { id, net_uuid })),
+            crate::storage::TopologyCreate::Clash => {}
+            crate::storage::TopologyCreate::OverLimit => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "topology limit reached for this account (CT_CP_MAX_TOPOLOGIES_PER_OWNER); delete one first".to_string(),
+                ))
+            }
         }
     }
     Err((StatusCode::INTERNAL_SERVER_ERROR, "could not allocate a unique topology id".to_string()))
@@ -3475,6 +3544,9 @@ async fn channel_register(
         .ok_or((StatusCode::BAD_REQUEST, "malformed channel".to_string()))?;
     let operator = hex_decode_32(&req.operator_pubkey)
         .ok_or((StatusCode::BAD_REQUEST, "malformed operator_pubkey".to_string()))?;
+    if let Some(refusal) = blocked_account_refusal(&state.ledger, &owner) {
+        return Err(refusal);
+    }
     // #113-ui-limits: same Standard-tier-with-a-per-account-raise shape as
     // create_tunnel's own max_tunnels gate.
     let account = state
@@ -4311,59 +4383,70 @@ async fn room_create(
             return Err((StatusCode::BAD_REQUEST, "duplicate holder in room".to_string()));
         }
     }
-    let mut channels = Vec::with_capacity(holders.len() * (holders.len() - 1) / 2);
+    let mut pairs: Vec<(usize, usize, ChannelId)> = Vec::with_capacity(holders.len() * (holders.len() - 1) / 2);
     for i in 0..holders.len() {
         for j in (i + 1)..holders.len() {
-            let channel = ct_common::channel::channel_id_for_link(&operator, &holders[i], &holders[j]);
-            // #747: rooms go through the single guarded write path with NO re-key
-            // opt-in (there is no `confirm_rekey` on this route on purpose -- a room
-            // re-POST must never rotate an existing pair channel's operator). The
-            // room route has never enforced the per-owner channel cap, so it stays
-            // uncapped here (`u32::MAX`) rather than changing that in a security fix.
-            use crate::storage::RegisterChannelOutcome as O;
-            match state
-                .channels
-                .register_channel_if_under_owned_limit(&channel, &operator, &owner, u32::MAX, false)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            {
-                O::Registered | O::Unchanged => {}
-                O::OperatorMismatch => {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!(
-                            "the channel for pair {}/{} is already registered with a different operator_pubkey; \
-                             rooms never re-key an existing channel (re-key it via POST /me/channels with confirm_rekey)",
-                            hex_encode(&holders[i]),
-                            hex_encode(&holders[j])
-                        ),
-                    ));
-                }
-                O::OwnedByAnother => {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!(
-                            "the channel for pair {}/{} is already owned by another subject",
-                            hex_encode(&holders[i]),
-                            hex_encode(&holders[j])
-                        ),
-                    ));
-                }
-                // Unreachable with `u32::MAX` / `allow_rekey = false`; surfaced rather
-                // than unwrapped so a future change to those arguments can't panic.
-                O::OverLimit | O::Rekeyed { .. } => {
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "unexpected channel registration outcome for a room".to_string(),
-                    ));
-                }
-            }
-            channels.push(RoomChannelView {
-                a: hex_encode(&holders[i]),
-                b: hex_encode(&holders[j]),
-                channel: hex_encode(&channel.0),
-            });
+            pairs.push((i, j, ct_common::channel::channel_id_for_link(&operator, &holders[i], &holders[j])));
         }
     }
+    if let Some(refusal) = blocked_account_refusal(&state.ledger, &owner) {
+        return Err(refusal);
+    }
+    // #747: rooms never re-key an existing pair channel (there is no `confirm_rekey` on this
+    // route on purpose). The pair channels count against the same per-account cap as
+    // `POST /me/channels`, and all of them are registered in one transaction: a room is created
+    // whole or not at all. Pairs that already exist do not count, so replaying a room above the
+    // cap still works.
+    let account = state
+        .ledger
+        .account_for_subject(&owner)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let max = state
+        .ledger
+        .max_channels(&account)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let ids: Vec<ChannelId> = pairs.iter().map(|(_, _, c)| c.clone()).collect();
+    use crate::storage::RoomRegisterOutcome as O;
+    match state
+        .channels
+        .register_channels_all_or_nothing(&ids, &operator, &owner, max)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        O::Registered => {}
+        O::OperatorMismatch(k) => {
+            let (i, j, _) = &pairs[k];
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "the channel for pair {}/{} is already registered with a different operator_pubkey; \
+                     rooms never re-key an existing channel (re-key it via POST /me/channels with confirm_rekey)",
+                    hex_encode(&holders[*i]),
+                    hex_encode(&holders[*j])
+                ),
+            ));
+        }
+        O::OwnedByAnother(k) => {
+            let (i, j, _) = &pairs[k];
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "the channel for pair {}/{} is already owned by another subject",
+                    hex_encode(&holders[*i]),
+                    hex_encode(&holders[*j])
+                ),
+            ));
+        }
+        O::OverLimit => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "this room would take the account over its channel limit; ask the operator to raise it".to_string(),
+            ));
+        }
+    }
+    let channels = pairs
+        .iter()
+        .map(|(i, j, c)| RoomChannelView { a: hex_encode(&holders[*i]), b: hex_encode(&holders[*j]), channel: hex_encode(&c.0) })
+        .collect();
     Ok(Json(RoomCreateResp { channels }))
 }
 
@@ -4406,14 +4489,17 @@ async fn channel_allowlist_add(
         return Err((StatusCode::BAD_REQUEST, "malformed email".to_string()));
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let ok = state
+    match state
         .channels
-        .allowlist_add(&ChannelId(channel), &owner, &req.email, now)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if ok {
-        Ok(StatusCode::OK)
-    } else {
-        Err((StatusCode::FORBIDDEN, "not the channel owner".to_string()))
+        .allowlist_add_capped(&ChannelId(channel), &owner, &req.email, now, owner_cap("CT_CP_MAX_CHANNEL_ALLOWLIST", DEFAULT_MAX_CHANNEL_ALLOWLIST))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        crate::storage::AddOutcome::Added => Ok(StatusCode::OK),
+        crate::storage::AddOutcome::NotOwner => Err((StatusCode::FORBIDDEN, "not the channel owner".to_string())),
+        crate::storage::AddOutcome::OverLimit => Err((
+            StatusCode::FORBIDDEN,
+            "the channel's allow-list is full (CT_CP_MAX_CHANNEL_ALLOWLIST); remove an entry first".to_string(),
+        )),
     }
 }
 
@@ -4479,14 +4565,15 @@ async fn tunnel_login_allowlist_add(
         return Err((StatusCode::BAD_REQUEST, "malformed email".to_string()));
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let ok = state
+    let (per_tunnel, per_owner) = login_allowlist_caps();
+    match state
         .tunnels
-        .login_allowlist_add(&owner, &id, &req.email, now)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if ok {
-        Ok(StatusCode::OK)
-    } else {
-        Err((StatusCode::FORBIDDEN, "not the tunnel owner".to_string()))
+        .login_allowlist_add_capped(&owner, &id, &req.email, now, per_tunnel, per_owner)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        crate::storage::AddOutcome::Added => Ok(StatusCode::OK),
+        crate::storage::AddOutcome::NotOwner => Err((StatusCode::FORBIDDEN, "not the tunnel owner".to_string())),
+        crate::storage::AddOutcome::OverLimit => Err((StatusCode::FORBIDDEN, LOGIN_ALLOWLIST_FULL.to_string())),
     }
 }
 
@@ -13257,6 +13344,73 @@ mod tests {
         let body = String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
         assert!(body.contains("different operator_pubkey"), "the 409 names the mismatch, not ownership: {body}");
         assert_eq!(probe.operator_pubkey(&pair).unwrap(), Some(other_op), "the existing operator key is untouched");
+    }
+
+    /// F2: a room's pair channels count against the account's `max_channels` like any other
+    /// channel registration -- the whole request or nothing -- and a replay of a room the owner
+    /// already has still passes when the limit was lowered later.
+    #[tokio::test]
+    async fn room_create_respects_the_accounts_channel_limit_and_blocked_accounts_42() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tower::ServiceExt;
+
+        let secret = b"realm-secret";
+        let issuer = "https://kc/realms/ct";
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+        let ledger = Arc::new(SqliteLedger::open_in_memory().unwrap());
+        let verifier = Arc::new(OidcVerifier::from_hs_secret(secret, issuer));
+        let probe = channels.clone();
+        let app = authed_channel_router(
+            channels,
+            OidcVerifierHandle::new(Some(verifier)),
+            Arc::from(b"test-session-key".as_slice()),
+            ledger.clone(),
+            None,
+        );
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let claims = serde_json::json!({ "sub": "alice", "iss": issuer, "exp": now + 3600 });
+        let alice = encode(&Header::new(Algorithm::HS256), &claims, &EncodingKey::from_secret(secret)).unwrap();
+        let account = ledger.account_for_subject("alice").unwrap();
+        let op = "42".repeat(32);
+        let room = |holders: &[&str]| {
+            let list = holders.iter().map(|h| format!("\"{}\"", h.repeat(32))).collect::<Vec<_>>().join(",");
+            Request::post("/me/rooms")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {alice}"))
+                .body(Body::from(format!(r#"{{"operator_pubkey":"{op}","holders":[{list}]}}"#)))
+                .unwrap()
+        };
+
+        // Three holders need three pair channels; the limit is two: refused, nothing written.
+        ledger.set_max_channels(&account, 2).unwrap();
+        let resp = app.clone().oneshot(room(&["11", "22", "33"])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(probe.channels_owned_by("alice").unwrap().is_empty(), "all or nothing");
+
+        // Two holders need one: fine. Then the limit drops to zero: the replay still passes.
+        let resp = app.clone().oneshot(room(&["11", "22"])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        ledger.set_max_channels(&account, 0).unwrap();
+        let resp = app.clone().oneshot(room(&["11", "22"])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "nothing new, so the cap does not apply");
+
+        // A blocked account creates nothing new.
+        ledger.set_max_channels(&account, 10).unwrap();
+        ledger.set_blocked(&account, true).unwrap();
+        let resp = app.clone().oneshot(room(&["11", "44"])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(probe.channels_owned_by("alice").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn owner_caps_read_the_environment_and_fall_back_on_anything_unusable() {
+        assert_eq!(parse_owner_cap(None, 500), 500);
+        assert_eq!(parse_owner_cap(Some(""), 500), 500);
+        assert_eq!(parse_owner_cap(Some("lots"), 500), 500);
+        assert_eq!(parse_owner_cap(Some(" 7 "), 500), 7);
     }
 
     #[tokio::test]
