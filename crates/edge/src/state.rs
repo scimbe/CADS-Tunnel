@@ -3200,7 +3200,8 @@ impl<H: Clone> EdgeState<H> {
     /// revoked OR refused by `Enforce`, so the call sites in `serve.rs` keep
     /// testing exactly one `Option`.
     ///
-    /// The TCP fallback carries NO proof: on `Enforce` the park is refused as
+    /// The TCP fallback registration WITHOUT a proof (roles `'A'`/`'K'`/`'B'`/`'L'`/`'F'`, as every agent
+    /// before role `'P'` sends them): on `Enforce` the park is refused as
     /// `unproven_tcp` and nothing is queued; on `Log` it is parked as it is
     /// today and counted. EVERY TCP park counts as `unproven_tcp`, including
     /// one from an Agent that has already proven itself over QUIC on the same
@@ -3233,6 +3234,81 @@ impl<H: Clone> EdgeState<H> {
             return None;
         }
         Some(self.park_tcp_agent(token))
+    }
+
+    /// scimbe/ct-agent#524: [`park_tcp_agent_checked`](Self::park_tcp_agent_checked) for a TCP
+    /// fallback registration that CARRIED a proof (role `'P'`, made over that connection's TLS
+    /// exporter value). `outcome` is what the proof came to: a verified key, or the reason it
+    /// failed. The same rules as a QUIC registration (`register_checked_inner`): a verified key is
+    /// pinned or checked against the pin (a different, newer key repins and hands back the QUIC
+    /// registrations of the old one for the caller to close); a key that does not fit the pin, or a
+    /// proof that failed, is counted under its real reason and refused on `Enforce`, admitted on
+    /// `Log`. A proven park is NOT an `unproven_tcp` observation. Returns the park (if any) and
+    /// the handles a repin removed.
+    pub fn park_tcp_agent_proven(
+        &self,
+        token: RoutingToken,
+        mode: AgentKeyMode,
+        outcome: Result<ProvenKey, AgentKeyReason>,
+        remote: Option<std::net::IpAddr>,
+    ) -> (Option<oneshot::Receiver<BoxedStream>>, Vec<H>) {
+        let _guard = self.registration_lock.lock_safe();
+        let mode = self.agent_key_mode_locked(&token, mode);
+        if self.is_revoked(&token) {
+            return (None, Vec::new());
+        }
+        let refusing = mode == AgentKeyMode::Enforce;
+        let action = if refusing { AgentKeyAction::Refused } else { AgentKeyAction::Admitted };
+        let mut removed: Vec<H> = Vec::new();
+        let mut proves_pin = false;
+        match outcome {
+            Ok(p) => match self.pin_proven_locked(&token, &p) {
+                PinOutcome::Accepted => proves_pin = true,
+                PinOutcome::Repinned => {
+                    proves_pin = true;
+                    removed = self.take_registrations_locked(&token);
+                    self.note_agent_key_violation(&token, AgentKeyReason::ForeignKey, AgentKeyAction::Repinned, mode, remote);
+                }
+                PinOutcome::Rejected(reason) => {
+                    self.note_agent_key_violation(&token, reason, action, mode, remote);
+                    if refusing {
+                        return (None, removed);
+                    }
+                }
+            },
+            Err(reason) => {
+                self.note_agent_key_violation(&token, reason, action, mode, remote);
+                if refusing {
+                    return (None, removed);
+                }
+            }
+        }
+        if proves_pin && mode == AgentKeyMode::Log && self.agent_key_mode_for(&token) == AgentKeyMode::Enforce {
+            removed.extend(self.enforce_tunnel_locked(&token));
+        }
+        let parked = self.park_tcp_agent(token.clone());
+        if proves_pin {
+            // What makes a tunnel ready for `Enforce` (the same count a QUIC proof makes).
+            self.note_agent_key_proven(&token);
+        }
+        (Some(parked), removed)
+    }
+
+    /// Would [`park_tcp_agent_proven`](Self::park_tcp_agent_proven) refuse this proof on `Enforce`
+    /// because of the pin (a stale binding, a key other than the pinned one that is not newer)?
+    /// Read-only: the browser-plane roles ask before they bind a hostname and ack, so a refusal is
+    /// a `NO` on the wire and not a silent park that never happens.
+    pub fn tcp_proof_conflicts_with_pin(&self, token: &RoutingToken, proof: &ProvenKey) -> Option<AgentKeyReason> {
+        let floor = self.agent_key_floor_for(token);
+        if floor > 0 && proof.issued_at <= floor {
+            return Some(AgentKeyReason::StaleBinding);
+        }
+        let pins = self.agent_pins.lock_safe();
+        let current = pins.get(token).and_then(|e| e.pin.clone())?;
+        if current.key == proof.key || proof.issued_at > current.issued_at {
+            return None;
+        }
+        Some(if proof.issued_at < current.issued_at { AgentKeyReason::StaleBinding } else { AgentKeyReason::ForeignKey })
     }
 
     /// trace: AUF-20261011-049 -- the mode a registration is judged by, with
@@ -3455,7 +3531,8 @@ impl<H: Clone> EdgeState<H> {
 
     /// Drop everything unproven on `token` because it just went to `Enforce`:
     /// every registration whose id is not in the tunnel's proven set, plus the
-    /// entire TCP-fallback pool (the fallback carries no proof at all, B4).
+    /// entire TCP-fallback pool (the unproven fallback roles carry no proof, B4; an agent that proves
+    /// itself with role `'P'` registers again, proven).
     /// Dropping a parked `oneshot::Sender` ends the Agent's wait on the other
     /// side (`serve.rs:2728-2735` reads that as `TryRecvError::Closed`).
     /// `registration_lock` is assumed held, so this must never call back into

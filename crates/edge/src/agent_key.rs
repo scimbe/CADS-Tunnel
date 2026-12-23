@@ -1,6 +1,7 @@
 //! trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049
 //!
-//! Local, CP-free proof of agent-key possession for Rolle `V` (serve.rs). The Edge
+//! Local, CP-free proof of agent-key possession for Rolle `V` (serve.rs) and, over the TCP
+//! fallback, for role `P` (the same exchange over the TLS exporter value of that connection). The Edge
 //! sends a fresh nonce and the Agent answers with a `SignedAgentBinding` plus a
 //! proof-of-possession signature over `(nonce, token, channel binding)`; both are
 //! checked here, before any `registration_lock`, without contacting the control plane.
@@ -36,6 +37,14 @@ pub fn channel_binding(conn: &quinn::Connection) -> Option<[u8; CHANNEL_BINDING_
     conn.export_keying_material(&mut out, CHANNEL_BINDING_LABEL, b"")
         .ok()
         .map(|()| out)
+}
+
+/// The channel binding of a TLS-over-TCP session (the fallback roles): the same exporter value
+/// label as [`channel_binding`], taken from the rustls session of `tls`.
+pub fn tls_channel_binding<IO>(tls: &tokio_rustls::server::TlsStream<IO>) -> Option<[u8; CHANNEL_BINDING_LEN]> {
+    let mut out = [0u8; CHANNEL_BINDING_LEN];
+    tls.get_ref().1.export_keying_material(&mut out[..], CHANNEL_BINDING_LABEL, None).ok()?;
+    Some(out)
 }
 
 /// Run the Rolle-`V` handshake over an already-accepted stream: send a 32 byte

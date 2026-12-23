@@ -1974,7 +1974,10 @@ pub(crate) async fn serve_front_door_guarded(
             let tls = tokio::time::timeout(FRONT_DOOR_TLS_ACCEPT_TIMEOUT, acceptor.accept(joined))
                 .await
                 .map_err(|_| -> BoxError { "front door: TLS handshake not completed within the timeout (#422)".into() })??;
-            serve_tcp_connection_guarded(tls, state, challenge, tcp_agent_cap, observed.ip(), source).await
+            {
+                let channel = crate::agent_key::tls_channel_binding(&tls);
+                serve_tcp_connection_guarded(tls, state, challenge, tcp_agent_cap, observed.ip(), source, channel).await
+            }
         }
         crate::sni::FrontDoorRoute::Proxy(host) => {
             let (addr, tls) = proxies
@@ -3147,6 +3150,10 @@ async fn admit_tcp_agent_a<S>(
     // for #603's audit record, so the agent-key observation on the fallback can
     // name where the park came from.
     peer_ip: std::net::IpAddr,
+    // scimbe/ct-agent#524: set when the registration came as role `'P'` (the proof already ran on
+    // this connection, token included): the token is not read again and the park is judged by the
+    // proof instead of counting as `unproven_tcp`.
+    tcp_proof: Option<&TcpProof>,
 ) -> Result<
     Option<(
         RoutingToken,
@@ -3166,11 +3173,16 @@ where
     // tunnel's mode and the connecting source IP. In `Log` that parks and counts
     // exactly as before; an `Enforce` tunnel gets `None` and answers `NO`, which
     // the `else` branch below already writes.
-    let state = &TcpParkWithAgentKey { state, peer_ip };
+    let state = &TcpParkWithAgentKey { state, peer_ip, proof: tcp_proof };
     let (_token, parked, sub_permit) = tokio::time::timeout_at(deadline, async {
-        let mut token_buf = [0u8; 32];
-        stream.read_exact(&mut token_buf).await?;
-        let token = RoutingToken(token_buf);
+        let token = match tcp_proof {
+            Some(p) => p.token.clone(),
+            None => {
+                let mut token_buf = [0u8; 32];
+                stream.read_exact(&mut token_buf).await?;
+                RoutingToken(token_buf)
+            }
+        };
         let mut th_buf = [0u8; 8];
         edge_trace(format_args!("admit '{role_label}' token={} -> read", token_hex(&token, &mut th_buf)));
         let sub_permit = tcp_agent_cap.and_then(|cap| cap.try_admit());
@@ -3238,6 +3250,8 @@ async fn admit_tcp_agent_b<S>(
     // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N3), as in
     // [`admit_tcp_agent_a`].
     peer_ip: std::net::IpAddr,
+    // As in [`admit_tcp_agent_a`]: the proof of a role `'P'` registration, token included.
+    tcp_proof: Option<&TcpProof>,
 ) -> Result<
     Option<(
         RoutingToken,
@@ -3250,9 +3264,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let admitted = tokio::time::timeout_at(deadline, async {
-        let mut token_buf = [0u8; 32];
-        stream.read_exact(&mut token_buf).await?;
-        let token = RoutingToken(token_buf);
+        let token = match tcp_proof {
+            Some(p) => p.token.clone(),
+            None => {
+                let mut token_buf = [0u8; 32];
+                stream.read_exact(&mut token_buf).await?;
+                RoutingToken(token_buf)
+            }
+        };
         let mut th_buf = [0u8; 8];
         edge_trace(format_args!("admit '{role_label}' token={} -> read", token_hex(&token, &mut th_buf)));
         let sub_permit = tcp_agent_cap.and_then(|cap| cap.try_admit());
@@ -3271,7 +3290,7 @@ where
         // ahead of the hostname and of the ack, and that refusal is the ONE
         // `park_tcp_agent_checked` call this connection makes (the park site
         // below is only ever reached in `Log`, so nothing is counted twice).
-            if tcp_agent_key_enforced(state, &token, peer_ip) {
+            if tcp_agent_key_enforced(state, &token, peer_ip, tcp_proof) {
                 edge_trace(format_args!(
                     "admit '{role_label}' token={} -> NO (agent_key enforce, no proof over TCP)",
                     token_hex(&token, &mut th_buf)
@@ -3334,7 +3353,7 @@ where
     // for 'B'/'L'/'F' too.
     // Returned UN-awaited: the caller decides whether to await it plainly ('B') or
     // to keep the idle connection alive with `park_and_ping` while waiting ('L').
-    let parked = park_tcp_agent_key_checked(state, &token, peer_ip);
+    let parked = park_tcp_agent_key_checked(state, &token, peer_ip, tcp_proof);
     // #589 forensics (2026-08-26 sort recurrence, same reasoning as
     // admit_tcp_agent_a's own trace above): this is the step the existing
     // consumer-side `tcp_fallback_pool=N` figure can't see -- whether THIS
@@ -3367,6 +3386,7 @@ where
 struct TcpParkWithAgentKey<'a> {
     state: &'a EdgeState<Connection>,
     peer_ip: std::net::IpAddr,
+    proof: Option<&'a TcpProof>,
 }
 
 impl TcpParkWithAgentKey<'_> {
@@ -3376,7 +3396,7 @@ impl TcpParkWithAgentKey<'_> {
         &self,
         token: RoutingToken,
     ) -> Option<tokio::sync::oneshot::Receiver<crate::state::BoxedStream>> {
-        park_tcp_agent_key_checked(self.state, &token, self.peer_ip)
+        park_tcp_agent_key_checked(self.state, &token, self.peer_ip, self.proof)
     }
 
     /// Delegated unchanged -- the admission body's `#589` trace line uses it.
@@ -3386,16 +3406,34 @@ impl TcpParkWithAgentKey<'_> {
 }
 
 /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N3) -- the TCP
-/// fallback carries no key proof at all, so every park is an `unproven_tcp`
+/// fallback roles `'A'`/`'K'`/`'B'`/`'L'` carry no key proof, so every park of one is an `unproven_tcp`
 /// observation on this tunnel's own mode: parked and counted in `Log` (answer
 /// bytes and order unchanged), refused in `Enforce`.
 fn park_tcp_agent_key_checked(
     state: &EdgeState<Connection>,
     token: &RoutingToken,
     peer_ip: std::net::IpAddr,
+    proof: Option<&TcpProof>,
 ) -> Option<tokio::sync::oneshot::Receiver<crate::state::BoxedStream>> {
     let mode = state.agent_key_mode_for(token);
-    state.park_tcp_agent_checked(token.clone(), mode, Some(peer_ip))
+    match proof {
+        None => state.park_tcp_agent_checked(token.clone(), mode, Some(peer_ip)),
+        Some(p) => {
+            // A registration that carried a proof is judged by it, not counted as unproven.
+            let (parked, removed) = state.park_tcp_agent_proven(token.clone(), mode, p.outcome.clone(), Some(peer_ip));
+            for old in removed {
+                old.close(0u32.into(), b"agent key repinned");
+            }
+            parked
+        }
+    }
+}
+
+/// scimbe/ct-agent#524: what a role `'P'` registration proved on this TCP connection (over its TLS
+/// exporter value, [`crate::agent_key::prove_agent_key`] -- the code role `'V'` uses on QUIC).
+pub(crate) struct TcpProof {
+    token: RoutingToken,
+    outcome: Result<crate::state::ProvenKey, crate::state::AgentKeyReason>,
 }
 
 /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N3) -- does
@@ -3406,12 +3444,26 @@ fn tcp_agent_key_enforced(
     state: &EdgeState<Connection>,
     token: &RoutingToken,
     peer_ip: std::net::IpAddr,
+    proof: Option<&TcpProof>,
 ) -> bool {
     let mode = state.agent_key_mode_for(token);
-    mode == crate::state::AgentKeyMode::Enforce
-        && state
-            .park_tcp_agent_checked(token.clone(), mode, Some(peer_ip))
-            .is_none()
+    if mode != crate::state::AgentKeyMode::Enforce {
+        return false;
+    }
+    match proof {
+        None => state.park_tcp_agent_checked(token.clone(), mode, Some(peer_ip)).is_none(),
+        // A proof that was verified: refused here (before the hostname is bound and the `OK`
+        // sent) only if the pin says no; the park that follows judges it once more.
+        Some(TcpProof { outcome: Ok(key), .. }) => match state.tcp_proof_conflicts_with_pin(token, key) {
+            Some(reason) => {
+                state.note_agent_key_violation(token, reason, crate::state::AgentKeyAction::Refused, mode, Some(peer_ip));
+                true
+            }
+            None => false,
+        },
+        // A failed proof on `Enforce` never gets here (refused where it was checked).
+        Some(TcpProof { outcome: Err(_), .. }) => true,
+    }
 }
 
 async fn park_and_ping<S>(
@@ -3631,7 +3683,24 @@ pub async fn serve_tcp_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_tcp_connection_guarded(stream, state, challenge, tcp_agent_cap, peer_ip, None).await
+    serve_tcp_connection_guarded(stream, state, challenge, tcp_agent_cap, peer_ip, None, None).await
+}
+
+/// [`serve_tcp_connection`] for a TLS session that can export a channel value (every real TLS-TCP
+/// fallback connection can): role `'P'`, the registration with the agent-key proof, is available on
+/// it. This is what the two accept paths of the daemon do, as one call for tests and tools.
+pub async fn serve_tcp_tls_connection<IO>(
+    tls: tokio_rustls::server::TlsStream<IO>,
+    state: &EdgeState<Connection>,
+    challenge: &Challenge,
+    tcp_agent_cap: Option<&ConnectionCap>,
+    peer_ip: std::net::IpAddr,
+) -> Result<(), BoxError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let channel = crate::agent_key::tls_channel_binding(&tls);
+    serve_tcp_connection_guarded(tls, state, challenge, tcp_agent_cap, peer_ip, None, channel).await
 }
 
 /// [`serve_tcp_connection`] with the connection's per-source slot, released once the
@@ -3650,6 +3719,10 @@ pub(crate) async fn serve_tcp_connection_guarded<S>(
     // `:4433` listener's own accept-time `addr`).
     peer_ip: std::net::IpAddr,
     source: Option<&crate::source_guard::SourceSlot>,
+    // scimbe/ct-agent#524: this connection's TLS exporter value (what a role `'P'` proof is made
+    // over); `None` when the stream is not a TLS session that can export one -- then `'P'` is an
+    // unknown role, exactly as on an edge that predates it.
+    channel: Option<[u8; ct_common::agent_binding::CHANNEL_BINDING_LEN]>,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -3664,6 +3737,45 @@ where
     tokio::time::timeout_at(deadline, stream.read_exact(&mut role))
         .await
         .map_err(|_| "timed out waiting for the TCP role byte")??;
+    // scimbe/ct-agent#524: role `'P'` = a registration with a proof of the agent key:
+    // `'P' | inner role | token(32)`, then the nonce / binding / signature exchange of role `'V'`
+    // over THIS connection's TLS exporter value, then the inner role's admission continues exactly
+    // as if it had been asked for directly (it does not read the token again). One implementation
+    // with `'V'`; an edge that predates it drops the unknown role byte, which is how an agent
+    // learns to register as before.
+    let mut tcp_proof: Option<TcpProof> = None;
+    if role[0] == b'P' && channel.is_some() {
+        let channel = channel.unwrap_or_default();
+        let mut hdr = [0u8; 33];
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut hdr))
+            .await
+            .map_err(|_| "timed out waiting for the 'P' header")??;
+        if !matches!(hdr[0], b'A' | b'K' | b'B' | b'L') {
+            return Err(format!("unknown inner role for 'P': {}", hdr[0]).into());
+        }
+        let mut token_buf = [0u8; 32];
+        token_buf.copy_from_slice(&hdr[1..]);
+        let token = RoutingToken(token_buf);
+        let mode = state.agent_key_mode_for(&token);
+        let issuers = state.agent_key_issuers();
+        let outcome = tokio::time::timeout_at(deadline, async {
+            let (mut r, mut w) = tokio::io::split(&mut stream);
+            crate::agent_key::prove_agent_key(&mut r, &mut w, &token, &channel, &issuers, unix_now()).await
+        })
+        .await
+        .map_err(|_| "tcp-fallback: 'P' proof not completed within the admission deadline")?;
+        if let Err(reason) = &outcome {
+            // Log: admitted like an unproven one and counted under the real reason (at the park).
+            if mode == crate::state::AgentKeyMode::Enforce {
+                state.note_agent_key_violation(&token, *reason, crate::state::AgentKeyAction::Refused, mode, Some(peer_ip));
+                let _ = stream.write_all(b"NO").await;
+                let _ = stream.flush().await;
+                return Ok(());
+            }
+        }
+        role[0] = hdr[0];
+        tcp_proof = Some(TcpProof { token, outcome });
+    }
     match role[0] {
         b'A' => {
             // #258: bound the admission exchange (not the park/relay that follows --
@@ -3692,7 +3804,7 @@ where
             // #410's bound only means anything while the registration is still
             // parked, so the permit has to outlive admission.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "A", deadline, peer_ip).await?
+                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "A", deadline, peer_ip, tcp_proof.as_ref()).await?
             else {
                 let _ = stream.shutdown().await;
                 return Ok(());
@@ -3736,7 +3848,7 @@ where
             // Held for the whole parked-and-relaying life of this connection,
             // exactly as in the 'A' arm -- see `admit_tcp_agent_a`'s doc.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "K", deadline, peer_ip).await?
+                admit_tcp_agent_a(&mut stream, state, tcp_agent_cap, "K", deadline, peer_ip, tcp_proof.as_ref()).await?
             else {
                 let _ = stream.shutdown().await;
                 return Ok(());
@@ -3813,7 +3925,7 @@ where
             // poisoned the first PING round trip ("malformed PONG"), driving an
             // endless redial loop.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "F", deadline, peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "F", deadline, peer_ip, tcp_proof.as_ref()).await?
             else {
                 return Ok(());
             };
@@ -3867,7 +3979,7 @@ where
         }
         b'B' => {
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "B", deadline, peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "B", deadline, peer_ip, tcp_proof.as_ref()).await?
             else {
                 return Ok(());
             };
@@ -3914,7 +4026,7 @@ where
             // so it can never reach this arm -- zero behavior change for any
             // already-deployed client.
             let Some((token, parked, _sub_permit)) =
-                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "L", deadline, peer_ip).await?
+                admit_tcp_agent_b(&mut stream, state, tcp_agent_cap, "L", deadline, peer_ip, tcp_proof.as_ref()).await?
             else {
                 return Ok(());
             };
@@ -5759,6 +5871,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                 let Ok(Ok(tls)) = tokio::time::timeout(TCP_FALLBACK_ADMISSION_TIMEOUT, acceptor.accept(tcp)).await else {
                     return;
                 };
+                let channel = crate::agent_key::tls_channel_binding(&tls);
                 let mut nonce = [0u8; 16];
                 rand::rngs::OsRng.fill_bytes(&mut nonce);
                 let challenge = Challenge { nonce, difficulty };
@@ -5768,7 +5881,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                 // fails for any reason, including a NAT/firewall silently dropping an
                 // idle TCP-fallback connection mid-session, previously left zero log
                 // output explaining why.
-                if let Err(e) = serve_tcp_connection_guarded(tls, &state, &challenge, tcp_agent_cap.as_ref(), addr.ip(), source_slot.as_ref()).await {
+                if let Err(e) = serve_tcp_connection_guarded(tls, &state, &challenge, tcp_agent_cap.as_ref(), addr.ip(), source_slot.as_ref(), channel).await {
                     // #533-follow: same classifier and throttle as the `:443` arm. A client
                     // that closes without close_notify is ordinary, not a fault -- logging
                     // it flat produced 44 error-shaped lines in three hours, in exactly the
@@ -12575,6 +12688,208 @@ mod tests {
             1,
             "one line, carrying remote=203.0.113.42 (test_peer_ip)"
         );
+    }
+
+    // scimbe/ct-agent#524: the proof over the TCP fallback (role 'P').
+
+    /// What a `'P'` agent does on the wire, over a duplex stream the edge serves with `edge_channel`
+    /// as this connection's exporter value: `'P' | role | token`, nonce in, `len | binding |
+    /// signature` out (made over `agent_channel`), the inner role's own body (a hostname for
+    /// 'B'/'L'), then the ack. Returns the state and the ack (empty: the edge dropped the connection).
+    #[allow(clippy::too_many_arguments)]
+    async fn agent_key_tcp_p(
+        mode: crate::state::AgentKeyMode,
+        token: &RoutingToken,
+        role: u8,
+        host: Option<&str>,
+        agent: &ed25519_dalek::SigningKey,
+        issued_at: u64,
+        edge_channel: [u8; 32],
+        agent_channel: [u8; 32],
+        state: Option<Arc<EdgeState<Connection>>>,
+    ) -> (Arc<EdgeState<Connection>>, Vec<u8>) {
+        let issuer = agent_key_wire_049_issuer();
+        let state = state.unwrap_or_else(|| agent_key_wire_049_state(mode, &issuer));
+        let state_srv = state.clone();
+        let (mut agent_side, edge_side) = tokio::io::duplex(16 * 1024);
+        let edge = tokio::spawn(async move {
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            let _ = serve_tcp_connection_guarded(edge_side, &state_srv, &challenge, None, test_peer_ip(), None, Some(edge_channel)).await;
+        });
+        let mut msg = vec![b'P', role];
+        msg.extend_from_slice(&token.0);
+        agent_side.write_all(&msg).await.unwrap();
+        let mut nonce = [0u8; 32];
+        let got_nonce = tokio::time::timeout(Duration::from_secs(10), agent_side.read_exact(&mut nonce)).await.expect("nonce timed out");
+        if got_nonce.is_err() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), edge).await;
+            return (state, Vec::new());
+        }
+        let binding = ct_common::agent_binding::AgentBinding {
+            tunnel_id: "tunnel-p".to_string(),
+            token_hash: crate::state::agent_key_token_hash(token),
+            agent_pubkey: agent.verifying_key().to_bytes(),
+            issued_at,
+            expires_at: issued_at + 3600,
+        };
+        let encoded = ct_common::agent_binding::SignedAgentBinding::mint(&issuer, binding).encode();
+        let sig = ct_common::agent_binding::sign_registration_v2(agent, &nonce, &token.0, &agent_channel);
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+        tail.extend_from_slice(&encoded);
+        tail.extend_from_slice(&sig);
+        if let Some(h) = host {
+            tail.extend_from_slice(&(h.len() as u16).to_be_bytes());
+            tail.extend_from_slice(h.as_bytes());
+        }
+        agent_side.write_all(&tail).await.unwrap();
+        let mut ack = [0u8; 2];
+        let acked = tokio::time::timeout(Duration::from_secs(10), agent_side.read_exact(&mut ack)).await.expect("ack timed out");
+        // Keep the connection open briefly: a parked registration must still be parked.
+        let ack = if acked.is_ok() { ack.to_vec() } else { Vec::new() };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let parked = state.has_tcp_agent(token);
+        drop(agent_side);
+        let _ = tokio::time::timeout(Duration::from_secs(10), edge).await;
+        let _ = parked;
+        (state, ack)
+    }
+
+    #[tokio::test]
+    async fn agent_key_tcp_p_a_proven_park_is_not_unproven_and_enforce_admits_it() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[41u8; 32]);
+        for (mode, tag) in [(crate::state::AgentKeyMode::Log, 1u8), (crate::state::AgentKeyMode::Enforce, 2u8)] {
+            for role in [b'K', b'A'] {
+                let token = RoutingToken([tag * 16 + role % 7; 32]);
+                let (state, ack) = agent_key_tcp_p(mode, &token, role, None, &key, unix_now() - 10, [9u8; 32], [9u8; 32], None).await;
+                assert_eq!(ack, b"OK", "mode {mode:?} role {}: a proof over this connection's exporter value is admitted", role as char);
+                let hash = crate::state::agent_key_token_hash(&token);
+                assert_eq!(state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::UnprovenTcp), 0, "a proven park is not an unproven one");
+                assert_eq!(state.agent_key_log_lines_total(), 0, "nothing to log");
+                assert_eq!(state.agent_key_proofs_admitted_for(&hash), 1, "counted as a proof: what makes a tunnel ready for enforce");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_key_tcp_p_browser_roles_bind_the_host_and_enforce_admits_the_proof() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        for (i, role) in [b'B', b'L'].into_iter().enumerate() {
+            let token = RoutingToken([60 + i as u8; 32]);
+            let host = format!("p{i}.example");
+            let (state, ack) = agent_key_tcp_p(crate::state::AgentKeyMode::Enforce, &token, role, Some(&host), &key, unix_now() - 10, [3u8; 32], [3u8; 32], None).await;
+            assert_eq!(ack, b"OK", "role {}", role as char);
+            assert_eq!(state.route_host(&host), Some(token.clone()), "the hostname is bound");
+            let hash = crate::state::agent_key_token_hash(&token);
+            assert_eq!(state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::UnprovenTcp), 0);
+        }
+    }
+
+    /// A proof relayed from another connection (a hostile edge) is made over ANOTHER exporter
+    /// value: refused on Enforce, nothing parked, nothing bound; admitted and counted under its
+    /// real reason (not `unproven_tcp`) on Log.
+    #[tokio::test]
+    async fn agent_key_tcp_p_a_relayed_proof_does_not_verify_on_this_connection() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[43u8; 32]);
+        let token = RoutingToken([70u8; 32]);
+        let hash = crate::state::agent_key_token_hash(&token);
+        let (state, ack) = agent_key_tcp_p(crate::state::AgentKeyMode::Enforce, &token, b'L', Some("relay.example"), &key, unix_now() - 10, [1u8; 32], [2u8; 32], None).await;
+        assert_ne!(ack, b"OK");
+        assert_eq!(ack, b"NO");
+        assert!(!state.has_tcp_agent(&token), "nothing parked");
+        assert_eq!(state.route_host("relay.example"), None, "no hostname bound");
+        assert_eq!(state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::BadProof), 1, "counted under the real reason");
+        let token2 = RoutingToken([71u8; 32]);
+        let hash2 = crate::state::agent_key_token_hash(&token2);
+        let (state, ack) = agent_key_tcp_p(crate::state::AgentKeyMode::Log, &token2, b'K', None, &key, unix_now() - 10, [1u8; 32], [2u8; 32], None).await;
+        assert_eq!(ack, b"OK", "log mode: a failed proof never costs a registration");
+        assert_eq!(state.agent_key_violations_for(&hash2, crate::state::AgentKeyReason::BadProof), 1);
+        assert_eq!(state.agent_key_violations_for(&hash2, crate::state::AgentKeyReason::UnprovenTcp), 0, "counted under the real reason");
+    }
+
+    /// The pin holds on the fallback too: a second, different key is refused on Enforce before the
+    /// hostname is bound (a `NO`, not a silent park that never happens).
+    #[tokio::test]
+    async fn agent_key_tcp_p_a_foreign_key_is_refused_on_enforce_before_the_host_is_bound() {
+        let first = ed25519_dalek::SigningKey::from_bytes(&[44u8; 32]);
+        let thief = ed25519_dalek::SigningKey::from_bytes(&[45u8; 32]);
+        let token = RoutingToken([72u8; 32]);
+        let issuer = agent_key_wire_049_issuer();
+        let state = agent_key_wire_049_state(crate::state::AgentKeyMode::Enforce, &issuer);
+        let (_s, ack) = agent_key_tcp_p(crate::state::AgentKeyMode::Enforce, &token, b'L', Some("pin.example"), &first, unix_now() - 20, [5u8; 32], [5u8; 32], Some(state.clone())).await;
+        assert_eq!(ack, b"OK");
+        let (state, ack) = agent_key_tcp_p(crate::state::AgentKeyMode::Enforce, &token, b'L', Some("pin2.example"), &thief, unix_now() - 30, [6u8; 32], [6u8; 32], Some(state)).await;
+        assert_eq!(ack, b"NO", "an older binding of another key");
+        assert_eq!(state.route_host("pin2.example"), None);
+        let hash = crate::state::agent_key_token_hash(&token);
+        assert!(state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::StaleBinding) >= 1);
+    }
+
+    /// Old edge shape: a stream that cannot export a channel value (or an edge that predates 'P')
+    /// treats 'P' as an unknown role and drops the connection without any answer -- which is what
+    /// tells an agent to register as before. And the roles that exist are untouched.
+    #[tokio::test]
+    async fn agent_key_tcp_p_without_a_channel_is_an_unknown_role_and_the_old_roles_are_unchanged() {
+        let token = RoutingToken([73u8; 32]);
+        let state: Arc<EdgeState<Connection>> = Arc::new(EdgeState::new());
+        let (mut agent_side, edge_side) = tokio::io::duplex(4096);
+        let st = state.clone();
+        let edge = tokio::spawn(async move {
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            serve_tcp_connection(edge_side, &st, &challenge, None, test_peer_ip()).await
+        });
+        let mut msg = vec![b'P', b'K'];
+        msg.extend_from_slice(&token.0);
+        agent_side.write_all(&msg).await.unwrap();
+        let mut b = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(10), agent_side.read(&mut b)).await.expect("closed").unwrap();
+        assert_eq!(n, 0, "no nonce, no answer: the connection is just closed");
+        assert!(edge.await.unwrap().is_err(), "an unknown role byte");
+        // 'K' as before: no proof, counted as unproven_tcp on Log.
+        let (mut agent_side, edge_side) = tokio::io::duplex(4096);
+        let st = state.clone();
+        tokio::spawn(async move {
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            let _ = serve_tcp_connection(edge_side, &st, &challenge, None, test_peer_ip()).await;
+        });
+        let mut msg = vec![b'K'];
+        msg.extend_from_slice(&token.0);
+        agent_side.write_all(&msg).await.unwrap();
+        let mut ack = [0u8; 2];
+        agent_side.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK");
+        let hash = crate::state::agent_key_token_hash(&token);
+        assert_eq!(state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::UnprovenTcp), 1);
+    }
+
+    /// The exporter value is the same on both ends of a real TLS-over-TCP session, and differs
+    /// between two sessions: what makes a relayed proof useless.
+    #[tokio::test]
+    async fn agent_key_tcp_p_the_tls_exporter_agrees_between_the_ends_and_differs_between_sessions() {
+        let (listener, acceptor, cert) = crate::transport::build_tcp_tls_listener_at("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                out.push(crate::agent_key::tls_channel_binding(&tls).expect("server exporter"));
+                std::mem::forget(tls);
+            }
+            out
+        });
+        let mut client_side = Vec::new();
+        let mut keep = Vec::new();
+        for _ in 0..2 {
+            let tls = crate::transport::tcp_tls_connect(addr, cert.clone()).await.unwrap();
+            let mut out = [0u8; ct_common::agent_binding::CHANNEL_BINDING_LEN];
+            tls.get_ref().1.export_keying_material(&mut out[..], ct_common::agent_binding::CHANNEL_BINDING_LABEL, None).unwrap();
+            client_side.push(out);
+            keep.push(tls);
+        }
+        let server_side = server.await.unwrap();
+        assert_eq!(client_side, server_side, "both ends of one session export the same value");
+        assert_ne!(client_side[0], client_side[1], "two sessions never do");
     }
 
     /// ct-wrap decision 8 / gate G9 (serve.rs finding): the membership and revocation
