@@ -32,11 +32,6 @@ pub const MAX_HOLDERS: usize = limits::MAX_ADMISSIONS;
 pub const MAX_REVOKED: usize = 10_000;
 /// The lease period an issuer writes when it has no reason for another (ADR-0029 D9).
 pub const DEFAULT_LEASE_SECS: u64 = 24 * 3600;
-/// How far behind the highest time a state has seen a caller's clock may be and still be
-/// treated as the same clock (a step back, a glitch): the state keeps its time. Further behind,
-/// the caller's clock is taken as the truth and the state follows it, so one wrong call with a
-/// time far ahead cannot pin a state in the future for good.
-pub const MAX_CLOCK_BACKSTEP_SECS: u64 = 24 * 3600;
 /// Oldest checkpoint a reader that has seen nothing takes, unless its caller says otherwise.
 pub const DEFAULT_MAX_CHECKPOINT_AGE_SECS: u64 = 30 * 24 * 3600;
 pub const MAX_REPAIRS: usize = 256;
@@ -622,6 +617,12 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
+/// The caller's clock is behind the newest signed time this state has taken in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockBehind {
+    pub seen: u64,
+}
+
 /// What a reader remembers between revisions. The fields are private: a state comes from
 /// [`ChainState::start`] and from accepting things, never from a struct literal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -692,16 +693,19 @@ impl ChainState {
     pub fn revoked(&self) -> &BTreeSet<[u8; 32]> {
         &self.revoked
     }
-    /// The highest time any call has been given for this state. A reader's clock going back
-    /// does not bring an expired proof back.
+    /// The highest **signed** time this state has taken in (`issued_at` of accepted revisions,
+    /// checkpoints and freshness proofs, each refused when it lies beyond the reader's clock plus
+    /// [`MAX_SKEW_SECS`]). It never rises from the local clock, so a clock that jumps forward
+    /// pins nothing. A clock set back past it (by more than the skew) is refused, and a clock
+    /// held back inside the window of the last proof keeps that proof alive: whoever controls
+    /// the machine's clock can do that, a provider cannot.
     pub fn seen(&self) -> u64 {
         self.seen
     }
-    /// The time to use for a call that was given `now`: the highest time seen, unless the
-    /// caller's clock is more than [`MAX_CLOCK_BACKSTEP_SECS`] behind it, in which case the
-    /// caller's clock is the truth (see there).
-    pub fn clock(&self, now: u64) -> u64 {
-        if now >= self.seen || self.seen - now > MAX_CLOCK_BACKSTEP_SECS { now } else { self.seen }
+    /// The time to use for a call given `now`: the caller's clock, but never below the highest
+    /// signed time seen; a clock further behind it than [`MAX_SKEW_SECS`] is refused.
+    pub fn clock(&self, now: u64) -> Result<u64, ClockBehind> {
+        if now.saturating_add(MAX_SKEW_SECS) < self.seen { Err(ClockBehind { seen: self.seen }) } else { Ok(now.max(self.seen)) }
     }
     /// Until when the head counts as current at most, whatever proofs say.
     pub fn current_until(&self) -> u64 {
@@ -711,8 +715,8 @@ impl ChainState {
     pub fn issuer(&self) -> &[u8; 32] {
         &self.issuer
     }
-    pub(crate) fn advanced(&self, now: u64) -> ChainState {
-        ChainState { seen: now, ..self.clone() }
+    pub(crate) fn advanced(&self, signed_at: u64) -> ChainState {
+        ChainState { seen: self.seen.max(signed_at), ..self.clone() }
     }
     /// The lease period the head's revision allows.
     pub fn lease_secs(&self) -> u64 {
@@ -757,6 +761,8 @@ pub enum ChainError {
     TooLarge,
     /// The reader would remember more places than it may.
     TooManyPlaces,
+    /// The clock is set back past the newest signed time taken in (beyond the skew).
+    ClockBehind(ClockBehind),
     /// One place with two holder keys inside one revision.
     HolderConflict(Ref),
     /// A place changed its holder key and no repair record from the owner covers it.
@@ -819,6 +825,7 @@ impl fmt::Display for ChainError {
                 None => write!(f, "admission of place {} as {role:?} on a channel the signed topology does not have", short(member)),
             },
             ChainError::CheckpointNotNewer { have, got } => write!(f, "checkpoint of epoch {got} does not replace epoch {have}"),
+            ChainError::ClockBehind(_) => f.write_str("the clock is behind a signed time already taken in"),
             ChainError::CheckpointTooOld => f.write_str("checkpoint is older than a reader that has seen nothing accepts"),
             ChainError::CheckpointConflict { epoch, .. } => write!(f, "two different checkpoints of epoch {epoch}: the owner signed twice; a checkpoint of a higher epoch is the only correction"),
             ChainError::CheckpointNotOwner => f.write_str("checkpoint is not signed by the owner's key"),
@@ -852,7 +859,7 @@ fn lease_secs_ok(v: u64) -> bool {
 pub fn accept(state: &ChainState, b: &Bundle, now: u64) -> Result<ChainState, ChainError> {
     let rev = &b.revision.body;
     let id = state.id();
-    let now = state.clock(now);
+    let now = state.clock(now).map_err(ChainError::ClockBehind)?;
 
     // Who signed: the owner delegated this key as issuer, and it was in force when the revision says it was made.
     b.delegation.verify(&state.genesis, KeyRole::Issuer, rev.issued_at).map_err(ChainError::Delegation)?;
@@ -957,7 +964,7 @@ pub fn accept(state: &ChainState, b: &Bundle, now: u64) -> Result<ChainState, Ch
         holders,
         revoked,
         last_issued: rev.issued_at.max(state.last_issued),
-        seen: now,
+        seen: state.seen.max(rev.issued_at),
         lease_secs: rev.lease_secs,
         issuer: rev.issuer,
         current_until: b.delegation.body.not_after,
@@ -985,7 +992,7 @@ pub fn apply_checkpoint(state: &ChainState, c: &CheckpointBundle, now: u64) -> R
 /// side from doing it by accident).
 pub fn apply_checkpoint_with(state: &ChainState, c: &CheckpointBundle, now: u64, max_age_secs: u64) -> Result<ChainState, ChainError> {
     let cp = &c.checkpoint.body;
-    let now = state.clock(now);
+    let now = state.clock(now).map_err(ChainError::ClockBehind)?;
     if cp.topology != state.id() {
         return Err(ChainError::WrongTopology);
     }
@@ -1026,7 +1033,7 @@ pub fn apply_checkpoint_with(state: &ChainState, c: &CheckpointBundle, now: u64,
         holders: c.state.holders.clone(),
         revoked: c.state.revoked.clone(),
         last_issued: cp.issued_at,
-        seen: now,
+        seen: state.seen.max(cp.issued_at),
         lease_secs: cp.lease_secs,
         issuer: [0; 32],
         current_until: cp.current_until,

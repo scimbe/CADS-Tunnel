@@ -82,6 +82,8 @@ pub enum LeaseError {
     /// The proof is for another revision than the head the reader holds.
     NotTheHead,
     FromFuture,
+    /// The clock is set back past a signed time already taken in (carries that time).
+    ClockBehind(u64),
     /// `valid_until` is not after `issued_at`, or the period is over 7 days.
     BadPeriod,
     /// The renewal is not a delegation of the key and epoch that signed the head.
@@ -97,6 +99,7 @@ impl std::fmt::Display for LeaseError {
             LeaseError::EpochNotCurrent => "freshness proof is signed under another epoch than the current one",
             LeaseError::BadSignature => "freshness proof signature does not verify",
             LeaseError::NotTheHead => "freshness proof is not for the current head",
+            LeaseError::ClockBehind(_) => "the clock is behind a signed time already taken in",
             LeaseError::FromFuture => "freshness proof is dated in the future",
             LeaseError::BadPeriod => "freshness proof has an impossible period",
             LeaseError::RenewalNotForTheHead => "issuer renewal is not for the key and epoch of the head",
@@ -131,7 +134,7 @@ pub struct Verified {
 /// seen does not revive an old proof, a clock far behind is taken as the truth.
 pub fn verify_lease(state: &ChainState, lease: &SignedLease, delegation: &SignedDelegation, issuer_renewal: Option<&SignedDelegation>, now: u64) -> Result<Verified, LeaseError> {
     let l = &lease.body;
-    let now = state.clock(now);
+    let now = state.clock(now).map_err(|c| LeaseError::ClockBehind(c.seen))?;
     delegation.verify(state.genesis(), KeyRole::Lease, now).map_err(LeaseError::Delegation)?;
     if l.topology != state.id() {
         return Err(LeaseError::WrongTopology);
@@ -172,5 +175,5 @@ pub fn verify_lease(state: &ChainState, lease: &SignedLease, delegation: &Signed
     if now >= end {
         return Err(LeaseError::Expired);
     }
-    Ok(Verified { until: end, state: state.advanced(now) })
+    Ok(Verified { until: end, state: state.advanced(l.issued_at) })
 }

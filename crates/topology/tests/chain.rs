@@ -839,33 +839,53 @@ fn expect_refused_at(st: &ChainState, name: &str, b: &Bundle, now: u64, want: &C
 }
 
 #[test]
-fn a_clock_a_little_behind_does_not_revive_a_proof_and_a_jump_ahead_does_not_pin_the_state() {
+fn time_rises_only_from_signed_times_and_a_clock_set_back_past_them_is_refused() {
     let w = world();
     let (_, s0) = first(&w);
-    // The head is shown to the reader a little after its proof ran out (the proof: NOW to NOW + 1 day).
-    let s1 = accept(&s0, &draft(&w, &s0).seal(), NOW + DAY + 3600).unwrap();
-    assert_eq!(s1.seen(), NOW + DAY + 3600);
-    let (l1, d1) = lease_for(&w, &s1, 4);
-    // A call with a time up to a day behind does not take the state's time back.
-    assert_eq!(vl(&s1, &l1, &d1, NOW + DAY - 100), Err(LeaseError::Expired));
-    let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW + DAY + 60).unwrap();
-    assert_eq!(s2.seen(), NOW + DAY + 3600);
-    // Far behind (more than MAX_CLOCK_BACKSTEP_SECS), the caller's clock is the truth: the
-    // price of being able to recover. A clock that far back is not a glitch.
-    assert_eq!(vl(&s1, &l1, &d1, NOW + 10), Ok(NOW + DAY));
-    assert_eq!(s1.clock(NOW + DAY + 3600 - MAX_CLOCK_BACKSTEP_SECS), s1.seen());
-    assert_eq!(s1.clock(NOW + DAY + 3600 - MAX_CLOCK_BACKSTEP_SECS - 1), NOW + DAY + 3600 - MAX_CLOCK_BACKSTEP_SECS - 1);
-
-    // One call with a time 50 years ahead moves the state there ...
+    // A call with a clock 50 years ahead accepts a revision dated at its own time; what the state
+    // takes in is the signed date, so a clock that jumps forward pins nothing.
     let far = NOW + 50 * 365 * DAY;
-    let pinned = accept(&s0, &draft(&w, &s0).seal(), far).unwrap();
-    assert_eq!(pinned.seen(), far);
-    // ... and the real time brings it back at the next call.
-    let back = accept(&pinned, &draft(&w, &pinned).seal(), NOW + 60).unwrap();
-    assert_eq!(back.seen(), NOW + 60);
-    // The advanced state is what verify_lease hands back.
-    let ok = verify_lease(&s1, &l1, &d1, None, NOW + 10).unwrap();
-    assert_eq!(ok.state.seen(), NOW + 10);
+    let s1 = accept(&s0, &draft(&w, &s0).seal(), far).unwrap();
+    assert!(s1.seen() <= NOW + 2 * DAY, "not the clock that was given");
+    let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW + 60).unwrap();
+    assert!(s2.seen() >= s1.seen());
+    // The same for a lease: the state it hands back has the lease's signed time.
+    let (l2, d2) = lease_for(&w, &s2, 4);
+    let ok = verify_lease(&s2, &l2, &d2, None, NOW + 10).unwrap();
+    assert_eq!(ok.state.seen(), s2.seen().max(l2.body.issued_at));
+    // A call with a far-ahead clock finds the proof expired, and hands back no state with that time.
+    assert!(verify_lease(&s2, &l2, &d2, None, far).is_err());
+    assert!(verify_lease(&s2, &l2, &d2, None, NOW + 10).is_ok(), "nothing was pinned");
+
+    // A clock set back past the newest signed time (beyond the skew) is refused everywhere.
+    let mut d = draft(&w, &s2);
+    d.body.issued_at = NOW + DAY;
+    let late = accept(&s2, &d.seal(), NOW + DAY).unwrap();
+    let behind = NOW + DAY - ct_topology::revision::MAX_SKEW_SECS - 50;
+    assert!(late.seen() > behind + ct_topology::revision::MAX_SKEW_SECS);
+    assert!(matches!(accept(&late, &draft(&w, &late).seal(), behind), Err(ChainError::ClockBehind(_))));
+    let (ll, ld) = lease_for(&w, &late, 4);
+    assert!(matches!(verify_lease(&late, &ll, &ld, None, behind), Err(LeaseError::ClockBehind(_))));
+    let cp = checkpoint_with(&w, 1, 2, &late, late.snapshot(), NOW + 5);
+    assert!(matches!(apply_checkpoint(&late, &cp, behind), Err(ChainError::ClockBehind(_))));
+    assert!(late.clock(behind).is_err());
+    // Inside the skew the call is served, at the signed time (never earlier).
+    let inside = late.seen() - ct_topology::revision::MAX_SKEW_SECS;
+    assert_eq!(late.clock(inside), Ok(late.seen()));
+    assert_eq!(late.clock(late.seen() + 7), Ok(late.seen() + 7));
+
+    // An issuer that signs into the future moves `seen` by at most the skew beyond the reader's clock.
+    let mut d = draft(&w, &s0);
+    d.body.issued_at = NOW + 100 + ct_topology::revision::MAX_SKEW_SECS;
+    let ahead = accept(&s0, &d.seal(), NOW + 100).unwrap();
+    assert_eq!(ahead.seen(), NOW + 100 + ct_topology::revision::MAX_SKEW_SECS);
+    let mut d = draft(&w, &s0);
+    d.body.issued_at = NOW + 101 + ct_topology::revision::MAX_SKEW_SECS;
+    assert_eq!(accept(&s0, &d.seal(), NOW + 100).unwrap_err(), ChainError::FromFuture);
+    // And a reader whose clock is a little behind that signer is still served.
+    let mut d = draft(&w, &ahead);
+    d.body.issued_at = NOW + 100;
+    assert!(accept(&ahead, &d.seal(), NOW + 100).is_ok());
 }
 
 #[test]
