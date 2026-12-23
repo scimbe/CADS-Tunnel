@@ -78,7 +78,7 @@ async fn front_door_pair() -> (Tls, Tls) {
     let sans = vec!["edge.test".to_string()];
     let channel_acceptor = crate::pki::build_channel_front_door_acceptor(&ca, sans.clone()).await.unwrap();
     let (leaf, key) = ca.issue(sans).unwrap();
-    let shared = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![leaf], key).unwrap();
+    let shared = ct_common::tls_provider::server_builder().with_no_client_auth().with_single_cert(vec![leaf], key).unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(shared));
     let ctx = ChannelFrontDoor::standalone(Arc::new(Members), channel_acceptor);
     let state = Arc::new(crate::state::EdgeState::<quinn::Connection>::new());
@@ -109,7 +109,7 @@ async fn front_door_pair() -> (Tls, Tls) {
         async move {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(root).unwrap();
-            let mut cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+            let mut cfg = ct_common::tls_provider::client_builder().with_root_certificates(roots).with_no_client_auth();
             cfg.alpn_protocols = vec![b"ct-edge-channel-ka".to_vec()];
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             let name = rustls::pki_types::ServerName::try_from("edge.test").unwrap();

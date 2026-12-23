@@ -385,7 +385,7 @@ pub fn build_portal_acceptor(
     let key_bytes = std::fs::read(key_pem)?;
     let key = PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("portal key file had no usable private key: {e}"))?;
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = ct_common::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(chain, key)?;
     Ok(TlsAcceptor::from(Arc::new(cfg)))
@@ -418,7 +418,7 @@ fn client_endpoint_with(
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server_cert)?;
-    let client_crypto = rustls::ClientConfig::builder()
+    let client_crypto = ct_common::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut client_config = quinn::ClientConfig::new(Arc::new(
@@ -453,7 +453,7 @@ pub async fn build_tcp_tls_listener_at(
 ) -> Result<(TcpListener, TlsAcceptor, CertificateDer<'static>), BoxError> {
     install_crypto_provider();
     let (cert, key) = self_signed()?;
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = ct_common::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)?;
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
@@ -469,7 +469,7 @@ pub async fn tcp_tls_connect(
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(edge_cert)?;
-    let cfg = rustls::ClientConfig::builder()
+    let cfg = ct_common::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(cfg));
@@ -489,7 +489,7 @@ pub async fn build_dual_edge(
     let (cert, key) = self_signed()?;
     let quic_cfg = ct_common::tls_provider::quic_server_config(vec![cert.clone()], key.clone_key())?;
     let endpoint = Endpoint::server(quic_cfg, quic_addr)?;
-    let tls_cfg = rustls::ServerConfig::builder()
+    let tls_cfg = ct_common::tls_provider::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)?;
     let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));

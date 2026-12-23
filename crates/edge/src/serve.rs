@@ -7655,7 +7655,7 @@ mod tests {
         // Starved client: allows the peer (edge) to open 0 bidi streams toward it.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let crypto = rustls::ClientConfig::builder()
+        let crypto = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut cfg = quinn::ClientConfig::new(Arc::new(
@@ -7715,7 +7715,7 @@ mod tests {
         // Starved agent (0 bidi credit) connects second → registered most-recent.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let crypto = rustls::ClientConfig::builder()
+        let crypto = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut cfg = quinn::ClientConfig::new(Arc::new(
@@ -9848,7 +9848,7 @@ mod tests {
         let origin_cert = certified.cert.der().clone();
         let origin_key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![origin_cert.clone()], origin_key)
             .unwrap();
@@ -9907,7 +9907,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(origin_cert).unwrap();
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
@@ -9970,7 +9970,7 @@ mod tests {
         let wildcard_cert = certified.cert.der().clone();
         let wildcard_key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![wildcard_cert.clone()], wildcard_key)
             .unwrap();
@@ -10032,7 +10032,7 @@ mod tests {
         // configured terminate-host.
         let dummy_acceptor = {
             let c = rcgen::generate_simple_self_signed(vec!["edge.test".to_string()]).unwrap();
-            let cfg = rustls::ServerConfig::builder()
+            let cfg = ct_common::tls_provider::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![c.cert.der().clone()],
@@ -10059,7 +10059,7 @@ mod tests {
         // the origin, terminated this TLS session.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(wildcard_cert).unwrap();
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
@@ -10099,7 +10099,7 @@ mod tests {
         let wildcard_cert = certified.cert.der().clone();
         let wildcard_key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![wildcard_cert.clone()], wildcard_key)
             .unwrap();
@@ -10137,7 +10137,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(wildcard_cert).unwrap();
-        let ccfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let ccfg = ct_common::tls_provider::client_builder().with_root_certificates(roots).with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
         let sni = rustls::pki_types::ServerName::try_from("app.example.test").unwrap();
         let mut tls = connector.connect(sni, browser_side).await.expect("browser trusts the wildcard cert");
@@ -10165,7 +10165,7 @@ mod tests {
         let certified = rcgen::generate_simple_self_signed(vec!["app.example.test".to_string()]).unwrap();
         let wildcard_cert = certified.cert.der().clone();
         let wildcard_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![wildcard_cert], wildcard_key)
             .unwrap();
@@ -10195,13 +10195,13 @@ mod tests {
         let certified = rcgen::generate_simple_self_signed(vec!["app.example.test".to_string()]).unwrap();
         let cert = certified.cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let ccfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let ccfg = ct_common::tls_provider::client_builder().with_root_certificates(roots).with_no_client_auth();
         (tokio_rustls::TlsAcceptor::from(Arc::new(scfg)), tokio_rustls::TlsConnector::from(Arc::new(ccfg)))
     }
 
@@ -10451,7 +10451,7 @@ mod tests {
         let certified =
             rcgen::generate_simple_self_signed(vec!["edge.test".to_string()]).unwrap();
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],
@@ -10511,7 +10511,7 @@ mod tests {
         let state = Arc::new(EdgeState::<Connection>::new());
         let certified = rcgen::generate_simple_self_signed(vec!["edge.test".to_string()]).unwrap();
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],
@@ -10534,7 +10534,7 @@ mod tests {
         // self-signed cert the acceptor above presents.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certified.cert.der().clone()).unwrap();
-        let mut ccfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let mut ccfg = ct_common::tls_provider::client_builder().with_root_certificates(roots).with_no_client_auth();
         ccfg.alpn_protocols = vec![crate::sni::CT_EDGE_ALPN.as_bytes().to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
         let tcp = tokio::net::TcpStream::connect(fd_addr).await.unwrap();
@@ -10572,7 +10572,7 @@ mod tests {
 
         let certified = rcgen::generate_simple_self_signed(vec!["edge.test".to_string()]).unwrap();
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![certified.cert.der().clone()],
@@ -10778,7 +10778,7 @@ mod tests {
         let portal_cert = certified.cert.der().clone();
         let portal_key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![portal_cert.clone()], portal_key)
             .unwrap();
@@ -10802,7 +10802,7 @@ mod tests {
         let state = Arc::new(EdgeState::<Connection>::new());
         let dummy_acceptor = {
             let c = rcgen::generate_simple_self_signed(vec!["edge.test".to_string()]).unwrap();
-            let cfg = rustls::ServerConfig::builder()
+            let cfg = ct_common::tls_provider::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![c.cert.der().clone()],
@@ -10831,7 +10831,7 @@ mod tests {
         // cert, then a plain HTTP GET — expects the control plane's page back.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(portal_cert).unwrap();
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
@@ -10863,7 +10863,7 @@ mod tests {
         fn cert_for(host: &str) -> (tokio_rustls::TlsAcceptor, rustls::RootCertStore) {
             let c = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
             let der = c.cert.der().clone();
-            let cfg = rustls::ServerConfig::builder()
+            let cfg = ct_common::tls_provider::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![der.clone()],
@@ -10916,7 +10916,7 @@ mod tests {
         });
 
         // Browser -> SNI=auth.test -> AUTH cert terminates -> AUTH upstream.
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .with_root_certificates(auth_roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
@@ -11021,7 +11021,7 @@ mod tests {
                 .await
                 .unwrap();
         let (shared_leaf, shared_key) = ca.issue(vec!["edge.test".to_string()]).unwrap();
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![shared_leaf], shared_key)
             .unwrap();
@@ -11071,7 +11071,7 @@ mod tests {
         ) -> u8 {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert).unwrap();
-            let mut ccfg = rustls::ClientConfig::builder()
+            let mut ccfg = ct_common::tls_provider::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             // The front door classifies on the peeked ClientHello ALPN — set it so the
@@ -11210,7 +11210,7 @@ mod tests {
                 .await
                 .unwrap();
         let (shared_leaf, shared_key) = ca.issue(vec!["edge.test".to_string()]).unwrap();
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![shared_leaf], shared_key)
             .unwrap();
@@ -11251,7 +11251,7 @@ mod tests {
         ) -> u8 {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert).unwrap();
-            let mut ccfg = rustls::ClientConfig::builder()
+            let mut ccfg = ct_common::tls_provider::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             ccfg.alpn_protocols = vec![crate::sni::CT_EDGE_CHANNEL_KA_ALPN.as_bytes().to_vec()];
@@ -11361,7 +11361,7 @@ mod tests {
                 .await
                 .unwrap();
         let (shared_leaf, shared_key) = ca.issue(vec!["edge.test".to_string()]).unwrap();
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![shared_leaf], shared_key)
             .unwrap();
@@ -11406,7 +11406,7 @@ mod tests {
         ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert).unwrap();
-            let mut ccfg = rustls::ClientConfig::builder()
+            let mut ccfg = ct_common::tls_provider::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             ccfg.alpn_protocols = vec![b"ct-edge-channel".to_vec()];
@@ -11708,7 +11708,7 @@ mod tests {
         let certified =
             rcgen::generate_simple_self_signed(vec!["portal.test".to_string()]).unwrap();
         let portal_der = certified.cert.der().clone();
-        let scfg = rustls::ServerConfig::builder()
+        let scfg = ct_common::tls_provider::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![portal_der.clone()],
@@ -11750,7 +11750,7 @@ mod tests {
             .await
         });
 
-        let ccfg = rustls::ClientConfig::builder()
+        let ccfg = ct_common::tls_provider::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));

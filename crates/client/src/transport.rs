@@ -125,7 +125,7 @@ pub async fn dial_edge_with_endpoint(
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(edge_cert)?;
-    let crypto = rustls::ClientConfig::builder()
+    let crypto = ct_common::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let cfg = quinn::ClientConfig::new(Arc::new(
@@ -240,7 +240,7 @@ pub async fn tcp_tls_connect(
     install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(edge_cert)?;
-    let mut cfg = rustls::ClientConfig::builder()
+    let mut cfg = ct_common::tls_provider::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![ct_common::alpn::CT_EDGE_ALPN.as_bytes().to_vec()];
