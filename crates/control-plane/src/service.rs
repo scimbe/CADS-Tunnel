@@ -1838,12 +1838,15 @@ async fn authorize_host_proxy_inner(
     // was definitively refused after the next edge restart). Answering 409 makes the
     // conflict visible at call time instead: whoever really wants to move the hostname
     // must change or delete the portal tunnel, not race its re-authorize loop.
-    match state.tunnels.routing_token_for_hostname(&host) {
-        Ok(Some(canonical)) if !canonical.eq_ignore_ascii_case(&token) => {
+    // ADR-0029: the same holds for the name a hostname is paired with (a web application host
+    // and its key origin): a token that is not the tunnel's own is never authorized for either.
+    match state.tunnels.routing_tokens_pairing(&host) {
+        Ok(tokens) if tokens.iter().any(|canonical| !canonical.eq_ignore_ascii_case(&token)) => {
             return Err((
                 StatusCode::CONFLICT,
                 format!(
-                    "hostname '{host}' belongs to a portal tunnel with a different routing \
+                    "hostname '{host}' belongs to a portal tunnel (or is the key origin of one's web \
+                     application host) with a different routing \
                      token — authorize-host would be silently reverted by its Gelb/ACME \
                      re-authorize loop (#504). Run the agent with the portal tunnel's own \
                      token, or change/delete that tunnel first."
@@ -1873,7 +1876,11 @@ async fn authorize_host_proxy_inner(
     if resp.status().is_success() {
         // edge_mesh Phase 0: record that this deployment's local edge now owns
         // this (token, hostname) pair -- best-effort, never blocks the caller.
-        state.edge_mesh.record(&token, Some(&host));
+        // (ADR-0029: not for a key origin: the registry holds one hostname per token, the
+        // application host's, and the key origin is replayed from the tunnel row.)
+        if !matches!(state.tunnels.app_host_of_key_host(&host), Ok(Some(_))) {
+            state.edge_mesh.record(&token, Some(&host));
+        }
         Ok(StatusCode::OK)
     } else {
         Err((StatusCode::BAD_GATEWAY, format!("edge returned {}", resp.status())))
@@ -12083,6 +12090,58 @@ mod tests {
         // A hostname without any portal tunnel row stays open to any well-formed token.
         let resp = call(hex_encode(&[0x22; 32]), "unclaimed-504.example.org").await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "non-portal hostname authorizes any token");
+    }
+
+    #[tokio::test]
+    async fn authorize_host_proxy_covers_both_names_of_a_web_application_host_adr_0029() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let admin = [0x29u8; 32];
+        let edge_hits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hits = edge_hits.clone();
+        let mock_edge = Router::new().route(
+            "/admin/authorize-host/:host",
+            post(move |axum::extract::Path(host): axum::extract::Path<String>| {
+                let hits = hits.clone();
+                async move {
+                    hits.lock().unwrap().push(host);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock_edge).await.unwrap() });
+
+        let mesh_store = Arc::new(crate::edge_mesh::SqliteEdgeMesh::open_in_memory().unwrap());
+        mesh_store.heartbeat("primary", "test", None, now_secs() as i64).unwrap();
+        let edge_mesh = crate::edge_mesh::EdgeMeshHandle::new(mesh_store.clone(), Arc::from("primary"));
+        let tunnels = Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap());
+        let wrap = tunnels.create_wrap_host("alice", "app", "app.example.org", None).unwrap().created().unwrap();
+        let plain = tunnels.create("alice", "plain", Some("plain.example.org")).unwrap().created().unwrap();
+        edge_mesh.record(&wrap.routing_token, Some("app.example.org"));
+        let app = edge_authorize_host_router(format!("http://{addr}"), "edge-secret".to_string(), Some(admin), edge_mesh, tunnels);
+        let call = |tok: &str, host: &str| {
+            let req = Request::post(format!("/registry/authorize-host/{host}"))
+                .header("x-ct-admin-token", hex_encode(&admin))
+                .header("x-ct-routing-token", tok.to_string());
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let foreign = hex_encode(&[0x11; 32]);
+        // Neither name goes to a token that is not the tunnel's own, registered key origin or not.
+        for host in ["app.example.org", "app-keys.example.org", "plain-keys.example.org"] {
+            assert_eq!(call(&foreign, host).await.unwrap().status(), StatusCode::CONFLICT, "{host}");
+        }
+        assert!(edge_hits.lock().unwrap().is_empty(), "refused before the edge");
+        // The tunnel's own token authorizes both; the registry's one hostname for it stays the
+        // application host's (the key origin is replayed from the tunnel row instead).
+        assert_eq!(call(&wrap.routing_token, "app-keys.example.org").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(call(&plain.routing_token, "plain-keys.example.org").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(edge_hits.lock().unwrap().as_slice(), ["app-keys.example.org", "plain-keys.example.org"]);
+        assert_eq!(mesh_store.lookup_by_host("app.example.org").unwrap().map(|(id, _)| id), Some("primary".to_string()));
+        assert!(mesh_store.lookup_by_host("app-keys.example.org").unwrap().is_none(), "no second hostname for the token in the registry");
     }
 
     #[tokio::test]

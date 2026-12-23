@@ -140,6 +140,30 @@ async fn push_channel_tier(
     hostname: &str,
     gelb: bool,
 ) -> bool {
+    // ADR-0029: the key origin of a web application host is served under the same tunnel and
+    // follows its tier (the wildcard certificate of Gelb covers both names; in Gruen the agent
+    // holds a certificate for both), so one push is two. Both are always attempted; the answer
+    // is whether both landed, which is what a Gruen revert needs to confirm.
+    let key_host = match tunnels.key_host_for_hostname(hostname) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("ct-cp: acme_broker: key-host lookup for {hostname} failed: {e}");
+            None
+        }
+    };
+    let app = push_channel_tier_one(edge_admin, tunnels, hostname, gelb).await;
+    match key_host {
+        Some(k) => push_channel_tier_one(edge_admin, tunnels, &k, gelb).await && app,
+        None => app,
+    }
+}
+
+async fn push_channel_tier_one(
+    edge_admin: &Option<(String, String)>,
+    tunnels: &SqliteTunnelStore,
+    hostname: &str,
+    gelb: bool,
+) -> bool {
     let Some((url, token)) = edge_admin else {
         eprintln!(
             "ct-cp: acme_broker: channel-tier push SKIPPED for {hostname} (gelb={gelb}) — edge admin API not \
@@ -147,7 +171,7 @@ async fn push_channel_tier(
         );
         return false;
     };
-    let routing_token = match tunnels.routing_token_for_hostname(hostname) {
+    let routing_token = match tunnels.routing_token_for_name(hostname) {
         Ok(Some(t)) => t,
         Ok(None) => {
             eprintln!("ct-cp: acme_broker: channel-tier push for {hostname} skipped — no routing token on record");
@@ -204,6 +228,11 @@ async fn push_channel_tier(
 }
 
 async fn authorize(state: &AcmeBrokerState, token: &str, hostname: &str) -> Result<(), (StatusCode, String)> {
+    // ADR-0029: the key origin of a web application host is served by the same tunnel and token.
+    let hostname = &state
+        .tunnels
+        .tunnel_host_of_name(hostname)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // #286: `mesh_ownership` is best-effort bookkeeping (`EdgeMeshHandle::forget`
     // swallows a DELETE failure on revoke — see its own doc comment), so a stale row
     // there must never be sufficient on its own; also require the DURABLE
@@ -277,6 +306,7 @@ async fn admission_inner(
     hostname: String,
 ) -> Result<([(axum::http::HeaderName, &'static str); 1], Json<AdmissionResponse>), (StatusCode, String)> {
     authorize(&state, &token, &hostname).await?;
+    let hostname = state.tunnels.tunnel_host_of_name(&hostname).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let admission = state
         .tunnels
         .cert_admission_for_hostname(&hostname)
@@ -316,6 +346,8 @@ async fn issuance_complete_inner(
     hostname: String,
 ) -> Result<StatusCode, (StatusCode, String)> {
     authorize(&state, &token, &hostname).await?;
+    // ADR-0029: a completion for the key origin completes the one slot of its tunnel.
+    let hostname = state.tunnels.tunnel_host_of_name(&hostname).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // #261: a valid routing token for this hostname is who-can-call, not
     // what-they-can-claim -- reject completion outright unless this hostname
     // was actually offered a CA (or is already gruen, a renewal) rather than
@@ -1084,6 +1116,66 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{addr}"), calls)
+    }
+
+    #[tokio::test]
+    async fn the_key_host_of_a_web_application_host_follows_the_tier_and_shares_the_one_certificate_slot() {
+        // ADR-0029: Gelb terminates with the wildcard certificate for both names, Gruen needs
+        // the agent's own certificate for both; the tier pushes, the admission poll and the
+        // completion are the one slot of the tunnel, asked under either name.
+        let (edge_url, calls) = spawn_mock_edge_admin().await;
+        let edge_admin = Some((edge_url, "sekret".to_string()));
+        let edge_mesh = Arc::new(SqliteEdgeMesh::open_in_memory().unwrap());
+        let tunnels = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+        let t = tunnels.create_wrap_host("alice", "web", "app.example.com", None).unwrap().created().unwrap();
+        edge_mesh.heartbeat("edge-1", "127.0.0.1:1234", None, now_secs()).unwrap();
+        edge_mesh.record_ownership(&t.routing_token, Some("app.example.com"), "edge-1", 0).unwrap();
+
+        sweep_once(&tunnels, &edge_mesh, &edge_admin).await.unwrap();
+        let gelb: std::collections::BTreeSet<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0.contains("channel_tier=gelb"))
+            .map(|c| c.0.split('?').next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            gelb.into_iter().collect::<Vec<_>>(),
+            ["/admin/authorize-host/app-keys.example.com", "/admin/authorize-host/app.example.com"],
+            "both names go Gelb"
+        );
+        assert!(calls.lock().unwrap().iter().all(|c| c.2.as_deref() == Some(t.routing_token.as_str())), "with the one token");
+
+        let app = acme_broker_router(edge_mesh.clone(), tunnels.clone(), edge_admin.clone());
+        let ask = |host: &str| {
+            app.clone().oneshot(Request::get(format!("/agent/acme-admission/{}/{host}", t.routing_token)).body(Body::empty()).unwrap())
+        };
+        let a = ask("app.example.com").await.unwrap();
+        let k = ask("app-keys.example.com").await.unwrap();
+        assert_eq!((a.status(), k.status()), (StatusCode::OK, StatusCode::OK));
+        let (a, k) = (to_bytes(a.into_body(), usize::MAX).await.unwrap(), to_bytes(k.into_body(), usize::MAX).await.unwrap());
+        assert_eq!(a, k, "one slot, one answer");
+        let stranger = app
+            .clone()
+            .oneshot(Request::get(format!("/agent/acme-admission/{}/app-keys.example.com", "ab".repeat(32))).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stranger.status(), StatusCode::FORBIDDEN);
+
+        // Completing the slot under the key host's name reverts both names to passthrough.
+        let before = calls.lock().unwrap().len();
+        let resp = app
+            .clone()
+            .oneshot(Request::post(format!("/agent/acme-issuance-complete/{}/app-keys.example.com", t.routing_token)).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let seen = calls.lock().unwrap();
+        let reverts: Vec<_> = seen[before..].iter().filter(|c| !c.0.contains("channel_tier=")).map(|c| c.0.clone()).collect();
+        assert_eq!(reverts.len(), 2, "{reverts:?}");
+        assert!(reverts.contains(&"/admin/authorize-host/app-keys.example.com".to_string()) && reverts.contains(&"/admin/authorize-host/app.example.com".to_string()));
+        assert_eq!(tunnels.cert_admission_for_hostname("app.example.com").unwrap().unwrap().status, "gruen");
+        assert!(tunnels.pending_revert_hostnames().unwrap().is_empty(), "both reverts landed");
     }
 
     #[tokio::test]

@@ -317,6 +317,7 @@ pub fn portal_api_router_with_verifier(
         .route("/portal/tunnels/:id/agent-bridge/manifest/install", post(install_bridge_manifest))
         .route("/portal/agent-bridges", get(rest_bridges_page))
         .route("/portal/tunnels/:id/delete", post(delete_tunnel))
+        .route("/portal/tunnels/:id/key-host", post(add_tunnel_key_host))
         .route("/portal/tunnels/:id/reclaim-cert-slot", post(reclaim_cert_slot))
         .route("/portal/tunnels/:id/cert-claim-opt-out", post(set_cert_claim_opt_out))
         .route("/portal/tunnels/:id/install", get(install_page))
@@ -326,6 +327,7 @@ pub fn portal_api_router_with_verifier(
         .route("/admin/accounts/:subject/max-tunnels", post(admin_set_max_tunnels))
         .route("/admin/accounts/:subject/max-channels", post(admin_set_max_channels))
         .route("/admin/tunnels/:id/transfer", post(admin_transfer_tunnel))
+        .route("/admin/tunnels/:id/key-host", post(admin_add_key_host))
         .route("/admin/channels/:channel/transfer", post(admin_transfer_channel))
         // #778/#783: uptime page, badge routes, usage page + CSV (see `uptime.rs`).
         .merge(uptime::routes())
@@ -382,12 +384,18 @@ struct ProvisionTunnelReq {
     subject: String,
     name: String,
     hostname: String,
+    /// ADR-0029: the hostname is a ct-wrap web application host; its key origin is claimed
+    /// with it, or nothing is.
+    #[serde(default)]
+    wrap_web: bool,
 }
 
 #[derive(Serialize)]
 struct ProvisionTunnelResp {
     routing_token: String,
     hostname: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_host: Option<String>,
 }
 
 /// `POST /admin/provision-tunnel` (operator-only, `x-ct-admin-token`): create a
@@ -458,8 +466,14 @@ async fn admin_provision_tunnel(
     if name.is_empty() || req.subject.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "subject and name are required").into_response();
     }
-    let tunnel = match st.tunnels.create(req.subject.trim(), name, Some(&hostname)) {
+    let created = if req.wrap_web {
+        st.tunnels.create_wrap_host(req.subject.trim(), name, &hostname, None)
+    } else {
+        st.tunnels.create(req.subject.trim(), name, Some(&hostname))
+    };
+    let tunnel = match created {
         Ok(crate::storage::CreateTunnelOutcome::Created(t)) => t,
+        Ok(crate::storage::CreateTunnelOutcome::HostnameRefused(why)) => return (StatusCode::CONFLICT, why).into_response(),
         // #545: a taken hostname is a conflict the operator can act on, not an internal
         // error. It used to arrive as the unique index's failure and surface as a 500,
         // which says only "something broke" -- the same poor diagnosis reported for the
@@ -476,8 +490,15 @@ async fn admin_provision_tunnel(
         }
         Err(e) => return internal_error("admin_provision_tunnel/create", e).into_response(),
     };
-    authorize_hostname(&st, &tunnel).await;
-    Json(ProvisionTunnelResp { routing_token: tunnel.routing_token.clone(), hostname }).into_response()
+    if req.wrap_web {
+        if let Err(e) = claim_names(&st, req.subject.trim(), &tunnel).await {
+            return (StatusCode::BAD_GATEWAY, e).into_response();
+        }
+    } else {
+        authorize_hostname(&st, &tunnel).await;
+    }
+    let key_host = if req.wrap_web { st.tunnels.key_host_of(&tunnel.id).ok().flatten() } else { None };
+    Json(ProvisionTunnelResp { routing_token: tunnel.routing_token.clone(), hostname, key_host }).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2517,6 +2538,11 @@ async fn admin_ui_add_domain_hostname(
     let Some(hostname) = ct_common::normalize_hostname(&format!("{subdomain}.{zone}")) else {
         return (StatusCode::BAD_REQUEST, "invalid hostname").into_response();
     };
+    match st.tunnels.pair_refusal(&hostname) {
+        Ok(None) => {}
+        Ok(Some(why)) => return (StatusCode::CONFLICT, why).into_response(),
+        Err(e) => return internal_error("admin_ui_add_domain_hostname/pair_refusal", e).into_response(),
+    }
     let Some(cert_cfg) = st.domain_admin.managed_cert.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4383,6 +4409,9 @@ detail (ADR-0025 Decision 6). The most recent {count} entries, newest first.</p>
 #[derive(Deserialize)]
 struct CreateTunnelForm {
     name: String,
+    /// ADR-0029: a checked box (any value): the hostname is a ct-wrap web application host,
+    /// its key origin is claimed with it.
+    wrap_web: Option<String>,
 }
 
 /// Derive a DNS-safe label from a free-form name: lowercase, alphanumeric and
@@ -5062,9 +5091,18 @@ async fn provision_tunnel(st: &ApiState, subject: &str, name: &str) {
 /// hostname (#23 BP4b-c, #38 DL2) — best-effort, logged, never fails the
 /// caller's request (the tunnel row already exists either way).
 async fn authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectTunnel) {
+    // Every failure is logged where it happens; the caller of this form wants none of them.
+    let _ = try_authorize_hostname(st, tunnel).await;
+}
+
+/// [`authorize_hostname`] that also says whether every step that was attempted worked (the first
+/// failure, already logged). Not configured is not a failure. A claim that must not leave half of
+/// itself behind (ADR-0029, [`claim_names`]) needs the answer.
+async fn try_authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectTunnel) -> Result<(), String> {
     let Some(host) = tunnel.hostname.as_deref() else {
-        return;
+        return Ok(());
     };
+    let mut failed: Option<String> = None;
     // ADR-0025: the enforcer for `POST /admin-ui/hostnames/:host/disable` -- this
     // is the ONE function every path that would (re-)authorize a hostname at the
     // edge already funnels through (auto-provision, admin_provision_tunnel,
@@ -5081,12 +5119,12 @@ async fn authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectTunne
                 "ct-cp: edge authorize-host SKIPPED for {host} -- hostname is admin-disabled \
                  (ADR-0025); re-enable it via /admin-ui/hostnames/{host}/enable first"
             );
-            return;
+            return Ok(());
         }
         Ok(false) => {}
         Err(e) => {
             eprintln!("ct-cp: is_hostname_disabled check for {host} failed: {e} -- authorize SKIPPED (fail-closed)");
-            return;
+            return Err(format!("is_hostname_disabled check for {host} failed: {e}"));
         }
     }
     // #23 BP4b-c: authorize the hostname at the edge (host -> routing token)
@@ -5122,8 +5160,14 @@ async fn authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectTunne
                 crate::acme_broker::try_promote_rot_to_gelb(&st.tunnels, &st.edge_mesh, &edge_admin_tuple, host)
                     .await;
             }
-            Ok(r) => eprintln!("ct-cp: edge authorize-host for {host} returned {}", r.status()),
-            Err(e) => eprintln!("ct-cp: edge authorize-host for {host} failed: {e}"),
+            Ok(r) => {
+                eprintln!("ct-cp: edge authorize-host for {host} returned {}", r.status());
+                failed.get_or_insert(format!("edge authorize-host for {host} returned {}", r.status()));
+            }
+            Err(e) => {
+                eprintln!("ct-cp: edge authorize-host for {host} failed: {e}");
+                failed.get_or_insert(format!("edge authorize-host for {host} failed"));
+            }
         }
     } else {
         // #71: the most likely silent cause — the edge admin API isn't wired, so
@@ -5140,7 +5184,135 @@ async fn authorize_hostname(st: &ApiState, tunnel: &crate::storage::SubjectTunne
     if let Some(dns) = &st.dns {
         if let Err(e) = dns.client.set_a(host, &dns.edge_ip).await {
             eprintln!("ct-cp: DNS A-record create for {host} failed: {e}");
+            failed.get_or_insert(format!("DNS A-record create for {host} failed"));
         }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// ADR-0029: the edge and DNS half of the key origin of a web application host, for the
+/// tunnel's own routing token: an A record, then `authorize-host` at the edge, the step that
+/// cannot be undone per host last; if it fails the A record is taken away again. `gelb`: the
+/// application host is in the Gelb tier, so its key origin is authorized as Gelb too (the next
+/// tier push of the admission loop does it anyway). Skipped, like the application host's own
+/// claim, for a name an admin disabled (ADR-0025); not configured is not a failure.
+async fn publish_key_host(st: &ApiState, key_host: &str, routing_token: &str, gelb: bool) -> Result<(), String> {
+    for name in std::iter::once(key_host.to_string()).chain(ct_common::keyhost::app_host(key_host)) {
+        match st.tunnels.is_hostname_disabled(&name) {
+            Ok(false) => {}
+            Ok(true) => {
+                eprintln!("ct-cp: key host {key_host} SKIPPED -- {name} is admin-disabled (ADR-0025)");
+                return Ok(());
+            }
+            Err(e) => return Err(format!("is_hostname_disabled check for {name} failed: {e}")),
+        }
+    }
+    let mut dns_set = false;
+    if let Some(dns) = &st.dns {
+        dns.client.set_a(key_host, &dns.edge_ip).await.map_err(|e| format!("DNS A-record create for {key_host} failed: {e}"))?;
+        dns_set = true;
+    }
+    let Some(edge) = &st.edge_admin else {
+        eprintln!("ct-cp: edge authorize-host SKIPPED for key host {key_host} -- edge admin API not configured");
+        return Ok(());
+    };
+    let endpoint = format!("{}/admin/authorize-host/{}", edge.url.trim_end_matches('/'), key_host);
+    let mut req = edge_admin_http_client()
+        .post(&endpoint)
+        .header("x-ct-admin-token", edge.token.as_ref())
+        .header("x-ct-routing-token", routing_token);
+    if gelb {
+        req = req.query(&[("channel_tier", "gelb")]);
+    }
+    let sent = match req.send().await {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) => Err(format!("edge authorize-host for {key_host} returned {}", r.status())),
+        Err(e) => Err(format!("edge authorize-host for {key_host} failed: {}", redact_routing_tokens(&e.to_string()))),
+    };
+    if sent.is_err() && dns_set {
+        if let Some(dns) = &st.dns {
+            if let Err(e) = dns.client.clear_a(key_host).await {
+                eprintln!("ct-cp: DNS A-record delete for {key_host} failed: {e}");
+            }
+        }
+    }
+    sent
+}
+
+/// ADR-0029: publish the names of a freshly created web application host (the application host
+/// and its key origin), or leave nothing: if either half fails, the tunnel is revoked again
+/// ([`revoke_tunnel_everywhere`]: row, edge registration, DNS of both names) and the reason is the
+/// answer. The key origin goes first, so that the application host's own promotion to the Gelb
+/// tier, which pushes the tier for both names, finds the key origin authorized.
+async fn claim_names(st: &ApiState, subject: &str, tunnel: &crate::storage::SubjectTunnel) -> Result<(), String> {
+    let published = match st.tunnels.key_host_of(&tunnel.id) {
+        Ok(Some(k)) => publish_key_host(st, &k, &tunnel.routing_token, false).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(format!("key host lookup failed: {e}")),
+    };
+    let published = match published {
+        Ok(()) => try_authorize_hostname(st, tunnel).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = published {
+        revoke_tunnel_everywhere(st, subject, &tunnel.id).await;
+        return Err(format!("the application host and its key origin were not claimed (nothing was kept): {e}"));
+    }
+    Ok(())
+}
+
+/// ADR-0029, for a web application host that has none yet or whose key origin may be half
+/// published: claim it (when missing) and publish it. Idempotent -- a repeat re-publishes, which
+/// repairs a half that did not make it. `owner`: the caller's subject, `None` for the operator.
+/// Returns the key origin; `Err((status, why))` otherwise. A key origin claimed here and not
+/// published is taken off again.
+async fn add_key_host_flow(st: &ApiState, owner: Option<&str>, tunnel_id: &str) -> Result<String, (StatusCode, String)> {
+    use crate::storage::AddKeyHost;
+    let (key_host, added) = match st.tunnels.add_key_host(tunnel_id, owner) {
+        Ok(AddKeyHost::Added(k)) => (k, true),
+        Ok(AddKeyHost::AlreadyHad(k)) => (k, false),
+        Ok(AddKeyHost::NotFound) => return Err((StatusCode::NOT_FOUND, "unknown tunnel".to_string())),
+        Ok(AddKeyHost::Refused(why)) => return Err((StatusCode::CONFLICT, why)),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("add_key_host: {e}"))),
+    };
+    let app = ct_common::keyhost::app_host(&key_host).unwrap_or_default();
+    let token = st.tunnels.routing_token_for_name(&key_host).ok().flatten().unwrap_or_default();
+    let gelb = matches!(st.tunnels.cert_admission_for_hostname(&app), Ok(Some(a)) if a.status == "gelb");
+    if let Err(e) = publish_key_host(st, &key_host, &token, gelb).await {
+        if added {
+            let _ = st.tunnels.clear_key_host(tunnel_id);
+        }
+        return Err((StatusCode::BAD_GATEWAY, format!("the key origin {key_host} was not published (nothing was kept, repeat the request): {e}")));
+    }
+    Ok(key_host)
+}
+
+/// `POST /portal/tunnels/:id/key-host` (ADR-0029): the owner of a web application host that
+/// predates the key origin adds it. Owner-scoped and idempotent, see [`add_key_host_flow`].
+async fn add_tunnel_key_host(State(st): State<ApiState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let Some(subject) = session_subject_for(&st.session_key, &headers) else {
+        return Redirect::to("/portal").into_response();
+    };
+    match add_key_host_flow(&st, Some(&subject), &id).await {
+        Ok(key_host) => {
+            if let Some(audit) = &st.audit {
+                let _ = audit.record(&subject, "tunnel_key_host", Some(&key_host), Some("via portal"));
+            }
+            Redirect::to("/portal/tunnels").into_response()
+        }
+        Err((code, why)) => (code, why).into_response(),
+    }
+}
+
+/// `POST /admin/tunnels/:id/key-host` (operator-only): the same for any tunnel, for the web
+/// application hosts that exist today (runbook "Key origin of a web application host").
+async fn admin_add_key_host(State(st): State<ApiState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(code) = admin_authed(&headers, st.admin_token) {
+        return code.into_response();
+    }
+    match add_key_host_flow(&st, None, &id).await {
+        Ok(key_host) => Json(serde_json::json!({ "key_host": key_host })).into_response(),
+        Err((code, why)) => (code, why).into_response(),
     }
 }
 
@@ -5211,8 +5383,18 @@ async fn create_tunnel(
     // store's own writer lock (create_if_under_owned_limit) -- previously a
     // separate list_authorized_for_subject() read followed by create() let two
     // concurrent requests both observe owned_count < max before either commit.
-    let tunnel = match st.tunnels.create_if_under_owned_limit(&subject, display_name, hostname.as_deref(), max) {
+    let wrap = form.wrap_web.is_some();
+    let created = match (wrap, hostname.as_deref()) {
+        (true, Some(h)) => st.tunnels.create_wrap_host(&subject, display_name, h, Some(max)),
+        (true, None) => {
+            return (StatusCode::BAD_REQUEST, "a web application needs a public hostname, and this deployment assigns none")
+                .into_response()
+        }
+        (false, h) => st.tunnels.create_if_under_owned_limit(&subject, display_name, h, max),
+    };
+    let tunnel = match created {
         Ok(crate::storage::CreateTunnelOutcome::Created(t)) => t,
+        Ok(crate::storage::CreateTunnelOutcome::HostnameRefused(why)) => return (StatusCode::CONFLICT, why).into_response(),
         Ok(crate::storage::CreateTunnelOutcome::OverLimit) => {
             return (
                 StatusCode::FORBIDDEN,
@@ -5239,7 +5421,13 @@ async fn create_tunnel(
     if let Some(audit) = &st.audit {
         let _ = audit.record(&subject, "tunnel_enrolled", tunnel.hostname.as_deref(), Some("via portal"));
     }
-    authorize_hostname(&st, &tunnel).await;
+    if wrap {
+        if let Err(e) = claim_names(&st, &subject, &tunnel).await {
+            return (StatusCode::BAD_GATEWAY, e).into_response();
+        }
+    } else {
+        authorize_hostname(&st, &tunnel).await;
+    }
     Redirect::to("/portal/tunnels").into_response()
 }
 
@@ -5257,6 +5445,10 @@ struct MeSignupReq {
     /// caller that isn't ct-agent's new signup flow; the cap simply doesn't apply then
     /// (`account_for_subject_with_device_cap`'s own fail-open behavior).
     device_fingerprint: Option<String>,
+    /// ADR-0029: the hostname is a ct-wrap web application host (`ct-agent expose --web`); its
+    /// key origin is claimed with it, or nothing is.
+    #[serde(default)]
+    wrap_web: bool,
 }
 
 #[derive(Serialize)]
@@ -5318,8 +5510,16 @@ async fn me_signup(
         .as_deref()
         .and_then(ct_common::normalize_hostname);
     let display_name = hostname.as_deref().and_then(|h| h.split('.').next()).unwrap_or(name);
-    let tunnel = match st.tunnels.create_if_under_owned_limit(&subject, display_name, hostname.as_deref(), max) {
+    let created = match (req.wrap_web, hostname.as_deref()) {
+        (true, Some(h)) => st.tunnels.create_wrap_host(&subject, display_name, h, Some(max)),
+        (true, None) => {
+            return Err((StatusCode::BAD_REQUEST, "a web application needs a public hostname, and this deployment assigns none".to_string()))
+        }
+        (false, h) => st.tunnels.create_if_under_owned_limit(&subject, display_name, h, max),
+    };
+    let tunnel = match created {
         Ok(crate::storage::CreateTunnelOutcome::Created(t)) => t,
+        Ok(crate::storage::CreateTunnelOutcome::HostnameRefused(why)) => return Err((StatusCode::CONFLICT, why)),
         Ok(crate::storage::CreateTunnelOutcome::OverLimit) => {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -5344,7 +5544,11 @@ async fn me_signup(
     if let Some(audit) = &st.audit {
         let _ = audit.record(&subject, "tunnel_enrolled", tunnel.hostname.as_deref(), Some("via ct-agent signup"));
     }
-    authorize_hostname(&st, &tunnel).await;
+    if req.wrap_web {
+        claim_names(&st, &subject, &tunnel).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    } else {
+        authorize_hostname(&st, &tunnel).await;
+    }
     Ok(Json(MeSignupResp { routing_token: tunnel.routing_token, hostname: tunnel.hostname }))
 }
 
@@ -5408,34 +5612,47 @@ async fn delete_tunnel(
     let Some(subject) = session_subject_for(&st.session_key, &headers) else {
         return Redirect::to("/portal").into_response();
     };
-    // #38 DL2: grab the hostname before revoke so we can clear its DNS afterward.
-    let hostname = st.tunnels.tunnel_hostname(&subject, &id).ok().flatten();
+    revoke_tunnel_everywhere(&st, &subject, &id).await;
+    Redirect::to("/portal/tunnels").into_response()
+}
+
+/// Revoke `subject`'s tunnel `id` and everything the control plane pushed for it: the row (with
+/// the key origin claimed in it, ADR-0029), the edge registration, DNS of the application host
+/// and of its key origin. Idempotent; `false` when there was nothing to revoke.
+async fn revoke_tunnel_everywhere(st: &ApiState, subject: &str, id: &str) -> bool {
+    // #38 DL2: grab the hostnames before revoke so we can clear their DNS afterward.
+    let hostname = st.tunnels.tunnel_hostname(subject, id).ok().flatten();
+    let key_host = st.tunnels.key_host_of(id).ok().flatten().filter(|_| hostname.is_some());
     // `revoke` returns the removed tunnel's routing token (owner-scoped).
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(Some(routing_token)) = st.tunnels.revoke(&subject, &id, now) {
-        // edge_mesh Phase 0: the tunnel row is gone either way, so its ownership
-        // record must not keep claiming an edge still holds this token.
-        st.edge_mesh.forget(&routing_token);
-        // Auto-delete the A record so a revoked tunnel leaves no orphaned DNS.
-        if let (Some(dns), Some(host)) = (&st.dns, hostname.as_deref()) {
+    let Ok(Some(routing_token)) = st.tunnels.revoke(subject, id, now) else {
+        return false;
+    };
+    // edge_mesh Phase 0: the tunnel row is gone either way, so its ownership
+    // record must not keep claiming an edge still holds this token.
+    st.edge_mesh.forget(&routing_token);
+    // Auto-delete the A records so a revoked tunnel leaves no orphaned DNS.
+    if let Some(dns) = &st.dns {
+        for host in hostname.iter().chain(key_host.iter()) {
             if let Err(e) = dns.client.clear_a(host).await {
                 eprintln!("ct-cp: DNS A-record delete for {host} failed: {e}");
             }
         }
-        if let Some(edge) = &st.edge_admin {
-            // The DB row is already gone. A push that does not get through is recorded and
-            // retried (`edge_push`) -- until it lands the tunnel may still be serving, which
-            // the tunnels page says. #936: token in the `x-ct-routing-token` header.
-            if let Err(why) = crate::edge_push::send_revoke(&edge.url, edge.token.as_ref(), &routing_token).await {
-                eprintln!("ct-cp: edge revoke for tunnel {id} failed: {why} -- queued for retry");
-                crate::edge_push::remember_failed(&st.tunnels, crate::storage::EDGE_PUSH_REVOKE, &routing_token, &id, Some(&subject));
-            }
+    }
+    if let Some(edge) = &st.edge_admin {
+        // The DB row is already gone. A push that does not get through is recorded and
+        // retried (`edge_push`) -- until it lands the tunnel may still be serving, which
+        // the tunnels page says. #936: token in the `x-ct-routing-token` header. The edge drops
+        // every host it authorized for the token, the key origin's too.
+        if let Err(why) = crate::edge_push::send_revoke(&edge.url, edge.token.as_ref(), &routing_token).await {
+            eprintln!("ct-cp: edge revoke for tunnel {id} failed: {why} -- queued for retry");
+            crate::edge_push::remember_failed(&st.tunnels, crate::storage::EDGE_PUSH_REVOKE, &routing_token, id, Some(subject));
         }
     }
-    Redirect::to("/portal/tunnels").into_response()
+    true
 }
 
 #[derive(Deserialize)]
@@ -7109,6 +7326,8 @@ fn tunnels_html(
  <label>Name
   <input type="text" name="name" placeholder="e.g. my-api" required>
  </label>
+ <label><input type="checkbox" name="wrap_web" value="1"> Web application behind <code>ct-agent expose --web</code>
+  <span class="opt">(also claims its key host <code>&lt;name&gt;-keys</code>)</span></label>
  <button type="submit">Create</button>
 </form>"#
         )
@@ -17441,5 +17660,268 @@ mod tests {
         let resp = post_invite_confirm(&app, &fresh, &nat).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER, "a newer invitation readmits");
         assert!(channels.is_member(&ch, &holder).unwrap());
+    }
+
+    // ===== ADR-0029: the key origin of a ct-wrap web application host =====
+
+    type DnsLog = Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>;
+
+    /// A deSEC stand-in: records every `PATCH .../rrsets/` as (subname, records) and refuses
+    /// (400) a name that starts with `dnsfail`.
+    async fn dns_mock() -> (String, DnsLog) {
+        let log: DnsLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let l2 = log.clone();
+        let app = Router::new().route(
+            "/domains/:domain/rrsets/",
+            axum::routing::patch(move |Json(body): Json<Vec<serde_json::Value>>| {
+                let l = l2.clone();
+                async move {
+                    let row = &body[0];
+                    let sub = row["subname"].as_str().unwrap_or("").to_string();
+                    let recs = row["records"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+                    if sub.starts_with("dnsfail") {
+                        return StatusCode::BAD_REQUEST;
+                    }
+                    l.lock().unwrap().push((sub, recs));
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), log)
+    }
+
+    /// The records a name ends up with after everything that was sent.
+    fn dns_final(log: &DnsLog, sub: &str) -> Vec<String> {
+        log.lock().unwrap().iter().rev().find(|(s, _)| s == sub).map(|(_, r)| r.clone()).unwrap_or_default()
+    }
+
+    struct Wrap {
+        app: Router,
+        tunnels: Arc<SqliteTunnelStore>,
+        edge: crate::edge_admin_route::test_support::Seen,
+        dns: DnsLog,
+        secret: [u8; 32],
+    }
+
+    /// A control plane with a recording edge (`-boom` hosts are answered 500; `bust` is the
+    /// application host that fails) and a recording DNS provider for the zone `example.org`.
+    async fn wrap_setup() -> Wrap {
+        let (edge_url, edge) = crate::edge_admin_route::test_support::recording_edge(|p| {
+            if p.contains("boom-keys") || p.ends_with("/bust.example.org") { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::OK }
+        })
+        .await;
+        let (dns_base, dns) = dns_mock().await;
+        let desec = ct_dns::provider::DesecClient::from_lookup(|k| match k {
+            "DESEC_TOKEN" => Some("t".into()),
+            "DESEC_DOMAIN" => Some("example.org".into()),
+            "DESEC_API_BASE" => Some(dns_base.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let tunnels = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+        let mesh_store = Arc::new(crate::edge_mesh::SqliteEdgeMesh::open_in_memory().unwrap());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        mesh_store.heartbeat("primary", "test", None, now).unwrap();
+        let secret = [0x29u8; 32];
+        let app = portal_api_router(
+            KEY,
+            Arc::new(SqliteLedger::open_in_memory().unwrap()),
+            tunnels.clone(),
+            Arc::new(SqliteEnrollment::open_in_memory().unwrap()),
+            Arc::new(SqliteBootstrap::open_in_memory().unwrap()),
+            "https://portal.example",
+            Some((edge_url, "edge-secret".to_string())),
+            Some((desec, "192.0.2.1".to_string())),
+            None,
+            None,
+            EdgeMeshHandle::new(mesh_store, Arc::from("primary")),
+            Some(secret),
+        );
+        Wrap { app, tunnels, edge, dns, secret }
+    }
+
+    async fn admin_post(w: &Wrap, path: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let hex: String = w.secret.iter().map(|x| format!("{x:02x}")).collect();
+        let resp = w
+            .app
+            .clone()
+            .oneshot(
+                Request::post(path).header("content-type", "application/json").header("x-ct-admin-token", hex).body(Body::from(body.to_string())).unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+    }
+
+    fn provision_body(subject: &str, host: &str, wrap: bool) -> String {
+        format!(r#"{{"subject":"{subject}","name":"n","hostname":"{host}","wrap_web":{wrap}}}"#)
+    }
+
+    fn edge_calls(w: &Wrap) -> Vec<(String, Option<String>)> {
+        w.edge.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn claiming_a_web_application_host_claims_and_publishes_its_key_host_with_the_same_token() {
+        let w = wrap_setup().await;
+        let (status, body) = admin_post(&w, "/admin/provision-tunnel", &provision_body("alice", "app.example.org", true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["key_host"], "app-keys.example.org");
+        let token = body["routing_token"].as_str().unwrap().to_string();
+        let t = w.tunnels.list_for_subject("alice").unwrap().remove(0);
+        assert_eq!(w.tunnels.key_host_of(&t.id).unwrap().as_deref(), Some("app-keys.example.org"));
+        // The edge was told both names, with the one routing token of the tunnel.
+        let calls = edge_calls(&w);
+        let authorized = |host: &str| calls.iter().filter(|(u, tok)| u.starts_with(&format!("/admin/authorize-host/{host}")) && tok.as_deref() == Some(token.as_str())).count();
+        assert!(authorized("app.example.org") >= 1 && authorized("app-keys.example.org") >= 1, "{calls:?}");
+        // The key origin first: the application host's Gelb promotion then finds it authorized,
+        // and pushes the tier for both names.
+        let first = |host: &str| calls.iter().position(|(u, _)| u.starts_with(&format!("/admin/authorize-host/{host}"))).unwrap();
+        assert!(first("app-keys.example.org") < first("app.example.org"), "{calls:?}");
+        for host in ["app.example.org", "app-keys.example.org"] {
+            assert!(calls.iter().any(|(u, _)| u == &format!("/admin/authorize-host/{host}?channel_tier=gelb")), "{host} follows the tier: {calls:?}");
+        }
+        // DNS for both.
+        assert_eq!(dns_final(&w.dns, "app"), ["192.0.2.1"]);
+        assert_eq!(dns_final(&w.dns, "app-keys"), ["192.0.2.1"]);
+        // The pair belongs to the one owner: nobody else can claim either name.
+        assert!(matches!(
+            w.tunnels.create("bob", "x", Some("app-keys.example.org")),
+            Ok(crate::storage::CreateTunnelOutcome::HostnameTaken)
+        ));
+    }
+
+    #[tokio::test]
+    async fn if_one_half_of_the_claim_fails_nothing_remains() {
+        for (host, why) in [("boom.example.org", "the edge refuses the key host"), ("bust.example.org", "the edge refuses the application host"), ("dnsfail.example.org", "DNS refuses the key host")] {
+            let w = wrap_setup().await;
+            let (status, body) = admin_post(&w, "/admin/provision-tunnel", &provision_body("alice", host, true)).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{why}: {body}");
+            assert!(body.as_str().unwrap().contains("nothing was kept"), "{why}: {body}");
+            assert!(w.tunnels.list_for_subject("alice").unwrap().is_empty(), "{why}: the row (and its key host) is gone");
+            assert!(w.tunnels.key_hosts_by_token().unwrap().is_empty(), "{why}");
+            let sub = host.split('.').next().unwrap();
+            assert!(dns_final(&w.dns, sub).is_empty(), "{why}: DNS of the application host is gone");
+            assert!(dns_final(&w.dns, &format!("{sub}-keys")).is_empty(), "{why}: DNS of the key host is gone");
+            assert!(edge_calls(&w).iter().any(|(u, _)| u == "/admin/revoke"), "{why}: the edge registration is revoked: {:?}", edge_calls(&w));
+            // And the names are free for anyone.
+            assert!(matches!(w.tunnels.create("bob", "x", Some(host)), Ok(crate::storage::CreateTunnelOutcome::Created(_))), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_the_tunnel_releases_both_names_at_the_edge_and_in_dns() {
+        let w = wrap_setup().await;
+        let (status, body) = admin_post(&w, "/admin/provision-tunnel", &provision_body("alice", "gone.example.org", true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let t = w.tunnels.list_for_subject("alice").unwrap().remove(0);
+        assert_eq!(dns_final(&w.dns, "gone-keys"), ["192.0.2.1"]);
+        assert_eq!(post_form(&w.app, &format!("/portal/tunnels/{}/delete", t.id), "alice", "").await, StatusCode::SEE_OTHER);
+        assert!(w.tunnels.list_for_subject("alice").unwrap().is_empty());
+        assert!(dns_final(&w.dns, "gone").is_empty() && dns_final(&w.dns, "gone-keys").is_empty());
+        let revoke = edge_calls(&w).into_iter().find(|(u, _)| u == "/admin/revoke").expect("the edge is told");
+        assert_eq!(revoke.1.as_deref(), Some(t.routing_token.as_str()), "by token: it ends every name the token was authorized for");
+        assert!(w.tunnels.key_hosts_by_token().unwrap().is_empty());
+        // Free again for another account, as a pair.
+        assert!(matches!(w.tunnels.create_wrap_host("bob", "n", "gone.example.org", None), Ok(crate::storage::CreateTunnelOutcome::Created(_))));
+    }
+
+    #[tokio::test]
+    async fn the_pair_rule_holds_on_the_operators_path_and_the_portals_with_a_clear_message() {
+        let w = wrap_setup().await;
+        let provision = |who: &str, host: &str, wrap: bool| {
+            let body = provision_body(who, host, wrap);
+            let w = &w;
+            async move { admin_post(w, "/admin/provision-tunnel", &body).await }
+        };
+        assert_eq!(provision("alice", "x.example.org", false).await.0, StatusCode::OK);
+        let (status, why) = provision("bob", "x-keys.example.org", false).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(why.as_str().unwrap().contains("x.example.org"), "{why}");
+        assert_eq!(provision("bob", "x-keys.example.org", true).await.0, StatusCode::CONFLICT);
+        // A label that cannot have a key origin; one over 58 characters.
+        let (status, why) = provision("bob", "my-keys.example.org", true).await;
+        assert_eq!((status, why.as_str().unwrap().contains("-keys")), (StatusCode::CONFLICT, true), "{why}");
+        let long = format!("{}.example.org", "a".repeat(59));
+        let (status, why) = provision("bob", &long, true).await;
+        assert_eq!((status, why.as_str().unwrap().contains("58")), (StatusCode::CONFLICT, true), "{why}");
+        assert!(w.tunnels.list_for_subject("bob").unwrap().is_empty(), "nothing was claimed");
+        // The portal's form: the box claims the pair under the account's own derived name.
+        assert_eq!(post_form(&w.app, "/portal/tunnels", "carol", "name=shop&wrap_web=1").await, StatusCode::SEE_OTHER);
+        let t = w.tunnels.list_for_subject("carol").unwrap().remove(0);
+        let host = t.hostname.clone().unwrap();
+        assert_eq!(w.tunnels.key_host_of(&t.id).unwrap(), ct_common::keyhost::key_host(&host));
+        // Without the box it is an ordinary tunnel.
+        assert_eq!(post_form(&w.app, "/portal/tunnels", "dave", "name=shop").await, StatusCode::SEE_OTHER);
+        let d = w.tunnels.list_for_subject("dave").unwrap().remove(0);
+        assert_eq!(w.tunnels.key_host_of(&d.id).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_predates_the_pair_gets_its_key_host_by_an_idempotent_request() {
+        let w = wrap_setup().await;
+        let (_, body) = admin_post(&w, "/admin/provision-tunnel", &provision_body("alice", "old.example.org", false)).await;
+        let token = body["routing_token"].as_str().unwrap().to_string();
+        let t = w.tunnels.list_for_subject("alice").unwrap().remove(0);
+        assert_eq!(w.tunnels.key_host_of(&t.id).unwrap(), None);
+        let path = format!("/admin/tunnels/{}/key-host", t.id);
+        for round in 0..2 {
+            let (status, body) = admin_post(&w, &path, "").await;
+            assert_eq!(status, StatusCode::OK, "round {round}: {body}");
+            assert_eq!(body["key_host"], "old-keys.example.org");
+        }
+        assert_eq!(w.tunnels.key_host_of(&t.id).unwrap().as_deref(), Some("old-keys.example.org"));
+        assert_eq!(dns_final(&w.dns, "old-keys"), ["192.0.2.1"]);
+        let k: Vec<_> = edge_calls(&w).into_iter().filter(|(u, _)| u.starts_with("/admin/authorize-host/old-keys.example.org")).collect();
+        assert_eq!(k.len(), 2, "each request re-publishes (a repeat repairs a half that did not make it): {k:?}");
+        assert!(k.iter().all(|(_, tok)| tok.as_deref() == Some(token.as_str())));
+        // The owner's own request is the same, owner-scoped.
+        let mine = format!("/portal/tunnels/{}/key-host", t.id);
+        assert_eq!(post_form(&w.app, &mine, "mallory", "").await, StatusCode::NOT_FOUND);
+        assert_eq!(post_form(&w.app, &mine, "alice", "").await, StatusCode::SEE_OTHER);
+        // A refusal says why and keeps nothing; a half that fails is taken off again.
+        let (_, _) = admin_post(&w, "/admin/provision-tunnel", &provision_body("alice", "boom.example.org", false)).await;
+        let (_, _) = admin_post(&w, "/admin/provision-tunnel", &provision_body("alice", "plain-keys.example.org", false)).await;
+        for (host, want_status, want_in_body) in [("boom.example.org", StatusCode::BAD_GATEWAY, "nothing was kept"), ("plain-keys.example.org", StatusCode::CONFLICT, "-keys")] {
+            let id = w.tunnels.list_for_subject("alice").unwrap().into_iter().find(|t| t.hostname.as_deref() == Some(host)).unwrap().id;
+            let (status, body) = admin_post(&w, &format!("/admin/tunnels/{id}/key-host"), "").await;
+            assert_eq!(status, want_status, "{host}: {body}");
+            assert!(body.as_str().unwrap().contains(want_in_body), "{host}: {body}");
+            assert_eq!(w.tunnels.key_host_of(&id).unwrap(), None, "{host}");
+        }
+        assert!(dns_final(&w.dns, "boom-keys").is_empty());
+        // The operator route is gated.
+        let resp = w.app.clone().oneshot(Request::post(&path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_name_an_admin_disabled_is_not_published_for_either_half() {
+        let w = wrap_setup().await;
+        w.tunnels.disable_hostname("off.example.org", "admin", 1).unwrap();
+        let (status, _) = admin_post(&w, "/admin/provision-tunnel", &provision_body("alice", "off.example.org", true)).await;
+        assert_eq!(status, StatusCode::OK, "disabled names are skipped, as for any tunnel");
+        assert!(edge_calls(&w).iter().all(|(u, _)| !u.contains("off")), "{:?}", edge_calls(&w));
+        assert!(dns_final(&w.dns, "off").is_empty() && dns_final(&w.dns, "off-keys").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_managed_domain_name_cannot_take_the_key_host_of_a_tunnel() {
+        let tunnels = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+        tunnels.create_wrap_host("alice", "app", "app.example.org", None).unwrap().created().unwrap();
+        let managed_domains = Arc::new(crate::storage::SqliteManagedDomains::open_in_memory().unwrap());
+        managed_domains.add_zone("example.org", SUPER_ADMIN, 1000, "active").unwrap();
+        let app = domain_admin_ui_app(tunnels, managed_domains, DomainAdminConfig::default());
+        let session = session_header_with_email("kc-super", SUPER_ADMIN);
+        // The pair rule answers before the certificate path is even asked about its configuration.
+        let status = admin_ui_req(&app, "POST", "/admin-ui/domains/example.org/hostnames", &session, Some(r#"{"subdomain":"app-keys"}"#)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let status = admin_ui_req(&app, "POST", "/admin-ui/domains/example.org/hostnames", &session, Some(r#"{"subdomain":"other"}"#)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "an unrelated name gets as far as the certificate configuration");
     }
 }

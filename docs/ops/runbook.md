@@ -1045,6 +1045,26 @@ hostname authorisation from the control plane at startup (56 of them on 2026-08-
 routing lives in `mesh_ownership` and survives both the bind refusal and an edge restart.
 Verify with a real request rather than reacting to the log line.
 
+## Key origin of a web application host (ADR-0029)
+
+A ct-wrap web application host `<x>.<zone>` has a key origin `<x>-keys.<zone>`; the
+control plane claims, publishes, replays and releases both as one.
+
+- **New host:** create with `wrap_web` (admin provision `"wrap_web":true`, the portal
+  form's box, `/me/signup`). 409 means the pair is taken or the label cannot have a key
+  origin (`-keys`, over 58 characters); 502 "nothing was kept" means a half failed and
+  nothing remains.
+- **Existing wrap host without a key origin** (idempotent, repeat to repair):
+  `curl -X POST -H "x-ct-admin-token: $ADMIN" "$CP/admin/tunnels/<tunnel-id>/key-host"`
+  answers `{"key_host": "..."}`. The owner can do the same from the portal.
+- **Existing tunnels already named `…-keys`:** keep working. List them with
+  `sqlite3 control-plane.db "SELECT subject, hostname FROM subject_tunnels WHERE hostname LIKE '%-keys.%'"`;
+  the control plane also prints a NOTICE at boot.
+- **Agent:** deploy the ct-agent that binds the key origin; with per-host ACME it must
+  request one certificate naming both names. The wildcard certificate covers both.
+- **Edge restart:** nothing to do; rehydrate replays both names. Check with
+  `/admin/host-auth-dump`.
+
 ## Redeploy the edge — aftermath checklist
 
 Since 2026-08-14, edge redeploys are **self-healing for Browser-Plane tunnels**: hostname
