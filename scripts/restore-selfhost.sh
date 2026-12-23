@@ -24,6 +24,8 @@ umask 077
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
 # shellcheck source=./lib-backup-image.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
+# shellcheck source=./lib-backup-ops.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-ops.sh"
 # shellcheck source=./lib-compose.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-compose.sh"
 
@@ -155,14 +157,16 @@ log "Secrets und Zertifikate zurückspielen"
 # here they are guaranteed present.
 install -m 600 "$WORK/state/deploy.env" "$SRC/docker/deploy/.env"
 tar xzf "$WORK/state/certs.tar.gz" -C "$CERT_PARENT"
+# tar als normaler Nutzer setzt die Gruppe der Schluessel nicht zurueck (0640, gid 65532,
+# lib-acme.sh #668): ohne diesen Schritt kann der Dienst privkey.pem nicht lesen.
+CERT_TOP=$(tar tzf "$WORK/state/certs.tar.gz" | sed -n 1p | cut -d/ -f1)
+restore_cert_perms "$CERT_PARENT/$CERT_TOP" || die "Schluessel-Rechte nach dem Restore nicht setzbar"
 
 log "Volumes zurückspielen"
 for f in "$WORK/state/volumes"/*.tar.gz; do
   [ -f "$f" ] || continue
   v=$(basename "$f" .tar.gz)
-  docker volume create "$v" >/dev/null
-  backup_helper_run -v "$v":/d -v "$(dirname "$f")":/in "$BACKUP_HELPER_IMAGE" \
-    -c "rm -rf /d/* /d/..?* 2>/dev/null; tar xzf /in/$(basename "$f") -C /d" || die "Volume $v"
+  restore_volume "$v" "$f" || die "Volume $v"
   log "  $v"
 done
 
@@ -174,8 +178,7 @@ log "Stack starten (baut die Images aus den Quellen)"
 
 log "Control-Plane-Datenbank zurückspielen"
 docker stop ct-selfhost-control-plane-1 >/dev/null
-backup_helper_run -v ct-selfhost_cpdata:/d -v "$WORK/state":/in "$BACKUP_HELPER_IMAGE" \
-  -c 'rm -f /d/control-plane.db*; cp /in/control-plane.db /d/control-plane.db'
+restore_cp_db ct-selfhost_cpdata "$WORK/state" || die "Control-Plane-Datenbank nicht einspielbar"
 docker start ct-selfhost-control-plane-1 >/dev/null
 
 log "Keycloak-Datenbank zurückspielen"
