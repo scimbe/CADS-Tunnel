@@ -33,21 +33,89 @@ SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
 ENVFILE="$SRC/docker/deploy/.env"
 TO="${CADS_RECOVERY_TO:-scimbe@gmail.com}"
 PGIMAGE="${CADS_PG_IMAGE:-postgres:16-alpine}"
-WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+WORK="$(mktemp -d)"
 chmod 700 "$WORK"
+ALARM=""; ALERTED=0; LASTLINE=0
+# Jeder Fehlschlag meldet sich: auch ein unerwarteter Abbruch (set -e) loest die Mail aus.
+# Vorher beendeten fehlendes Werkzeug oder fehlende Passphrase das Skript mit `exit 1`
+# OHNE Alarm -- die Pruefung lief nicht, und niemand erfuhr es.
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
-fail() { ALARM="$*"; }
+fail() { [ -n "${ALARM:-}" ] || ALARM="$*"; }
+
+# Alarm: Mail (oder, in Tests, CADS_ALERT_CMD), Logzeile. Meldet genau einmal.
+send_alert() {
+  [ "$ALERTED" -eq 0 ] || return 0
+  ALERTED=1
+  log "ALARM: $ALARM"
+  export ALARM TO
+  if [ -n "${CADS_ALERT_CMD:-}" ]; then
+    # shellcheck disable=SC2086
+    $CADS_ALERT_CMD || log "Warnung: Alarmkommando fehlgeschlagen"
+    return 0
+  fi
+  if [ ! -r "$ENVFILE" ]; then
+    log "Warnung: $ENVFILE nicht lesbar -- keine SMTP-Zugangsdaten, der Alarm bleibt bei dieser Logzeile"
+    return 0
+  fi
+  # `|| true`: a key absent from .env must reach the fallbacks below (Python's `SMTP_PORT or 465`,
+  # the explicit error text), not end the script under `set -eo pipefail` (#946).
+  SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_PORT=$(grep -E '^KC_SMTP_PORT=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_USER=$(grep -E '^KC_SMTP_USER=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_PASS=$(grep -E '^KC_SMTP_PASSWORD=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  SMTP_FROM=$(grep -E '^KC_SMTP_FROM=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
+  export SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_FROM
+  python3 - <<'PY' || log "Warnung: Mailversand fehlgeschlagen"
+import os, smtplib, ssl
+from email.message import EmailMessage
+m = EmailMessage()
+m["From"] = os.environ["SMTP_FROM"]; m["To"] = os.environ["TO"]
+m["Subject"] = "CADS-Tunnel: Sicherung ist NICHT wiederherstellbar"
+m.set_content(
+    os.environ["ALARM"] + "\n\n"
+    "Geprueft wurde die neueste Sicherung: entschluesseln, Archiv lesen, Pflichtdateien,\n"
+    "Keycloak-Dump parsen (pg_restore --list), Integritaet der Control-Plane-Datenbank.\n"
+    "Es wurde nichts eingespielt und nichts am laufenden Betrieb veraendert.\n\n"
+    "Eine Sicherung, die es gibt, und eine, die sich zurueckspielen laesst, sind zwei\n"
+    "verschiedene Dinge. Diese Meldung betrifft die zweite.\n\n"
+    "Nachsehen:\n"
+    "  ./scripts/backup-verify.sh            # von Hand wiederholen\n"
+    "  ./scripts/restore-selfhost.sh --list  # vorhandene Staende auflisten\n"
+)
+port = int(os.environ.get("SMTP_PORT") or 465)
+ctx = ssl.create_default_context()
+s = smtplib.SMTP_SSL(os.environ["SMTP_HOST"], port, context=ctx, timeout=30) if port == 465 else smtplib.SMTP(os.environ["SMTP_HOST"], port, timeout=30)
+if port != 465: s.starttls(context=ctx)
+s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASS"]); s.send_message(m); s.quit()
+print("Alarm-Mail gesendet")
+PY
+}
+
+on_exit() {
+  local rc=$?
+  rm -rf "$WORK"
+  if [ "$rc" -ne 0 ] && [ -z "$ALARM" ]; then
+    ALARM="backup-verify.sh brach unerwartet ab (Exit $rc, Zeile $LASTLINE): die Wiederherstellbarkeit ist UNGEPRUEFT."
+  fi
+  if [ -n "$ALARM" ]; then
+    send_alert
+    exit 1
+  fi
+}
+
+trap 'LASTLINE=$LINENO' ERR
+trap 'on_exit' EXIT
 
 # Ausfallrichtung: Fehlt ein Werkzeug, ist die Prüfung NICHT gelaufen -- und das
 # ist ein Befund, kein Freispruch. Sonst läse sich ein fehlendes gpg wie eine
 # bestandene Prüfung.
 for tool in gpg docker git; do
-  command -v "$tool" >/dev/null || { log "FEHLER: $tool fehlt -- die Wiederherstellbarkeit ist damit UNGEPRUEFT"; exit 1; }
+  command -v "$tool" >/dev/null || fail "$tool fehlt -- die Wiederherstellbarkeit ist damit UNGEPRUEFT."
 done
-[ -r "$PASSFILE" ] || { log "FEHLER: keine Passphrase unter $PASSFILE -- ungeprueft"; exit 1; }
+[ -n "$ALARM" ] || [ -r "$PASSFILE" ] || fail "Keine Passphrase unter $PASSFILE -- die Wiederherstellbarkeit ist UNGEPRUEFT."
 
-if ! git clone -q --depth 1 "$REPO" "$WORK/r" 2>/dev/null; then
+if [ -z "$ALARM" ] && ! git clone -q --depth 1 "$REPO" "$WORK/r" 2>/dev/null; then
   fail "Das Backup-Repository ist nicht erreichbar -- die Wiederherstellbarkeit konnte nicht geprueft werden."
 fi
 
@@ -81,7 +149,9 @@ if [ -z "${ALARM:-}" ]; then
 fi
 
 if [ -z "${ALARM:-}" ]; then
-  tar xzf "$WORK/snap.tar.gz" -C "$WORK" ./keycloak.pgdump ./control-plane.db ./certs.tar.gz 2>/dev/null || true
+  if ! tar xzf "$WORK/snap.tar.gz" -C "$WORK" ./keycloak.pgdump ./control-plane.db ./certs.tar.gz ./volumes/ct-selfhost_shared.tar.gz 2>"$WORK/xtar.err"; then
+    fail "Pflichtdateien des Snapshots ($STAMP) lassen sich nicht entpacken: $(tr -d '\n' < "$WORK/xtar.err" | head -c 200)."
+  fi
 
   # 3b. certs.tar.gz is itself a tar.gz archive (the BYO cert material) -- a
   # snapshot that merely CONTAINS a member by that name but whose content is
@@ -90,6 +160,16 @@ if [ -z "${ALARM:-}" ]; then
   if [ -f "$WORK/certs.tar.gz" ]; then
     tar tzf "$WORK/certs.tar.gz" > /dev/null 2>"$WORK/certs.err" \
       || fail "certs.tar.gz im Snapshot ($STAMP) ist kein lesbares Archiv: $(tr -d '\n' < "$WORK/certs.err" | head -c 200)."
+  fi
+fi
+
+if [ -z "${ALARM:-}" ]; then
+  # 3c. Die Edge-CA (Volume ct-selfhost_shared) muss lesbar im Snapshot liegen und den
+  # CA-Schluessel enthalten -- sonst ist nach einem Restore jeder angepinnte Client ungueltig.
+  if ! tar tzf "$WORK/volumes/ct-selfhost_shared.tar.gz" > "$WORK/shared.lst" 2>"$WORK/shared.err"; then
+    fail "Das Edge-CA-Volume im Snapshot ($STAMP) ist kein lesbares Archiv: $(tr -d '\n' < "$WORK/shared.err" | head -c 200)."
+  elif ! grep -qx './edge-ca-key.pem' "$WORK/shared.lst"; then
+    fail "Im Edge-CA-Volume des Snapshots ($STAMP) fehlt edge-ca-key.pem -- nach einem Restore waere jeder angepinnte Client ungueltig."
   fi
 fi
 
@@ -143,44 +223,8 @@ if [ -z "${ALARM:-}" ]; then
   fi
 fi
 
-if [ -z "${ALARM:-}" ]; then
+if [ -z "$ALARM" ]; then
   log "Sicherung ist wiederherstellbar"
   exit 0
-fi
-
-log "ALARM: $ALARM"
-if [ -r "$ENVFILE" ]; then
-  # `|| true`: a key absent from .env must reach the fallbacks below (Python's `SMTP_PORT or 465`,
-  # the explicit error text), not end the script under `set -eo pipefail` (#946).
-  SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
-  SMTP_PORT=$(grep -E '^KC_SMTP_PORT=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
-  SMTP_USER=$(grep -E '^KC_SMTP_USER=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
-  SMTP_PASS=$(grep -E '^KC_SMTP_PASSWORD=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
-  SMTP_FROM=$(grep -E '^KC_SMTP_FROM=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)
-  export SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS SMTP_FROM TO ALARM
-  python3 - <<'PY' || log "Warnung: Mailversand fehlgeschlagen"
-import os, smtplib, ssl
-from email.message import EmailMessage
-m = EmailMessage()
-m["From"] = os.environ["SMTP_FROM"]; m["To"] = os.environ["TO"]
-m["Subject"] = "CADS-Tunnel: Sicherung ist NICHT wiederherstellbar"
-m.set_content(
-    os.environ["ALARM"] + "\n\n"
-    "Geprueft wurde die neueste Sicherung: entschluesseln, Archiv lesen, Pflichtdateien,\n"
-    "Keycloak-Dump parsen (pg_restore --list), Integritaet der Control-Plane-Datenbank.\n"
-    "Es wurde nichts eingespielt und nichts am laufenden Betrieb veraendert.\n\n"
-    "Eine Sicherung, die es gibt, und eine, die sich zurueckspielen laesst, sind zwei\n"
-    "verschiedene Dinge. Diese Meldung betrifft die zweite.\n\n"
-    "Nachsehen:\n"
-    "  ./scripts/backup-verify.sh            # von Hand wiederholen\n"
-    "  ./scripts/restore-selfhost.sh --list  # vorhandene Staende auflisten\n"
-)
-port = int(os.environ.get("SMTP_PORT") or 465)
-ctx = ssl.create_default_context()
-s = smtplib.SMTP_SSL(os.environ["SMTP_HOST"], port, context=ctx, timeout=30) if port == 465 else smtplib.SMTP(os.environ["SMTP_HOST"], port, timeout=30)
-if port != 465: s.starttls(context=ctx)
-s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASS"]); s.send_message(m); s.quit()
-print("Alarm-Mail gesendet")
-PY
 fi
 exit 1
