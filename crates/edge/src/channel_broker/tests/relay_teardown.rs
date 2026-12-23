@@ -37,6 +37,11 @@ fn unify(m: AdmittedMember) -> AdmittedStreamMember<BoxedChannelStream> {
 }
 
 async fn quic_pair(completer: Completer) -> QuicPair {
+    quic_pair_with_window(completer, None).await
+}
+
+/// [`quic_pair`] in which B takes at most `b_window` bytes it has not read.
+async fn quic_pair_with_window(completer: Completer, b_window: Option<u32>) -> QuicPair {
     let pk = operator_pubkey();
     let channel = [0x54u8; 32];
     let (server, cert) = build_server_endpoint_with_cert().expect("server");
@@ -52,7 +57,7 @@ async fn quic_pair(completer: Completer) -> QuicPair {
         };
         done.map(|_| ()).map_err(|e| e.to_string())
     });
-    let join = |seed: u8, dir: Direction| {
+    let join = |seed: u8, dir: Direction, window: Option<u32>| {
         let cert = cert.clone();
         async move {
             let holder = holder_sk(seed);
@@ -60,7 +65,11 @@ async fn quic_pair(completer: Completer) -> QuicPair {
                 grant: grant_h(channel, &holder, dir, 1_000),
                 endpoint: format!("203.0.113.{seed}:7001"),
             };
-            let conn = build_client_endpoint(cert)
+            let endpoint = match window {
+                Some(window) => crate::transport::build_client_endpoint_with_window(cert, window),
+                None => build_client_endpoint(cert),
+            };
+            let conn = endpoint
                 .expect("client")
                 .connect(addr, "localhost")
                 .expect("cfg")
@@ -71,7 +80,7 @@ async fn quic_pair(completer: Completer) -> QuicPair {
             conn
         }
     };
-    let (a, b) = tokio::join!(join(1, Direction::Initiate), join(2, Direction::Accept));
+    let (a, b) = tokio::join!(join(1, Direction::Initiate, None), join(2, Direction::Accept, b_window));
     QuicPair { a, b, relay, _edge: edge }
 }
 
@@ -150,8 +159,7 @@ async fn both_sides_half_closed_lose_nothing_unified_acceptor_sends_1254() {
 async fn a_slow_quic_reader_keeps_its_leg_until_the_last_byte_1254() {
     for completer in [Completer::QuicNative, Completer::Unified] {
         let data = payload(256 * 1024);
-        let QuicPair { a, b, relay, _edge } = quic_pair(completer).await;
-        b.set_receive_window(quinn::VarInt::from_u32(32 * 1024));
+        let QuicPair { a, b, relay, _edge } = quic_pair_with_window(completer, Some(32 * 1024)).await;
         let (mut a_send, _a_recv) = a.open_bi().await.expect("a opens");
         let sent = data.clone();
         let sender = tokio::spawn(async move {
@@ -207,7 +215,12 @@ fn path_cut_by(cut: std::sync::Arc<std::sync::atomic::AtomicBool>) -> PathWatch 
     PathWatch::with(
         move || {
             let outstanding = cut.load(std::sync::atomic::Ordering::Relaxed);
-            Some(crate::path_watch::PathSample { outstanding, silent_for: Duration::from_secs(86_400) })
+            Some(crate::path_watch::PathSample {
+                outstanding,
+                silent_for: Duration::from_secs(86_400),
+                queued: outstanding,
+                acked: 0,
+            })
         },
         crate::path_watch::PATH_DEAD_AFTER,
         Duration::from_secs(1),
@@ -401,4 +414,277 @@ async fn quiet_and_half_closed_sessions_stay_connected_1253() {
     b.shutdown().await.unwrap();
     assert_eq!(a.read(&mut got).await.unwrap(), 0);
     splice.await.unwrap().expect("a clean end");
+}
+
+// ---- #1253 with a QUIC member, on the edge's production transport settings and in real time.
+
+/// Forwards datagrams between one QUIC client and the edge until `cut`: from then on neither
+/// hears anything of the other, not even a close.
+async fn cuttable_path(edge: std::net::SocketAddr) -> (std::net::SocketAddr, tokio::task::AbortHandle) {
+    let client_side = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let edge_side = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = client_side.local_addr().unwrap();
+    let forward = tokio::spawn(async move {
+        let mut client = None;
+        let (mut up, mut down) = (vec![0u8; 65_536], vec![0u8; 65_536]);
+        loop {
+            tokio::select! {
+                Ok((n, from)) = client_side.recv_from(&mut up) => {
+                    client = Some(from);
+                    let _ = edge_side.send_to(&up[..n], edge).await;
+                }
+                Ok((n, _)) = edge_side.recv_from(&mut down) => {
+                    if let Some(client) = client {
+                        let _ = client_side.send_to(&down[..n], client).await;
+                    }
+                }
+            }
+        }
+    });
+    (addr, forward.abort_handle())
+}
+
+/// The member that will half-close, always on QUIC, with the path under it.
+struct Leaver {
+    conn: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    path: tokio::task::AbortHandle,
+}
+
+enum Partner {
+    Quic { conn: quinn::Connection, send: quinn::SendStream, recv: quinn::RecvStream },
+    Pumped { client: tokio::io::DuplexStream, released: Released },
+}
+
+/// Splices a QUIC member with a QUIC (`Some` completer) or a pumped `:443` partner (`None`) and
+/// lets a few bytes cross each way.
+async fn pair_with_a_leaver(
+    quic_partner: Option<Completer>,
+    leaver_initiates: bool,
+) -> (Leaver, Partner, tokio::task::JoinHandle<Result<(), String>>, quinn::Endpoint) {
+    const CHANNEL: [u8; 32] = [0x53; 32]; // as in `pumped_member`
+    let ca = crate::pki::Ca::new("ct-edge-ca").unwrap();
+    let (server, root) =
+        crate::pki::build_server_endpoint_from_ca(&ca, "127.0.0.1:0".parse().unwrap(), vec!["localhost".into()]).unwrap();
+    let addr = server.local_addr().unwrap();
+    let (leaver_dir, partner_dir) =
+        if leaver_initiates { (Direction::Initiate, Direction::Accept) } else { (Direction::Accept, Direction::Initiate) };
+    let (pumped, pumped_side) = if quic_partner.is_none() {
+        let (client, released, member) = pumped_member(2, partner_dir, None);
+        (Some((client, released)), Some(member))
+    } else {
+        (None, None)
+    };
+    let edge = server.clone();
+    let relay = tokio::spawn(async move {
+        let authorize =
+            |c: ChannelId, _h: [u8; 32]| async move { (c.0 == CHANNEL).then_some((operator_pubkey(), None, None)) };
+        let first = accept_member(&edge, 500, &authorize).await.map_err(|e| e.to_string())?;
+        let done = match (pumped_side, quic_partner) {
+            (Some(member), _) => finish_relay_pair_over_streams(unify(first), member, 500).await,
+            (None, completer) => {
+                let second = accept_member(&edge, 500, &authorize).await.map_err(|e| e.to_string())?;
+                match completer {
+                    Some(Completer::QuicNative) => finish_relay_pair(first, second, 500).await,
+                    _ => finish_relay_pair_over_streams(unify(first), unify(second), 500).await,
+                }
+            }
+        };
+        done.map(|_| ()).map_err(|e| e.to_string())
+    });
+    let join = |seed: u8, dir: Direction, to: std::net::SocketAddr| {
+        let root = root.clone();
+        async move {
+            let holder = holder_sk(seed);
+            let req = ChannelJoinRequest {
+                grant: grant_h(CHANNEL, &holder, dir, 1_000_000),
+                endpoint: format!("203.0.113.{seed}:7001"),
+            };
+            let conn = build_client_endpoint(root).unwrap().connect(to, "localhost").unwrap().await.unwrap();
+            let ack = present_join(&conn, &req.encode(), &holder).await;
+            assert!(ack.starts_with(b"OK"), "admitted: {:?}", String::from_utf8_lossy(&ack));
+            conn
+        }
+    };
+    let session = |conn: quinn::Connection, initiates: bool| async move {
+        let (mut send, recv) = if initiates { conn.open_bi().await } else { conn.accept_bi().await }.unwrap();
+        send.write_all(b"hello").await.unwrap();
+        (conn, send, recv)
+    };
+    let (via, path) = cuttable_path(addr).await;
+    let leaver = async {
+        let (conn, send, mut recv) = session(join(1, leaver_dir, via).await, leaver_initiates).await;
+        let mut got = [0u8; 5];
+        recv.read_exact(&mut got).await.unwrap();
+        Leaver { conn, send, recv, path }
+    };
+    let partner = async {
+        let mut got = [0u8; 5];
+        match pumped {
+            Some((mut client, released)) => {
+                assert!(read_relay_ack_line(&mut client).await.starts_with(b"OK"));
+                client.write_all(b"hello").await.unwrap();
+                client.read_exact(&mut got).await.unwrap();
+                Partner::Pumped { client, released }
+            }
+            None => {
+                let (conn, send, mut recv) = session(join(2, partner_dir, addr).await, !leaver_initiates).await;
+                recv.read_exact(&mut got).await.unwrap();
+                Partner::Quic { conn, send, recv }
+            }
+        }
+    };
+    let (leaver, partner) = tokio::join!(leaver, partner);
+    (leaver, partner, relay, server)
+}
+
+/// Every pairing a half-closed QUIC member can be in.
+const LEAVER_PAIRS: [(Option<Completer>, bool); 6] = [
+    (None, true),
+    (None, false),
+    (Some(Completer::QuicNative), true),
+    (Some(Completer::QuicNative), false),
+    (Some(Completer::Unified), true),
+    (Some(Completer::Unified), false),
+];
+
+/// The leaver sends its last bytes, half-closes, and is then gone: cut off, or by closing its
+/// connection. The partner reads the last bytes and stays connected and silent.
+async fn silent_partner_of_a_leaver(quic_partner: Option<Completer>, leaver_initiates: bool, cut: bool, bound: Duration) {
+    let what = format!("partner {quic_partner:?}, leaver initiates {leaver_initiates}, cut {cut}");
+    let (mut leaver, partner, relay, _edge) = pair_with_a_leaver(quic_partner, leaver_initiates).await;
+    leaver.send.write_all(b"last words").await.unwrap();
+    leaver.send.finish().unwrap();
+    let mut got = [0u8; 10];
+    let gone = |leaver: &Leaver| {
+        if cut {
+            leaver.path.abort();
+        } else {
+            leaver.conn.close(0u32.into(), b"done");
+        }
+        tokio::time::Instant::now() + bound
+    };
+    match partner {
+        Partner::Pumped { mut client, released } => {
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0, "{what}: the half-close arrives");
+            let _ = tokio::time::timeout_at(gone(&leaver), released)
+                .await
+                .unwrap_or_else(|_| panic!("{what}: the partner's leg is still held after {bound:?}"));
+        }
+        Partner::Quic { conn, send: _send, mut recv } => {
+            recv.read_exact(&mut got).await.unwrap();
+            assert_eq!(recv.read(&mut [0u8; 1]).await.unwrap(), None, "{what}: the half-close arrives");
+            tokio::time::timeout_at(gone(&leaver), conn.closed())
+                .await
+                .unwrap_or_else(|_| panic!("{what}: the partner's leg is still held after {bound:?}"));
+        }
+    }
+    assert_eq!(&got, b"last words", "{what}");
+    let end = tokio::time::timeout(Duration::from_secs(1), relay).await.expect("the completer is gone too").unwrap();
+    if cut {
+        let err = end.expect_err("the caller logs why");
+        assert!(err.contains("member 127.0.0.1:") && err.contains("timed out"), "{what}: {err}");
+    } else {
+        end.unwrap_or_else(|e| panic!("{what}: an ordinary end was reported as an error: {e}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quic_member_cut_off_after_its_half_close_frees_a_silent_partner_within_30_s_1253() {
+    let runs = LEAVER_PAIRS.map(|(partner, initiates)| silent_partner_of_a_leaver(partner, initiates, true, ORPHAN_BOUND));
+    futures_util::future::join_all(runs).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quic_member_that_closes_after_its_half_close_frees_a_silent_partner_1253() {
+    let bound = SPLICE_ENDED_LINGER + Duration::from_secs(5);
+    let runs = LEAVER_PAIRS.map(|(partner, initiates)| silent_partner_of_a_leaver(partner, initiates, false, bound));
+    futures_util::future::join_all(runs).await;
+}
+
+/// Both directions ended, but the leaver's path is cut before the partner's last bytes reach it:
+/// what is waiting for its acknowledgement goes with its connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quic_member_cut_off_before_its_last_bytes_does_not_hold_the_relay_1253() {
+    let runs = LEAVER_PAIRS.map(|(quic_partner, initiates)| async move {
+        let (mut leaver, partner, relay, _edge) = pair_with_a_leaver(quic_partner, initiates).await;
+        leaver.send.finish().unwrap();
+        leaver.send.stopped().await.expect("the edge has the leaver's half-close");
+        leaver.path.abort();
+        let cut = tokio::time::Instant::now();
+        let _open = match partner {
+            Partner::Pumped { mut client, released } => {
+                client.write_all(b"never arrives").await.unwrap();
+                client.shutdown().await.unwrap();
+                Partner::Pumped { client, released }
+            }
+            Partner::Quic { conn, mut send, recv } => {
+                send.write_all(b"never arrives").await.unwrap();
+                send.finish().unwrap();
+                Partner::Quic { conn, send, recv }
+            }
+        };
+        let _ = tokio::time::timeout_at(cut + ORPHAN_BOUND, relay)
+            .await
+            .unwrap_or_else(|_| panic!("partner {quic_partner:?}, leaver initiates {initiates}: still held"));
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+/// The other side of it: half-closed is not gone, however long the partner takes to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_half_closed_quic_member_that_stays_gets_a_late_answer_1253() {
+    let runs = LEAVER_PAIRS.map(|(quic_partner, initiates)| async move {
+        let (mut leaver, partner, relay, _edge) = pair_with_a_leaver(quic_partner, initiates).await;
+        leaver.send.finish().unwrap();
+        tokio::time::sleep(ORPHAN_BOUND + Duration::from_secs(5)).await;
+        match partner {
+            Partner::Pumped { mut client, .. } => {
+                client.write_all(b"late").await.unwrap();
+                client.shutdown().await.unwrap();
+                assert_eq!(leaver.recv.read_to_end(16).await.unwrap(), b"late", "{quic_partner:?} {initiates}");
+            }
+            Partner::Quic { mut send, conn: _conn, recv: _recv } => {
+                send.write_all(b"late").await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(leaver.recv.read_to_end(16).await.unwrap(), b"late", "{quic_partner:?} {initiates}");
+            }
+        }
+        leaver.conn.close(0u32.into(), b"done");
+        tokio::time::timeout(Duration::from_secs(20), relay).await.expect("over").unwrap().expect("a clean end");
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+/// The end of a splice does not cut off a slow reader's tail, even if it keeps sending: closing
+/// the socket while that tail is queued would answer the next byte with a reset.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_slow_talking_tcp_client_gets_its_tail_after_the_splice_ended_1253() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    let path = PathWatch::for_socket(&socket);
+    assert!(path.is_some(), "TCP_INFO");
+    let (_liveness, dead) = ParkLiveness::monitored();
+    let mut leg = spawn_park_keepalive_pump(Box::pin(socket), true, dead, path);
+    let data = payload(2 * 1024 * 1024);
+    let last = data.clone();
+    tokio::spawn(async move { leg.write_all(&last).await.unwrap() });
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 8 * 1024];
+    for turn in 1u32.. {
+        match client.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => panic!("cut after {} of {} bytes: {e}", got.len(), data.len()),
+        }
+        if turn % 20 == 0 {
+            let _ = client.write_all(b"x").await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(got == data, "{} of {} bytes", got.len(), data.len());
 }

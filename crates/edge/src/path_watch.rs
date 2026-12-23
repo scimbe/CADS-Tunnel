@@ -35,6 +35,10 @@ pub(crate) struct PathSample {
     pub outstanding: bool,
     /// Time since anything arrived from the peer, a bare ACK included.
     pub silent_for: Duration,
+    /// Something written to the socket has not been acknowledged yet, sent or not.
+    pub queued: bool,
+    /// Bytes the peer has acknowledged so far.
+    pub acked: u64,
 }
 
 type Sampler = dyn Fn() -> Option<PathSample> + Send + Sync;
@@ -97,6 +101,21 @@ impl PathWatch {
     }
 }
 
+/// Resolves once the peer's kernel has acknowledged everything written to the socket, or has
+/// taken nothing of it for `stall`. At once where the kernel does not tell.
+pub(crate) async fn delivered(watch: Option<&PathWatch>, stall: Duration) {
+    let Some(watch) = watch else { return };
+    let mut progress = (0, tokio::time::Instant::now());
+    while let Some(sample) = (watch.sample)().filter(|s| s.queued) {
+        if sample.acked != progress.0 {
+            progress = (sample.acked, tokio::time::Instant::now());
+        } else if progress.1.elapsed() >= stall {
+            return;
+        }
+        tokio::time::sleep(watch.interval).await;
+    }
+}
+
 /// [`PathWatch::dead`] for a leg that may have no watch.
 pub(crate) async fn path_dead(watch: Option<&PathWatch>) {
     match watch {
@@ -115,7 +134,7 @@ fn tcp_sample(fd: &std::os::fd::OwnedFd) -> Option<PathSample> {
     use std::os::fd::AsRawFd;
     // The struct is kernel ABI and only ever grows at the end. As 32-bit words: byte 3 of word 0
     // is tcpi_probes, 6 tcpi_unacked, 13 tcpi_last_data_recv, 14 tcpi_last_ack_recv (both in ms),
-    // 36 tcpi_notsent_bytes (Linux 4.6).
+    // 30 and 31 tcpi_bytes_acked (a u64), 36 tcpi_notsent_bytes (Linux 4.6).
     let mut info = [0u32; 37];
     let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
     // SAFETY: `fd` is open for the whole call, and the kernel writes at most `len` bytes into
@@ -132,6 +151,9 @@ fn tcp_sample(fd: &std::os::fd::OwnedFd) -> Option<PathSample> {
         // tcpi_probes counts keepalives too, but the kernel sends those only with nothing queued.
         outstanding: unacked > 0 || (probes > 0 && notsent > 0),
         silent_for: Duration::from_millis(info[13].min(info[14]).into()),
+        queued: unacked > 0 || notsent > 0,
+        // Only ever compared, so the order of the two halves does not matter.
+        acked: u64::from(info[30]) << 32 | u64::from(info[31]),
     })
 }
 
@@ -202,7 +224,7 @@ mod tests {
             PathWatch::with(
                 move || {
                     let (outstanding, heard) = *s.lock().unwrap();
-                    Some(PathSample { outstanding, silent_for: heard.elapsed() })
+                    Some(PathSample { outstanding, silent_for: heard.elapsed(), queued: outstanding, acked: 0 })
                 },
                 PATH_DEAD_AFTER,
                 SAMPLE_INTERVAL,
@@ -244,6 +266,24 @@ mod tests {
         });
         assert!(tokio::time::timeout(HOUR, socket.watch().dead()).await.is_err());
         answers.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_is_waited_for_while_the_peer_takes_data_1253() {
+        // Takes 100 bytes a minute, 60 times, then `takes_rest` decides about the last ones.
+        for takes_rest in [true, false] {
+            let started = Instant::now();
+            let sample = move || {
+                let minutes = (started.elapsed().as_secs() / 60).min(60);
+                let queued = minutes < 60 || !takes_rest;
+                Some(PathSample { outstanding: queued, silent_for: Duration::ZERO, queued, acked: minutes * 100 })
+            };
+            let watch = PathWatch::with(sample, PATH_DEAD_AFTER, SAMPLE_INTERVAL);
+            tokio::time::timeout(3 * HOUR, delivered(Some(&watch), 5 * Duration::from_secs(60))).await.expect("bounded");
+            let expected = HOUR + if takes_rest { Duration::ZERO } else { Duration::from_secs(300) };
+            let took = started.elapsed();
+            assert!(took >= expected && took <= expected + 2 * SAMPLE_INTERVAL, "{takes_rest}: {took:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

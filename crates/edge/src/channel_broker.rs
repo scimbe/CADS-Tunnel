@@ -2831,7 +2831,9 @@ pub struct AdmittedStreamMember<S> {
     /// [`SessionSource`]).
     session: SessionSource,
     /// #1253: how the edge learns that this member's leg ended for good. `Some` for a pumped
-    /// `:443` member only; every other transport reports it through its stream.
+    /// `:443` member only. A QUIC member's connection is watched instead
+    /// ([`crate::relay::RelayTally::a_gone`]); a WebSocket member reports it through its stream,
+    /// so once that has ended only the next write to it does.
     leg: Option<LegWatch>,
     /// #451: the [`crate::state::ConnectionCap`] permit admitting this connection, carried on
     /// the value that owns the live stream (same rationale as [`AdmittedMember::_permit`]) —
@@ -3209,17 +3211,25 @@ where
                             let la = session_leg(a_stream, a_session, a_conn, false, label).await?;
                             (la, lb)
                         };
+                        let conn_a = drain_a.as_ref().map(|d| d.conn().clone());
+                        let conn_b = drain_b.as_ref().map(|d| d.conn().clone());
                         let tally = crate::relay::RelayTally::default();
+                        let mut quic_gone = None;
                         let relayed = tokio::select! {
+                            biased;
                             r = crate::relay::relay_streams_tallied(leg_a, leg_b, label, &tally) => r.map(|_| ()),
                             // #1253: one member is gone for good, so nothing the other one still
                             // sends can arrive. Dropping both legs lets each deliver what it holds
                             // and then close.
                             () = leg_ended(a_leg.as_ref()) => Ok(()),
                             () = leg_ended(b_leg.as_ref()) => Ok(()),
+                            gone = tally.a_gone(conn_a.as_ref()) => { quic_gone = gone; Ok(()) }
+                            gone = tally.b_gone(conn_b.as_ref()) => { quic_gone = gone; Ok(()) }
                         };
-                        let cause = leg_error(a_leg.as_ref(), a.observed).or(leg_error(b_leg.as_ref(), b.observed));
-                        crate::relay::drain_quic_legs(&tally, drain_a, drain_b, label).await;
+                        let cause = quic_gone
+                            .or(leg_error(a_leg.as_ref(), a.observed))
+                            .or(leg_error(b_leg.as_ref(), b.observed));
+                        crate::relay::drain_quic_legs(&tally, drain_a, drain_b).await;
                         relayed?;
                         match cause {
                             None => Ok(tally.bytes()),
@@ -3458,8 +3468,9 @@ pub(crate) const PARK_HALF_CLOSE_LINGER: std::time::Duration = std::time::Durati
 
 /// How long a pumped leg stays open for its client to close it after the splice behind it has
 /// ended (#1253). Nothing can reach the client any more and nothing it sends can be delivered;
-/// what is left is letting it read the last bytes and the EOF. With the 10 s in which a dead
-/// QUIC partner is noticed this keeps an orphaned leg well under 30 s.
+/// what is left is letting it read the last bytes and the EOF, so this starts when the client's
+/// kernel has them ([`crate::path_watch::delivered`]). With the 10 s in which a dead QUIC partner
+/// is noticed this keeps an orphaned leg well under 30 s, unless its client is still reading.
 pub(crate) const SPLICE_ENDED_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Why a pumped leg ended for good, i.e. in both directions.
@@ -3762,8 +3773,11 @@ fn spawn_park_keepalive_pump(
             let linger = tokio::time::sleep(PARK_HALF_CLOSE_LINGER);
             tokio::pin!(linger);
             let mut linger_armed = false;
-            // #1253: once the splice is gone and the client has been sent everything, it gets
-            // SPLICE_ENDED_LINGER to close, whatever it still sends.
+            // #1253: once the splice is gone and the client has received everything, it gets
+            // SPLICE_ENDED_LINGER to close, whatever it still sends. Closing earlier would let
+            // anything it sends reset the connection and discard what is still queued for it.
+            let delivered = crate::path_watch::delivered(path.as_ref(), PARK_HALF_CLOSE_LINGER);
+            tokio::pin!(delivered);
             let mut splice_state = state.subscribe();
             let mut splice_ended = false;
             let mut closing = false;
@@ -3772,12 +3786,13 @@ fn spawn_park_keepalive_pump(
             let path_dead = crate::path_watch::path_dead(path.as_ref());
             tokio::pin!(path_dead);
             loop {
-                if splice_ended && splice_to_client_done && !closing {
-                    closing = true;
-                    linger_armed = true;
-                    linger.as_mut().reset(tokio::time::Instant::now() + SPLICE_ENDED_LINGER);
-                }
+                let delivering = splice_ended && splice_to_client_done && !closing;
                 tokio::select! {
+                    () = &mut delivered, if delivering => {
+                        closing = true;
+                        linger_armed = true;
+                        linger.as_mut().reset(tokio::time::Instant::now() + SPLICE_ENDED_LINGER);
+                    }
                     res = &mut client_to_splice, if !client_to_splice_done => {
                         client_to_splice_done = true;
                         if let ClientToSplice::Aborted(end) = res {
@@ -3818,7 +3833,7 @@ fn spawn_park_keepalive_pump(
                         }
                     }
                     () = &mut path_dead, if client_to_splice_done => break Some(LegEnd::PathDead),
-                    _ = &mut linger, if linger_armed => {
+                    _ = &mut linger, if linger_armed && !delivering => {
                         if closing {
                             break None;
                         }

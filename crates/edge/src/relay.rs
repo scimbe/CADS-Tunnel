@@ -10,7 +10,7 @@ use ct_common::fallback_framing::{
     POST_PEER_FIN_IDLE_BOUND,
 };
 use quinn::{RecvStream, SendStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::io::{
     copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
@@ -137,7 +137,7 @@ where
         let n = r.read(&mut buf).await.map_err(|e| relay_io_error(e, dir, label))?;
         if n == 0 {
             let _ = w.shutdown().await;
-            tally.complete.store(true, Relaxed);
+            tally.complete.send_replace(true);
             break;
         }
         if total == 0 {
@@ -160,7 +160,7 @@ where
 struct DirTally {
     bytes: AtomicU64,
     /// The source ended its side and the writer was told so: nothing is missing at its end.
-    complete: AtomicBool,
+    complete: tokio::sync::watch::Sender<bool>,
 }
 
 /// [`DirTally`] of both directions of a relay between `a` and `b`.
@@ -174,6 +174,39 @@ impl RelayTally {
     /// `(bytes a→b, bytes b→a)`.
     pub(crate) fn bytes(&self) -> (u64, u64) {
         (self.a_to_b.bytes.load(Relaxed), self.b_to_a.bytes.load(Relaxed))
+    }
+
+    /// [`half_closed_member_gone`] for `a`.
+    pub(crate) async fn a_gone(&self, conn: Option<&quinn::Connection>) -> Option<std::io::Error> {
+        half_closed_member_gone(&self.a_to_b, conn).await
+    }
+
+    /// [`half_closed_member_gone`] for `b`.
+    pub(crate) async fn b_gone(&self, conn: Option<&quinn::Connection>) -> Option<std::io::Error> {
+        half_closed_member_gone(&self.b_to_a, conn).await
+    }
+}
+
+/// Resolves once a QUIC member that has ended its own direction is gone altogether (#1253), with
+/// the reason unless it closed the connection itself, which is the ordinary end of a session.
+/// Never for a member without a connection.
+///
+/// Until that EOF the relay reads the member's stream, which reports a lost connection after the
+/// last byte received. Afterwards nobody reads it, and a silent partner gives nobody a reason to
+/// write to it either, so the partner's half stayed behind.
+async fn half_closed_member_gone(
+    sent_by_it: &DirTally,
+    conn: Option<&quinn::Connection>,
+) -> Option<std::io::Error> {
+    let Some(conn) = conn else { return std::future::pending().await };
+    // The sender is borrowed here, so this cannot fail.
+    let _ = sent_by_it.complete.subscribe().wait_for(|complete| *complete).await;
+    match conn.closed().await {
+        quinn::ConnectionError::ApplicationClosed(_) => None,
+        e => Some(std::io::Error::new(
+            std::io::Error::from(e.clone()).kind(),
+            format!("member {} gone after its half-close: {e} (#1253)", conn.remote_address()),
+        )),
     }
 }
 
@@ -290,8 +323,13 @@ async fn relay_initiator_to_acceptor_with_timeout(
     let drain_a = QuicLegDrain::new(acceptor_conn, &send_a);
     // a = initiator, b = acceptor: recv_i (msg1…) → send_a, recv_a (msg2…) → send_i.
     let tally = RelayTally::default();
-    let relayed = relay_pair(recv_i, send_i, recv_a, send_a, label, &tally).await;
-    drain_quic_legs(&tally, Some(drain_i), Some(drain_a), label).await;
+    let relayed = tokio::select! {
+        biased;
+        r = relay_pair(recv_i, send_i, recv_a, send_a, label, &tally) => r,
+        gone = tally.a_gone(Some(initiator_conn)) => gone.map_or(Ok(tally.bytes()), Err),
+        gone = tally.b_gone(Some(acceptor_conn)) => gone.map_or(Ok(tally.bytes()), Err),
+    };
+    drain_quic_legs(&tally, Some(drain_i), Some(drain_a)).await;
     relayed
 }
 
@@ -319,25 +357,18 @@ impl QuicLegDrain {
         Self { conn: conn.clone(), delivered: Box::pin(send.stopped()) }
     }
 
-    /// Waits as long as the peer keeps taking data. A peer that is gone ends this through the
-    /// connection's idle timeout, one that is there but takes nothing through `stall`.
-    async fn run(mut self, stall: std::time::Duration, linger: std::time::Duration, label: &str) {
-        loop {
-            let sent = self.conn.stats().frame_tx.stream;
-            match tokio::time::timeout(stall, &mut self.delivered).await {
-                Ok(Ok(_)) => break,
-                Ok(Err(_)) => return, // the connection is gone
-                Err(_) if self.conn.stats().frame_tx.stream != sent => {}
-                Err(_) => {
-                    eprintln!(
-                        "ct-edge: relay {label}: closing a leg to {} whose peer took no data for {stall:?} (#1254)",
-                        self.conn.remote_address()
-                    );
-                    return;
-                }
-            }
+    pub(crate) fn conn(&self) -> &quinn::Connection {
+        &self.conn
+    }
+
+    /// Needs no bound of its own for a peer that is there but reads nothing: quinn accepts a byte
+    /// only within the credit the peer has granted, so all that is left here is owed an
+    /// acknowledgement whatever the peer's application does. A peer that is gone ends this
+    /// through the connection's idle timeout.
+    async fn run(self) {
+        if self.delivered.await.is_ok() {
+            let _ = tokio::time::timeout(QUIC_CLOSE_LINGER, self.conn.closed()).await;
         }
-        let _ = tokio::time::timeout(linger, self.conn.closed()).await;
     }
 }
 
@@ -348,13 +379,12 @@ pub(crate) async fn drain_quic_legs(
     tally: &RelayTally,
     a: Option<QuicLegDrain>,
     b: Option<QuicLegDrain>,
-    label: &str,
 ) {
     let drain = |leg: Option<QuicLegDrain>, sent_to_it: &DirTally| {
-        let leg = leg.filter(|_| sent_to_it.complete.load(Relaxed));
+        let leg = leg.filter(|_| *sent_to_it.complete.borrow());
         async move {
             if let Some(leg) = leg {
-                leg.run(crate::channel_broker::PARK_HALF_CLOSE_LINGER, QUIC_CLOSE_LINGER, label).await;
+                leg.run().await;
             }
         }
     };
