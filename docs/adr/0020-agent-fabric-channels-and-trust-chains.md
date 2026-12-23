@@ -119,9 +119,10 @@ of #495 — is that **mixed-transport pairs never meet**: if member A's UDP is b
 ladder falls back to `:443`) while member B's UDP works (its ladder picks a QUIC
 endpoint), A parks in the front-door pairer and B in a QUIC pairer, neither finds a
 partner, both are reaped at `CHANNEL_PARK_TTL_SECS`, and both sides see a ~30–40 s
-"refused" that is really a park-TTL reap. **Operational guidance today:** set
-`CT_CHANNEL_FRONT_DOOR_ONLY=1` on **both** members so they deterministically park in the
-same (`:443`) pairer.
+"refused" that is really a park-TTL reap. **Operational guidance
+before U3 (#1251):** set `CT_CHANNEL_FRONT_DOOR_ONLY=1` on **both** members so they
+deterministically park in the same (`:443`) pairer. With U3 on (the default) this is no longer
+needed; it stays the way to pin a member to `:443` and the fallback when U3 is switched off.
 
 **Transport unification (#495), `CT_EDGE_UNIFIED_PAIRER`, U2 default ON since #858 (opt-out `=0`):**
 - **U1 (landed):** ack-format unification — stream acks carry `r=`/`sp=` like the QUIC
@@ -161,11 +162,21 @@ OK <endpoint-or-mode> [<peer_noise_hex64> <peer_holder_hex64> <peer_attest_hex12
   completion is then unambiguous — the edge **relays** between the `:443` stream and the
   QUIC relay connection (its session bi-stream wrapped as a `BoxedChannelStream`), with no
   "how does the `:443` side connect directly?" gap. The **rendezvous** endpoint (`:4435`)
-  stays separate: a successful direct rendezvous needs both sides UDP-capable by
-  definition, so there is nothing to gain from mixing it into the relay pool.
+  was first left separate: a successful direct rendezvous needs both sides UDP-capable by
+  definition, so mixing it into the relay pool looked pointless.
   **Corrected by the #858 measurement:** a real ct-agent always does a rendezvous admission
-  first, so a UDP-blocked (`:443`-only) member and a QUIC member park in different pairers
-  and never meet, with or without the flag. Open in #1251.
+  first, so a UDP-blocked (`:443`-only) member and a QUIC member parked in different pairers
+  and never met, with or without the flag.
+- **U3 (#1251, `CT_EDGE_UNIFIED_RENDEZVOUS`, default ON; `=0` opts out, and so does
+  `CT_EDGE_UNIFIED_PAIRER=0`):** the `:4435` loop parks its members in the same shared pairer
+  as `:443`/WS and `:4436` (session source `EndpointSwap`, phase `Rendezvous`). A `:443`
+  rendezvous member and a QUIC rendezvous member of one channel now pair; the pair completes
+  ack-then-close like any rendezvous pair, each side acked in its own transport's bytes (QUIC:
+  no trailing newline, then FIN; `:443`: the `\n`-terminated line). Both agents then take the
+  relay leg they always take when no direct path forms, and the relay legs meet in the shared
+  pairer (U2). This is solved at the edge on purpose: deployed agents profit without an update.
+  Two QUIC members still get the same bytes as before (pinned by a test against the QUIC-native
+  completer).
 
 **#858 measurement (2026-12-22)**: shipped ct-agent v0.8.1 against a test edge built from
 `main`, network namespaces, both members relay-only, 64 KiB + 4 MiB each way byte-identical,
@@ -181,8 +192,29 @@ OK <endpoint-or-mode> [<peer_noise_hex64> <peer_holder_hex64> <peer_attest_hex12
 No regression with the flag on, and the split-relay-leg case it was built for now pairs; an
 edge restart followed by fresh pairs was clean (5/5 each way). The default therefore flipped
 to ON (#858); `CT_EDGE_UNIFIED_PAIRER=0` restores the QUIC-native `:4436` pairer without a
-rebuild. Until #1251 is decided, the `FRONT_DOOR_ONLY` guidance above stays required for a
-member without UDP: set it on **both** sides. See issue #495 for the slice-by-slice plan.
+rebuild. See issue #495 for the slice-by-slice plan.
+
+**#1251 measurement (2026-12-23)**: shipped ct-agent v0.8.2 and ct-agent `main` (0.9.0-ctwrap.rc.3), both
+built from source, against one edge build, Docker networks without a route out, two members in
+separate containers, both relay-only, real grants, a `ct-agent channel` per member; per repetition a
+fresh channel; the initiator pushes 64 KiB (and, in a second series, 4 MiB) through the acceptor's echo
+and the bytes come back identical; 10 repetitions per cell. "`:443`-only" is `CT_CHANNEL_FRONT_DOOR_ONLY=1`;
+"no UDP" drops all outgoing UDP of that member, whose ladder still has the `:443` rung; "`:4435` blocked"
+drops only UDP to the rendezvous port. Median = member start to open session.
+
+| Cell (initiator ↔ acceptor) | `CT_EDGE_UNIFIED_RENDEZVOUS=0` (same as before U3) | default (U3 on), v0.8.2 and `main` |
+|---|---|---|
+| both QUIC | 10/10 | 10/10 |
+| both QUIC, direct path (real endpoints, the edge only brokers them) | 10/10 | 10/10 |
+| both `:443`-only | 10/10 | 10/10 |
+| QUIC ↔ `:443`-only | **0/10** | **10/10**, 0.3–0.5 s |
+| `:443`-only ↔ QUIC | **0/10** | **10/10**, 0.2–0.5 s |
+| `:4435` blocked ↔ `:443`-only, both directions | 10/10, 3.3–5.5 s | 10/10, 3.3–5.5 s |
+| QUIC ↔ member with no UDP | **0/10** | **10/10**, 8.3 s (no-UDP acceptor), 10.4 s (no-UDP initiator) |
+
+The 8–10 s of the last row come with the member that has no UDP (its QUIC rungs time out before the
+`:443` rung is reached); the split was not analysed further. A lone QUIC member on the unified `:4435` loop is told `ParkExpired`
+at the park TTL and re-parks, as before.
 
 ### Key custody (decided 2026-07-17)
 The channel operator's grant-signing key is **agent-held**, not control-plane-held.

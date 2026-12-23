@@ -5910,6 +5910,24 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                                 crate::channel_broker::ChannelPairer::new(),
                             ));
                         _rendezvous_pairer_keepalive = Some(rendezvous_pairer.clone());
+                        // #1251: the rendezvous loop parks in the SHARED :443/WS pairer as well
+                        // (when there is one), so a member that only reaches the edge over :443
+                        // and a QUIC member meet in the rendezvous phase and walk on to the
+                        // relay together. CT_EDGE_UNIFIED_RENDEZVOUS=0 (or
+                        // CT_EDGE_UNIFIED_PAIRER=0) keeps the QUIC-native rendezvous pairer.
+                        let rendezvous_unified = if crate::channel_broker::unified_rendezvous_enabled() {
+                            shared_channel_pairer.clone()
+                        } else {
+                            None
+                        };
+                        eprintln!(
+                            "{}",
+                            crate::channel_broker::unified_rendezvous_startup_line_for(
+                                std::env::var("CT_EDGE_UNIFIED_PAIRER").ok().as_deref(),
+                                std::env::var("CT_EDGE_UNIFIED_RENDEZVOUS").ok().as_deref(),
+                                shared_channel_pairer.is_some(),
+                            )
+                        );
                         tokio::spawn(async move {
                             // #120: drive the RENDEZVOUS endpoint with the same channel-keyed
                             // pairer that spawns each pair-completion on its own task, so a
@@ -5941,7 +5959,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                                 rendezvous_cap,
                                 shutdown_rendezvous,
                                 rendezvous_pairer,
-                                None, // #591: the unified pairer is a RELAY-only slice
+                                rendezvous_unified,
                                 rendezvous_penalty,
                                 rendezvous_heartbeat,
                                 rendezvous_audit_log,
