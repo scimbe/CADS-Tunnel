@@ -2555,9 +2555,23 @@ async fn serve_stream(
             // One deadline for the whole proof exchange (its own per-read bounds stay,
             // but trickled bytes cannot stretch the sum). Nothing is registered yet, so
             // cancelling here leaves no state behind.
+            // The proof covers this connection's TLS exporter value, so a challenge
+            // relayed from another connection (a hostile edge) does not verify here.
+            let Some(channel_binding) = crate::agent_key::channel_binding(conn) else {
+                send.write_all(b"NO").await?;
+                send.finish()?;
+                return Ok(None);
+            };
             let proof = match tokio::time::timeout_at(
                 deadline,
-                crate::agent_key::prove_agent_key(&mut recv, &mut send, &token, &issuers, unix_now()),
+                crate::agent_key::prove_agent_key(
+                    &mut recv,
+                    &mut send,
+                    &token,
+                    &channel_binding,
+                    &issuers,
+                    unix_now(),
+                ),
             )
             .await
             {
@@ -12098,7 +12112,7 @@ mod tests {
 
     /// trace: AUF-20261011-049 -- the Rolle 'V' wire: `'V' | token(32)`, then
     /// the Edge's nonce(32) back, then `u16 BE len | SignedAgentBinding::encode()
-    /// | sign_registration(nonce, token)`. `binding_token` is what the BINDING
+    /// | sign_registration_v2(nonce, token, channel binding)`. `binding_token` is what the BINDING
     /// names, so a test can bind tunnel A and present tunnel B.
     async fn agent_key_wire_049_register_v(
         conn: &Connection,
@@ -12107,6 +12121,24 @@ mod tests {
         issuer: &ed25519_dalek::SigningKey,
         agent: &ed25519_dalek::SigningKey,
         issued_at: u64,
+    ) -> Vec<u8> {
+        let channel = crate::agent_key::channel_binding(conn).expect("exporter");
+        agent_key_wire_049_register_v_on(conn, token, binding_token, issuer, agent, issued_at, &channel)
+            .await
+    }
+
+    /// [`agent_key_wire_049_register_v`] with the channel binding the proof is made
+    /// over chosen by the caller -- a relayed challenge answers over ANOTHER
+    /// connection's binding.
+    #[allow(clippy::too_many_arguments)]
+    async fn agent_key_wire_049_register_v_on(
+        conn: &Connection,
+        token: &RoutingToken,
+        binding_token: &RoutingToken,
+        issuer: &ed25519_dalek::SigningKey,
+        agent: &ed25519_dalek::SigningKey,
+        issued_at: u64,
+        channel: &[u8; 32],
     ) -> Vec<u8> {
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let mut msg = vec![b'V'];
@@ -12126,7 +12158,8 @@ mod tests {
         };
         let signed = ct_common::agent_binding::SignedAgentBinding::mint(issuer, binding);
         let encoded = signed.encode();
-        let sig = ct_common::agent_binding::sign_registration(agent, &nonce, &token.0);
+        let sig =
+            ct_common::agent_binding::sign_registration_v2(agent, &nonce, &token.0, channel);
         let mut tail = Vec::new();
         tail.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
         tail.extend_from_slice(&encoded);
@@ -12221,6 +12254,44 @@ mod tests {
             state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::ForeignKey),
             1
         );
+    }
+
+    /// Finding 6: the agent answers the challenge on its connection to a hostile
+    /// edge, which relays the nonce it got from THIS edge. The signature covers the
+    /// other connection's exporter value, so this edge refuses -- on `Log` too,
+    /// where an `'A'` is admitted, because a failed `'V'` handshake never is.
+    #[tokio::test]
+    async fn agent_key_wire_049_v_proof_relayed_from_another_connection_refused() {
+        for mode in [crate::state::AgentKeyMode::Enforce, crate::state::AgentKeyMode::Log] {
+            let token = RoutingToken([22u8; 32]);
+            let issuer = agent_key_wire_049_issuer();
+            let state = agent_key_wire_049_state(mode, &issuer);
+            let (addr, cert, _edge) = agent_key_wire_049_edge(state.clone());
+            let agent = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+            let issued_at = unix_now() - 10;
+            let (_ep_victim, victim) = agent_key_wire_049_client(addr, cert.clone()).await;
+            let (_ep_edge, to_edge) = agent_key_wire_049_client(addr, cert.clone()).await;
+            let on_victim = crate::agent_key::channel_binding(&victim).expect("exporter");
+            let on_edge = crate::agent_key::channel_binding(&to_edge).expect("exporter");
+            assert_ne!(on_victim, on_edge, "two connections never share a binding");
+            let relayed = agent_key_wire_049_register_v_on(
+                &to_edge, &token, &token, &issuer, &agent, issued_at, &on_victim,
+            )
+            .await;
+            assert_eq!(relayed, b"NO", "{mode:?}: a proof from another connection is refused");
+            assert!(!state.is_known(&token), "{mode:?}: nothing was registered");
+            let hash = crate::state::agent_key_token_hash(&token);
+            assert_eq!(
+                state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::BadProof),
+                1
+            );
+            // The same proof over the connection's OWN binding is admitted: the
+            // refusal above is the binding, not the key or the binding's token.
+            let (_ep_own, own) = agent_key_wire_049_client(addr, cert).await;
+            let ack = agent_key_wire_049_register_v(&own, &token, &token, &issuer, &agent, issued_at)
+                .await;
+            assert_eq!(ack, b"OK", "{mode:?}: the same agent on its own connection is in");
+        }
     }
 
     /// (c)/(d): Rolle 'A' brings no proof -- refused under `Enforce`, and under

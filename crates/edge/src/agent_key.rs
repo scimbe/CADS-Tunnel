@@ -1,15 +1,20 @@
 //! trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049
 //!
-//! Local, CP-free proof of agent-key possession for Rolle `A` (serve.rs). The Edge
+//! Local, CP-free proof of agent-key possession for Rolle `V` (serve.rs). The Edge
 //! sends a fresh nonce and the Agent answers with a `SignedAgentBinding` plus a
-//! proof-of-possession signature over `(nonce, token)`; both are checked here,
-//! before any `registration_lock`, without contacting the control plane.
+//! proof-of-possession signature over `(nonce, token, channel binding)`; both are
+//! checked here, before any `registration_lock`, without contacting the control plane.
+//! The channel binding is the TLS exporter value of the QUIC connection the proof is
+//! made on (`ct_common::agent_binding`, challenge v2): a proof relayed from the
+//! agent's connection to another edge does not verify here.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ct_common::agent_binding::{AgentBindingError, SignedAgentBinding};
+use ct_common::agent_binding::{
+    AgentBindingError, SignedAgentBinding, CHANNEL_BINDING_LABEL, CHANNEL_BINDING_LEN,
+};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -23,13 +28,25 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The wire-encoded `SignedAgentBinding` may not exceed this many bytes.
 const MAX_BINDING_LEN: usize = 512;
 
-/// Run the Rolle-`A` handshake over an already-accepted stream: send a 32 byte
+/// The channel binding of `conn`: what both ends of this QUIC connection export from
+/// its TLS session under [`ct_common::agent_binding::CHANNEL_BINDING_LABEL`]. `None`
+/// when the session cannot export (not possible after a completed TLS 1.3 handshake).
+pub fn channel_binding(conn: &quinn::Connection) -> Option<[u8; CHANNEL_BINDING_LEN]> {
+    let mut out = [0u8; CHANNEL_BINDING_LEN];
+    conn.export_keying_material(&mut out, CHANNEL_BINDING_LABEL, b"")
+        .ok()
+        .map(|()| out)
+}
+
+/// Run the Rolle-`V` handshake over an already-accepted stream: send a 32 byte
 /// nonce, read back `u16` length | `SignedAgentBinding::encode()` | 64 byte
-/// proof-of-possession signature, and verify both without any CP round trip.
+/// proof-of-possession signature over `(nonce, token, channel_binding)`, and verify
+/// both without any CP round trip.
 pub async fn prove_agent_key<R, W>(
     recv: &mut R,
     send: &mut W,
     token: &ct_common::RoutingToken,
+    channel_binding: &[u8; CHANNEL_BINDING_LEN],
     issuers: &[[u8; 32]],
     now: u64,
 ) -> Result<ProvenKey, AgentKeyReason>
@@ -69,8 +86,14 @@ where
 
     let signed = SignedAgentBinding::decode(&binding_bytes).map_err(map_binding_error)?;
 
-    ct_common::agent_binding::verify_registration(
-        issuers, &signed, &token.0, &nonce, &signature, now,
+    ct_common::agent_binding::verify_registration_v2(
+        issuers,
+        &signed,
+        &token.0,
+        &nonce,
+        channel_binding,
+        &signature,
+        now,
     )
     .map_err(map_binding_error)?;
 
@@ -226,7 +249,7 @@ pub fn agent_key_config_from_env() -> Result<AgentKeyConfig, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ct_common::agent_binding::{sign_registration, AgentBinding};
+    use ct_common::agent_binding::{sign_registration_v2, AgentBinding};
     use ed25519_dalek::SigningKey;
     use sha2::{Digest, Sha256};
     use tokio::io::duplex;
@@ -263,6 +286,7 @@ mod tests {
         signed: &SignedAgentBinding,
         agent_signing_key: &SigningKey,
         token: &[u8],
+        channel: &[u8; CHANNEL_BINDING_LEN],
     ) where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -270,7 +294,7 @@ mod tests {
         let mut nonce = [0u8; 32];
         nonce_recv.read_exact(&mut nonce).await.unwrap();
         let encoded = signed.encode();
-        let signature = sign_registration(agent_signing_key, &nonce, token);
+        let signature = sign_registration_v2(agent_signing_key, &nonce, token, channel);
         response_send
             .write_all(&(encoded.len() as u16).to_be_bytes())
             .await
@@ -281,6 +305,8 @@ mod tests {
 
     const TOKEN_A: [u8; 32] = [1u8; 32];
     const TOKEN_B: [u8; 32] = [2u8; 32];
+    /// The channel binding both ends of the test connection agree on.
+    const CHANNEL: [u8; CHANNEL_BINDING_LEN] = [5u8; CHANNEL_BINDING_LEN];
 
     #[tokio::test]
     async fn agent_key_hs_049_valid_handshake() {
@@ -297,10 +323,10 @@ mod tests {
         let mut edge_recv = edge_recv;
 
         let agent_task = tokio::spawn(async move {
-            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A).await;
+            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A, &CHANNEL).await;
         });
 
-        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &issuers, 1_500).await;
+        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &CHANNEL, &issuers, 1_500).await;
         agent_task.await.unwrap();
 
         let proven = result.expect("valid handshake must be accepted");
@@ -326,10 +352,10 @@ mod tests {
         let mut edge_recv = edge_recv;
 
         let agent_task = tokio::spawn(async move {
-            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A).await;
+            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A, &CHANNEL).await;
         });
 
-        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &issuers, 1_500).await;
+        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &CHANNEL, &issuers, 1_500).await;
         agent_task.await.unwrap();
 
         assert!(result.is_ok(), "second issuer in the list must verify");
@@ -349,11 +375,11 @@ mod tests {
         let mut edge_recv = edge_recv;
 
         let agent_task = tokio::spawn(async move {
-            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A).await;
+            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A, &CHANNEL).await;
         });
 
         let result =
-            prove_agent_key(&mut edge_recv, &mut edge_send, &token_b, &issuers, 1_500).await;
+            prove_agent_key(&mut edge_recv, &mut edge_send, &token_b, &CHANNEL, &issuers, 1_500).await;
         agent_task.await.unwrap();
 
         assert_eq!(result, Err(AgentKeyReason::BindingToken));
@@ -374,10 +400,37 @@ mod tests {
         let mut edge_recv = edge_recv;
 
         let agent_task = tokio::spawn(async move {
-            run_agent(agent_recv, agent_send, &signed, &foreign, &TOKEN_A).await;
+            run_agent(agent_recv, agent_send, &signed, &foreign, &TOKEN_A, &CHANNEL).await;
         });
 
-        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &issuers, 1_500).await;
+        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &CHANNEL, &issuers, 1_500).await;
+        agent_task.await.unwrap();
+
+        assert_eq!(result, Err(AgentKeyReason::BadProof));
+    }
+
+    /// Finding 6 (design/audit/edge.md): the agent answers on its connection to a
+    /// hostile edge, which relays the challenge it got from THIS edge. The proof was
+    /// made over the other connection's binding and must not verify here.
+    #[tokio::test]
+    async fn agent_key_hs_049_proof_made_on_another_channel() {
+        let issuer = SigningKey::from_bytes(&[11u8; 32]);
+        let agent = SigningKey::from_bytes(&[22u8; 32]);
+        let issuers = vec![issuer.verifying_key().to_bytes()];
+        let signed = mint(&issuer, &agent, &TOKEN_A, "tunnel-a", 1_000, 2_000);
+        let token = ct_common::RoutingToken(TOKEN_A);
+
+        let (edge_send, agent_recv) = duplex(1024);
+        let (agent_send, edge_recv) = duplex(1024);
+        let mut edge_send = edge_send;
+        let mut edge_recv = edge_recv;
+
+        let hostile_channel = [6u8; CHANNEL_BINDING_LEN];
+        let agent_task = tokio::spawn(async move {
+            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A, &hostile_channel).await;
+        });
+
+        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &CHANNEL, &issuers, 1_500).await;
         agent_task.await.unwrap();
 
         assert_eq!(result, Err(AgentKeyReason::BadProof));
@@ -397,10 +450,10 @@ mod tests {
         let mut edge_recv = edge_recv;
 
         let agent_task = tokio::spawn(async move {
-            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A).await;
+            run_agent(agent_recv, agent_send, &signed, &agent, &TOKEN_A, &CHANNEL).await;
         });
 
-        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &issuers, 9_999).await;
+        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &CHANNEL, &issuers, 9_999).await;
         agent_task.await.unwrap();
 
         assert_eq!(result, Err(AgentKeyReason::Expired));
@@ -423,7 +476,7 @@ mod tests {
             let _ = agent_recv.read_exact(&mut nonce).await;
         });
 
-        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &issuers, 1_500).await;
+        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &CHANNEL, &issuers, 1_500).await;
         agent_task.await.unwrap();
 
         assert_eq!(result, Err(AgentKeyReason::Timeout));
@@ -447,7 +500,7 @@ mod tests {
             agent_send.write_all(&600u16.to_be_bytes()).await.unwrap();
         });
 
-        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &issuers, 1_500).await;
+        let result = prove_agent_key(&mut edge_recv, &mut edge_send, &token, &CHANNEL, &issuers, 1_500).await;
         agent_task.await.unwrap();
 
         assert_eq!(result, Err(AgentKeyReason::Oversize));
