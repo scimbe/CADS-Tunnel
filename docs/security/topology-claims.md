@@ -27,7 +27,7 @@ keys share a channel, IP addresses, times, volumes, and whether an agent
 reports. It can store this. Direct paths and an own edge reduce it, never to
 zero.
 
-A reader that has seen nothing starts from an owner's checkpoint no older than a limit
+A reader's time comes only from signed dates, never from its own clock; a clock held back inside the window of the last freshness proof keeps that proof alive, which only whoever controls the machine's clock can do, not a provider. A reader that has seen nothing starts from an owner's checkpoint no older than a limit
 its caller sets (default 30 days); a provider can hand it any checkpoint inside that
 age, so a new reader may start up to that far behind until a proof for the current
 head reaches it. A stolen key of the issuer can change the topology, within the limits

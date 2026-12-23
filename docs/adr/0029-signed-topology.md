@@ -164,12 +164,14 @@ the key that signed it, whatever a freshness proof says, and a proof is needed o
 top. The owner can renew the delegation of the same key and epoch (a proof may be
 presented with the renewal), or the owner or a new issuer signs the next revision,
 or the owner a checkpoint. Late joiners are not affected: history is still checked
-as of its place. A reader remembers the highest time it was given. A call whose
-clock is up to 24 hours behind that does not take it back (a stepped clock does not
-revive an old proof); a call further behind is taken as the truth, so one call with
-a time far ahead cannot pin a state for good. The price is that a clock moved back by
-more than a day is believed: this is protection against glitches, not against an
-attacker who controls the clock of the reader.
+as of its place. A reader's notion of time (`seen`) rises **only from signed times**:
+the `issued_at` of accepted revisions, checkpoints and freshness proofs, each refused
+when it lies beyond the reader's clock plus 300 s. It never rises from the local clock,
+so a clock that jumps forward pins nothing, and a call whose clock is further behind
+`seen` than 300 s is refused (a smaller difference is served at `seen`). An issuer
+that signs into the future moves `seen` by at most those 300 s. What remains: a clock
+held back inside the window of the last proof keeps that proof alive. A provider does
+not control the machine's clock; whoever does can do this, and the claims say so.
 
 **D14. Every signed object carries a version, the oldest reader that can read
 it, and a bounded extension block.** An object whose `min_reader` is above the
