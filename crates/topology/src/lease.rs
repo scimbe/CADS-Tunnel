@@ -105,19 +105,28 @@ pub fn verify_lease(state: &ChainState, lease: &SignedLease, delegation: &Signed
     if l.topology != state.id() {
         return Err(LeaseError::WrongTopology);
     }
-    if delegation.body.epoch != state.epoch || l.epoch != state.epoch {
+    if delegation.body.epoch != state.epoch {
+        return Err(LeaseError::EpochNotCurrent);
+    }
+    if l.epoch != state.epoch {
         return Err(LeaseError::EpochNotCurrent);
     }
     if delegation.body.key.verify(LEASE_DOMAIN, &l.encode(), &lease.signature).is_err() {
         return Err(LeaseError::BadSignature);
     }
-    if l.number != state.number || l.head != state.head {
+    if l.number != state.number {
+        return Err(LeaseError::NotTheHead);
+    }
+    if l.head != state.head {
         return Err(LeaseError::NotTheHead);
     }
     if l.issued_at > now.saturating_add(MAX_SKEW_SECS) {
         return Err(LeaseError::FromFuture);
     }
-    if l.valid_until <= l.issued_at || l.valid_until - l.issued_at > MAX_LEASE_SECS {
+    if l.valid_until <= l.issued_at {
+        return Err(LeaseError::BadPeriod);
+    }
+    if l.valid_until - l.issued_at > MAX_LEASE_SECS {
         return Err(LeaseError::BadPeriod);
     }
     if now >= l.valid_until {

@@ -15,9 +15,18 @@ use support::*;
 
 const NOW: u64 = 1_000_000;
 const DAY: u64 = 86_400;
+const SECRET: [u8; 32] = [0x5E; 32];
 
 fn key(seed: u8) -> HybridSigningKey {
     HybridSigningKey::from_secret_bytes(&[seed; 64])
+}
+
+fn sref(w: &World, s: &Slot) -> Ref {
+    slot_ref(&w.genesis.id(), &SECRET, s)
+}
+
+fn slot(node: &str, index: u16) -> Slot {
+    Slot { node: n(node), index }
 }
 
 fn holder_of(s: &Slot) -> [u8; 32] {
@@ -49,8 +58,8 @@ fn deleg(w: &World, role: KeyRole, signer_seed: u8, subject_seed: u8, epoch: u64
     SignedDelegation::sign(&key(signer_seed), body, [3; 32])
 }
 
-fn records(t: &Topology, inst: &Instances) -> Vec<AdmissionRecord> {
-    compile(t, inst).unwrap().admissions().into_iter().map(|a| AdmissionRecord { holder: holder_of(&a.member), admission: a, expires: NOW + 30 * DAY }).collect()
+fn records(w: &World) -> Vec<AdmissionRecord> {
+    records_for(&compile(&w.topology, &w.inst).unwrap(), &w.genesis.id(), &SECRET, holder_of, NOW + 30 * DAY)
 }
 
 /// A revision under construction: starts valid for the next number, tests change one thing.
@@ -64,7 +73,7 @@ struct Draft {
 }
 
 fn draft(w: &World, st: &ChainState) -> Draft {
-    let admissions = records(&w.topology, &w.inst);
+    let admissions = records(w);
     let topology_bytes = w.topology.encode();
     let delegation = deleg(w, KeyRole::Issuer, 1, 2, 1, NOW + 365 * DAY);
     let body = RevisionBody {
@@ -112,7 +121,7 @@ fn an_honest_chain_is_accepted_and_the_state_follows() {
     assert_ne!(s2.head, s1.head);
     // The old state is not touched by accepting.
     assert_eq!(s1.number, 1);
-    let t = check_content(&b2.revision.body, &w.topology.encode(), &w.inst, &b2.admissions).unwrap();
+    let t = check_content(&b2.revision.body, &w.topology.encode(), &w.inst, &b2.admissions, &SECRET).unwrap();
     assert_eq!(t, w.topology);
 }
 
@@ -171,7 +180,8 @@ fn manipulated_revisions_are_refused_for_their_reason() {
         ("admission added without re-signing", |w, s| {
             let mut b = draft(w, s).seal();
             let mut extra = b.admissions[0].clone();
-            extra.admission.member = Slot { node: n("partner"), index: 5 };
+            extra.member = sref(w, &slot("partner", 5));
+            extra.channel = [0xAB; 32];
             b.admissions.push(extra);
             b
         }, ChainError::AdmissionsHashMismatch),
@@ -219,11 +229,11 @@ fn manipulated_revisions_are_refused_for_their_reason() {
             let mut dup = d.admissions[1].clone();
             dup.holder = [0x11; 32];
             // Same member on another channel with another key.
-            dup.admission.channel.connection = n("other");
+            dup.channel = [0x99; 32];
             d.admissions.push(dup);
-            d.admissions.sort_by(|a, b| a.admission.cmp(&b.admission));
+            d.admissions.sort_by_key(|r| (r.channel, r.member, r.role == Role::Accept));
             d.seal()
-        }, ChainError::HolderConflict(Slot { node: n("api"), index: 1 })),
+        }, ChainError::HolderConflict([0; 32])),
     ];
     for (name, make, want) in &cases {
         let want = match (name, want) {
@@ -268,33 +278,34 @@ fn an_older_epoch_cannot_speak_again() {
 fn a_place_gets_another_holder_key_only_with_the_owners_repair() {
     let w = world();
     let (_, s1) = first(&w);
-    let slot = Slot { node: n("db"), index: 0 };
-    let old = holder_of(&slot);
+    let db = slot("db", 0);
+    let sr = sref(&w, &db);
+    let old = holder_of(&db);
     let new = [0xBB; 32];
     let swap = |d: &mut Draft| {
-        for r in d.admissions.iter_mut().filter(|r| r.admission.member == slot) {
+        for r in d.admissions.iter_mut().filter(|r| r.member == sr) {
             r.holder = new;
         }
     };
-    let repair_body = |number: u64, old_h: [u8; 32]| RepairBody { topology: w.genesis.id(), slot: slot.clone(), old_holder: old_h, new_holder: new, number };
+    let repair_body = |number: u64, old_h: [u8; 32]| RepairBody { topology: w.genesis.id(), slot: sr, old_holder: old_h, new_holder: new, number };
 
     // The issuer alone cannot.
     let mut d = draft(&w, &s1);
     swap(&mut d);
-    expect_refused(&w, &s1, "rebind without repair", &d.seal(), &ChainError::RebindWithoutRepair(slot.clone()));
+    expect_refused(&w, &s1, "rebind without repair", &d.seal(), &ChainError::RebindWithoutRepair(sr));
 
     // A repair signed by the issuer instead of the owner.
     let mut d = draft(&w, &s1);
     swap(&mut d);
     d.repairs = vec![SignedRepair::sign(&key(2), repair_body(2, old), [4; 32])];
-    expect_refused(&w, &s1, "repair signed by the issuer", &d.seal(), &ChainError::RepairInvalid(slot.clone()));
+    expect_refused(&w, &s1, "repair signed by the issuer", &d.seal(), &ChainError::RepairInvalid(sr));
 
     // A repair for another revision number, and for another old key.
     for (num, old_h, name) in [(3, old, "repair for another revision"), (2, [0xCC; 32], "repair for another old key")] {
         let mut d = draft(&w, &s1);
         swap(&mut d);
         d.repairs = vec![SignedRepair::sign(&key(1), repair_body(num, old_h), [4; 32])];
-        expect_refused(&w, &s1, name, &d.seal(), &ChainError::RepairInvalid(slot.clone()));
+        expect_refused(&w, &s1, name, &d.seal(), &ChainError::RepairInvalid(sr));
     }
 
     // A repair of another topology.
@@ -303,44 +314,52 @@ fn a_place_gets_another_holder_key_only_with_the_owners_repair() {
     let mut body = repair_body(2, old);
     body.topology = TopologyId([1; 32]);
     d.repairs = vec![SignedRepair::sign(&key(1), body, [4; 32])];
-    expect_refused(&w, &s1, "repair of another topology", &d.seal(), &ChainError::RepairInvalid(slot.clone()));
+    expect_refused(&w, &s1, "repair of another topology", &d.seal(), &ChainError::RepairInvalid(sr));
+
+    // A repair for another new key than the one admitted.
+    let mut d = draft(&w, &s1);
+    swap(&mut d);
+    let mut body = repair_body(2, old);
+    body.new_holder = [0x77; 32];
+    d.repairs = vec![SignedRepair::sign(&key(1), body, [4; 32])];
+    expect_refused(&w, &s1, "repair for another new key", &d.seal(), &ChainError::RepairInvalid(sr));
 
     // A repair nothing needs.
     let mut d = draft(&w, &s1);
     d.repairs = vec![SignedRepair::sign(&key(1), repair_body(2, old), [4; 32])];
-    expect_refused(&w, &s1, "unused repair", &d.seal(), &ChainError::RepairUnused(slot.clone()));
+    expect_refused(&w, &s1, "unused repair", &d.seal(), &ChainError::RepairUnused(sr));
 
     // The owner's repair is accepted, and the place keeps the new key afterwards.
     let mut d = draft(&w, &s1);
     swap(&mut d);
     d.repairs = vec![SignedRepair::sign(&key(1), repair_body(2, old), [4; 32])];
     let s2 = accept(&s1, &d.seal(), NOW).unwrap();
-    assert_eq!(s2.holders[&slot], new);
+    assert_eq!(s2.holders[&sr], new);
     // Going back to the old key needs a repair as well, and the used repair cannot be replayed (the key stays, nothing needs it):
     let d = draft(&w, &s2);
-    expect_refused(&w, &s2, "old key back without repair", &d.seal(), &ChainError::RebindWithoutRepair(slot.clone()));
+    expect_refused(&w, &s2, "old key back without repair", &d.seal(), &ChainError::RebindWithoutRepair(sr));
     let mut d = draft(&w, &s2);
     swap(&mut d);
     d.repairs = vec![SignedRepair::sign(&key(1), repair_body(2, old), [4; 32])];
-    expect_refused(&w, &s2, "repair replayed", &d.seal(), &ChainError::RepairUnused(slot.clone()));
+    expect_refused(&w, &s2, "repair replayed", &d.seal(), &ChainError::RepairUnused(sr));
 }
 
 #[test]
 fn removing_a_machine_does_not_free_its_place_for_another_key() {
     let w = world();
     let (_, s1) = first(&w);
-    let partner = Slot { node: n("partner"), index: 0 };
+    let partner = sref(&w, &slot("partner", 0));
     // Revision 2 drops the partner.
     let mut d = draft(&w, &s1);
-    d.admissions.retain(|r| r.admission.member != partner);
+    d.admissions.retain(|r| r.member != partner);
     let s2 = accept(&s1, &d.seal(), NOW).unwrap();
     assert!(s2.holders.contains_key(&partner), "the place is remembered");
     // Revision 3 admits the partner again with a key of the provider's choosing.
     let mut d = draft(&w, &s2);
-    for r in d.admissions.iter_mut().filter(|r| r.admission.member == partner) {
+    for r in d.admissions.iter_mut().filter(|r| r.member == partner) {
         r.holder = [0xDD; 32];
     }
-    expect_refused(&w, &s2, "re-admission under another key", &d.seal(), &ChainError::RebindWithoutRepair(partner.clone()));
+    expect_refused(&w, &s2, "re-admission under another key", &d.seal(), &ChainError::RebindWithoutRepair(partner));
     // With the old key it comes back.
     assert!(accept(&s2, &draft(&w, &s2).seal(), NOW).is_ok());
 }
@@ -349,11 +368,12 @@ fn removing_a_machine_does_not_free_its_place_for_another_key() {
 fn revocations_only_grow() {
     let w = world();
     let (_, s1) = first(&w);
-    let victim = holder_of(&Slot { node: n("partner"), index: 0 });
+    let victim = holder_of(&slot("partner", 0));
+    let partner = sref(&w, &slot("partner", 0));
     // Revoking a key that is still admitted is refused.
     let mut d = draft(&w, &s1);
     d.body.revoked = vec![victim];
-    expect_refused(&w, &s1, "revoked holder still admitted", &d.seal(), &ChainError::HolderRevoked(Slot { node: n("partner"), index: 0 }));
+    expect_refused(&w, &s1, "revoked holder still admitted", &d.seal(), &ChainError::HolderRevoked(partner));
     // Revoke and drop the partner.
     let mut d = draft(&w, &s1);
     d.body.revoked = vec![victim];
@@ -367,7 +387,7 @@ fn revocations_only_grow() {
     // Or admits the revoked key again.
     let mut d = draft(&w, &s2);
     d.body.revoked = vec![victim];
-    expect_refused(&w, &s2, "revoked key admitted again", &d.seal(), &ChainError::HolderRevoked(Slot { node: n("partner"), index: 0 }));
+    expect_refused(&w, &s2, "revoked key admitted again", &d.seal(), &ChainError::HolderRevoked(partner));
 }
 
 // -------------------------------------------------------------- what the signed content says
@@ -378,52 +398,87 @@ fn a_revision_cannot_give_more_than_the_topology_it_signs() {
     let (b, _) = first(&w);
     let body = &b.revision.body;
     let bytes = w.topology.encode();
+    let id = w.genesis.id();
+    // The same revision body, committing to another admission list (as an issuer would sign it).
+    let with = |list: &[AdmissionRecord]| RevisionBody { admissions_hash: admissions_hash(list), ..body.clone() };
+
+    assert!(check_content(body, &bytes, &w.inst, &b.admissions, &SECRET).is_ok());
+
+    // A list that is not the one the revision commits to.
+    let mut shorter = b.admissions.clone();
+    shorter.pop();
+    assert_eq!(check_content(body, &bytes, &w.inst, &shorter, &SECRET), Err(ChainError::AdmissionsHashMismatch));
 
     // Bytes that are not the signed ones.
     let mut other = w.topology.clone();
     other.connections.insert(n("db-api"), pair("db", "api", &[]));
-    assert_eq!(check_content(body, &other.encode(), &w.inst, &b.admissions), Err(ChainError::TopologyHashMismatch));
+    assert_eq!(check_content(body, &other.encode(), &w.inst, &b.admissions, &SECRET), Err(ChainError::TopologyHashMismatch));
     let mut flipped = bytes.clone();
     *flipped.last_mut().unwrap() ^= 1;
-    assert_eq!(check_content(body, &flipped, &w.inst, &b.admissions), Err(ChainError::TopologyHashMismatch));
+    assert_eq!(check_content(body, &flipped, &w.inst, &b.admissions, &SECRET), Err(ChainError::TopologyHashMismatch));
 
     // A compromised issuer signs admissions the topology does not have: the reverse direction,
-    // a member that is not in it, a role it does not grant.
-    let honest = records(&w.topology, &w.inst);
+    // a place that is not in it, a channel that is not in it.
+    let honest = records(&w);
     let reverse = {
         let mut r = honest[0].clone();
-        r.admission.role = if r.admission.role == Role::Initiate { Role::Accept } else { Role::Initiate };
+        r.role = if r.role == Role::Initiate { Role::Accept } else { Role::Initiate };
         r
     };
     let stranger = {
         let mut r = honest[0].clone();
-        r.admission.member = Slot { node: n("api"), index: 9 };
+        r.member = slot_ref(&id, &SECRET, &slot("api", 9));
         r
     };
     let other_channel = {
         let mut r = honest[0].clone();
-        r.admission.channel.connection = n("db-api");
+        r.channel = channel_ref(&id, &SECRET, &ChannelKey { connection: n("db-api"), acceptor: slot("api", 0), initiator: Some(slot("db", 0)) });
         r
     };
-    for (name, extra) in [("reverse direction", reverse), ("unknown machine", stranger), ("connection that is not in the topology", other_channel)] {
+    let unknown_secret = {
+        // Refs made with another naming secret are not the topology's refs.
+        let mut r = honest[0].clone();
+        r.channel = channel_ref(&id, &[1; 32], &compile(&w.topology, &w.inst).unwrap().channels[0].key);
+        r
+    };
+    for (name, extra, names_connection) in [("reverse direction", reverse, true), ("unknown place", stranger, true), ("connection that is not in the topology", other_channel, false), ("refs under another secret", unknown_secret, false)] {
         let mut list = honest.clone();
-        list.push(extra.clone());
-        let got = check_content(body, &bytes, &w.inst, &list).expect_err(name);
-        assert!(matches!(got, ChainError::Widened(_)), "{name}: {got}");
-        // And the narrower list is fine.
+        list.push(extra);
+        list.sort_by_key(|r| (r.channel, r.member, r.role == Role::Accept));
+        let got = check_content(&with(&list), &bytes, &w.inst, &list, &SECRET).expect_err(name);
+        match got {
+            ChainError::Widened { connection, .. } => assert_eq!(connection.is_some(), names_connection, "{name}"),
+            other => panic!("{name}: {other}"),
+        }
     }
-    assert!(check_content(body, &bytes, &w.inst, &honest[..2]).is_ok(), "fewer admissions than the topology allows is not widening");
+    let fewer = &honest[..2];
+    assert!(check_content(&with(fewer), &bytes, &w.inst, fewer, &SECRET).is_ok(), "fewer admissions than the topology allows is not widening");
 
     // A topology with errors cannot be put in force even if the hash matches.
     let mut bad = w.topology.clone();
     bad.connections.insert(n("bad"), pair("api", "ghost", &[]));
-    let mut body2 = body.clone();
+    let mut body2 = with(&[]);
     body2.topology_hash = bad.hash();
-    assert!(matches!(check_content(&body2, &bad.encode(), &w.inst, &[]), Err(ChainError::TopologyInvalid(_))));
+    assert!(matches!(check_content(&body2, &bad.encode(), &w.inst, &[], &SECRET), Err(ChainError::TopologyInvalid(_))));
     // Bytes that are no topology at all.
-    let mut body3 = body.clone();
+    let mut body3 = with(&[]);
     body3.topology_hash = hash_bytes(b"nonsense");
-    assert!(matches!(check_content(&body3, b"nonsense", &w.inst, &[]), Err(ChainError::TopologyInvalid(_))));
+    assert!(matches!(check_content(&body3, b"nonsense", &w.inst, &[], &SECRET), Err(ChainError::TopologyInvalid(_))));
+}
+
+#[test]
+fn what_the_provider_reads_holds_no_names() {
+    let w = world();
+    let (b, _) = first(&w);
+    // The topology is called "lab"; nodes api, db, partner; connections api-db, partner-db;
+    // service postgres; labels backend. None of it may be in what the provider stores.
+    let wire = b.encode();
+    for word in ["lab", "api", "db", "partner", "postgres", "backend", "127.0.0.1"] {
+        assert!(!wire.windows(word.len()).any(|x| x == word.as_bytes()), "bundle bytes contain {word:?}");
+    }
+    // Different secret, different refs: the provider cannot compute them from the names.
+    let other = records_for(&compile(&w.topology, &w.inst).unwrap(), &w.genesis.id(), &[0x11; 32], holder_of, NOW);
+    assert!(other.iter().zip(&b.admissions).all(|(x, y)| x.channel != y.channel && x.member != y.member));
 }
 
 // ------------------------------------------------------------------------------ the lease
@@ -456,6 +511,8 @@ fn a_lease_proves_the_head_for_a_time_and_nothing_more() {
     // A proof for the old head is of no use once there is a newer one.
     let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW).unwrap();
     assert_eq!(verify_lease(&s2, &l, &d, NOW + 10), Err(LeaseError::NotTheHead));
+    let renumbered = SignedLease::sign(&key(4), Lease { number: 5, ..l.body.clone() }, [6; 32]);
+    assert_eq!(verify_lease(&s1, &renumbered, &d, NOW + 10), Err(LeaseError::NotTheHead));
     let mut forked = l.clone();
     forked.body.head = [2; 32];
     let forked = SignedLease::sign(&key(4), forked.body, [6; 32]);
@@ -540,8 +597,7 @@ fn fuzz_the_decoders_of_the_signed_objects() {
     fuzz_bytes(4, &b1.revision.encode(), |x| SignedRevision::decode(x).ok().map(|v| v.encode()), 1500);
     fuzz_bytes(5, &encode_admissions(&b1.admissions), |x| decode_admissions(x).ok().map(|v| encode_admissions(&v)), 3000);
     // A bundle with a repair, so the repair reader is exercised too.
-    let slot = Slot { node: n("db"), index: 0 };
-    let rep = SignedRepair::sign(&key(1), RepairBody { topology: w.genesis.id(), slot, old_holder: [1; 32], new_holder: [2; 32], number: 2 }, [4; 32]);
+    let rep = SignedRepair::sign(&key(1), RepairBody { topology: w.genesis.id(), slot: [3; 32], old_holder: [1; 32], new_holder: [2; 32], number: 2 }, [4; 32]);
     let mut bundle = b1.clone();
     bundle.repairs = vec![rep];
     fuzz_bytes(6, &bundle.encode(), |x| Bundle::decode(x).ok().map(|v| v.encode()), 1500);
