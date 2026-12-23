@@ -1242,7 +1242,7 @@ where
         accept_and_read_join(endpoint, now, &authorize).await?;
     send.write_all(b"OK").await?;
     send.finish()?;
-    conn.closed().await; // hold the connection so the peer reads the ack
+    hold_quic_until_peer_closes(Some(&conn)).await; // hold the connection so the peer reads the ack (bounded)
     Ok(req)
 }
 
@@ -2282,8 +2282,11 @@ async fn finish_quic_pair_inner(
                     // "nothing happened at all", which are opposite conclusions from the
                     // same number. Paired with the splice counter it is the offload figure.
                     note_channel_rendezvous_pair();
-                    a.conn.closed().await;
-                    b.conn.closed().await;
+                    // Both sides were acked; they close once they have read it. Bounded like
+                    // `hold_quic_until_peer_closes`: a member that never closes must not keep
+                    // this task (and the connection it holds) alive for ever.
+                    hold_quic_until_peer_closes(Some(&a.conn)).await;
+                    hold_quic_until_peer_closes(Some(&b.conn)).await;
                 }
                 QuicPairCompletion::Splice => {
                     let (init_conn, acc_conn) = if pairing.initiator_holder == a.req.grant.grant.holder {
@@ -8224,6 +8227,60 @@ mod tests {
         // Release: close the connection so the spawned finisher's `conn.closed()` returns.
         conn.close(0u32.into(), b"done");
         ack
+    }
+
+    #[tokio::test]
+    async fn a_rendezvous_member_that_never_closes_does_not_hold_the_pair_task_forever_18() {
+        // After both members are acked the edge steps out of the data path; it waits for the
+        // members to close, but only for a bounded time. A member that just sits on its
+        // connection used to keep the finisher (and the connection) alive for ever.
+        let pk = operator_pubkey();
+        let chan = [0x33u8; 32];
+        let (server, cert) = build_server_endpoint_with_cert().expect("server");
+        let addr = server.local_addr().expect("addr");
+        let driver = tokio::spawn(async move {
+            run_channel_broker_loop(
+                &server,
+                || 500u64,
+                move |c: ChannelId, _h: [u8; 32]| async move { (c.0 == chan).then_some((pk, None, None)) },
+                10_000,
+                ParkPhase::Unmarked,
+                finish_rendezvous_pair,
+                None,
+                crate::shutdown::ShutdownSignal::never(),
+                std::sync::Arc::new(std::sync::Mutex::new(ChannelPairer::new())),
+                None,
+                std::sync::Arc::new(crate::state::JoinRefusalPenalty::new()),
+                std::sync::Arc::new(crate::state::BrokerHeartbeat::new()),
+                None,
+            )
+            .await;
+        });
+        async fn member(
+            cert: rustls::pki_types::CertificateDer<'static>,
+            addr: std::net::SocketAddr,
+            chan: [u8; 32],
+            holder: SigningKey,
+            direction: Direction,
+            endpoint: &'static str,
+        ) -> std::time::Duration {
+            let req = ChannelJoinRequest { grant: grant_h(chan, &holder, direction, 1_000), endpoint: endpoint.to_string() };
+            let client = build_client_endpoint(cert).expect("client");
+            let conn = client.connect(addr, "localhost").expect("cfg").await.expect("conn");
+            let ack = present_join(&conn, &req.encode(), &holder).await;
+            assert!(ack.starts_with(b"OK "), "paired");
+            let t = std::time::Instant::now();
+            // Never close: only the edge can end this connection.
+            tokio::time::timeout(std::time::Duration::from_secs(12), conn.closed())
+                .await
+                .expect("the edge ends the connection of a member that never closes");
+            t.elapsed()
+        }
+        let a = tokio::spawn(member(cert.clone(), addr, chan, holder_sk(0xa1), Direction::Initiate, "203.0.113.1:7001"));
+        let b = tokio::spawn(member(cert.clone(), addr, chan, holder_sk(0xb2), Direction::Accept, "203.0.113.2:7002"));
+        let (ta, tb) = (a.await.unwrap(), b.await.unwrap());
+        assert!(ta.max(tb) < std::time::Duration::from_secs(8), "closed after the bounded hold, got {ta:?}/{tb:?}");
+        driver.abort();
     }
 
     #[tokio::test]
