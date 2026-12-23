@@ -11,6 +11,11 @@ that the code exists: every statement of the form "the provider cannot ..." is
 a **target**, and `docs/security/topology-claims.md` says from which work
 package on each sentence may be used.
 
+Amended on 2026-12-23 after an independent attack on the AP-11 code: D9 and
+D11 to D19 were added; D1 to D8 and D10 stand. The format of the signed
+objects was not frozen before this review and is now fixed by the golden files
+of `crates/topology`.
+
 ## Context
 
 A topology today is a drawing. Keys, membership and grants are manual work
@@ -100,7 +105,10 @@ input error`); a mixed mode would double the test set and weaken every
 connection to such a place.
 
 **D9. The freshness proof defaults to 24 hours, settable per topology (E3),
-and the grant recheck grace equals it.** This is a policy choice, not a
+and the grant recheck grace equals it.** The period is the signed field
+`lease_secs` of each revision (1 second to 7 days, default 24 hours); a reader
+takes the earliest of what the lease signer wrote, `issued_at + lease_secs` and
+the end of the lease key's delegation, so a proof never outlives its key (D13). This is a policy choice, not a
 measurement. What AP-09 supports is only this: with the control plane and edge
 down for 12, 45 and 100 s, existing sessions were not rejected by the grant
 check, and the agent noticed a dead peer after about 30 s. Claims about how
@@ -111,6 +119,90 @@ claims list).
 marketing may contain a sentence about the provider's view only if it is in
 `docs/security/topology-claims.md`. A measurement supports a sentence only for
 the kind, path, edge, size and run count in which it was taken.
+
+**D11. The owner's checkpoint is the one way to replace a state.** The owner
+signs `{topology, epoch, number, head, hash of places and revoked keys,
+lease_secs, issued_at}`. A reader takes it if its epoch is higher than the
+reader's (a reader that has seen nothing takes any) and then holds exactly what
+it states, whatever it held before. It does three jobs with one object: it ends
+a fork by a stolen issuer key (readers on either branch end on the owner's line,
+the places and revocations the stolen branch added are gone); it is the start of
+a reader that joins late or was away long, which then replays only later
+revisions; and it is the only way to make room when the places a reader keeps
+(D19) are full. Rotating an issuer key without a fork needs none: a revision
+under a delegation of a higher epoch continues from the head as before.
+*Limit:* "what the stolen key widened ends" holds for readers that receive the
+checkpoint. A reader the provider keeps it from stays bounded only by the
+delegation period and the freshness proof (D13); a late joiner that is handed an
+old checkpoint starts from it. Neither is ended by the crate: a reader must not
+act on a head without a valid proof (AP-13, AP-16, AP-17).
+
+**D12. A reader starts only from the id it expects.** `ChainState::start`
+takes the expected topology id and the genesis bytes and refuses a genesis that
+does not hash to it. The id must come from a path the provider does not control
+(the owner, an invitation). The fields of the state are private, so there is no
+way to build one without it.
+
+**D13. Delegations are checked as of the date of what they signed; only the
+freshness proof speaks about now.** A revision is accepted if its delegation
+was valid at the revision's own `issued_at`, and dates may not fall behind the
+revision before it (beyond 300 s of clock difference), so a reader that replays
+history later accepts what was valid when signed and an old key cannot slip a
+backdated revision in after newer ones. *Residual risk:* a key whose delegation
+ran out can still extend a head that was itself issued inside that delegation,
+with a date inside it. Such a revision is valid as a step of the chain and not
+current: nothing acts on it without a freshness proof signed by a lease key of
+the current epoch. A reader remembers the highest time it was given and never
+uses a lower one.
+
+**D14. Every signed object carries a version, the oldest reader that can read
+it, and a bounded extension block.** An object whose `min_reader` is above the
+reader's version is refused with "newer version needed" and never partly read;
+what a newer writer marks as ignorable goes into the extension block, which is
+kept as received so that signatures and hashes still check, and which must be
+empty in an object of the current version. The genesis reserves what the id
+cannot change later: a threshold (must be 1; another value is refused as
+"newer version needed" because an owner who wants two signatures must not be
+read as one) and a recovery key (carried, covered by the id, not used in this
+version).
+
+**D15. The head of a revision is the hash of its body, without the signature.**
+ML-DSA signatures are randomized; if the head covered them, two signatures over
+one body would be two heads and a fork that is not one.
+
+**D16. A repair revokes the key it replaces.** The owner's repair record moves
+a place to a new holder key; the revision that carries it must list the old key
+as revoked, and a revoked key is never admitted again, also not by a later
+repair.
+
+**D17. Readers compare positions; two signed revisions are the proof of a split
+view.** What two readers exchange is `{topology, epoch, number, head}`. Same
+number and different heads means a split view: they exchange the signed
+revisions and either hold proof (same epoch, same number, different bodies, both
+signed by an issuer delegated for that epoch and valid when dated) or the
+branches are of different epochs and the owner's checkpoint settles it. A
+position that is ahead is answered with the bundles after the other's number: a
+head that is not on the chain fails `PrevMismatch`, which is the fork. Binding
+the value into the session so that a provider cannot show each peer a different
+chain without both noticing follows with AP-17.
+
+**D18. Names and the provider list.** The opaque names of places and channels
+come from one key per place and one per channel, derived from a naming secret
+that only the owner side holds; a machine receives the keys of its own places
+and channels in its sealed slice (AP-12), never the secret, so a compromised
+machine together with the provider cannot test names of others. The list of
+providers a machine may use lives in the sealed slices, not in the revision (the
+provider has no use for it); the revision carries a commitment to it
+(`providers_hash`, zeros while none is stated) so that it cannot be swapped.
+
+**D19. Bounds.** A reader remembers at most 20 000 places; a revision carries at
+most 20 000 admission lines and 10 000 revoked keys; a topology must compile to
+at most 20 000 lines at its largest size, counted in validation without building
+them; a star has at most 32 machines on the spoke side, a node of kind many
+counting as its maximum. Places are never forgotten, so a full state is only
+emptied by the owner's checkpoint. Whether a place name is *valid* is known only
+to a reader that holds the topology in clear (`check_content`); the provider and
+the bounded state cannot tell, and need not.
 
 ## Consequences
 
