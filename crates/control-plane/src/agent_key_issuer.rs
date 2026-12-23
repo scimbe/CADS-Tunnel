@@ -69,6 +69,10 @@ pub const ISSUER_KEY_ENV: &str = "CT_CP_AGENT_BINDING_ISSUER_KEY";
 /// edges next to the current one while bindings signed by it are still in circulation.
 pub const ISSUER_PREVIOUS_PUBKEY_ENV: &str = "CT_CP_AGENT_BINDING_ISSUER_PUBKEY_PREVIOUS";
 
+/// Env var: binding lifetime in seconds (60 to 30 days). Unset: [`BINDING_LIFETIME_SECS`]. Agents renew at
+/// five sevenths of whatever it is, so a shorter value shortens the outage a tunnel survives accordingly.
+pub const LIFETIME_ENV: &str = "CT_CP_AGENT_BINDING_LIFETIME_SECS";
+
 /// How long a binding is valid.
 pub const BINDING_LIFETIME_SECS: u64 = 14 * 24 * 3600;
 /// How long after an owner's reset one other key may take the tunnel over.
@@ -88,13 +92,14 @@ pub struct AgentKeyIssuer {
     /// Keys the stateless enrolment challenges. Derived (domain-separated) from the issuer key so
     /// there is no second secret to generate, store and back up.
     challenge_secret: [u8; 32],
+    lifetime_secs: u64,
 }
 
 impl AgentKeyIssuer {
     /// From a 32-byte seed.
     pub fn from_seed(seed: [u8; 32], previous_public: Option<[u8; 32]>) -> Self {
         let challenge_secret = Sha256::digest([b"ct-agent-enrol-challenge-secret:v1".as_slice(), &seed].concat()).into();
-        Self { signing: SigningKey::from_bytes(&seed), previous_public, challenge_secret }
+        Self { signing: SigningKey::from_bytes(&seed), previous_public, challenge_secret, lifetime_secs: BINDING_LIFETIME_SECS }
     }
 
     /// From the environment; `None` (with one line saying why) when unset or malformed.
@@ -122,7 +127,13 @@ impl AgentKeyIssuer {
                 }
             },
         };
-        let issuer = Self::from_seed(seed, previous);
+        let mut issuer = Self::from_seed(seed, previous);
+        if let Some(raw) = get(LIFETIME_ENV).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            match raw.parse::<u64>() {
+                Ok(secs) if (60..=30 * 24 * 3600).contains(&secs) => issuer.lifetime_secs = secs,
+                _ => eprintln!("ct-control-plane: {LIFETIME_ENV}={raw:?} is not 60..=2592000 seconds -- using the default of {BINDING_LIFETIME_SECS}"),
+            }
+        }
         eprintln!(
             "ct-control-plane: agent-key binding issuer ready (public key {}); put it in CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS \
              or let the edges fetch it from here (CT_EDGE_CP_URL)",
@@ -150,7 +161,7 @@ impl AgentKeyIssuer {
                 token_hash,
                 agent_pubkey,
                 issued_at: now,
-                expires_at: now + BINDING_LIFETIME_SECS,
+                expires_at: now + self.lifetime_secs,
             },
         )
     }
@@ -799,5 +810,18 @@ mod tests {
         let i = with(Some(seed), Some(previous)).expect("valid");
         assert_eq!(i.accepted_public_keys().len(), 2);
         assert_eq!(with(Some(seed), Some("zz")).unwrap().accepted_public_keys().len(), 1, "a bad previous key is ignored");
+        let lifetime = |v: &'static str| {
+            AgentKeyIssuer::from_env_with(move |name| match name {
+                ISSUER_KEY_ENV => Some(seed.to_string()),
+                LIFETIME_ENV => Some(v.to_string()),
+                _ => None,
+            })
+            .unwrap()
+            .lifetime_secs
+        };
+        assert_eq!(lifetime("300"), 300);
+        assert_eq!(lifetime("5"), BINDING_LIFETIME_SECS, "too short to be renewable: default");
+        assert_eq!(lifetime("99999999999"), BINDING_LIFETIME_SECS);
+        assert_eq!(lifetime("soon"), BINDING_LIFETIME_SECS);
     }
 }

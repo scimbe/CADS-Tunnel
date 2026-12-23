@@ -5154,7 +5154,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                 // scimbe/ct-agent#524: issuer keys and reset floors for the agent-key proof; read at
                 // boot (bounded, fail-soft) so a restart does not forget a reset, then kept fresh.
                 if let crate::edge_mesh_client::AgentKeySync::Applied { issuers, floors, .. } =
-                    crate::edge_mesh_client::sync_agent_key_state(&cp_url, &tok, &state).await
+                    crate::edge_mesh_client::boot_agent_key_state(&cp_url, &tok, &state).await
                 {
                     eprintln!("ct-edge: agent-key state from {cp_url}: {issuers} issuer key(s), {floors} tunnel floor(s)");
                 }

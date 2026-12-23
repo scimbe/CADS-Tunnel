@@ -358,23 +358,14 @@ pub enum AgentKeySync {
     Unavailable(String),
 }
 
-/// Fetch the agent-key state once and put it in force on `state`.
-pub async fn sync_agent_key_state(
-    cp_url: &str,
-    admin_token: &[u8; 32],
-    state: &crate::state::EdgeState<quinn::Connection>,
-) -> AgentKeySync {
-    let url = format!("{}/internal/agent-key/state", cp_url.trim_end_matches('/'));
-    let resp = match SHARED_CLIENT.get(&url).header("x-ct-admin-token", hex(admin_token)).send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => return AgentKeySync::NotOffered,
-        Ok(r) => return AgentKeySync::Unavailable(format!("control plane answered {}", r.status())),
-        Err(e) => return AgentKeySync::Unavailable(format!("control plane unreachable: {e}")),
-    };
-    let body: AgentKeyStateResp = match resp.json().await {
-        Ok(b) => b,
-        Err(e) => return AgentKeySync::Unavailable(format!("answer unreadable: {e}")),
-    };
+/// Where the last state the control plane gave is kept, so that an Edge restart while the
+/// control plane is away still knows the issuer keys and the floors (the point of bindings that
+/// live days is that nothing depends on the control plane being up at that moment). Unset: no
+/// file. The floors name routing tokens, so the file is private to the Edge's user.
+pub const AGENT_KEY_STATE_FILE_ENV: &str = "CT_EDGE_AGENT_KEY_STATE_FILE";
+
+fn apply_agent_key_state(body: &str, state: &crate::state::EdgeState<quinn::Connection>) -> Result<AgentKeySync, String> {
+    let body: AgentKeyStateResp = serde_json::from_str(body).map_err(|e| format!("answer unreadable: {e}"))?;
     let issuers: Vec<[u8; 32]> = body.issuers.iter().filter_map(|k| hex_decode_32(k)).collect();
     let floors: std::collections::HashMap<ct_common::RoutingToken, u64> = body
         .floors
@@ -388,7 +379,99 @@ pub async fn sync_agent_key_state(
     for conn in removed {
         conn.close(0u32.into(), b"agent key reset");
     }
-    AgentKeySync::Applied { issuers: n_issuers, floors: n_floors, closed }
+    Ok(AgentKeySync::Applied { issuers: n_issuers, floors: n_floors, closed })
+}
+
+/// Write `body` to the state file, atomically and owner-only. Best effort: a failure is logged
+/// by the caller's next line, never an error for the Edge.
+fn save_agent_key_state(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+fn agent_key_state_file() -> Option<std::path::PathBuf> {
+    std::env::var(AGENT_KEY_STATE_FILE_ENV).ok().filter(|p| !p.is_empty()).map(Into::into)
+}
+
+/// Fetch the agent-key state once and put it in force on `state` (and in the state file, if one
+/// is configured).
+pub async fn sync_agent_key_state(
+    cp_url: &str,
+    admin_token: &[u8; 32],
+    state: &crate::state::EdgeState<quinn::Connection>,
+) -> AgentKeySync {
+    sync_agent_key_state_with(cp_url, admin_token, state, agent_key_state_file().as_deref()).await
+}
+
+async fn sync_agent_key_state_with(
+    cp_url: &str,
+    admin_token: &[u8; 32],
+    state: &crate::state::EdgeState<quinn::Connection>,
+    state_file: Option<&std::path::Path>,
+) -> AgentKeySync {
+    let url = format!("{}/internal/agent-key/state", cp_url.trim_end_matches('/'));
+    let resp = match SHARED_CLIENT.get(&url).header("x-ct-admin-token", hex(admin_token)).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => return AgentKeySync::NotOffered,
+        Ok(r) => return AgentKeySync::Unavailable(format!("control plane answered {}", r.status())),
+        Err(e) => return AgentKeySync::Unavailable(format!("control plane unreachable: {e}")),
+    };
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return AgentKeySync::Unavailable(format!("answer unreadable: {e}")),
+    };
+    match apply_agent_key_state(&text, state) {
+        Ok(applied) => {
+            if let Some(path) = state_file {
+                if let Err(e) = save_agent_key_state(path, &text) {
+                    eprintln!("ct-edge: could not write {AGENT_KEY_STATE_FILE_ENV} {}: {e}", path.display());
+                }
+            }
+            applied
+        }
+        Err(why) => AgentKeySync::Unavailable(why),
+    }
+}
+
+/// At boot: the control plane's state, or, when it cannot be had right now, the last one the
+/// state file holds. A control plane that answers (even "not offered") wins over the file.
+pub async fn boot_agent_key_state(
+    cp_url: &str,
+    admin_token: &[u8; 32],
+    state: &crate::state::EdgeState<quinn::Connection>,
+) -> AgentKeySync {
+    boot_agent_key_state_with(cp_url, admin_token, state, agent_key_state_file().as_deref()).await
+}
+
+async fn boot_agent_key_state_with(
+    cp_url: &str,
+    admin_token: &[u8; 32],
+    state: &crate::state::EdgeState<quinn::Connection>,
+    state_file: Option<&std::path::Path>,
+) -> AgentKeySync {
+    let fetched = sync_agent_key_state_with(cp_url, admin_token, state, state_file).await;
+    if !matches!(fetched, AgentKeySync::Unavailable(_)) {
+        return fetched;
+    }
+    let Some(path) = state_file else {
+        return fetched;
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => match apply_agent_key_state(&text, state) {
+            Ok(applied) => {
+                eprintln!("ct-edge: control plane not reachable at boot; agent-key state taken from {}", path.display());
+                applied
+            }
+            Err(why) => AgentKeySync::Unavailable(format!("{}: {why}", path.display())),
+        },
+        Err(_) => fetched,
+    }
 }
 
 /// How often the Edge asks the control plane again. A reset reaches a running Edge within
@@ -553,6 +636,97 @@ mod tests {
     }
 
     use axum::response::IntoResponse;
+
+    async fn spawn_mock_agent_key_state(secret: [u8; 32], body: &'static str) -> String {
+        let app = Router::new().route(
+            "/internal/agent-key/state",
+            get(move |headers: HeaderMap| async move {
+                if !admin_ok(&headers, &secret) {
+                    return (StatusCode::UNAUTHORIZED, "").into_response();
+                }
+                (StatusCode::OK, [("content-type", "application/json")], body).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// scimbe/ct-agent#524: the Edge takes the control plane's issuer keys and reset floors, keeps
+    /// what it had when the control plane is down or older, and a bad answer changes nothing.
+    #[tokio::test]
+    async fn the_agent_key_state_is_applied_and_survives_a_control_plane_that_goes_away_524() {
+        let secret = [0x22u8; 32];
+        let issuer = "ab".repeat(32);
+        let token = "cd".repeat(32);
+        let body: &'static str = Box::leak(
+            format!(r#"{{"issuers":["{issuer}","zz"],"floors":[{{"token":"{token}","floor":1234}},{{"token":"nothex","floor":9}}]}}"#).into_boxed_str(),
+        );
+        let base = spawn_mock_agent_key_state(secret, body).await;
+        let state: crate::state::EdgeState<quinn::Connection> = crate::state::EdgeState::new();
+        // Wrong admin token: nothing applied.
+        assert!(matches!(sync_agent_key_state(&base, &[0u8; 32], &state).await, AgentKeySync::Unavailable(_)));
+        assert!(state.agent_key_issuers().is_empty());
+        // Right one: the readable entries are in force, the malformed ones skipped.
+        assert_eq!(sync_agent_key_state(&base, &secret, &state).await, AgentKeySync::Applied { issuers: 1, floors: 1, closed: 0 });
+        assert_eq!(state.agent_key_issuers(), vec![[0xab; 32]]);
+        assert_eq!(state.agent_key_floor_for(&ct_common::RoutingToken([0xcd; 32])), 1234);
+        // An address nobody listens on, and a control plane without the endpoint (404): what was
+        // applied stays.
+        let dead = "http://127.0.0.1:1";
+        assert!(matches!(sync_agent_key_state(dead, &secret, &state).await, AgentKeySync::Unavailable(_)));
+        let old_cp = {
+            let app = Router::new();
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(l, app).await.unwrap();
+            });
+            format!("http://{a}")
+        };
+        assert_eq!(sync_agent_key_state(&old_cp, &secret, &state).await, AgentKeySync::NotOffered);
+        assert_eq!(state.agent_key_issuers(), vec![[0xab; 32]]);
+        assert_eq!(state.agent_key_floor_for(&ct_common::RoutingToken([0xcd; 32])), 1234);
+    }
+
+    /// An Edge restart while the control plane is away keeps the issuer keys and floors it last
+    /// had (the state file), and never trusts a damaged file.
+    #[tokio::test]
+    async fn a_restart_without_the_control_plane_reads_the_last_state_from_the_file_524() {
+        let secret = [0x23u8; 32];
+        let issuer = "ab".repeat(32);
+        let token = "cd".repeat(32);
+        let body: &'static str =
+            Box::leak(format!(r#"{{"issuers":["{issuer}"],"floors":[{{"token":"{token}","floor":777}}]}}"#).into_boxed_str());
+        let base = spawn_mock_agent_key_state(secret, body).await;
+        let dir = std::env::temp_dir().join(format!("agentkey-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        let first: crate::state::EdgeState<quinn::Connection> = crate::state::EdgeState::new();
+        assert!(matches!(boot_agent_key_state_with(&base, &secret, &first, Some(&file)).await, AgentKeySync::Applied { .. }));
+        assert!(file.exists());
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0, "names routing tokens: owner only");
+        }
+        // The "restarted" Edge: control plane unreachable.
+        let restarted: crate::state::EdgeState<quinn::Connection> = crate::state::EdgeState::new();
+        let dead = "http://127.0.0.1:1";
+        assert_eq!(boot_agent_key_state_with(dead, &secret, &restarted, Some(&file)).await, AgentKeySync::Applied { issuers: 1, floors: 1, closed: 0 });
+        assert_eq!(restarted.agent_key_issuers(), vec![[0xab; 32]]);
+        assert_eq!(restarted.agent_key_floor_for(&ct_common::RoutingToken([0xcd; 32])), 777);
+        // No file configured, or a damaged one: nothing is invented.
+        let bare: crate::state::EdgeState<quinn::Connection> = crate::state::EdgeState::new();
+        assert!(matches!(boot_agent_key_state_with(dead, &secret, &bare, None).await, AgentKeySync::Unavailable(_)));
+        std::fs::write(&file, "{not json").unwrap();
+        assert!(matches!(boot_agent_key_state_with(dead, &secret, &bare, Some(&file)).await, AgentKeySync::Unavailable(_)));
+        assert!(bare.agent_key_issuers().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn rehydrate_replays_valid_pairs_and_skips_malformed_ones() {

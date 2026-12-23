@@ -164,6 +164,7 @@ services:
       CT_CP_ACME_EAB_ZEROSSL_HMAC:
       CT_CP_ACME_EAB_ZEROSSL_KID:
       CT_CP_AGENT_BINDING_ISSUER_KEY:
+      CT_CP_AGENT_BINDING_LIFETIME_SECS:
       CT_CP_AGENT_BINDING_ISSUER_PUBKEY_PREVIOUS:
       CT_CP_ADMIN_AUDIT_RETENTION_DAYS:
       CT_CP_CHANNEL_RELAY_GATE_PORT:
@@ -317,6 +318,7 @@ services:
       # silently. Found by reading the value back out of the running container instead of
       # trusting the deploy (`docker exec ... echo $CT_EDGE_KA_PARK_TTL_SECS` came back empty).
       CT_EDGE_KA_PARK_TTL_SECS: "${CT_EDGE_KA_PARK_TTL_SECS:-}"
+      CT_EDGE_AGENT_KEY_STATE_FILE:
       # Extra DNS SANs on every edge leaf (see docs/ops/runbook.md); empty = unchanged.
       CT_EDGE_EXTRA_SANS: "${CT_EDGE_EXTRA_SANS:-}"
       # #589 follow-up (PR#637): wait window for a TCP-fallback agent to redeliver before
