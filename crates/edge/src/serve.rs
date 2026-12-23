@@ -1797,7 +1797,12 @@ fn log_front_door_error_on(
         return FrontDoorErrorLog::RefusalAggregated;
     }
     let Some(class) = classify_client_abort(e) else {
-        eprintln!("ct-edge: {leg} connection error: {e}");
+        // Anonymous input drives this line (TLS failures, unknown role bytes, malformed
+        // hellos), so it is budgeted and the peer-supplied text is made log-safe (#17).
+        static UNCLASSIFIED: crate::log_throttle::LineBudget = crate::log_throttle::LineBudget::new(30, 60);
+        UNCLASSIFIED.eprintln(now, "connection error", || {
+            format!("ct-edge: {leg} connection error: {}", crate::sni::log_safe(&e.to_string()))
+        });
         return FrontDoorErrorLog::Loud;
     };
     // #779: an access-window refusal is the edge's own decision, not a client abort --
@@ -2423,10 +2428,15 @@ async fn serve_stream(
             {
                 let mut th_buf = [0u8; 8];
                 let th = token_hex(&token, &mut th_buf);
-                eprintln!(
-                    "ct-edge: agent registered token={th} reg={reg} remote={:?} (#583)",
-                    conn.remote_address()
-                );
+                // One line per registration is a gift to anyone who registers in a loop (#17):
+                // tokens the edge has standing with always log, the rest share a budget.
+                static ANON_REGISTERED: crate::log_throttle::LineBudget = crate::log_throttle::LineBudget::new(20, 60);
+                let line = || format!("ct-edge: agent registered token={th} reg={reg} remote={:?} (#583)", conn.remote_address());
+                if state.is_established(&token) {
+                    eprintln!("{}", line());
+                } else {
+                    ANON_REGISTERED.eprintln(unix_now(), "agent registered", line);
+                }
             }
             // #603: durable record of this registration's source IP -- a real
             // Agent (holder of the routing token), not a rendezvous client.
@@ -4431,7 +4441,15 @@ pub(crate) async fn quic_accept_loop(
                     // log line in `serve_connection`'s `'A'` branch.
                     let mut th_buf = [0u8; 8];
                     let th = token_hex(&token, &mut th_buf);
-                    eprintln!("ct-edge: agent deregistered token={th} reg={reg} (#583)");
+                    static ANON_DEREGISTERED: crate::log_throttle::LineBudget = crate::log_throttle::LineBudget::new(20, 60);
+                    let line = || format!("ct-edge: agent deregistered token={th} reg={reg} (#583)");
+                    // `remove_registration` has run: a token that held a long session is already
+                    // marked established, a flood token is not.
+                    if state.is_established(&token) {
+                        eprintln!("{}", line());
+                    } else {
+                        ANON_DEREGISTERED.eprintln(unix_now(), "agent deregistered", line);
+                    }
                 }
             }
         });

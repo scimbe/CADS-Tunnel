@@ -24,6 +24,68 @@ use std::hash::Hash;
 
 use ct_common::channel::UnixSeconds;
 
+/// A fixed number of lines per window for a site that anonymous peers can drive at will
+/// (one line per connection, per registration): the first `per_window` lines of each window
+/// print, the rest are counted and reported once, as the first line of the next window.
+/// Memory is two integers. Pure in the module's style: the caller injects `now` and prints.
+pub(crate) struct LineBudget {
+    per_window: u64,
+    window_secs: u64,
+    state: std::sync::Mutex<(UnixSeconds, u64, u64)>, // (window start, printed, suppressed)
+}
+
+/// What [`LineBudget::admit`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LineBudgetDecision {
+    /// Print the line.
+    Print,
+    /// Print the line, preceded by "N lines were suppressed in the last window".
+    PrintAfterSuppressed(u64),
+    /// Say nothing; the occurrence is only counted.
+    Skip,
+}
+
+impl LineBudget {
+    pub(crate) const fn new(per_window: u64, window_secs: u64) -> Self {
+        Self { per_window, window_secs, state: std::sync::Mutex::new((0, 0, 0)) }
+    }
+
+    pub(crate) fn admit(&self, now: UnixSeconds) -> LineBudgetDecision {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut carried = 0;
+        if now.saturating_sub(st.0) >= self.window_secs {
+            carried = st.2;
+            *st = (now, 0, 0);
+        }
+        if st.1 < self.per_window {
+            st.1 += 1;
+            if carried > 0 {
+                LineBudgetDecision::PrintAfterSuppressed(carried)
+            } else {
+                LineBudgetDecision::Print
+            }
+        } else {
+            st.2 += 1;
+            LineBudgetDecision::Skip
+        }
+    }
+
+    /// Print `line` through the budget (`what` names the site in the suppression notice).
+    pub(crate) fn eprintln(&self, now: UnixSeconds, what: &str, line: impl FnOnce() -> String) {
+        match self.admit(now) {
+            LineBudgetDecision::Print => eprintln!("{}", line()),
+            LineBudgetDecision::PrintAfterSuppressed(n) => {
+                eprintln!("ct-edge: {n} further {what} line(s) were suppressed in the last {}s (counted, not printed)", self.window_secs);
+                eprintln!("{}", line());
+            }
+            LineBudgetDecision::Skip => {}
+        }
+    }
+}
+
 /// #530: what the caller should do with one occurrence's full log line.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum LogDecision {
@@ -156,6 +218,17 @@ impl<K: Clone + Eq + Hash + Ord> WindowLogThrottle<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn line_budget_prints_the_first_lines_counts_the_rest_and_reports_them_once_17() {
+        let b = LineBudget::new(3, 60);
+        let d: Vec<_> = (0..6).map(|_| b.admit(1_000)).collect();
+        assert_eq!(&d[..3], &[LineBudgetDecision::Print, LineBudgetDecision::Print, LineBudgetDecision::Print]);
+        assert_eq!(&d[3..], &[LineBudgetDecision::Skip, LineBudgetDecision::Skip, LineBudgetDecision::Skip]);
+        assert_eq!(b.admit(1_059), LineBudgetDecision::Skip, "still the same window");
+        assert_eq!(b.admit(1_060), LineBudgetDecision::PrintAfterSuppressed(4), "the next window reports the count");
+        assert_eq!(b.admit(1_061), LineBudgetDecision::Print);
+    }
+
 
     /// #533: the generic core behaves identically for a small, closed key space (the
     /// front door's abort classes are `Copy` enum values, not owned string pairs) —
