@@ -365,8 +365,39 @@ async fn issuance_complete_inner(
     Ok(StatusCode::OK)
 }
 
+/// `CT_CP_ACME_INTERNAL_DIRECTORY` (AP-34): the directory URL of the operator's own ACME authority.
+/// When set it is the only CA new hostnames are assigned to (see
+/// [`ct_common::acme_ca::rotation_with`]); unset, nothing changes. Read once; a value that is not
+/// usable is reported once and leaves the rotation empty -- no hostname is assigned to a public CA
+/// by accident of a typo.
+fn internal_ca_config() -> Result<Option<&'static ct_common::acme_ca::CaProfile>, String> {
+    static CONFIG: std::sync::OnceLock<Result<Option<&'static ct_common::acme_ca::CaProfile>, String>> =
+        std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let configured = std::env::var("CT_CP_ACME_INTERNAL_DIRECTORY").ok().filter(|v| !v.trim().is_empty());
+            let result = match configured {
+                None => Ok(None),
+                Some(url) => ct_common::acme_ca::internal_profile(&url)
+                    .map(Some)
+                    .map_err(|e| format!("CT_CP_ACME_INTERNAL_DIRECTORY: {e}")),
+            };
+            match &result {
+                Ok(Some(ca)) => eprintln!("ct-cp: acme_broker: internal ACME authority {} is the only CA assigned", ca.directory_url),
+                Err(e) => eprintln!("ct-cp: acme_broker: {e} -- NO hostname will be assigned a CA until it is fixed"),
+                Ok(None) => {}
+            }
+            result
+        })
+        .clone()
+}
+
+fn internal_ca() -> Option<&'static ct_common::acme_ca::CaProfile> {
+    internal_ca_config().ok().flatten()
+}
+
 fn ca_response_for(name: &str) -> Option<AssignedCaResponse> {
-    let profile = ct_common::acme_ca::all_known().into_iter().find(|c| c.name == name)?;
+    let profile = ct_common::acme_ca::all_known_with(internal_ca()).into_iter().find(|c| c.name == name)?;
     let (eab_kid, eab_hmac_key_b64url) = eab_for_ca(name);
     Some(AssignedCaResponse {
         name: profile.name.to_string(),
@@ -427,6 +458,8 @@ use ct_common::time::now_secs_i64 as now_secs;
 fn budget_for(ca_name: &str) -> i64 {
     match ca_name {
         "letsencrypt" => 40,
+        // The operator's own authority has no public rate limit to budget against.
+        ct_common::acme_ca::INTERNAL_CA_NAME => 1_000_000,
         "zerossl" => 200,
         "google-trust-services" => 40,
         _ => 0,
@@ -452,7 +485,12 @@ fn budget_for(ca_name: &str) -> i64 {
 /// Gelb->Grün for nearly every future admission, not just the one that
 /// happened to surface it.
 fn pick_ca(tunnels: &SqliteTunnelStore, domain: &str, now: i64) -> rusqlite::Result<Option<&'static str>> {
-    pick_ca_with(tunnels, domain, now, &ct_common::acme_ca::active_rotation(), eab_for_ca)
+    let rotation = match internal_ca_config() {
+        Ok(internal) => ct_common::acme_ca::rotation_with(internal),
+        // Configured but unusable: no CA at all, never a silent fall back to a public one.
+        Err(_) => Vec::new(),
+    };
+    pick_ca_with(tunnels, domain, now, &rotation, eab_for_ca)
 }
 
 /// Testable core of [`pick_ca`] behind an injectable EAB lookup (same rationale as
@@ -864,6 +902,26 @@ mod tests {
     /// configured" -- the tests that exercise budget-based selection care
     /// about that logic specifically, not the EAB gate (covered separately
     /// below), so they inject this rather than depend on real process env vars.
+    /// AP-34: with an internal authority configured, every new hostname is assigned to it -- never to
+    /// a public CA -- and it is resolvable by name for the response the agent receives, with its own
+    /// directory URL and no EAB.
+    #[test]
+    fn an_internal_authority_is_the_only_ca_assigned_and_has_a_budget() {
+        let internal = ct_common::acme_ca::internal_profile("https://ca.internal.example/acme/dir").unwrap();
+        let tunnels = SqliteTunnelStore::open_in_memory().unwrap();
+        let rotation = ct_common::acme_ca::rotation_with(Some(internal));
+        let no_eab = |_: &str| (None, None);
+        assert!(budget_for(ct_common::acme_ca::INTERNAL_CA_NAME) > 1_000, "it must be assignable, not budgeted to zero");
+        assert_eq!(pick_ca_with(&tunnels, "example.com", 100, &rotation, no_eab).unwrap(), Some("internal"));
+        // An unusable configuration leaves nothing to pick -- not a fall back to a public CA.
+        assert_eq!(pick_ca_with(&tunnels, "example.com", 100, &[], no_eab).unwrap(), None);
+        // Resolved by name, with the directory the agent must use.
+        let known = ct_common::acme_ca::all_known_with(Some(internal));
+        let profile = known.into_iter().find(|c| c.name == "internal").expect("resolvable");
+        assert_eq!(profile.directory_url, "https://ca.internal.example/acme/dir");
+        assert_eq!(eab_for_ca_with("internal", |_| Some("x".into())), (None, None), "no EAB is ever disclosed for it");
+    }
+
     fn all_eab_configured(_name: &str) -> (Option<String>, Option<String>) {
         (Some("kid".to_string()), Some("hmac".to_string()))
     }

@@ -150,6 +150,27 @@ names the value; pass it as an environment variable for that restore.
 follow it, and a manifest without the field (older snapshots) still demands the dump. A deployment whose `.env` configures
 Keycloak but whose database container is gone is refused, not backed up without its accounts.
 
+**Certificates without a third-party service (AP-34).** Two variables replace the two outside services of the
+default setup; either can be used alone.
+
+- `CT_CP_DNS01_SELFHOSTED_LISTEN=<host:port>` (optionally `CT_CP_DNS01_STORE_PATH=<file>` so a record survives a restart)
+  makes the control plane answer the CA's `_acme-challenge` TXT queries itself, over UDP and TCP, and publish challenge
+  records there instead of at deSEC. It wins over `DESEC_TOKEN` when both are set. The port is bound at start; if it is
+  taken or needs a privilege, the log says so and DNS-01 publishing stays **off** (the challenge routes do not exist).
+  What the operator must still arrange: the zone's NS record (or a CNAME of `_acme-challenge.<host>` into a zone served here)
+  has to lead the CA's validator to this address, and the container's port has to be published (`compose.selfhost.yml` does
+  not publish one). The automatic A records for tunnel hostnames are a separate deSEC feature and stay as they are.
+- `CT_CP_ACME_INTERNAL_DIRECTORY=<directory URL>` makes the operator's own ACME authority the **only** CA new hostnames
+  are assigned to (`https://`, or `http://` to a loopback host; no EAB). A value that cannot be used assigns no CA at all
+  and the log names the variable; it never falls back to a public CA. Its certificates are trusted only by clients that
+  carry that authority's root: use it for a deployment whose clients do, not for browsers outside it. Hostnames assigned
+  before the switch keep their CA (`assigned_ca` is permanent).
+
+Proof (lab): a real ACME client (certbot) obtained a certificate from a real ACME server (Pebble) in a docker network
+without a route out, the challenge going through the control plane's router into its own DNS responder, which Pebble
+queried. It is the ignored test `internal_acme_issuance_without_internet` in `crates/control-plane/src/dns01_challenge.rs`
+(its doc comment says how to run the test binary on a host with docker).
+
 ### Hosted (Kubernetes)
 
 Before `apply`, create the two out-of-band Secrets the base needs (never

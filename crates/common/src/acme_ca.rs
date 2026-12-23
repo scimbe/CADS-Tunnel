@@ -141,6 +141,69 @@ pub fn active_rotation() -> Vec<&'static CaProfile> {
     vec![&LETS_ENCRYPT]
 }
 
+/// The name an operator-configured internal ACME authority goes by (`acme_broker`'s
+/// `assigned_ca`, and what a hostname's persisted `assigned_ca` holds).
+pub const INTERNAL_CA_NAME: &str = "internal";
+
+/// An internal ACME authority (AP-34), built from the operator's own directory URL -- for a
+/// deployment that must issue with no public service at all (a closed network, a lab, an
+/// operator who will not depend on one). **Explicit opt-in** by configuration, never part of
+/// the built-in list above: its certificates are trusted only by clients that carry that
+/// authority's root, which is the operator's decision and not something to hand to a
+/// deployment that serves browsers outside it. It is separate from the Mesh-Plane CA
+/// (`ct-edge`'s `pki.rs`) too.
+///
+/// `https://` always; `http://` only to a loopback host (a CA on the same machine). No EAB: an
+/// authority that needs one is not supported here. The returned profile lives for the whole
+/// process (the configuration is read once).
+pub fn internal_profile(directory_url: &str) -> Result<&'static CaProfile, String> {
+    let url = directory_url.trim();
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        let authority = r.split('/').next().unwrap_or("");
+        let host = if let Some(inner) = authority.strip_prefix('[') {
+            inner.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let loopback = host == "localhost"
+            || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+        if authority.contains('@') || !loopback {
+            return Err(format!("{url:?}: http:// is only accepted for a loopback host; use https://"));
+        }
+        r
+    } else {
+        return Err(format!("{url:?} is not an http(s) URL"));
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(format!("{url:?} has no host"));
+    }
+    Ok(Box::leak(Box::new(CaProfile {
+        name: INTERNAL_CA_NAME,
+        directory_url: Box::leak(url.to_string().into_boxed_str()),
+        requires_eab: false,
+        supports_free_wildcard: true,
+    })))
+}
+
+/// [`active_rotation`], or -- when an internal authority is configured -- that authority
+/// alone. Not "in addition": a deployment that configures one is a deployment that does not
+/// want a hostname's first order to go to a public CA by chance of headroom.
+pub fn rotation_with(internal: Option<&'static CaProfile>) -> Vec<&'static CaProfile> {
+    match internal {
+        Some(ca) => vec![ca],
+        None => active_rotation(),
+    }
+}
+
+/// [`all_known`] plus the configured internal authority, for resolving a persisted `assigned_ca`.
+pub fn all_known_with(internal: Option<&'static CaProfile>) -> Vec<&'static CaProfile> {
+    let mut all = all_known();
+    all.extend(internal);
+    all
+}
+
 /// Every CA this fleet knows about, including ones currently excluded from
 /// [`active_rotation`] (`SSL_COM`) and the Let's Encrypt staging endpoint --
 /// used to look up a CA's directory URL/EAB requirement by name for a
@@ -155,6 +218,37 @@ pub fn all_known() -> Vec<&'static CaProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_internal_authority_is_https_or_loopback_and_never_the_built_in_default() {
+        let ca = internal_profile("https://ca.internal.example/acme/acme/directory").unwrap();
+        assert_eq!(ca.name, INTERNAL_CA_NAME);
+        assert_eq!(ca.directory_url, "https://ca.internal.example/acme/acme/directory");
+        assert!(!ca.requires_eab);
+        assert!(internal_profile("http://127.0.0.1:14000/dir").is_ok());
+        assert!(internal_profile("http://localhost/dir").is_ok());
+        assert!(internal_profile("http://ca.internal.example/dir").is_err(), "plain http to a remote host");
+        assert!(internal_profile("http://localhost.evil.example/dir").is_err(), "a host that merely starts with localhost");
+        assert!(internal_profile("http://127.0.0.1@ca.example/dir").is_err(), "userinfo hides the real host");
+        assert!(internal_profile("http://127.evil.example/dir").is_err());
+        assert!(internal_profile("http://[::1]:14000/dir").is_ok());
+        assert!(internal_profile("http://[fe80::1]/dir").is_err());
+        assert!(internal_profile("ftp://x/dir").is_err());
+        assert!(internal_profile("https://").is_err());
+        assert!(internal_profile("").is_err());
+    }
+
+    #[test]
+    fn a_configured_internal_authority_replaces_the_public_rotation_and_is_resolvable() {
+        let ca = internal_profile("https://ca.internal.example/dir").unwrap();
+        let rotation = rotation_with(Some(ca));
+        assert_eq!(rotation.len(), 1);
+        assert_eq!(rotation[0].name, INTERNAL_CA_NAME, "no public CA can win a first order by headroom");
+        assert!(all_known_with(Some(ca)).iter().any(|c| c.name == INTERNAL_CA_NAME));
+        // Not configured: exactly what it was.
+        assert_eq!(rotation_with(None)[0].name, "letsencrypt");
+        assert_eq!(all_known_with(None).len(), all_known().len());
+    }
 
     #[test]
     fn every_ca_in_the_rotation_is_reachable_via_https_and_has_a_distinct_name() {

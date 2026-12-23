@@ -17,7 +17,7 @@ use crate::store::AcmeDnsStore;
 
 /// #300: cap on concurrent TCP connections to the public `:53` responder. Without
 /// this, an attacker opening many connections and stalling each one (see
-/// [`TCP_READ_TIMEOUT`]'s doc comment) accumulates an unbounded number of tasks.
+/// [`TCP_IO_TIMEOUT`]'s doc comment) accumulates an unbounded number of tasks.
 const MAX_TCP_CONNECTIONS: usize = 256;
 
 /// #300: idle-read deadline for each `read_exact` in [`handle_tcp`] -- without this,
@@ -25,7 +25,7 @@ const MAX_TCP_CONNECTIONS: usize = 256;
 /// and nothing else, or nothing at all) holds its task and up to
 /// [`MAX_TCP_MESSAGE_BYTES`] of buffer forever, wedging the responder for legitimate
 /// ACME DNS-01 validation traffic once enough stalled connections accumulate.
-const TCP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// #300: this responder only ever answers `_acme-challenge` TXT queries (a handful
 /// of small questions/answers, see `message.rs`'s own 512-byte UDP ceiling) — a
@@ -126,17 +126,22 @@ async fn handle_tcp(store: &AcmeDnsStore, mut stream: tokio::net::TcpStream) -> 
     let mut msg = vec![0u8; len];
     read_exact_timed(&mut stream, &mut msg).await?;
     if let Some(resp) = respond(store, &msg, MAX_TCP_RESPONSE_BYTES) {
-        stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
-        stream.write_all(&resp).await?;
+        // Bounded like the reads: a client that never reads must not hold a connection slot.
+        tokio::time::timeout(TCP_IO_TIMEOUT, async {
+            stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
+            stream.write_all(&resp).await
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP DNS write timed out"))??;
     }
     Ok(())
 }
 
-/// [`tokio::io::AsyncReadExt::read_exact`] bounded by [`TCP_READ_TIMEOUT`] (#300): a
+/// [`tokio::io::AsyncReadExt::read_exact`] bounded by [`TCP_IO_TIMEOUT`] (#300): a
 /// stalled peer (accepted, no more bytes ever) times out instead of holding the task
 /// and its buffer forever.
 async fn read_exact_timed<S: AsyncReadExt + Unpin>(stream: &mut S, buf: &mut [u8]) -> std::io::Result<()> {
-    tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_exact(buf))
+    tokio::time::timeout(TCP_IO_TIMEOUT, stream.read_exact(buf))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP DNS read timed out"))??;
     Ok(())
@@ -234,7 +239,7 @@ mod tests {
         // #300: exactly the live-observed failure -- the connection is accepted, the
         // 2-byte length prefix arrives, then nothing else ever does. Paused clock ->
         // tokio auto-advances virtual time, so this is deterministic and fast despite
-        // the real multi-second TCP_READ_TIMEOUT.
+        // the real multi-second TCP_IO_TIMEOUT.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let store = Arc::new(AcmeDnsStore::new());
@@ -251,7 +256,7 @@ mod tests {
 
         let (result, elapsed) = accept_task.await.unwrap();
         assert!(result.is_err(), "a stalled peer must end the handler with an error, not hang forever");
-        assert!(elapsed >= TCP_READ_TIMEOUT, "must wait out the read deadline before giving up, elapsed {elapsed:?}");
+        assert!(elapsed >= TCP_IO_TIMEOUT, "must wait out the read deadline before giving up, elapsed {elapsed:?}");
         drop(attacker);
     }
 
