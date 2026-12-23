@@ -10720,11 +10720,11 @@ mod tests {
             let ack_b = within("ack b", recv_b.read_to_end(512)).await.expect("ack b");
             assert_eq!(String::from_utf8_lossy(&ack_b), format!("OK relay-only r={src_b} sp=0"));
             let ack_a = within("ack a", a_ack).await.expect("a client");
-            assert_eq!(String::from_utf8_lossy(&ack_a), format!("OK 203.0.113.2:7002 r=203.0.113.2:2222 sp=0\n"));
+            assert_eq!(String::from_utf8_lossy(&ack_a), "OK 203.0.113.2:7002 r=203.0.113.2:2222 sp=0\n");
             conn_b.close(0u32.into(), b"done");
             assert_eq!(l.quic_pairer.lock().unwrap().len(), 0);
             assert!(!l.old_completer_hit.load(Ordering::SeqCst));
-            wait_until("the pair left the shared pairer", || shared.lock().unwrap().len() == 0).await;
+            wait_until("the pair left the shared pairer", || shared.lock().unwrap().is_empty()).await;
             l.driver.abort();
         }
 
