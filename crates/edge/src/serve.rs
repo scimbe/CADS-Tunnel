@@ -2310,9 +2310,57 @@ pub(crate) async fn serve_connection_guarded(
     // registrations: a further 'A'/'V' is answered `NO` and registers nothing.
     allow_register: bool,
 ) -> Result<Option<(RoutingToken, u64)>, BoxError> {
-    let (mut send, mut recv) = tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, conn.accept_bi())
+    let (send, recv) = tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, conn.accept_bi())
         .await
         .map_err(|_| "serve_connection: no stream opened within the admission timeout (#449)")??;
+    let reg_count = std::sync::atomic::AtomicUsize::new(if allow_register { 0 } else { MAX_REGISTRATIONS_PER_CONNECTION });
+    let client_served = std::sync::atomic::AtomicBool::new(false);
+    serve_stream(conn, state, challenge, source, &reg_count, &client_served, send, recv).await
+}
+
+/// One reserved registration of a connection (`'A'`/`'V'`): released again unless
+/// [`commit`](Self::commit)ted, so a refused registration does not use up the allowance.
+struct RegReservation<'a> {
+    count: &'a std::sync::atomic::AtomicUsize,
+    committed: bool,
+}
+
+impl<'a> RegReservation<'a> {
+    fn take(count: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if count.fetch_add(1, SeqCst) >= MAX_REGISTRATIONS_PER_CONNECTION {
+            count.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(Self { count, committed: false })
+    }
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RegReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Serve ONE already-accepted stream by its role byte (the body of [`serve_connection_guarded`]).
+/// `reg_count` is the connection's registration allowance (shared by its concurrent streams);
+/// `client_served` is set once a `'C'` stream passed its proof of work and rate limit.
+#[allow(clippy::too_many_arguments)]
+async fn serve_stream(
+    conn: &Connection,
+    state: &EdgeState<Connection>,
+    challenge: &Challenge,
+    source: Option<&crate::source_guard::SourceSlot>,
+    reg_count: &std::sync::atomic::AtomicUsize,
+    client_served: &std::sync::atomic::AtomicBool,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) -> Result<Option<(RoutingToken, u64)>, BoxError> {
     // One deadline for everything this stream has to say before it is admitted. Roles
     // that need a proof of work get the longer PoW budget, measured from the same start.
     let started = tokio::time::Instant::now();
@@ -2325,11 +2373,11 @@ pub(crate) async fn serve_connection_guarded(
             let mut token = [0u8; 32];
             read_exact_by(&mut recv, &mut token, deadline, "token").await?;
             let token = RoutingToken(token);
-            if !allow_register {
+            let Some(mut reservation) = RegReservation::take(reg_count) else {
                 send.write_all(b"NO").await?;
                 send.finish()?;
                 return Ok(None);
-            }
+            };
             // #27 RB3 / #421: a revoked token stays down even though the agent
             // keeps reconnecting — refuse the registration instead of accepting
             // it. Checked-and-registered atomically (one `registration_lock`
@@ -2406,6 +2454,7 @@ pub(crate) async fn serve_connection_guarded(
             // keeping this path non-blocking preserves the "register then return"
             // contract the relay harnesses depend on (they serve 'A' then 'C' on
             // one task).
+            reservation.commit();
             Ok(Some((token, reg)))
         }
         // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (B1):
@@ -2419,11 +2468,11 @@ pub(crate) async fn serve_connection_guarded(
             let mut token = [0u8; 32];
             read_exact_by(&mut recv, &mut token, deadline, "'V' token").await?;
             let token = RoutingToken(token);
-            if !allow_register {
+            let Some(mut reservation) = RegReservation::take(reg_count) else {
                 send.write_all(b"NO").await?;
                 send.finish()?;
                 return Ok(None);
-            }
+            };
             let mode = state.agent_key_mode_for(&token);
             let issuers = state.agent_key_issuers();
             let remote = conn.remote_address();
@@ -2490,6 +2539,7 @@ pub(crate) async fn serve_connection_guarded(
                     "ct-edge: agent registered (proven key) token={th} reg={reg} remote={remote:?}"
                 );
             }
+            reservation.commit();
             Ok(Some((token, reg)))
         }
         b'C' => {
@@ -2523,6 +2573,7 @@ pub(crate) async fn serve_connection_guarded(
             if let Some(slot) = source {
                 slot.admit();
             }
+            client_served.store(true, std::sync::atomic::Ordering::SeqCst);
 
             // #603: durable record of this rendezvous client's source IP -- PoW
             // solved, token resolvable, rate limit clear, i.e. a real client about
@@ -2769,6 +2820,17 @@ pub const MAX_REGISTRATIONS_PER_CONNECTION: usize = 8;
 /// edge's own keep-alives would otherwise keep it open for as long as the peer likes.
 pub const UNREGISTERED_LINGER: Duration = Duration::from_secs(3);
 
+/// How many streams of one QUIC connection are served at the same time (#1259). A forward-mode
+/// client opens one per local connection; every one runs the full admission (proof of work,
+/// rate limit, accounting). Beyond this the edge stops accepting more until one ends, which
+/// the peer sees as stream credit running out. Well below quinn's default of 100 granted streams.
+pub const MAX_CONCURRENT_STREAMS_PER_CONNECTION: usize = 64;
+
+/// How long a connection that carried a Client but has no stream running and no registration
+/// is kept for the client's next local connection. Nothing breaks when it is closed sooner: the
+/// client dials again.
+pub const CLIENT_CONNECTION_IDLE: Duration = Duration::from_secs(60);
+
 /// What one QUIC connection did, for [`run_edge`]'s cleanup.
 pub struct AgentConnectionOutcome {
     /// Every registration made on this connection; all of them are evicted when it ends.
@@ -2799,21 +2861,76 @@ pub(crate) async fn serve_agent_connection_guarded(
     challenge: &Challenge,
     source: Option<&crate::source_guard::SourceSlot>,
 ) -> AgentConnectionOutcome {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let reg_count = AtomicUsize::new(0);
+    let client_served = AtomicBool::new(false);
     let mut registrations = Vec::new();
-    match serve_connection_guarded(conn, state, challenge, source, true).await {
-        Err(e) => return AgentConnectionOutcome { registrations, result: Err(e) },
-        Ok(Some(reg)) => registrations.push(reg),
-        Ok(None) => return AgentConnectionOutcome { registrations, result: Ok(()) },
-    }
-    // Keep accepting the Agent's further streams ('H' bind, re-register); the loop ends
-    // when accept_bi errors as the connection closes. Every registration made here is
-    // kept, so it is evicted with the first one.
+    // Every stream of the connection runs as one future in this set, so a Client's
+    // relay (which lasts as long as its session) never keeps the connection from
+    // accepting its next stream (#1259), and an Agent's control streams ('H' bind,
+    // re-register) are accepted for as long as the connection lives (#11).
+    let mut streams = FuturesUnordered::new();
+    let mut first = true;
+    let mut idle_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
     loop {
-        let allow = registrations.len() < MAX_REGISTRATIONS_PER_CONNECTION;
-        match serve_connection_guarded(conn, state, challenge, source, allow).await {
-            Ok(Some(reg)) => registrations.push(reg),
-            Ok(None) => {}
-            Err(_) => break,
+        // A connection that registered nothing and has no stream running is closed after a
+        // short linger (a reply was served and nothing else is expected), or after
+        // `CLIENT_CONNECTION_IDLE` if it carried a Client (a forward-mode client keeps one
+        // connection across its local connections and redials if it was closed).
+        let idle_deadline = match idle_since {
+            Some(t) if registrations.is_empty() && streams.is_empty() && !first => {
+                let linger = if client_served.load(Ordering::SeqCst) { CLIENT_CONNECTION_IDLE } else { UNREGISTERED_LINGER };
+                Some(t + linger)
+            }
+            _ => None,
+        };
+        tokio::select! {
+            biased;
+            Some(res) = streams.next(), if !streams.is_empty() => {
+                match res {
+                    (_, Ok(Some(reg))) => registrations.push(reg),
+                    (_, Ok(None)) => {}
+                    // The connection's first stream failing admission ends the connection (the
+                    // caller closes it after a short grace). Later streams failing end only themselves.
+                    (true, Err(e)) => return AgentConnectionOutcome { registrations, result: Err(e) },
+                    (false, Err(_)) => {}
+                }
+                if streams.is_empty() {
+                    idle_since = Some(tokio::time::Instant::now());
+                }
+            }
+            accepted = async {
+                if first {
+                    tokio::time::timeout(ROLE_DISPATCH_TIMEOUT, conn.accept_bi())
+                        .await
+                        .map_err(|_| -> BoxError {
+                            "serve_connection: no stream opened within the admission timeout (#449)".into()
+                        })?
+                        .map_err(BoxError::from)
+                } else {
+                    conn.accept_bi().await.map_err(BoxError::from)
+                }
+            }, if streams.len() < MAX_CONCURRENT_STREAMS_PER_CONNECTION => {
+                match accepted {
+                    Ok((send, recv)) => {
+                        let is_first = first;
+                        first = false;
+                        idle_since = None;
+                        let (reg_count, client_served) = (&reg_count, &client_served);
+                        streams.push(async move {
+                            (is_first, serve_stream(conn, state, challenge, source, reg_count, client_served, send, recv).await)
+                        });
+                    }
+                    Err(e) if first => return AgentConnectionOutcome { registrations, result: Err(e) },
+                    Err(_) => break, // the connection closed
+                }
+            }
+            _ = async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if idle_deadline.is_some() => {
+                conn.close(0u32.into(), b"nothing further served on this connection");
+                break;
+            }
         }
     }
     AgentConnectionOutcome { registrations, result: Ok(()) }
