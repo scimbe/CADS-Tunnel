@@ -1032,12 +1032,10 @@ mod tests {
         let (leaf, _key) = ca.issue(vec!["edge.test".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.root_der()).unwrap();
-        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
-        )
-        .build()
-        .unwrap();
+        let verifier =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), ct_common::tls_provider::provider())
+                .build()
+                .unwrap();
         let name = rustls::pki_types::ServerName::try_from("edge.test").unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
         for behind_secs in [0, 2, 300, 1800] {
