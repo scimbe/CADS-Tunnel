@@ -217,6 +217,31 @@ pub fn peek_sni(buf: &[u8]) -> Option<String> {
     sni_from_extensions(exts).map(|s| s.to_ascii_lowercase())
 }
 
+/// A peer-supplied name (SNI, `H`-bind hostname, `Host` header) made safe to put in
+/// a log line or an error string that ends up in one: control characters (`\n`, `\r`,
+/// ESC, NUL, DEL, the C1 range), the Unicode line separators and bidirectional /
+/// zero-width formatting marks are written as `\u{..}` escapes, and the result is
+/// cut at 253 characters (the longest valid hostname). A valid hostname is returned
+/// as is, without allocating.
+pub(crate) fn log_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    fn unsafe_char(c: char) -> bool {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    }
+    if s.chars().count() <= 253 && !s.chars().any(unsafe_char) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len().min(300));
+    for c in s.chars().take(253) {
+        if unsafe_char(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Zero-allocation core of [`peek_alpn`]/[`classify_front_door`]'s ALPN checks:
 /// does the already-extracted extensions block `exts` advertise `want`? Scans the
 /// raw protocol-name entries and compares bytes directly — never materializes a
@@ -487,6 +512,16 @@ pub(crate) fn synth_client_hello(sni: Option<&str>, alpn: &[&str]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_safe_escapes_control_characters_and_leaves_valid_names_alone() {
+        use std::borrow::Cow;
+        assert!(matches!(log_safe("app.example.test"), Cow::Borrowed("app.example.test")), "no allocation for a valid name");
+        assert_eq!(log_safe("a\nb\rc\x1b[2J\0d"), "a\\u{a}b\\u{d}c\\u{1b}[2J\\u{0}d");
+        assert_eq!(log_safe("x\u{2028}y\u{202e}z\u{7f}"), "x\\u{2028}y\\u{202e}z\\u{7f}");
+        assert_eq!(log_safe(&"a".repeat(400)).len(), 253, "bounded");
+        assert!(!log_safe("ünï.test\n").chars().any(|c| c.is_control()));
+    }
+
     use super::*;
 
     /// Build a minimal TLS ClientHello record carrying `host` as its only SNI.
