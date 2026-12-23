@@ -17063,7 +17063,7 @@ mod tests {
         let segs: Vec<String> = url
             .path_segments()
             .unwrap()
-            .map(|s| percent_decode(s))
+            .map(percent_decode)
             .collect();
         let mut want: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
         want.push(value.to_string());
