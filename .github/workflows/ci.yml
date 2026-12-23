@@ -110,6 +110,8 @@ jobs:
           python3 scripts/check-provider-neutral.py
           bash scripts/check-provider-neutral.test.sh
           bash scripts/backup-restore-profile.test.sh
+          bash scripts/check-operator-values.test.sh
+          bash scripts/backup-freshness-check.test.sh
 
       - name: Backup publish never overwrites snapshots it did not see (#911, #947)
         # A failed fetch used to be treated like an empty remote and the force-push then

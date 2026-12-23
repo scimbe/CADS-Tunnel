@@ -35,6 +35,14 @@ FILES = [
     "scripts/authorize-pipeline.sh",
     "scripts/lib-backup.sh",
     "scripts/lib-operator-values.sh",
+    "scripts/backup-verify.sh",
+    "scripts/backup-freshness-check.sh",
+    "scripts/mail-recovery-bundle.sh",
+    "scripts/edge-watch.sh",
+    "scripts/keycloak-theme-cache-check.sh",
+    "scripts/lib-backup-publish.sh",
+    "docker/deploy/compose.sso.yml",
+    "scripts/check-operator-values.sh",
 ]
 
 COMMENT = re.compile(r"^\s*(#|//)")

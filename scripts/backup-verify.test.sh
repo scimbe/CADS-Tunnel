@@ -136,6 +136,27 @@ mkshims "$T/bin11" "$T/kcgood"
 run_verify "$T/bin11"; rc=$?
 check "Profil mit Keycloak und Dump: Exit 0, Dump wurde geprueft" bash -c "[ $rc -eq 0 ] && grep -q 'Keycloak-Dump: 25 Tabellen' '$T/out'"
 
+# ---- (10) Ein Ort fuer die Werte: Repository und Empfaenger aus docker/deploy/.env, nichts im Crontab (AP-07)
+mkshims "$T/bin12" "$T/good"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$ALARM" >> "$ALERT_OUT"\n' > "$T/alert.sh"; chmod +x "$T/alert.sh"   # (6) hat ihn durch `exit 3` ersetzt
+stub "$T/bin12" 'echo "$*" >> "'"$T"'/git.log"; mkdir -p "${@: -1}/snapshots"; : > "${@: -1}/snapshots/2026-01-01T000000Z.tar.gz.gpg"' git
+verify_env() { # verify_env <bin> [VAR=wert ...]: ohne CADS_BACKUP_REPO/CADS_RECOVERY_TO in der Umgebung
+  local bin="$1"; shift
+  : > "$T/alarm"; : > "$T/git.log"
+  env -i PATH="$bin" HOME="$T" CADS_BACKUP_PASSFILE="$T/pass" CADS_TUNNEL_SRC="$T/src" CADS_ALERT_CMD="$T/alert.sh" ALERT_OUT="$T/alarm" "$@" \
+    bash "$HERE/backup-verify.sh" >"$T/out" 2>&1
+}
+printf 'CADS_BACKUP_REPO=ssh://backup.example/repo.git\nCADS_RECOVERY_TO=ops@example.org\n' > "$T/src/docker/deploy/.env"
+verify_env "$T/bin12"; rc=$?
+check "Repository aus der .env: Exit 0" test $rc -eq 0
+check "Repository aus der .env: git klont genau diese Adresse" grep -q 'ssh://backup.example/repo.git' "$T/git.log"
+verify_env "$T/bin12" CADS_BACKUP_REPO=ssh://other.example/r.git; rc=$?
+check "Die Umgebung hat Vorrang vor der .env" grep -q 'ssh://other.example/r.git' "$T/git.log"
+: > "$T/src/docker/deploy/.env"
+verify_env "$T/bin12"; rc=$?
+check "Weder Umgebung noch .env: Exit 1, Alarm nennt CADS_BACKUP_REPO, git wurde nicht gefragt" bash -c "[ $rc -eq 1 ] && grep -q CADS_BACKUP_REPO '$T/alarm' && [ ! -s '$T/git.log' ]"
+rm -f "$T/src/docker/deploy/.env"
+
 # ---- (9) Profil-Entscheidung des Backups (lib-backup.sh)
 # shellcheck source=./lib-backup.sh
 source "$HERE/lib-backup.sh"

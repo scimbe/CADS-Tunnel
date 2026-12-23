@@ -21,10 +21,14 @@
 #   mail-recovery-bundle.sh --test-mail     # send a harmless test mail only
 set -euo pipefail
 
-TO="${CADS_RECOVERY_TO:-scimbe@gmail.com}"
-SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+
+SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ENVFILE="$SRC/docker/deploy/.env"
-PASSFILE="${CADS_BACKUP_PASSFILE:-/home/becke/.config/cads-backup/passphrase}"
+PASSFILE="${CADS_BACKUP_PASSFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cads-backup/passphrase}"
+# The recipient names an operator: environment, else .env of this checkout, no default.
+TO="$(operator_value CADS_RECOVERY_TO "$ENVFILE")"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -32,6 +36,7 @@ log() { printf '%s\n' "$*"; }
 die() { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
 
 MODE="${1:-send}"
+[ "$MODE" = "--dry-run" ] || [ -n "$TO" ] || die "CADS_RECOVERY_TO ist nicht gesetzt (Umgebung oder $ENVFILE; Empfaenger, keine Vorgabe)"
 
 # SMTP settings come from the deployment's own .env -- the same account Keycloak
 # already sends from. Read here, at run time, by the operator's own shell.
@@ -124,7 +129,7 @@ unset PASS1 PASS2
 shred -u "$BUNDLE" 2>/dev/null || rm -f "$BUNDLE"
 
 cat > "$WORK/body.txt" <<EOF
-Verschlüsseltes Wiederherstellungs-Paket für die bunsenbrenner.org-Installation.
+Verschlüsseltes Wiederherstellungs-Paket für die Installation $(operator_value PORTAL_PUBLIC_HOST "$ENVFILE").
 
 Der Anhang ist mit GPG (AES-256) und der Passphrase verschlüsselt, die du beim
 Erzeugen eingegeben hast. Sie steht NICHT in dieser Mail -- ohne sie ist der

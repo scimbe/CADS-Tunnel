@@ -27,11 +27,16 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
 # shellcheck source=./lib-backup-image.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
 
-REPO="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
-PASSFILE="${CADS_BACKUP_PASSFILE:-/home/becke/.config/cads-backup/passphrase}"
-SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+
+# Nothing here names an operator. The repository and the alarm recipient come from the environment, else
+# from this checkout's docker/deploy/.env (one place, no crontab edit); the paths follow the user.
+PASSFILE="${CADS_BACKUP_PASSFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cads-backup/passphrase}"
+SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ENVFILE="$SRC/docker/deploy/.env"
-TO="${CADS_RECOVERY_TO:-scimbe@gmail.com}"
+REPO="$(operator_value CADS_BACKUP_REPO "$ENVFILE")"
+TO="$(operator_value CADS_RECOVERY_TO "$ENVFILE")"
 PGIMAGE="${CADS_PG_IMAGE:-postgres:16-alpine}"
 WORK="$(mktemp -d)"
 chmod 700 "$WORK"
@@ -49,6 +54,10 @@ send_alert() {
   ALERTED=1
   log "ALARM: $ALARM"
   export ALARM TO
+  if [ -z "$TO" ] && [ -z "${CADS_ALERT_CMD:-}" ]; then
+    log "Warnung: CADS_RECOVERY_TO ist nicht gesetzt (Umgebung oder $ENVFILE) -- der Alarm bleibt bei dieser Logzeile"
+    return 0
+  fi
   if [ -n "${CADS_ALERT_CMD:-}" ]; then
     # shellcheck disable=SC2086
     $CADS_ALERT_CMD || log "Warnung: Alarmkommando fehlgeschlagen"
@@ -110,6 +119,7 @@ trap 'on_exit' EXIT
 # Ausfallrichtung: Fehlt ein Werkzeug, ist die Prüfung NICHT gelaufen -- und das
 # ist ein Befund, kein Freispruch. Sonst läse sich ein fehlendes gpg wie eine
 # bestandene Prüfung.
+[ -n "$REPO" ] || fail "CADS_BACKUP_REPO ist nicht gesetzt (Umgebung oder $ENVFILE) -- die Wiederherstellbarkeit ist damit UNGEPRUEFT."
 for tool in gpg docker git; do
   command -v "$tool" >/dev/null || fail "$tool fehlt -- die Wiederherstellbarkeit ist damit UNGEPRUEFT."
 done

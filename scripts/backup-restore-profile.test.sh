@@ -145,5 +145,24 @@ check "... bevor etwas angefasst wurde (kein compose down, kein Deploy)" bash -c
 run_restore old-r2 "$T/old.git" "$T/old-new" CT_CP_DNS_EDGE_IP=192.0.2.10; rc=$?
 check "... mit dem Wert in der Umgebung gelingt derselbe Restore" test $rc -eq 0
 
+# ======== Ein Ort fuer die Werte: CADS_BACKUP_REPO aus docker/deploy/.env, nichts im Crontab (AP-07) ========
+git init -q --bare -b main "$T/push.git"
+mksrc "$T/push-src" "PORTAL_PUBLIC_HOST=portal.example
+CT_CP_DNS_EDGE_IP=192.0.2.10
+CADS_BACKUP_REPO=$T/push.git"
+mkdir -p "$T/push"
+env -u CADS_BACKUP_REPO DOCKER_LOG="$T/push.docker" SHIM_KC=0 PATH="$T/bin:$PATH" CADS_BACKUP_PASSFILE="$T/pass" CADS_TUNNEL_SRC="$T/push-src" \
+  CADS_CERT_DIRS="$T/certs" CADS_BACKUP_WORK="$T/push/work" bash "$SCRIPTS/backup-selfhost.sh" > "$T/push.out" 2>&1; rc=$?
+check "Backup ohne CADS_BACKUP_REPO in der Umgebung, Adresse in der .env: Exit 0 ($(tail -1 "$T/push.out" | cut -c1-60))" test $rc -eq 0
+check "... der Snapshot liegt im Repository aus der .env" bash -c 'git --git-dir="$1" ls-tree -r --name-only main | grep -q "^snapshots/.*\.tar\.gz\.gpg$"' _ "$T/push.git"
+env -u CADS_BACKUP_REPO DOCKER_LOG="$T/push.docker" SHIM_KC=0 PATH="$T/bin:$PATH" CADS_BACKUP_PASSFILE="$T/pass" CADS_TUNNEL_SRC="$T/base-src" \
+  CADS_CERT_DIRS="$T/certs" CADS_BACKUP_WORK="$T/push/work2" bash "$SCRIPTS/backup-selfhost.sh" > "$T/push2.out" 2>&1; rc=$?
+check "Weder Umgebung noch .env: Abbruch, der CADS_BACKUP_REPO nennt" bash -c "[ $rc -ne 0 ] && grep -q CADS_BACKUP_REPO '$T/push2.out'"
+# restore: nur die Umgebung (auf einer leeren Maschine gibt es keine .env) -- auch eine .env am Ziel ersetzt sie nicht
+mksrc "$T/push-new" "CADS_BACKUP_REPO=$T/push.git"
+env -u CADS_BACKUP_REPO DOCKER_LOG="$T/pr.docker" PATH="$T/bin:$PATH" CADS_BACKUP_PASSFILE="$T/pass" CADS_TUNNEL_SRC="$T/push-new" CADS_RESTORE_WORK="$T/pr.work" \
+  bash "$SCRIPTS/restore-selfhost.sh" > "$T/pr.out" 2>&1; rc=$?
+check "Restore liest CADS_BACKUP_REPO nicht aus einer .env: Abbruch, der es nennt" bash -c "[ $rc -ne 0 ] && grep -q CADS_BACKUP_REPO '$T/pr.out'"
+
 if [ "$FAILS" -ne 0 ]; then echo "$FAILS Test(s) fehlgeschlagen"; exit 1; fi
 echo "alle Tests gruen"

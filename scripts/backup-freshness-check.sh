@@ -12,19 +12,26 @@
 # Sicherung sich selbst, würde ihr Ausfall auch die Prüfung mitnehmen.
 set -euo pipefail
 
-REPO="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+
 MAX_AGE_H="${CADS_BACKUP_MAX_AGE_H:-30}"   # ein Tageslauf + Reserve
-SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
+SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ENVFILE="$SRC/docker/deploy/.env"
-TO="${CADS_RECOVERY_TO:-scimbe@gmail.com}"
+# Repository and recipient name an operator: environment, else .env of this checkout, no default.
+REPO="$(operator_value CADS_BACKUP_REPO "$ENVFILE")"
+TO="$(operator_value CADS_RECOVERY_TO "$ENVFILE")"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 
-git clone -q --depth 1 "$REPO" "$WORK/r" 2>/dev/null || {
+if [ -z "$REPO" ]; then
+  log "ALARM: CADS_BACKUP_REPO ist nicht gesetzt (Umgebung oder $ENVFILE)"
+  ALARM="CADS_BACKUP_REPO ist nicht gesetzt: die Frische der Sicherung ist UNGEPRUEFT."
+elif ! git clone -q --depth 1 "$REPO" "$WORK/r" 2>/dev/null; then
   log "ALARM: Backup-Repository nicht erreichbar ($REPO)"
   ALARM="Das Backup-Repository ist nicht erreichbar. Entweder fehlt der Zugang, oder es existiert nicht mehr."
-}
+fi
 
 if [ -z "${ALARM:-}" ]; then
   NEWEST=$(ls -1 "$WORK/r/snapshots"/*.tar.gz.gpg 2>/dev/null | sort | tail -1 || true)
@@ -70,7 +77,9 @@ fi
 log "ALARM: $ALARM"
 # Mail ueber denselben Weg wie die Wiederherstellungs-Mail; scheitert der Versand,
 # bleibt der Alarm wenigstens im Log und der Exit-Code ungleich 0.
-if [ -r "$ENVFILE" ]; then
+if [ -z "$TO" ]; then
+  log "Warnung: CADS_RECOVERY_TO ist nicht gesetzt (Umgebung oder $ENVFILE) -- der Alarm bleibt bei dieser Logzeile"
+elif [ -r "$ENVFILE" ]; then
   # `|| true`: a key absent from .env must reach the fallbacks below (Python's `SMTP_PORT or 465`,
   # the explicit error text), not end the script under `set -eo pipefail` (#946).
   SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)

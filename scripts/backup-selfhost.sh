@@ -30,9 +30,12 @@ umask 077
 
 # Nothing here names an operator: the backup repository has no default (required unless
 # --no-push); the other paths follow the invoking user's home and this checkout.
-REPO_SSH="${CADS_BACKUP_REPO:-}"
 PASSFILE="${CADS_BACKUP_PASSFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cads-backup/passphrase}"
 SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+# CADS_BACKUP_REPO: the environment, else docker/deploy/.env of this checkout -- one place, no crontab edit.
+REPO_SSH="$(operator_value CADS_BACKUP_REPO "$SRC/docker/deploy/.env")"
 CERT_DIRS="${CADS_CERT_DIRS:-$HOME/ct-certs}"
 WORK="${CADS_BACKUP_WORK:-/var/tmp/cads-backup}"
 KEEP="${CADS_BACKUP_KEEP:-7}"          # snapshots retained in the repo
@@ -49,7 +52,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "FEHLER: $*"; exit 1; }
 
-[ "$PUSH" -eq 0 ] || [ -n "$REPO_SSH" ] || die "CADS_BACKUP_REPO ist nicht gesetzt (Adresse des Backup-Repositories; es gibt keine Vorgabe)"
+[ "$PUSH" -eq 0 ] || [ -n "$REPO_SSH" ] || die "CADS_BACKUP_REPO ist nicht gesetzt (Umgebung oder $SRC/docker/deploy/.env; Adresse des Backup-Repositories, es gibt keine Vorgabe)"
 [ -r "$PASSFILE" ] || die "keine Passphrase unter $PASSFILE"
 command -v gpg >/dev/null || die "gpg fehlt"
 

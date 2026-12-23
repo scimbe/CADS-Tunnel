@@ -29,7 +29,7 @@ chmod +x "$T/bin/docker" "$T/bin/curl"
 
 run_watch() { # run_watch <metrics-datei>  -> Ausgabe in $T/out
   METFILE="$1" PATH="$T/bin:$PATH" CT_EDGE_WATCH_STATE="$T/state" CADS_TUNNEL_SRC="$T/src" \
-    CT_WATCH_SITES="" CT_WATCH_URLS="" CT_WATCH_SETTLE_SECS=1 bash "$HERE/edge-watch.sh" >"$T/out" 2>&1
+    CT_WATCH_ZONE=zone.example CT_WATCH_SITES="" CT_WATCH_URLS="" CT_WATCH_SETTLE_SECS=1 bash "$HERE/edge-watch.sh" >"$T/out" 2>&1
 }
 mkmet() { # mkmet <datei> <sekunden|->
   { echo "ct_edge_active_tunnels 1"
@@ -57,7 +57,18 @@ run_watch "$T/mold"
 check "Gauge fehlt (alter Edge): fehlende Pruefung wird gemeldet" grep -q "kennt 'ct_edge_leaf_cert_seconds_left' nicht" "$T/out"
 run_watch "$T/m90"
 CT_EDGE_CERT_MIN_DAYS=100 METFILE="$T/m90" PATH="$T/bin:$PATH" CT_EDGE_WATCH_STATE="$T/state" CADS_TUNNEL_SRC="$T/src" \
-  CT_WATCH_SITES="" CT_WATCH_URLS="" CT_WATCH_SETTLE_SECS=1 bash "$HERE/edge-watch.sh" >"$T/out" 2>&1
+  CT_WATCH_ZONE=zone.example CT_WATCH_SITES="" CT_WATCH_URLS="" CT_WATCH_SETTLE_SECS=1 bash "$HERE/edge-watch.sh" >"$T/out" 2>&1
 check "Schwelle per CT_EDGE_CERT_MIN_DAYS einstellbar" grep -q "Schwelle 100 Tage" "$T/out"
+
+# --- AP-07: die Zone ist kein Betreiberwert mit Vorgabe
+rm -f "$T/state/last-alarm"
+METFILE="$T/m90" PATH="$T/bin:$PATH" CT_EDGE_WATCH_STATE="$T/state" CADS_TUNNEL_SRC="$T/src" CT_WATCH_SETTLE_SECS=999999999 \
+  bash "$HERE/edge-watch.sh" >"$T/out" 2>&1
+check "Zone weder gesetzt noch in der .env: Alarm nennt CT_WATCH_ZONE und PORTAL_PUBLIC_HOST" grep -q "CT_WATCH_ZONE und PORTAL_PUBLIC_HOST sind nicht gesetzt" "$T/out"
+check "... und keine fremde Adresse wurde geprueft" bash -c '! grep -q "bunsenbrenner" "$1"' _ "$T/out"
+rm -f "$T/state/last-alarm"; mkdir -p "$T/src/docker/deploy"; echo "PORTAL_PUBLIC_HOST=portal.example" > "$T/src/docker/deploy/.env"
+METFILE="$T/m90" PATH="$T/bin:$PATH" CT_EDGE_WATCH_STATE="$T/state" CADS_TUNNEL_SRC="$T/src" CT_WATCH_SETTLE_SECS=999999999 CT_WATCH_SITES="" \
+  bash "$HERE/edge-watch.sh" >"$T/out" 2>&1   # SETTLE hoch: die Adressen selbst werden hier nicht abgefragt (kein Nachfass-Warten)
+check "Zone aus PORTAL_PUBLIC_HOST der .env: kein Alarm wegen fehlender Zone" bash -c '! grep -q "CT_WATCH_ZONE und PORTAL_PUBLIC_HOST sind nicht gesetzt" "$1"' _ "$T/out"
 
 echo; [ "$FAILS" -eq 0 ] && echo "alle Tests gruen" || { echo "$FAILS Test(s) fehlgeschlagen"; cat "$T/out" | head -20; exit 1; }

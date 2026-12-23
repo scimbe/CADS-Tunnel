@@ -78,7 +78,7 @@ trap cleanup EXIT
 [ -r "$PASSFILE" ] || die "keine Passphrase unter $PASSFILE — ohne sie ist der Snapshot unbrauchbar"
 command -v docker >/dev/null || die "docker fehlt"
 
-[ -n "$BACKUP_REPO" ] || die "CADS_BACKUP_REPO ist nicht gesetzt (Adresse des Backup-Repositories; es gibt keine Vorgabe)"
+[ -n "$BACKUP_REPO" ] || die "CADS_BACKUP_REPO ist nicht gesetzt (nur Umgebung: auf einer leeren Maschine gibt es noch keine .env; Adresse des Backup-Repositories, keine Vorgabe)"
 rm -rf "$WORK"; mkdir -p "$WORK"; chmod 700 "$WORK"
 log "Sicherungen holen"
 git clone -q --depth 1 "$BACKUP_REPO" "$WORK/backups" || die "clone des Backup-Repos fehlgeschlagen"

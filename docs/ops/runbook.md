@@ -125,18 +125,25 @@ one comes back as a default.
 | `CT_CP_DNS_EDGE_IP` | `compose.selfhost.yml`, `deploy-selfhost.sh` | `--frontdoor`; kept in `.env` (the edge's public IP, the target of auto-created tunnel hostnames) |
 | `ACME_EMAIL` | `deploy-selfhost.sh`, `issue-wildcard-cert.sh`, `authorize-pipeline.sh` | whenever a certificate is issued (not with `--skip-cert`); kept in `.env` |
 | `CT_CHANNEL_BROKER` | control plane (`main.rs`) | when `CT_BRIDGE_HOLDER_KEY`/`CT_BRIDGE_NOISE_KEY` are set; unset, the log names it and the bridge dialer stays off |
-| `CADS_BACKUP_REPO` | `backup-selfhost.sh` (not with `--no-push`), `restore-selfhost.sh` | always for a push and for a restore |
+| `CADS_BACKUP_REPO` | `backup-selfhost.sh`, `backup-verify.sh`, `backup-freshness-check.sh` (environment, else `docker/deploy/.env`); `restore-selfhost.sh` (environment only: an empty machine has no `.env`) | always for a push, a check and a restore |
+| `CADS_RECOVERY_TO` | `backup-verify.sh`, `backup-freshness-check.sh`, `edge-watch.sh`, `mail-recovery-bundle.sh` (environment, else `.env`) | the recipient of alarms; without it an alarm stays in the log |
+| `KC_SMTP_HOST`, `KC_SMTP_USER` | `compose.sso.yml` | Keycloak profile; the sender defaults to `no-reply@<PORTAL_PUBLIC_HOST>` |
+
+`edge-watch.sh` takes its zone from `CT_WATCH_ZONE`, else `PORTAL_PUBLIC_HOST` of the `.env`; `keycloak-theme-cache-check.sh`
+takes the realm from `KC`, else `auth.<PORTAL_PUBLIC_HOST>`. **Put the values in `docker/deploy/.env`**: the scripts read them
+from there when the environment lacks them, so no crontab has to change.
 
 The paths `CADS_BACKUP_PASSFILE` (`~/.config/cads-backup/passphrase`), `CADS_TUNNEL_SRC` (the checkout the script lives
 in), `CADS_CERT_DIRS` (`~/ct-certs`) and `CADS_CERT_PARENT` (`~`) now follow the invoking user instead of a fixed
 `/home/<name>`; a host that kept the old layout sets them explicitly.
 
-**Before this reaches an existing installation**, set each value explicitly there: put `CT_CP_DNS_EDGE_IP` and
-`ACME_EMAIL` into `docker/deploy/.env` (`PORTAL_PUBLIC_HOST` is already persisted by earlier deploys), `CT_CHANNEL_BROKER`
-into the control plane's environment if the bridge dialer is in use, and `CADS_BACKUP_REPO` into the cron environment of
-`backup-selfhost.sh`, `backup-verify.sh` and any restore. Snapshots taken before this change lack
-`CT_CP_DNS_EDGE_IP` in their `deploy.env`: `restore-selfhost.sh` checks that before it stops anything and names the
-value; pass it as an environment variable for that restore.
+**Before this reaches an existing installation, run the pre-flight — it is the first step:**
+`scripts/check-operator-values.sh` (read-only; it prints every missing value for the profile of
+`docker/deploy/.env` and exits 1 if any is missing; `--skip-cert` for a deploy without certificates, `--with-env` to count
+the calling shell). Enter what it names into `.env` (`CT_CHANNEL_BROKER` is read by the control plane from the
+environment the compose file forwards), run it again until it prints "nichts fehlt", then roll out. Snapshots taken before
+this change lack `CT_CP_DNS_EDGE_IP` in their `deploy.env`: `restore-selfhost.sh` checks that before it stops anything and
+names the value; pass it as an environment variable for that restore.
 
 **Backup and restore per profile.** The Keycloak dump belongs to a snapshot only when the deployment runs Keycloak:
 `backup-selfhost.sh` records `"keycloak": true|false` in `MANIFEST.json`, `backup-verify.sh` and `restore-selfhost.sh`
