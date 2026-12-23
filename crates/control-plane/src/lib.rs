@@ -9,6 +9,7 @@
 
 pub mod accounts;
 pub mod acme_broker;
+pub mod agent_key_issuer;
 pub mod alerts;
 pub mod edge_push;
 pub mod ai_usage;

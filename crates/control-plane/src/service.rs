@@ -118,7 +118,7 @@ struct IssueResp {
 ///
 /// #862: during a rotation the verify-only `CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS` is accepted too. Both
 /// comparisons always run (no short-circuit), so timing does not reveal which token matched.
-fn admin_token_ok(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
+pub(crate) fn admin_token_ok(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
     admin_token_ok_with(headers, expected, crate::key_rotation::previous_admin_token())
 }
 
@@ -7089,6 +7089,10 @@ const UNAUTH_WRITE_PATHS: &[&str] = &[
     // token issuance at all — one call did the work of a hundred. The test below
     // derives this pairing from the route table instead of trusting the list.
     "/enroll/issue-batch",
+    // scimbe/ct-agent#524: binds an agent key to a routing token. Has its own always-on
+    // per-source and per-token limiters (`agent_key_issuer`); listed here because it is an
+    // unauthenticated writer and the route-table test insists on one list.
+    "/agent-key/bind",
     // ct-wrap: a redemption request and a member's status report are deposited without an
     // account (`crate::wrap`). Both are bounded per channel inside the store; this bounds
     // them per source as well.
@@ -7196,6 +7200,8 @@ pub fn persistent_control_plane_router(
     // itself, this has no fail-closed startup requirement of its own, so it doesn't
     // need to be threaded in from `main.rs` the way `admin` does.
     let admin_audit = Arc::new(crate::audit_log::SqliteAuditLog::open(db_path)?);
+    // scimbe/ct-agent#524: the agent-key binding issuer (graceful: unset = issuing off).
+    let agent_key_issuer = crate::agent_key_issuer::AgentKeyIssuer::from_env().map(Arc::new);
     // ADR-0025 Decision 4: the onboarded-zone registry, opened the same way
     // every other store in this function is (from `db_path`).
     let managed_domains = Arc::new(crate::storage::SqliteManagedDomains::open(db_path)?);
@@ -7621,6 +7627,13 @@ pub fn persistent_control_plane_router(
                 topologies.clone(),
             ))
         })
+        // scimbe/ct-agent#524: agent-key bindings -- the agent-facing enrolment endpoints and
+        // the owner's reset page. Absent (404) unless CT_CP_AGENT_BINDING_ISSUER_KEY is set.
+        .merge(match &agent_key_issuer {
+            Some(issuer) => crate::agent_key_issuer::agent_key_router(issuer.clone(), tunnels.clone(), Some(admin_audit.clone()))
+                .merge(crate::agent_key_issuer::agent_key_portal_router(session_key, tunnels.clone(), Some(admin_audit.clone()))),
+            None => Router::new(),
+        })
         .merge(pki)
         // /install.sh + /install.ps1 now just redirect to ct-agent's own setup
         // scripts (#75 IS3b originally, retired in installer.rs's doc comment);
@@ -7647,6 +7660,10 @@ pub fn persistent_control_plane_router(
             .merge(internal_channel_authorize_router(channels.clone(), topologies.clone(), admin_tok))
             // #327: the Edge's boot-time revoked-tokens fetch.
             .merge(internal_revoked_tokens_router(tunnels.clone(), admin_tok));
+        // scimbe/ct-agent#524: the issuer keys and reset floors the edges verify against.
+        if let Some(issuer) = &agent_key_issuer {
+            app = app.merge(crate::agent_key_issuer::internal_agent_key_router(issuer.clone(), tunnels.clone(), Some(admin_audit.clone()), admin_tok));
+        }
     }
     // Signature-authenticated grant status / operator revoke. Always mounted: the
     // signature is the credential, and these only read or restrict.
@@ -8120,6 +8137,11 @@ mod tests {
         // A form auto-submitted from a customer tunnel page (same-site, other origin).
         assert_eq!(send(Method::POST, "/portal/account/delete", &[("sec-fetch-site", "same-site")]).await, StatusCode::FORBIDDEN);
         assert_eq!(send(Method::POST, "/admin-ui/accounts/x/block", &[("sec-fetch-site", "cross-site")]).await, StatusCode::FORBIDDEN);
+        // scimbe/ct-agent#524: the owner's agent-key reset is a cookie-authenticated write under /portal.
+        assert_eq!(
+            send(Method::POST, "/portal/tunnels/abc/agent-key/reset", &[("sec-fetch-site", "same-site")]).await,
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(
             send(Method::POST, "/portal/account/delete", &[("origin", "https://evil.example.org"), ("host", "portal.example.org")]).await,
             StatusCode::FORBIDDEN

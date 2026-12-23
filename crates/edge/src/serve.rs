@@ -2578,29 +2578,48 @@ async fn serve_stream(
                 Ok(r) => r,
                 Err(_) => return Err("serve_connection: 'V' proof not completed within the admission deadline".into()),
             };
-            let proven = match proof {
-                Ok(proven) => proven,
+            // A proof that does not hold costs a registration only in `Enforce`: in `Log` it is
+            // admitted like an unproven one and counted under the real reason, so a tunnel that
+            // already shows proofs keeps working with an unknown issuer, a stale binding, a bad
+            // signature, a missing issuer key.
+            let (proven, failed) = match proof {
+                Ok(proven) => (Some(proven), None),
                 Err(reason) => {
-                    state.note_agent_key_violation(
-                        &token,
-                        reason,
-                        crate::state::AgentKeyAction::Refused,
-                        mode,
-                        Some(remote.ip()),
-                    );
-                    send.write_all(b"NO").await?;
-                    send.finish()?;
-                    return Ok(None);
+                    if state.agent_key_mode_for(&token) == crate::state::AgentKeyMode::Enforce {
+                        state.note_agent_key_violation(
+                            &token,
+                            reason,
+                            crate::state::AgentKeyAction::Refused,
+                            mode,
+                            Some(remote.ip()),
+                        );
+                        send.write_all(b"NO").await?;
+                        send.finish()?;
+                        return Ok(None);
+                    }
+                    (None, Some(reason))
                 }
             };
-            let admitted = state.register_with_candidate_checked(
-                token.clone(),
-                conn.clone(),
-                remote,
-                mode,
-                Some(proven),
-                Some(remote.ip()),
-            );
+            let was_proven = proven.is_some();
+            let admitted = match (proven, failed) {
+                (Some(proven), _) => state.register_with_candidate_checked(
+                    token.clone(),
+                    conn.clone(),
+                    remote,
+                    mode,
+                    Some(proven),
+                    Some(remote.ip()),
+                ),
+                (None, Some(reason)) => state.register_with_failed_proof(
+                    token.clone(),
+                    conn.clone(),
+                    remote,
+                    mode,
+                    reason,
+                    Some(remote.ip()),
+                ),
+                (None, None) => Err(crate::state::AgentKeyReason::BadProof),
+            };
             let (reg, removed) = match admitted {
                 Ok(pair) => pair,
                 Err(_reason) => {
@@ -2628,8 +2647,9 @@ async fn serve_stream(
             {
                 let mut th_buf = [0u8; 8];
                 let th = token_hex(&token, &mut th_buf);
+                let how = if was_proven { "proven key" } else { "proof failed, admitted in log mode" };
                 eprintln!(
-                    "ct-edge: agent registered (proven key) token={th} reg={reg} remote={remote:?}"
+                    "ct-edge: agent registered ({how}) token={th} reg={reg} remote={remote:?}"
                 );
             }
             Ok(Some((token, reg)))
@@ -5151,6 +5171,14 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                         }
                     });
                 }
+                // scimbe/ct-agent#524: issuer keys and reset floors for the agent-key proof; read at
+                // boot (bounded, fail-soft) so a restart does not forget a reset, then kept fresh.
+                if let crate::edge_mesh_client::AgentKeySync::Applied { issuers, floors, .. } =
+                    crate::edge_mesh_client::boot_agent_key_state(&cp_url, &tok, &state).await
+                {
+                    eprintln!("ct-edge: agent-key state from {cp_url}: {issuers} issuer key(s), {floors} tunnel floor(s)");
+                }
+                crate::edge_mesh_client::spawn_agent_key_sync(cp_url.clone(), tok, state.clone());
                 let hstate_cp_url = cp_url.clone();
                 // #983: opt-in signed heartbeat (CT_EDGE_HEARTBEAT_SIGN=off|dual|v2, default
                 // off = the unsigned heartbeat every deployed edge sends). Fail-soft: a bad
@@ -12276,8 +12304,9 @@ mod tests {
 
     /// Finding 6: the agent answers the challenge on its connection to a hostile
     /// edge, which relays the nonce it got from THIS edge. The signature covers the
-    /// other connection's exporter value, so this edge refuses -- on `Log` too,
-    /// where an `'A'` is admitted, because a failed `'V'` handshake never is.
+    /// other connection's exporter value, so this edge refuses it under `Enforce`
+    /// and counts it as `bad_proof`; under `Log` (scimbe/ct-agent#524) a failed proof
+    /// costs no registration -- it is admitted and counted, like every other reason.
     #[tokio::test]
     async fn agent_key_wire_049_v_proof_relayed_from_another_connection_refused() {
         for mode in [crate::state::AgentKeyMode::Enforce, crate::state::AgentKeyMode::Log] {
@@ -12296,19 +12325,72 @@ mod tests {
                 &to_edge, &token, &token, &issuer, &agent, issued_at, &on_victim,
             )
             .await;
-            assert_eq!(relayed, b"NO", "{mode:?}: a proof from another connection is refused");
-            assert!(!state.is_known(&token), "{mode:?}: nothing was registered");
+            let enforcing = mode == crate::state::AgentKeyMode::Enforce;
+            assert_eq!(
+                relayed,
+                if enforcing { &b"NO"[..] } else { &b"OK"[..] },
+                "{mode:?}: a proof from another connection is refused only when enforcing"
+            );
+            assert_eq!(state.is_known(&token), !enforcing, "{mode:?}");
             let hash = crate::state::agent_key_token_hash(&token);
             assert_eq!(
                 state.agent_key_violations_for(&hash, crate::state::AgentKeyReason::BadProof),
                 1
             );
             // The same proof over the connection's OWN binding is admitted: the
-            // refusal above is the binding, not the key or the binding's token.
+            // failure above is the binding, not the key or the binding's token.
             let (_ep_own, own) = agent_key_wire_049_client(addr, cert).await;
             let ack = agent_key_wire_049_register_v(&own, &token, &token, &issuer, &agent, issued_at)
                 .await;
             assert_eq!(ack, b"OK", "{mode:?}: the same agent on its own connection is in");
+        }
+    }
+
+    /// scimbe/ct-agent#524: a tunnel that already registers with proofs keeps working in `Log` mode
+    /// when the proof stops holding -- unknown issuer, a binding at or below the floor, a bad
+    /// signature, no issuer key at all -- each admitted at once and counted under its own reason;
+    /// the same under `Enforce` is refused.
+    #[tokio::test]
+    async fn agent_key_wire_524_log_mode_never_costs_a_registration_for_a_failed_proof() {
+        use crate::state::{AgentKeyMode, AgentKeyReason};
+        let issuer = agent_key_wire_049_issuer();
+        let other_issuer = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+        let agent = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let issued_at = unix_now() - 10;
+        for mode in [AgentKeyMode::Log, AgentKeyMode::Enforce] {
+            let enforcing = mode == AgentKeyMode::Enforce;
+            for (n, case) in ["unknown issuer", "stale binding", "missing issuer key", "bad signature"].iter().enumerate() {
+                let token = RoutingToken([40 + n as u8; 32]);
+                let state = agent_key_wire_049_state(mode, &issuer);
+                let (addr, cert, _edge) = agent_key_wire_049_edge(state.clone());
+                // It has been registering with proofs.
+                let (_ep0, c0) = agent_key_wire_049_client(addr, cert.clone()).await;
+                assert_eq!(agent_key_wire_049_register_v(&c0, &token, &token, &issuer, &agent, issued_at).await, b"OK");
+                let (_ep, conn) = agent_key_wire_049_client(addr, cert.clone()).await;
+                let (ack, reason) = match n {
+                    0 => (agent_key_wire_049_register_v(&conn, &token, &token, &other_issuer, &agent, issued_at).await, AgentKeyReason::BadBinding),
+                    1 => {
+                        state.merge_agent_key_floors(std::collections::HashMap::from([(
+                            crate::state::agent_key_token_hash(&token),
+                            crate::state::FloorNote { floor: issued_at + 5, seq: 1, sig: [0; 64] },
+                        )]));
+                        (agent_key_wire_049_register_v(&conn, &token, &token, &issuer, &agent, issued_at).await, AgentKeyReason::StaleBinding)
+                    }
+                    2 => {
+                        state.set_agent_key_policy(mode, std::collections::HashSet::new(), None, Vec::new());
+                        (agent_key_wire_049_register_v(&conn, &token, &token, &issuer, &agent, issued_at).await, AgentKeyReason::BadBinding)
+                    }
+                    _ => {
+                        // The proof signed over another connection's binding (a bad signature).
+                        let (_e2, elsewhere) = agent_key_wire_049_client(addr, cert.clone()).await;
+                        let wrong = crate::agent_key::channel_binding(&elsewhere).expect("exporter");
+                        (agent_key_wire_049_register_v_on(&conn, &token, &token, &issuer, &agent, issued_at, &wrong).await, AgentKeyReason::BadProof)
+                    }
+                };
+                let hash = crate::state::agent_key_token_hash(&token);
+                assert_eq!(ack, if enforcing { &b"NO"[..] } else { &b"OK"[..] }, "{mode:?} / {case}");
+                assert_eq!(state.agent_key_violations_for(&hash, reason), 1, "{mode:?} / {case}: counted under its reason");
+            }
         }
     }
 
@@ -12352,7 +12434,8 @@ mod tests {
 
     /// (e): a binding that names tunnel A, presented on tunnel B. The proof
     /// itself does not verify against the presented token, so this is refused
-    /// in BOTH modes -- Rolle 'V' is new wire no field Agent can reach.
+    /// under `Enforce`; under `Log` it is admitted and counted (#524: a failed
+    /// proof never costs a registration there).
     #[tokio::test]
     async fn agent_key_wire_049_v_binding_for_other_token_refused() {
         for mode in [
@@ -12375,11 +12458,21 @@ mod tests {
                 unix_now() - 10,
             )
             .await;
+            let enforcing = mode == crate::state::AgentKeyMode::Enforce;
             assert_eq!(
-                ack, b"NO",
+                ack,
+                if enforcing { &b"NO"[..] } else { &b"OK"[..] },
                 "mode {mode:?}: the binding names another tunnel"
             );
-            assert!(!state.is_known(&token_b), "mode {mode:?}");
+            assert_eq!(state.is_known(&token_b), !enforcing, "mode {mode:?}");
+            assert_eq!(
+                state.agent_key_violations_for(
+                    &crate::state::agent_key_token_hash(&token_b),
+                    crate::state::AgentKeyReason::BindingToken
+                ),
+                1,
+                "mode {mode:?}: counted under its real reason"
+            );
         }
     }
 

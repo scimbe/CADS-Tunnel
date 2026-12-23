@@ -7026,6 +7026,13 @@ fn tunnels_html(
             } else {
                 String::new()
             };
+            // scimbe/ct-agent#524: the bound agent key (fingerprint, reset). Owner-only; the
+            // page itself says "nothing bound" when no agent has enrolled.
+            let agent_key_section = if *owned {
+                format!(r#"<div class="row"><span class="k">Agent key:</span> <a href="/portal/tunnels/{id}/agent-key">show / reset</a></div>"#)
+            } else {
+                String::new()
+            };
             // Agent bridge (2026-09-01, llm2 proposal Phase 4): owner-only three-way
             // toggle, mirrors rename_section's inline-form shape immediately above.
             // Turning it on force-enables the login gate atomically (see
@@ -7080,7 +7087,7 @@ fn tunnels_html(
             format!(
                 r#"<div class="tunnel-card" data-search="{search_key}">
 <details class="tunnel-details"><summary class="row"><span class="v">{name}{host}{status_badge}</span></summary>
-{owner_actions}{bytes_line}{history_section}{tier}{login_gate}{share_section}{topology_section}{rename_section}{rest_bridge_section}{alert_section}{access_section}
+{owner_actions}{bytes_line}{history_section}{tier}{login_gate}{share_section}{topology_section}{rename_section}{agent_key_section}{rest_bridge_section}{alert_section}{access_section}
 </details></div>"#,
                 name = escape(&t.name),
             )
