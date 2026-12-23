@@ -2636,7 +2636,7 @@ fn admin_domains_page_html(
     if let Some(z) = platform_zone {
         known_zones.push(z);
     }
-    let known_zones_json = serde_json::to_string(&known_zones).unwrap_or_else(|_| "[]".to_string());
+    let known_zones_json = crate::portal::json_for_script(&known_zones);
 
     let body = format!(
         r#"<h1>Domains</h1>
@@ -3820,6 +3820,7 @@ fetch('/admin-ui/health').then(function(r){{return r.ok?r.json():Promise.reject(
  .catch(function(s){{ document.getElementById('health').innerHTML = '<div class="kpi msg err">could not load health (' + s + ')</div>'; }});
 fetch('/admin-ui/system').then(function(r){{return r.ok?r.json():Promise.reject(r.status);}})
  .then(function(s){{
+  function esc(v){{ return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }}
   function gb(bytes){{ return bytes == null ? null : (bytes / (1024*1024*1024)).toFixed(1) + ' GB'; }}
   function fmtUptime(secs){{
    if(secs == null) return '-';
@@ -3832,13 +3833,13 @@ fetch('/admin-ui/system').then(function(r){{return r.ok?r.json():Promise.reject(
   var diskPct = (s.disk_total_bytes && s.disk_available_bytes != null)
    ? Math.round(100 * (s.disk_total_bytes - s.disk_available_bytes) / s.disk_total_bytes) + '% used'
    : null;
-  var html = '<div class="kpi"><div class="label">Hostname</div><div class="value" style="font-size:1.1rem">' + (s.hostname || '-') + '</div></div>'
-   + '<div class="kpi"><div class="label">Kernel</div><div class="value" style="font-size:.95rem">' + (s.kernel || '-') + '</div></div>'
+  var html = '<div class="kpi"><div class="label">Hostname</div><div class="value" style="font-size:1.1rem">' + esc(s.hostname || '-') + '</div></div>'
+   + '<div class="kpi"><div class="label">Kernel</div><div class="value" style="font-size:.95rem">' + esc(s.kernel || '-') + '</div></div>'
    + '<div class="kpi"><div class="label">Host uptime</div><div class="value">' + fmtUptime(s.uptime_seconds) + '</div></div>'
    + '<div class="kpi"><div class="label">CPUs</div><div class="value">' + s.cpu_count + '</div></div>'
    + '<div class="kpi"><div class="label">Load (1/5/15m)</div><div class="value" style="font-size:1.15rem">' + (s.load_avg_1m != null ? s.load_avg_1m.toFixed(2) + ' / ' + s.load_avg_5m.toFixed(2) + ' / ' + s.load_avg_15m.toFixed(2) : '-') + '</div></div>'
    + '<div class="kpi"><div class="label">Memory' + (memPct ? ' (' + memPct + ')' : '') + '</div><div class="value">' + (gb(s.mem_available_bytes) || '-') + '<span class="unit">free of ' + (gb(s.mem_total_bytes) || '-') + '</span></div></div>'
-   + '<div class="kpi"><div class="label">Disk' + (diskPct ? ' (' + diskPct + ')' : '') + '</div><div class="value">' + (gb(s.disk_available_bytes) || '-') + '<span class="unit">free of ' + (gb(s.disk_total_bytes) || '-') + ' -- ' + (s.disk_mount || s.disk_path_checked) + '</span></div></div>';
+   + '<div class="kpi"><div class="label">Disk' + (diskPct ? ' (' + diskPct + ')' : '') + '</div><div class="value">' + (gb(s.disk_available_bytes) || '-') + '<span class="unit">free of ' + (gb(s.disk_total_bytes) || '-') + ' -- ' + esc(s.disk_mount || s.disk_path_checked) + '</span></div></div>';
   document.getElementById('hostSystem').innerHTML = html;
  }})
  .catch(function(s){{ document.getElementById('hostSystem').innerHTML = '<div class="kpi msg err">could not load host system info (' + s + ')</div>'; }});
@@ -3885,17 +3886,19 @@ git-ignored file, created directly on the server from your own local copy of the
     let fmt_cents = |c: u32| crate::pricing::gross_price_label(c, cfg.vat_mode);
     let cell = |v: Option<String>| v.unwrap_or_else(|| r#"<span class="help">-</span>"#.to_string());
 
-    let mut plans_js = String::from("[");
+    let mut plans: Vec<serde_json::Value> = Vec::new();
     let mut cols = String::new();
     // Free is always the first column -- it's not an Option<PaidTier>, it always exists.
     cols.push_str(&format!(
         r#"<th>Free</th>"#
     ));
-    plans_js.push_str(&format!(
-        r#"{{"name":"Free","price":"0 €/month","credits":"-","tunnels":{tunnels},"relay":"{relay} GB/month"}},"#,
-        tunnels = cfg.free.tunnels.map(|t| t.to_string()).unwrap_or_else(|| "-".to_string()),
-        relay = cfg.free.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string()),
-    ));
+    plans.push(serde_json::json!({
+        "name": "Free",
+        "price": "0 €/month",
+        "credits": "-",
+        "tunnels": cfg.free.tunnels.map(|t| t.to_string()).unwrap_or_else(|| "-".to_string()),
+        "relay": format!("{} GB/month", cfg.free.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string())),
+    }));
     let tiers: [(&str, &Option<crate::pricing::PaidTier>); 4] =
         [("Starter", &cfg.starter), ("Medium", &cfg.medium), ("Pro", &cfg.pro), ("Business", &cfg.business)];
     for (name, tier) in tiers {
@@ -3906,16 +3909,17 @@ git-ignored file, created directly on the server from your own local copy of the
             (None, Some(note)) => escape(note),
             (None, None) => "-".to_string(),
         };
-        plans_js.push_str(&format!(
-            r#"{{"name":"{name}","price":"{price}","credits":"{credits}","tunnels":"{tunnels}","relay":"{relay} GB/month"}},"#,
-            name = escape(name),
-            price = price.replace('"', "&quot;"),
-            credits = t.credits.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string()),
-            tunnels = t.tunnels.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string()),
-            relay = t.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string()),
-        ));
+        // `name`/`price` reach the page through `innerHTML`, so they stay HTML-escaped (the
+        // note already is); the JSON encoding itself is done by serde_json.
+        plans.push(serde_json::json!({
+            "name": escape(name),
+            "price": price.replace('"', "&quot;"),
+            "credits": t.credits.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string()),
+            "tunnels": t.tunnels.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string()),
+            "relay": format!("{} GB/month", t.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string())),
+        }));
     }
-    plans_js.push(']');
+    let plans_js = crate::portal::json_for_script(&plans);
 
     let mut rows = String::new();
     rows.push_str(&format!(
@@ -6495,6 +6499,9 @@ async fn add_grant(
     if grantee.is_empty() {
         return (StatusCode::BAD_REQUEST, "grantee required").into_response();
     }
+    if !crate::portal::is_safe_identifier(grantee) {
+        return (StatusCode::BAD_REQUEST, "malformed grantee").into_response();
+    }
     match st.tunnels.grant(&subject, &id, grantee) {
         Ok(()) => Redirect::to(&format!("/portal/tunnels/{id}/grants")).into_response(),
         Err(e) => grant_err(e),
@@ -6523,14 +6530,19 @@ fn grants_html(id: &str, grantees: &[String], email: Option<&str>) -> String {
         grantees
             .iter()
             .map(|g| {
-                format!(
-                    r#"<div class="row"><span class="v">{g}</span>
- <form class="inline" method="post" action="/portal/tunnels/{id}/grants/{ge}/delete">
-  <button class="sec" type="submit">Revoke</button></form></div>"#,
-                    g = escape(g),
-                    id = escape(id),
-                    ge = escape(g),
-                )
+                // The grantee goes into the action as ONE percent-encoded path segment, so a
+                // `/`, `?`, `#` or `..` in a stored value cannot redirect the Revoke click
+                // to another route. A value no encoding can express (`.`/`..`) is listed
+                // without a button rather than with a wrong one.
+                let revoke = match crate::portal::segment_url(&format!("/portal/tunnels/{}/grants/", escape(id)), g, "/delete") {
+                    Some(action) => format!(
+                        r#"
+ <form class="inline" method="post" action="{action}">
+  <button class="sec" type="submit">Revoke</button></form>"#
+                    ),
+                    None => String::new(),
+                };
+                format!(r#"<div class="row"><span class="v">{g}</span>{revoke}</div>"#, g = escape(g))
             })
             .collect::<String>()
     };
@@ -6784,11 +6796,15 @@ fn login_gate_html(id: &str, require_login: bool, allow_any_login: bool, login_a
         let items = login_allowlist
             .iter()
             .map(|email| {
+                let action = crate::portal::segment_url(&format!("/portal/tunnels/{id}/login-allowlist/"), email, "/remove");
                 let email = escape(email);
-                format!(
-                    r#"<li>{email} <form class="inline fade-out-submit" method="post" action="/portal/tunnels/{id}/login-allowlist/{email}/remove">
+                match action {
+                    Some(action) => format!(
+                        r#"<li>{email} <form class="inline fade-out-submit" method="post" action="{action}">
  <button class="sec" type="submit">Remove</button></form></li>"#
-                )
+                    ),
+                    None => format!("<li>{email}</li>"),
+                }
             })
             .collect::<String>();
         let empty_note = if login_allowlist.is_empty() {
@@ -6814,13 +6830,21 @@ fn login_gate_html(id: &str, require_login: bool, allow_any_login: bool, login_a
                     } else {
                         format!(r#" <span class="k">&mdash; {}</span>"#, escape(note))
                     };
+                    // The request's e-mail comes from an anonymous visitor: it is one
+                    // percent-encoded path segment in the Dismiss action.
+                    let dismiss = match crate::portal::segment_url(&format!("/portal/tunnels/{id}/access-requests/"), email, "/dismiss") {
+                        Some(action) => format!(
+                            r#"
+ <form class="inline fade-out-submit" method="post" action="{action}">
+  <button class="sec" type="submit">Dismiss</button></form>"#
+                        ),
+                        None => String::new(),
+                    };
                     format!(
                         r#"<li>{email_esc}{note_html}
  <form class="inline" method="post" action="/portal/tunnels/{id}/login-allowlist">
   <input type="hidden" name="email" value="{email_esc}">
-  <button class="sec" type="submit">Grant</button></form>
- <form class="inline fade-out-submit" method="post" action="/portal/tunnels/{id}/access-requests/{email_esc}/dismiss">
-  <button class="sec" type="submit">Dismiss</button></form></li>"#
+  <button class="sec" type="submit">Grant</button></form>{dismiss}</li>"#
                     )
                 })
                 .collect::<String>();
@@ -8005,6 +8029,13 @@ async fn login_allowlist_add_route(
     if email.is_empty() {
         return (StatusCode::BAD_REQUEST, "email required".to_string()).into_response();
     }
+    // An entry is an e-mail address or, for a machine client, the subject of its service-account
+    // token (no `@`; `gate_check` matches both against this list).
+    let acceptable =
+        if email.contains('@') { crate::portal::valid_email(email) } else { crate::portal::is_safe_identifier(email) };
+    if !acceptable {
+        return (StatusCode::BAD_REQUEST, "malformed email or service-account id".to_string()).into_response();
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -8559,12 +8590,16 @@ fn manage_channel_html(
         allowlist
             .iter()
             .map(|e| {
+                let action = crate::portal::segment_url(&format!("/portal/channels/{channel_hex}/manage/remove-allowlist/"), e, "");
                 let e = escape(e);
-                format!(
-                    r#"<div class="row"><span class="v">{e}</span>
- <span><form class="inline" method="post" action="/portal/channels/{channel_hex}/manage/remove-allowlist/{e}">
+                match action {
+                    Some(action) => format!(
+                        r#"<div class="row"><span class="v">{e}</span>
+ <span><form class="inline" method="post" action="{action}">
  <button class="danger" type="submit">Remove</button></form></span></div>"#
-                )
+                    ),
+                    None => format!(r#"<div class="row"><span class="v">{e}</span></div>"#),
+                }
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -17003,5 +17038,279 @@ mod tests {
         assert_eq!(seen.len(), 2, "header route first, then the URL-form fallback: {seen:?}");
         assert_eq!(seen[0].0, "/admin/revoke");
         assert_eq!(seen[1].0, format!("/admin/revoke/{tok}"));
+    }
+    // ---- URL path-segment hardening: values that come from users (an anonymous visitor
+    // for access requests) are percent-encoded in the form actions, so the click lands on
+    // the intended route whatever the value contains.
+
+    /// Every `action="..."` of `html`, resolved against `base` the way a browser does.
+    fn resolved_actions(html: &str, base: &str) -> Vec<url::Url> {
+        let base = url::Url::parse(base).unwrap();
+        html.split("action=\"")
+            .skip(1)
+            .map(|rest| base.join(rest.split('"').next().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// The values that must never change the target route.
+    const HOSTILE_VALUES: &[&str] = &[
+        "a/../../delete@example.com",
+        "a@example.com/../../../delete",
+        "x@y.z?next=/evil#frag",
+        "q%2Fr@example.com",
+        "a+b@example.com",
+        "a\\b@example.com",
+    ];
+
+    /// Asserts that `url` is exactly `{prefix}/<one segment that decodes to value>{suffix}`.
+    fn assert_targets(url: &url::Url, prefix: &[&str], value: &str, suffix: &[&str]) {
+        let segs: Vec<String> = url
+            .path_segments()
+            .unwrap()
+            .map(percent_decode)
+            .collect();
+        let mut want: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        want.push(value.to_string());
+        want.extend(suffix.iter().map(|s| s.to_string()));
+        assert_eq!(segs, want, "action {url} must target the intended route");
+        assert!(url.query().is_none() && url.fragment().is_none(), "no query/fragment smuggled into {url}");
+    }
+
+    fn percent_decode(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn login_gate_actions_stay_on_their_route_for_hostile_stored_emails() {
+        let list: Vec<String> = HOSTILE_VALUES.iter().map(|s| s.to_string()).collect();
+        let pending: Vec<(String, String, i64)> = HOSTILE_VALUES.iter().map(|s| (s.to_string(), String::new(), 1)).collect();
+        let html = login_gate_html("tun1", true, false, &list, &pending);
+        let urls = resolved_actions(&html, "https://portal.example/portal/tunnels");
+        for v in HOSTILE_VALUES {
+            let remove = urls.iter().filter(|u| u.path().ends_with("/remove")).collect::<Vec<_>>();
+            assert!(
+                remove.iter().any(|u| {
+                    let segs: Vec<String> = u.path_segments().unwrap().map(percent_decode).collect();
+                    segs == ["portal", "tunnels", "tun1", "login-allowlist", v, "remove"]
+                }),
+                "remove action for {v:?} missing or off-route: {remove:?}"
+            );
+            let dismiss = urls.iter().filter(|u| u.path().ends_with("/dismiss")).collect::<Vec<_>>();
+            assert!(
+                dismiss.iter().any(|u| {
+                    let segs: Vec<String> = u.path_segments().unwrap().map(percent_decode).collect();
+                    segs == ["portal", "tunnels", "tun1", "access-requests", v, "dismiss"]
+                }),
+                "dismiss action for {v:?} missing or off-route: {dismiss:?}"
+            );
+        }
+        for u in &urls {
+            assert!(u.query().is_none() && u.fragment().is_none(), "{u}");
+            assert!(
+                ["login-allowlist", "access-requests", "require-login", "allow-any-login"]
+                    .iter()
+                    .any(|r| u.path().starts_with(&format!("/portal/tunnels/tun1/{r}"))),
+                "every action stays under one of the section's own routes: {u}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_gate_never_renders_a_dot_segment_action() {
+        let list = vec![".".to_string(), "..".to_string(), "keep@example.com".to_string()];
+        let pending = vec![("..".to_string(), String::new(), 1)];
+        let html = login_gate_html("tun1", true, false, &list, &pending);
+        assert!(!html.contains("login-allowlist/./remove") && !html.contains("login-allowlist/../remove"), "{html}");
+        assert!(!html.contains("access-requests/../dismiss"), "{html}");
+        // Still visible, the ordinary row still removable.
+        assert!(html.contains("<li>..</li>"), "{html}");
+        assert!(html.contains("login-allowlist/keep%40example.com/remove"), "{html}");
+    }
+
+    #[test]
+    fn grants_actions_stay_on_their_route_for_hostile_stored_values() {
+        let grantees: Vec<String> = HOSTILE_VALUES.iter().chain(&["..", "."]).map(|s| s.to_string()).collect();
+        let html = grants_html("tun1", &grantees, None);
+        let urls = resolved_actions(&html, "https://portal.example/portal/tunnels/tun1/grants");
+        // The add form is the only other action.
+        let deletes: Vec<_> = urls.iter().filter(|u| u.path().ends_with("/delete")).collect();
+        assert_eq!(deletes.len(), HOSTILE_VALUES.len(), "dot-only rows get no button: {deletes:?}");
+        for (u, v) in deletes.iter().zip(HOSTILE_VALUES) {
+            assert_targets(u, &["portal", "tunnels", "tun1", "grants"], v, &["delete"]);
+        }
+        assert!(html.contains("<span class=\"v\">..</span>"), "dot-only grantee still listed");
+    }
+
+    #[tokio::test]
+    async fn revoking_a_grant_with_a_plus_and_an_encoded_slash_round_trips() {
+        let (app, tunnels) = test_app_with_tunnels();
+        post_form(&app, "/portal/tunnels", "alice", "name=web").await;
+        let id = first_id(&get(&app, "/portal/tunnels", Some("alice")).await.1);
+        for g in ["a+b@example.com", "x/y@example.com"] {
+            tunnels.grant("alice", &id, g).unwrap();
+        }
+        let (_s, html) = get(&app, &format!("/portal/tunnels/{id}/grants"), Some("alice")).await;
+        let urls = resolved_actions(&html, &format!("https://portal.example/portal/tunnels/{id}/grants"));
+        for u in urls.iter().filter(|u| u.path().ends_with("/delete")) {
+            assert_eq!(post_form(&app, u.path(), "alice", "").await, StatusCode::SEE_OTHER, "{u}");
+        }
+        assert!(tunnels.list_grants("alice", &id).unwrap().is_empty(), "both revoked through their rendered actions");
+    }
+
+    #[tokio::test]
+    async fn grant_and_login_allowlist_reject_unsafe_values() {
+        let (app, tunnels) = test_app_with_tunnels();
+        post_form(&app, "/portal/tunnels", "alice", "name=web").await;
+        let id = first_id(&get(&app, "/portal/tunnels", Some("alice")).await.1);
+        for bad in ["a%2Fb", "a%3Fb", "a%23b", "a%0Ab", "a%20b", "..%2F..", "a%25b", "a%3Cb", "a%22b", "a%5Cb"] {
+            assert_eq!(post_form(&app, &format!("/portal/tunnels/{id}/grants"), "alice", &format!("grantee={bad}")).await, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert!(tunnels.list_grants("alice", &id).unwrap().is_empty());
+        // A plain subject and an address with `+` are still accepted.
+        assert_eq!(post_form(&app, &format!("/portal/tunnels/{id}/grants"), "alice", "grantee=bob").await, StatusCode::SEE_OTHER);
+        assert_eq!(post_form(&app, &format!("/portal/tunnels/{id}/grants"), "alice", "grantee=a%2Bb%40example.com").await, StatusCode::SEE_OTHER);
+
+        let t = tunnels.create("alice", "site", Some("alice.example")).unwrap().created().unwrap();
+        let gate = login_gate_portal_router(KEY, tunnels.clone(), None);
+        for bad in ["a%2Fb%40c.d", "a%40b%3Fc", "a%40b%23c", "a%0A%40b.c", "sa%2F..%2Fx", "sa%23x", "%40b.c", "a%40", "a%40b%40c.d", "a%40b%2F..%2Fx"] {
+            assert_eq!(post_form(&gate, &format!("/portal/tunnels/{}/login-allowlist", t.id), "alice", &format!("email={bad}")).await, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert!(tunnels.login_allowlist_list("alice", &t.id).unwrap().unwrap_or_default().is_empty());
+        assert_eq!(
+            post_form(&gate, &format!("/portal/tunnels/{}/login-allowlist", t.id), "alice", "email=a%2Bb%40example.com").await,
+            StatusCode::SEE_OTHER
+        );
+        // The subject of a service-account token has no `@` and must stay addable.
+        assert_eq!(
+            post_form(&gate, &format!("/portal/tunnels/{}/login-allowlist", t.id), "alice", "email=sa-0123abcd").await,
+            StatusCode::SEE_OTHER
+        );
+        assert!(tunnels.email_allowed_for_hostname("alice.example", "sa-0123abcd").unwrap());
+    }
+
+    #[tokio::test]
+    async fn login_allowlist_remove_and_dismiss_decode_the_encoded_segment() {
+        let tunnels = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+        let t = tunnels.create("alice", "site", Some("alice.example")).unwrap().created().unwrap();
+        let gate = login_gate_portal_router(KEY, tunnels.clone(), None);
+        // Legacy rows that were stored before the stricter input check.
+        for e in ["a+b@example.com", "x/y@example.com", "q?r@example.com"] {
+            tunnels.login_allowlist_add("alice", &t.id, e, 1).unwrap();
+        }
+        tunnels.set_require_login("alice", &t.id, true).unwrap();
+        tunnels.record_access_request("alice.example", "r+s@example.com", "", 1).unwrap();
+        let list = tunnels.login_allowlist_list("alice", &t.id).unwrap().unwrap();
+        let pending = tunnels.pending_access_requests("alice", &t.id).unwrap().unwrap();
+        let html = login_gate_html(&t.id, true, false, &list, &pending);
+        let urls = resolved_actions(&html, "https://portal.example/portal/tunnels");
+        let mut n = 0;
+        for u in urls.iter().filter(|u| u.path().ends_with("/remove") || u.path().ends_with("/dismiss")) {
+            assert_eq!(post_form(&gate, u.path(), "alice", "").await, StatusCode::SEE_OTHER, "{u}");
+            n += 1;
+        }
+        assert_eq!(n, 4);
+        assert!(tunnels.login_allowlist_list("alice", &t.id).unwrap().unwrap().is_empty(), "all three legacy rows removed");
+        assert!(tunnels.pending_access_requests("alice", &t.id).unwrap().unwrap().is_empty(), "request dismissed");
+    }
+
+    #[tokio::test]
+    async fn channel_allowlist_remove_actions_stay_on_route_and_round_trip() {
+        let channels = Arc::new(crate::storage::SqliteChannelStore::open_in_memory().unwrap());
+        let ch = ct_common::channel::ChannelId([0x42; 32]);
+        channels.register_channel(&ch, &[0x43; 32], "alice").unwrap();
+        for e in ["a+b@example.com", "x/../../delete@example.com", "q?r#s@example.com", ".."] {
+            channels.allowlist_add(&ch, "alice", e, 1).unwrap();
+        }
+        let app = channel_claim_router(KEY, channels.clone(), None, Arc::new(crate::storage::SqliteLedger::open_in_memory().unwrap()), "https://portal.example", "/nonexistent/ct-edge-ca.der");
+        let ch_hex = hex(&ch.0);
+        let (_s, html) = get(&app, &format!("/portal/channels/{ch_hex}/manage"), Some("alice")).await;
+        let urls = resolved_actions(&html, &format!("https://portal.example/portal/channels/{ch_hex}/manage"));
+        let removes: Vec<_> = urls.iter().filter(|u| u.path().contains("/manage/remove-allowlist/")).collect();
+        assert_eq!(removes.len(), 3, "the dot-only row gets no button: {removes:?}");
+        for u in &removes {
+            assert_eq!(u.path_segments().unwrap().count(), 6, "one segment for the value: {u}");
+            assert_eq!(post_form(&app, u.path(), "alice", "").await, StatusCode::SEE_OTHER, "{u}");
+        }
+        assert_eq!(channels.allowlist_list(&ch, "alice").unwrap().unwrap(), vec!["..".to_string()], "only the unaddressable row remains, still listed");
+        let (_s, html) = get(&app, &format!("/portal/channels/{ch_hex}/manage"), Some("alice")).await;
+        assert!(html.contains("<span class=\"v\">..</span>"));
+    }
+
+    // ---- Inline JSON inside <script>, and the admin dashboard's innerHTML.
+
+    fn admin_session() -> crate::admin_identity::AdminSession {
+        crate::admin_identity::AdminSession { email: "admin@example.test".to_string(), is_super_admin: false }
+    }
+
+    /// The `{prefix}...;` JSON literal assigned in an inline script, parsed back.
+    fn script_json(html: &str, prefix: &str) -> (String, serde_json::Value) {
+        let start = html.find(prefix).unwrap_or_else(|| panic!("{prefix} missing")) + prefix.len();
+        let raw = html[start..].split(";\n").next().unwrap().to_string();
+        let v = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("not valid JSON ({e}): {raw}"));
+        (raw, v)
+    }
+
+    #[test]
+    fn known_zones_json_cannot_close_the_script_element() {
+        let zones = vec![
+            crate::storage::ManagedDomainRow { zone: "</script><img src=x onerror=alert(1)>".to_string(), added_by: None, added_at: 1, status: "active".to_string() },
+            crate::storage::ManagedDomainRow { zone: "a\u{2028}b\u{2029}c.example".to_string(), added_by: None, added_at: 1, status: "active".to_string() },
+        ];
+        let html = admin_domains_page_html(&admin_session(), &zones, &[], &[], Some("<!--platform"));
+        let (raw, v) = script_json(&html, "var CT_KNOWN_ZONES = ");
+        assert!(!raw.contains('<') && !raw.contains('\u{2028}') && !raw.contains('\u{2029}'), "{raw}");
+        assert_eq!(
+            v,
+            serde_json::json!(["</script><img src=x onerror=alert(1)>", "a\u{2028}b\u{2029}c.example", "<!--platform"]),
+            "the escapes read back as the original characters"
+        );
+    }
+
+    #[test]
+    fn pricing_plans_literal_is_valid_json_for_awkward_values() {
+        let cfg = crate::pricing::PricingConfig {
+            // No free-tier tunnel limit configured: used to render a bare `-` (a script syntax error).
+            business: Some(crate::pricing::PaidTier {
+                name: "Business",
+                price_cents: None,
+                credits: None,
+                tunnels: None,
+                relay_free_gb: None,
+                note: Some("back\\slash \"quoted\" </script> \u{2028} end".to_string()),
+                paddle_price_id: None,
+            }),
+            ..Default::default()
+        };
+        let html = admin_pricing_preview_page_html(&admin_session(), &cfg);
+        let (raw, v) = script_json(&html, "var PLANS = ");
+        assert!(!raw.contains('<') && !raw.contains('\u{2028}'), "{raw}");
+        let plans = v.as_array().unwrap();
+        assert_eq!(plans.len(), 2, "Free and Business: {raw}");
+        assert_eq!(plans[0]["tunnels"], "-");
+        // Rendered through innerHTML, so the note stays HTML-escaped exactly as before.
+        let price = plans[1]["price"].as_str().unwrap();
+        assert!(price.contains("back\\slash") && price.contains("&lt;/script&gt;"), "{price}");
+    }
+
+    #[test]
+    fn dashboard_escapes_host_system_values_before_innerhtml() {
+        let html = admin_dashboard_page_html(&admin_session());
+        for field in ["s.hostname || '-'", "s.kernel || '-'", "s.disk_mount || s.disk_path_checked"] {
+            assert!(html.contains(&format!("esc({field})")), "{field} must go through esc(): {html}");
+            assert!(!html.contains(&format!("+ ({field}) +")), "{field} concatenated raw");
+        }
+        assert!(html.contains("function esc(v)"), "the helper is defined next to its use");
     }
 }

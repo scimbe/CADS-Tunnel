@@ -2480,10 +2480,14 @@ async fn topology_share_add(
     Json(req): Json<ShareReq>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let owner = subject_of_topology(&state.session_key, &state.verifier, &headers)?;
+    let email = req.email.trim();
+    if !crate::portal::valid_email(email) {
+        return Err((StatusCode::BAD_REQUEST, "malformed email".to_string()));
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let ok = state
         .topologies
-        .share_add(&owner, &id, &req.email, now)
+        .share_add(&owner, &id, email, now)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if ok {
         Ok(StatusCode::OK)
@@ -2919,7 +2923,7 @@ const EDITOR_JS: &str = r#"
  // #107-complex: owner-only share management.
  var shareBtn=document.getElementById('shareBtn'),shareEmail=document.getElementById('shareEmail'),sharesEl=document.getElementById('shares');
  function addShareRow(email){if(!sharesEl)return;var s=document.createElement('span');s.className='sharee';s.textContent=email+' ';var btn=document.createElement('button');btn.className='unshare';btn.setAttribute('data-email',email);btn.setAttribute('aria-label','stop sharing with '+email);btn.textContent='×';btn.addEventListener('click',function(){unshare(email,s);});s.appendChild(btn);sharesEl.appendChild(s);}
- function unshare(email,el){fetch('/me/topologies/'+encodeURIComponent(tid)+'/share/'+encodeURIComponent(email)+'/remove',{method:'POST'}).then(function(r){if(r.ok){if(el&&el.remove)el.remove();say('unshared '+email);}else{fail('unshare failed',r);}}).catch(function(){say('unshare failed');});}
+ function unshare(email,el){if(email==='.'||email==='..'){say('this entry cannot be removed from the editor');return;}fetch('/me/topologies/'+encodeURIComponent(tid)+'/share/'+encodeURIComponent(email)+'/remove',{method:'POST'}).then(function(r){if(r.ok){if(el&&el.remove)el.remove();say('unshared '+email);}else{fail('unshare failed',r);}}).catch(function(){say('unshare failed');});}
  if(sharesEl){sharesEl.querySelectorAll('.unshare').forEach(function(btn){btn.addEventListener('click',function(){unshare(btn.getAttribute('data-email'),btn.closest('.sharee'));});});}
  if(shareBtn&&shareEmail){shareBtn.addEventListener('click',function(){var email=shareEmail.value.trim();if(!email){say('enter an email address');return;}fetch('/me/topologies/'+encodeURIComponent(tid)+'/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:email})}).then(function(r){if(r.ok){addShareRow(email);shareEmail.value='';say('shared with '+email);}else{fail('share failed',r);}}).catch(function(){say('share failed');});});}
 
@@ -4368,7 +4372,7 @@ async fn room_create(
 /// obvious garbage before it lands in the allow-list: one `@`, a non-empty local part
 /// and a domain part containing at least one `.`, total length bounded.
 pub(crate) fn plausible_email(email: &str) -> bool {
-    if email.is_empty() || email.len() > 254 {
+    if !crate::portal::valid_email(email) {
         return false;
     }
     match email.split_once('@') {
@@ -10284,6 +10288,54 @@ mod tests {
         let editor = get(format!("/me/topologies/{tid}/editor"), mallory_cookie).await.unwrap();
         let html = String::from_utf8_lossy(&to_bytes(editor.into_body(), 1 << 16).await.unwrap()).to_string();
         assert!(!html.contains("Tunnels linked here"), "a shared (non-owner) viewer never sees the owner's linked tunnels");
+    }
+
+    /// The share list takes an e-mail address only: nothing that could change a URL, a
+    /// form value or a log line, and the owner-side remove (one percent-encoded path
+    /// segment, `+` included) finds what the add stored. The editor's JS also never builds
+    /// a `.`/`..` path segment.
+    #[tokio::test]
+    async fn topology_share_validates_the_email_and_removes_a_plus_address_through_one_segment() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let session_key = b"test-session-key".as_slice();
+        let verifier = Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct"));
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+        let app = authed_topology_router(
+            topologies.clone(),
+            OidcVerifierHandle::new(Some(verifier)),
+            Arc::from(session_key),
+            Arc::new(SqliteChannelStore::open_in_memory().unwrap()),
+            Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap()),
+            None,
+        );
+        let cookie = format!("ct_portal_session={}", crate::portal::sign_session_for_test(session_key, "alice"));
+        let send = |method: &str, path: String, body: String| {
+            app.clone().oneshot(
+                Request::builder().method(method).uri(&path).header("content-type", "application/json").header("cookie", &cookie).body(Body::from(body)).unwrap(),
+            )
+        };
+        let created = send("POST", "/me/topologies".to_string(), String::new()).await.unwrap();
+        let tid = serde_json::from_slice::<TopologyCreatedResp>(&to_bytes(created.into_body(), 1 << 16).await.unwrap()).unwrap().id;
+
+        for bad in ["a/../b@example.test", "a@b.test?x=1", "a@b#c", "a b@example.test", "a\nb@example.test", "a%2Fb@example.test", "<a>@example.test", "no-at-sign", "@b.test", "a@"] {
+            let r = send("POST", format!("/me/topologies/{tid}/share"), serde_json::json!({ "email": bad }).to_string()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        assert!(topologies.shares_for("alice", &tid).unwrap().is_empty());
+
+        let ok = send("POST", format!("/me/topologies/{tid}/share"), serde_json::json!({ "email": " a+b@example.test " }).to_string()).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(topologies.shares_for("alice", &tid).unwrap(), vec!["a+b@example.test".to_string()], "trimmed, stored once");
+        let removed = send("POST", format!("/me/topologies/{tid}/share/a%2Bb%40example.test/remove"), String::new()).await.unwrap();
+        assert_eq!(removed.status(), StatusCode::OK, "the encoded `+` and `@` decode to the stored address");
+        assert!(topologies.shares_for("alice", &tid).unwrap().is_empty());
+
+        let editor = send("GET", format!("/me/topologies/{tid}/editor"), String::new()).await.unwrap();
+        let html = String::from_utf8_lossy(&to_bytes(editor.into_body(), 1 << 20).await.unwrap()).to_string();
+        assert!(html.contains("if(email==='.'||email==='..')"), "unshare() never builds a dot segment");
     }
 
     #[tokio::test]

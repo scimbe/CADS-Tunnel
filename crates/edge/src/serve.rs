@@ -138,7 +138,7 @@ async fn deliver_after_tcp_fallback_wait(
             // It always exists here: the name has just routed.
             let host = host.and_then(ct_common::normalize_hostname);
             let who = match &host {
-                Some(h) => format!("host '{h}' (token {th})"),
+                Some(h) => format!("host '{}' (token {th})", crate::sni::log_safe(h)),
                 None => format!("token {th}"),
             };
             let last_activity = state.connection_timing(token).1.map(|seen| now.saturating_sub(seen));
@@ -439,21 +439,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prepend<S> {
 /// which of the two very different causes (never authorized, vs. authorized-but-never-bound)
 /// actually applies -- without that, both looked identical to an operator reading logs.
 fn route_host_miss_reason(state: &EdgeState<Connection>, host: &str) -> String {
+    // `host` is peer-supplied (SNI): lookups use it as is, the message only the log-safe form.
+    let shown = crate::sni::log_safe(host);
     let Some(token) = state.authorized_token_for(host) else {
-        return format!("no tunnel registered for host '{host}' (not authorized either -- authorize-host never landed, or never granted)");
+        return format!("no tunnel registered for host '{shown}' (not authorized either -- authorize-host never landed, or never granted)");
     };
     let parked = state.tcp_parked_for(&token);
     let quic = state.registration_count(&token);
     if parked > 0 || quic > 0 {
         let mut tbuf = [0u8; 8];
         format!(
-            "no tunnel registered for host '{host}': hostname authorized for token {} ({parked} fallback \
+            "no tunnel registered for host '{shown}': hostname authorized for token {} ({parked} fallback \
              parked, {quic} QUIC registered, 0 bound hostnames) -- the agent never bound this hostname; \
              not running in browser mode?",
             token_hex(&token, &mut tbuf),
         )
     } else {
-        format!("no tunnel registered for host '{host}' (authorized, but no agent currently connected)")
+        format!("no tunnel registered for host '{shown}' (authorized, but no agent currently connected)")
     }
 }
 
@@ -543,7 +545,7 @@ where
             // genuinely empty" (0) from "pool had a slot but 1.5s wasn't enough to claim
             // it" (>0) -- two different failure shapes that read identically without this.
             let pool = state.tcp_parked_for(&token);
-            Err(format!("{e} — host {sni} — tcp_fallback_pool={pool}").into())
+            Err(format!("{e} — host {} — tcp_fallback_pool={pool}", crate::sni::log_safe(&sni)).into())
         }
     }
 }
@@ -631,7 +633,7 @@ where
             // Same reason as the SNI leg above: this is the level that knows the host.
             // #589: pool depth at give-up time, same reasoning as the SNI leg's twin.
             let pool = state.tcp_parked_for(&token);
-            Err(format!("{e} — host {host} — tcp_fallback_pool={pool}").into())
+            Err(format!("{e} — host {} — tcp_fallback_pool={pool}", crate::sni::log_safe(host)).into())
         }
     }
 }
@@ -786,6 +788,20 @@ where
     }
 }
 
+/// Whether a `Host` value (port already stripped, brackets kept) may be copied into the
+/// `Location` header of the `:80` redirect: a DNS name (letters, digits, `-`, `_`, `.`) or
+/// a bracketed IPv6 literal. Everything else -- control characters, whitespace, `@`, `/`,
+/// `\\`, `?`, `#`, `%` -- would let the client choose where the redirect points.
+fn redirect_host_valid(h: &str) -> bool {
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    if h.starts_with('[') {
+        return h.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '[' | ']' | ':' | '.'));
+    }
+    h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 async fn serve_http_redirect_inner<S>(mut inbound: S) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -826,6 +842,9 @@ where
         .and_then(|l| l.split(' ').nth(1))
         .filter(|t| t.starts_with('/'))
         .unwrap_or("/");
+    // The target and the Host are copied into the `Location` header: a control character
+    // (a bare `\n`, NUL, ...) in either would let the client shape the response.
+    let target_ok = !target.chars().any(|c| c.is_control());
     // Host header (case-insensitive), with any :port stripped (default to 443).
     let host = lines.find_map(|l| {
         let (k, v) = l.split_once(':')?;
@@ -839,11 +858,11 @@ where
         }
     });
     let resp = match host {
-        Some(h) => format!(
+        Some(h) if target_ok && redirect_host_valid(&h) => format!(
             "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://{h}{target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
-        // No Host header -> can't build an absolute HTTPS URL.
-        None => {
+        // No Host header (or an invalid Host / target) -> can't build an absolute HTTPS URL.
+        _ => {
             "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
         }
     };
@@ -2524,6 +2543,8 @@ pub async fn serve_connection(
             let mut host = vec![0u8; hlen];
             recv.read_exact(&mut host).await?;
             let host = std::str::from_utf8(&host).map_err(|_| "hostname is not valid UTF-8")?;
+            // The wire value is attacker-controlled and ends up in the log lines below.
+            let host_log = crate::sni::log_safe(host);
             let token = RoutingToken(token);
             // Hostname-ownership authorization (#23 BP4b): on a reachable :443,
             // refuse a bind the control plane hasn't authorized for this token —
@@ -2547,13 +2568,13 @@ pub async fn serve_connection(
                         let mut authorized_buf = [0u8; 8];
                         let authorized = token_hex(&authorized, &mut authorized_buf);
                         eprintln!(
-                            "ct-edge: refused hostname bind for '{host}': presented token={presented} \
+                            "ct-edge: refused hostname bind for '{host_log}': presented token={presented} \
                              does not match the authorized token={authorized} on file (#502, #639)"
                         );
                     }
                     None => {
                         eprintln!(
-                            "ct-edge: refused hostname bind for '{host}' (no authorization for this token \
+                            "ct-edge: refused hostname bind for '{host_log}' (no authorization for this token \
                              ({presented}) — authorize-host not yet landed, or never granted) (#502, #639)"
                         );
                     }
@@ -2574,7 +2595,7 @@ pub async fn serve_connection(
                         crate::state::HostBindRefusal::Revoked => "token revoked -- re-provision this agent",
                         crate::state::HostBindRefusal::BoundToDifferentToken => "already bound to a DIFFERENT token",
                     };
-                    eprintln!("ct-edge: refused hostname bind for '{host}': {why} (#502)");
+                    eprintln!("ct-edge: refused hostname bind for '{host_log}': {why} (#502)");
                     send.write_all(b"NO").await?;
                 }
             }
@@ -2901,16 +2922,18 @@ where
         // Same gates as the QUIC 'H' bind: authorization (#23 BP4b) + takeover-safe.
         if !state.host_bind_allowed(&host, &token) || state.register_host(&host, token.clone()).is_err() {
             edge_trace(format_args!(
-                "admit '{role_label}' token={} host={host} -> NO (host_bind_allowed/register_host refused)",
-                token_hex(&token, &mut th_buf)
+                "admit '{role_label}' token={} host={} -> NO (host_bind_allowed/register_host refused)",
+                token_hex(&token, &mut th_buf),
+                crate::sni::log_safe(&host)
             ));
             stream.write_all(b"NO").await?;
             stream.flush().await?;
             return Ok::<_, BoxError>(None);
         }
         edge_trace(format_args!(
-            "admit '{role_label}' token={} host={host} -> register_host OK, writing ack",
-            token_hex(&token, &mut th_buf)
+            "admit '{role_label}' token={} host={} -> register_host OK, writing ack",
+            token_hex(&token, &mut th_buf),
+            crate::sni::log_safe(&host)
         ));
         stream.write_all(b"OK").await?;
         stream.flush().await?;
@@ -3625,7 +3648,7 @@ where
                 let Some(token) = state.route_host(&host) else {
                     stream.write_all(b"NO").await?;
                     stream.flush().await?;
-                    return Err(format!("mesh-relay: no local route for '{host}'").into());
+                    return Err(format!("mesh-relay: no local route for '{}'", crate::sni::log_safe(&host)).into());
                 };
                 // #779 applies here too: the ingress edge relays blind (it does not know
                 // this tunnel's policy), so the owning edge is the one place to enforce
@@ -3634,7 +3657,7 @@ where
                     state.note_access_window_refused();
                     stream.write_all(b"NO").await?;
                     stream.flush().await?;
-                    return Err(format!("mesh-relay: access window closed for '{host}'").into());
+                    return Err(format!("mesh-relay: access window closed for '{}'", crate::sni::log_safe(&host)).into());
                 }
                 stream.write_all(b"OK").await?;
                 stream.flush().await?;
@@ -3807,7 +3830,7 @@ where
             .into()
         })??;
     if &ack != b"OK" {
-        return Err(format!("peer edge refused mesh-relay for '{host}'").into());
+        return Err(format!("peer edge refused mesh-relay for '{}'", crate::sni::log_safe(host)).into());
     }
 
     // This leg carries no routing token of OURS. We are the middle hop, and the peer edge
@@ -6784,6 +6807,59 @@ mod tests {
 
         conn.close(0u32.into(), b"done");
         let _ = server_task.await;
+    }
+
+    /// A peer-supplied SNI must not put control characters (log forging: a fake second
+    /// line, terminal escapes) into the miss message that is logged as the error.
+    #[test]
+    fn route_host_miss_reason_keeps_control_characters_out_of_the_message() {
+        let state = EdgeState::<Connection>::new();
+        let msg = route_host_miss_reason(&state, "a.test\nct-edge: refused hostname bind for 'b.test'\x1b[2J");
+        assert!(!msg.chars().any(|c| c.is_control()), "{msg:?}");
+        assert!(msg.contains("a.test\\u{a}ct-edge"), "escaped, not dropped: {msg}");
+        // A valid name is printed exactly as before.
+        assert!(route_host_miss_reason(&state, "ok.test").contains("host 'ok.test'"));
+    }
+
+    /// `:80` redirect: the Host and the target are copied into `Location`. A bare `\n`
+    /// (the head is split on CRLF only) used to reach the header block; a Host that is not
+    /// a name (`@`, `/`, `\\`, ...) used to pick the redirect's destination.
+    #[tokio::test]
+    async fn http_redirect_refuses_control_characters_and_invalid_hosts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn run(req: &[u8]) -> String {
+            let (mut b, e) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move { serve_http_redirect(e).await });
+            b.write_all(req).await.unwrap();
+            let mut r = Vec::new();
+            b.read_to_end(&mut r).await.unwrap();
+            srv.await.unwrap().unwrap();
+            String::from_utf8_lossy(&r).into_owned()
+        }
+        for bad in [
+            &b"GET / HTTP/1.1\r\nHost: a.test\nSet-Cookie: x=1\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a.test\x00\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: user@evil.test\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: evil.test/x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: evil.test\\@a.test\r\n\r\n",
+            b"GET /p\nSet-Cookie:x HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            b"GET /p\x7f HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        ] {
+            let text = run(bad).await;
+            assert!(text.starts_with("HTTP/1.1 400"), "{:?} -> {text:?}", String::from_utf8_lossy(bad));
+            assert!(!text.contains("Location"), "{text:?}");
+        }
+        // Valid names behave as before: plain, with port, uppercase kept, underscore, IPv6 literal.
+        for (host, want) in [
+            ("bunsenbrenner.org", "https://bunsenbrenner.org/x?y=1"),
+            ("example.test:80", "https://example.test/x?y=1"),
+            ("Mixed-Case.Example.test", "https://Mixed-Case.Example.test/x?y=1"),
+            ("a_b.test", "https://a_b.test/x?y=1"),
+            ("[::1]", "https://[::1]/x?y=1"),
+        ] {
+            let text = run(format!("GET /x?y=1 HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await;
+            assert!(text.starts_with("HTTP/1.1 308") && text.contains(&format!("Location: {want}\r\n")), "{host}: {text:?}");
+        }
     }
 
     /// #795: a `route_host` miss used to be a dead end, one bare message regardless of
