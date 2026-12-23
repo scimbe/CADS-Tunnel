@@ -791,10 +791,19 @@ async fn portal_logout(State(st): State<PortalState>) -> Response {
         Some(cfg) => Redirect::to(&cfg.end_session_redirect()).into_response(),
         None => Redirect::to("/portal").into_response(),
     };
-    for cookie in cleared_session_cookies(configured_cookie_domain().as_deref()) {
+    for cookie in portal_logout_cookies(configured_cookie_domain().as_deref()) {
         set_cookie(&mut resp, &cookie);
     }
     resp
+}
+
+/// What `/portal/logout` clears: the portal session, and the login gate's zone-wide session. It ends
+/// the identity-provider session that backs both; a gate cookie left behind kept the visitor signed in
+/// on every gated page after "log out" (a gated page cannot clear the HttpOnly cookie itself).
+fn portal_logout_cookies(domain: Option<&str>) -> Vec<String> {
+    let mut clears = cleared_session_cookies(domain);
+    clears.extend(domain.map(crate::gate::cleared_gate_session_cookie));
+    clears
 }
 
 fn sso_unconfigured() -> Response {
@@ -2853,6 +2862,15 @@ mod tests {
         let cookie = resp.headers().get("set-cookie").unwrap().to_str().unwrap();
         assert!(cookie.starts_with("ct_portal_session=;"), "session cookie cleared");
         assert!(cookie.contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn portal_logout_also_ends_the_gate_session_of_the_zone() {
+        let clears = portal_logout_cookies(Some(".example.test"));
+        assert!(clears.iter().any(|c| c.starts_with("ct_portal_session=;")), "{clears:?}");
+        let gate = clears.iter().find(|c| c.starts_with("ct_gate_session=;")).expect("gate session cleared");
+        assert!(gate.contains("Domain=.example.test;") && gate.contains("Max-Age=0"), "{gate}");
+        assert!(portal_logout_cookies(None).iter().all(|c| c.starts_with("ct_portal_session=;")), "no zone, no gate");
     }
 
     #[tokio::test]

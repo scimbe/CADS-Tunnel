@@ -1216,7 +1216,7 @@ fn gate_session_cookie_with_max_age(token: &str, domain: &str, max_age_secs: u64
 /// The same cookie with an immediate expiry -- `Domain=`/`Path=` MUST match
 /// [`gate_session_cookie`] exactly, or the browser treats this as a
 /// *different* cookie and the original one survives untouched (#214-follow).
-fn cleared_gate_session_cookie(domain: &str) -> String {
+pub(crate) fn cleared_gate_session_cookie(domain: &str) -> String {
     format!("{GATE_SESSION_COOKIE}=; Domain={domain}; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax")
 }
 
