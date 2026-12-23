@@ -10631,9 +10631,12 @@ mod tests {
             client_half: tokio::io::DuplexStream,
             req: ChannelJoinRequest,
             holder: SigningKey,
+            marked: bool,
         ) -> Vec<u8> {
             let mut c = client_half;
-            c.write_all(&[crate::channel_broker::PHASE_PREAMBLE_MAGIC, 0x01]).await.expect("preamble");
+            if marked {
+                c.write_all(&[crate::channel_broker::PHASE_PREAMBLE_MAGIC, 0x01]).await.expect("preamble");
+            }
             let rb = req.encode();
             c.write_all(&(rb.len() as u16).to_be_bytes()).await.expect("len");
             c.write_all(&rb).await.expect("req");
@@ -10671,7 +10674,7 @@ mod tests {
 
             let (client_half, server_half) = tokio::io::duplex(16 * 1024);
             let edge_b = tokio::spawn(marked_stream_member_edge_arm(server_half, chan, shared.clone()));
-            let b_ack = tokio::spawn(rendezvous_stream_client(client_half, req_b, holder_b));
+            let b_ack = tokio::spawn(rendezvous_stream_client(client_half, req_b, holder_b, true));
 
             let ack_a = within("ack a", recv_a.read_to_end(512)).await.expect("ack a");
             assert_eq!(
@@ -10706,7 +10709,7 @@ mod tests {
 
             let (client_half, server_half) = tokio::io::duplex(16 * 1024);
             let edge_a = tokio::spawn(marked_stream_member_edge_arm(server_half, chan, shared.clone()));
-            let a_ack = tokio::spawn(rendezvous_stream_client(client_half, req_a, holder_a));
+            let a_ack = tokio::spawn(rendezvous_stream_client(client_half, req_a, holder_a, true));
             wait_until("the :443 member parks in the shared pairer", || shared.lock().unwrap().len() == 1).await;
             assert_eq!(within("edge arm", edge_a).await.expect("edge task"), Ok(false), "first arrival parks");
 
@@ -10722,6 +10725,36 @@ mod tests {
             assert_eq!(l.quic_pairer.lock().unwrap().len(), 0);
             assert!(!l.old_completer_hit.load(Ordering::SeqCst));
             wait_until("the pair left the shared pairer", || shared.lock().unwrap().len() == 0).await;
+            l.driver.abort();
+        }
+
+        #[tokio::test]
+        async fn a_legacy_unmarked_443_member_pairs_with_a_quic_rendezvous_member_by_ack_then_close_1251() {
+            // A `:443` client without the phase preamble (pre-v0.4.14) parks Unmarked, which the
+            // phase rule alone would SPLICE against a rendezvous member. The QUIC rendezvous member
+            // has no session leg, so the pair must still end ack-then-close on both sides (the
+            // #495-U1 EndpointSwap rule) -- never a splice on a fresh bi-stream of the `:4435` leg.
+            let chan = [0xA9u8; 32];
+            let shared = new_shared_channel_pairer();
+            let l = spawn_loop(chan, ParkPhase::Rendezvous, Some(shared.clone()));
+            let holder_a = holder_sk(0xA9); // QUIC
+            let holder_b = holder_sk(0xAA); // :443, unmarked
+            let req_a = request(chan, &holder_a, Direction::Initiate, "203.0.113.1:7001");
+            let req_b = request(chan, &holder_b, Direction::Accept, "relay-only");
+            let client_a = build_client_endpoint(l.cert.clone()).expect("client a");
+            let src_a = client_a.local_addr().expect("a local");
+            let conn_a = within("connect a", client_a.connect(l.addr, "localhost").expect("cfg")).await.expect("conn a");
+            let mut recv_a = quic_join_no_ack(&conn_a, &req_a, &holder_a).await;
+            wait_until("QUIC rendezvous member parks in the shared pairer", || shared.lock().unwrap().len() == 1).await;
+            let (client_half, server_half) = tokio::io::duplex(16 * 1024);
+            let edge_b = tokio::spawn(marked_stream_member_edge_arm(server_half, chan, shared.clone()));
+            let b_ack = tokio::spawn(rendezvous_stream_client(client_half, req_b, holder_b, false));
+            let ack_a = within("ack a", recv_a.read_to_end(512)).await.expect("ack a");
+            assert_eq!(String::from_utf8_lossy(&ack_a), format!("OK relay-only r={src_a} sp=0"));
+            let ack_b = within("ack b", b_ack).await.expect("b client");
+            assert_eq!(String::from_utf8_lossy(&ack_b), "OK 203.0.113.1:7001 r=203.0.113.2:2222 sp=0\n");
+            conn_a.close(0u32.into(), b"done");
+            assert_eq!(within("edge arm", edge_b).await.expect("edge task"), Ok(true));
             l.driver.abort();
         }
 
@@ -10794,7 +10827,7 @@ mod tests {
             wait_until("QUIC member parks natively", || l.quic_pairer.lock().unwrap().len() == 1).await;
             let (client_half, server_half) = tokio::io::duplex(16 * 1024);
             let edge_b = tokio::spawn(marked_stream_member_edge_arm(server_half, chan, shared.clone()));
-            let _b = tokio::spawn(rendezvous_stream_client(client_half, req_b, holder_b));
+            let _b = tokio::spawn(rendezvous_stream_client(client_half, req_b, holder_b, true));
             assert_eq!(within("edge arm", edge_b).await.expect("edge task"), Ok(false), ":443 member parks, no pair");
             assert_eq!(shared.lock().unwrap().len(), 1);
             assert_eq!(l.quic_pairer.lock().unwrap().len(), 1);
