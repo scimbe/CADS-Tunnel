@@ -444,6 +444,15 @@ its own. `cross_family` is ordinary dual-stack.\n\
         crate::source_guard::unadmitted_now(),
         crate::source_guard::quic_retries_sent()
     ));
+    out.push_str(
+        "# HELP ct_edge_deferred_writes_dropped_total Session-history and audit-log writes dropped \
+         because their writer thread was too far behind (a registration flood); accepted writes are \
+         never lost or reordered.\n\
+         # TYPE ct_edge_deferred_writes_dropped_total counter\n",
+    );
+    for (store, n) in crate::blocking_writer::dropped_totals() {
+        out.push_str(&format!("ct_edge_deferred_writes_dropped_total{{store=\"{store}\"}} {n}\n"));
+    }
     // Which of those rows can actually fail /healthz. Without it, the two rows above are
     // ambiguous in the direction that matters: an operator seeing "expected but never seen"
     // cannot tell whether the container is about to restart itself or whether nothing at all

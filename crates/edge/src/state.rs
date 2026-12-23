@@ -1152,6 +1152,10 @@ pub struct EdgeState<H> {
     /// Set once at boot via [`set_tunnel_history`](Self::set_tunnel_history).
     /// `RwLock`: read on every register/teardown and by the flush loop, written once.
     tunnel_history: RwLock<Option<std::sync::Arc<crate::tunnel_history::SqliteTunnelHistory>>>,
+    /// Set by [`set_tunnel_history_deferred`](Self::set_tunnel_history_deferred): every write to
+    /// the store then goes through one ordered writer thread instead of running inline (on an
+    /// async worker, under `registration_lock`). `None` = inline writes (tests).
+    history_writer: RwLock<Option<std::sync::Arc<crate::blocking_writer::BlockingWriter<crate::tunnel_history::HistoryOp>>>>,
     /// #776: per token, the `tunnel_bytes` value already written into the session
     /// history -- the flush loop and the close paths write only `tunnel_bytes -
     /// flushed_bytes` (the delta since the last flush) into the open session row,
@@ -1264,6 +1268,7 @@ impl<H: Clone> EdgeState<H> {
             connected_since: Mutex::new(HashMap::new()),
             last_seen: Mutex::new(HashMap::new()),
             tunnel_history: RwLock::new(None),
+            history_writer: RwLock::new(None),
             flushed_bytes: Mutex::new(HashMap::new()),
             registration_lock: Mutex::new(()),
             agent_key_counts: Mutex::new(HashMap::new()),
@@ -2299,12 +2304,45 @@ impl<H: Clone> EdgeState<H> {
     fn note_connected(&self, token: &RoutingToken, now: u64, transport: &'static str) {
         self.connected_since.lock_safe().entry(token.clone()).or_insert(now);
         self.last_seen.lock_safe().insert(token.clone(), now);
-        if let Some(history) = self.tunnel_history() {
+        if let Some(w) = self.history_writer() {
+            w.submit(crate::tunnel_history::HistoryOp::Open {
+                token_hex: crate::tunnel_history::routing_token_hex(token),
+                transport,
+                now: now as i64,
+            });
+        } else if let Some(history) = self.tunnel_history() {
             let hex = crate::tunnel_history::routing_token_hex(token);
             if let Err(e) = history.open_session(&hex, transport, now as i64) {
                 eprintln!("ct-edge: tunnel history: failed to open a session row: {e} (#776)");
             }
         }
+    }
+
+    /// Install the session history store AND move every write to it onto one ordered writer
+    /// thread (see [`crate::blocking_writer`]); reads (`tunnel_history()`) keep using the
+    /// store directly. Production boot uses this; tests use [`set_tunnel_history`] (inline).
+    pub fn set_tunnel_history_deferred(&self, history: std::sync::Arc<crate::tunnel_history::SqliteTunnelHistory>) {
+        let writer = std::sync::Arc::new(crate::tunnel_history::deferred_writer(history.clone()));
+        *self.history_writer.write_safe() = Some(writer);
+        self.set_tunnel_history(history);
+    }
+
+    fn history_writer(
+        &self,
+    ) -> Option<std::sync::Arc<crate::blocking_writer::BlockingWriter<crate::tunnel_history::HistoryOp>>> {
+        self.history_writer.read_safe().clone()
+    }
+
+    /// Wait until every history write submitted so far has been applied (shutdown, tests).
+    pub fn flush_history_writes(&self) {
+        if let Some(w) = self.history_writer() {
+            w.flush();
+        }
+    }
+
+    /// History writes dropped because the writer was too far behind (0 when inline).
+    pub fn history_writes_dropped(&self) -> u64 {
+        self.history_writer().map_or(0, |w| w.dropped())
     }
 
     /// #776: install the session history store (once, at boot). Every open/close/
@@ -2346,6 +2384,20 @@ impl<H: Clone> EdgeState<H> {
             return false;
         }
         let hex = crate::tunnel_history::routing_token_hex(token);
+        if let Some(w) = self.history_writer() {
+            // Queued in order ahead of any later close of the same row. Marked flushed only
+            // when accepted, so a dropped delta is retried next round.
+            let queued = w.submit(crate::tunnel_history::HistoryOp::Bytes {
+                token_hex: hex,
+                delta_in,
+                delta_out,
+                now: now as i64,
+            });
+            if queued {
+                self.flushed_bytes.lock_safe().insert(token.clone(), (cur_in, cur_out));
+            }
+            return queued;
+        }
         match history.add_session_bytes(&hex, delta_in, delta_out, now as i64) {
             Ok(written) => {
                 self.flushed_bytes.lock_safe().insert(token.clone(), (cur_in, cur_out));
@@ -2367,6 +2419,10 @@ impl<H: Clone> EdgeState<H> {
         let now = Self::wall_now();
         self.flush_token_bytes(&history, token, now);
         let hex = crate::tunnel_history::routing_token_hex(token);
+        if let Some(w) = self.history_writer() {
+            w.submit(crate::tunnel_history::HistoryOp::Close { token_hex: hex, now: now as i64, reason: reason.to_string() });
+            return;
+        }
         if let Err(e) = history.close_session(&hex, now as i64, reason) {
             eprintln!("ct-edge: tunnel history: failed to close a session row: {e} (#776)");
         }
@@ -2427,7 +2483,16 @@ impl<H: Clone> EdgeState<H> {
                 continue;
             }
             let hex = crate::tunnel_history::routing_token_hex(&token);
-            match history.open_session_exists(&hex) {
+            if let Some(w) = self.history_writer() {
+                // No SQLite under the registration lock: the writer closes the row if one
+                // is open (close_session is a no-op otherwise), in order with its other work.
+                w.submit(crate::tunnel_history::HistoryOp::Close {
+                    token_hex: hex,
+                    now: seen.unwrap_or(now) as i64,
+                    reason: "idle-evicted".to_string(),
+                });
+            } else {
+                match history.open_session_exists(&hex) {
                 Ok(true) => {
                     let closed_at = seen.unwrap_or(now) as i64;
                     if let Err(e) = history.close_session(&hex, closed_at, "idle-evicted") {
@@ -2436,6 +2501,7 @@ impl<H: Clone> EdgeState<H> {
                 }
                 Ok(false) => {}
                 Err(e) => eprintln!("ct-edge: tunnel history: open-row lookup failed during eviction: {e} (#776)"),
+                }
             }
             self.tunnel_bytes.lock_safe().remove(&token);
             self.last_seen.lock_safe().remove(&token);
@@ -5529,6 +5595,38 @@ mod tests {
 
     fn hex_of(t: &RoutingToken) -> String {
         crate::tunnel_history::routing_token_hex(t)
+    }
+
+    #[test]
+    fn deferred_history_keeps_sqlite_off_the_registration_path_and_keeps_order_16() {
+        let state = std::sync::Arc::new(EdgeState::<u32>::new());
+        let history = history_store();
+        state.set_tunnel_history_deferred(history.clone());
+        // A slow disk: the store's connection is busy. Registration, removal and revocation
+        // must not wait for it (they used to run the INSERT under `registration_lock`).
+        let held = history.hold_connection_for_test();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let st = state.clone();
+        std::thread::spawn(move || {
+            for n in 0..200u8 {
+                let t = token(n);
+                let id = st.register(t.clone(), n as u32);
+                st.remove_registration(&t, id);
+            }
+            st.revoke_token(&token(250));
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("registration path must not block on the history store");
+        drop(held);
+        state.flush_history_writes();
+        // Every open was applied before its close: 200 closed rows, none left open.
+        for n in 0..200u8 {
+            let rows = history.sessions_for(&hex_of(&token(n)), 10).unwrap();
+            assert_eq!(rows.len(), 1, "token {n}");
+            assert!(rows[0].disconnected_at.is_some(), "token {n}: close applied after open");
+        }
+        assert_eq!(state.history_writes_dropped(), 0);
     }
 
     #[test]

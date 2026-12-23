@@ -65,8 +65,27 @@ impl ConnTransport {
 /// SQLite-backed record of which source IP was observed on which accepted
 /// connection. See the module doc for scope/rationale.
 pub struct SqliteAuditLog {
-    conn: Mutex<Connection>,
+    conn: std::sync::Arc<Mutex<Connection>>,
+    /// Set by [`defer_writes`](Self::defer_writes): `record` then queues the row for one
+    /// writer thread instead of running the INSERT on the caller (an async worker).
+    deferred: std::sync::OnceLock<crate::blocking_writer::BlockingWriter<AuditRow>>,
 }
+
+/// One queued `record` call.
+pub struct AuditRow {
+    transport: &'static str,
+    ip: String,
+    now: i64,
+    token: Option<String>,
+    channel: Option<String>,
+    holder: Option<String>,
+}
+
+const AUDIT_INSERT: &str = "INSERT INTO conn_audit (ts, transport, source_ip, routing_token, channel_id, holder_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+/// How many audit rows may wait for the writer before new ones are dropped and counted.
+const AUDIT_QUEUE_CAPACITY: usize = 16_384;
 
 impl SqliteAuditLog {
     /// Open (creating if needed) a durable store at `path` on a tuned WAL connection.
@@ -95,7 +114,8 @@ impl SqliteAuditLog {
              CREATE INDEX IF NOT EXISTS idx_conn_audit_channel ON conn_audit (channel_id);",
         )?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: std::sync::Arc::new(Mutex::new(conn)),
+            deferred: std::sync::OnceLock::new(),
         })
     }
 
@@ -112,12 +132,46 @@ impl SqliteAuditLog {
         channel: Option<&str>,
         holder: Option<&str>,
     ) -> rusqlite::Result<()> {
+        if let Some(w) = self.deferred.get() {
+            w.submit(AuditRow {
+                transport: transport.as_str(),
+                ip: ip.to_string(),
+                now,
+                token: token.map(str::to_owned),
+                channel: channel.map(str::to_owned),
+                holder: holder.map(str::to_owned),
+            });
+            return Ok(());
+        }
         self.conn.lock_safe().execute(
-            "INSERT INTO conn_audit (ts, transport, source_ip, routing_token, channel_id, holder_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            AUDIT_INSERT,
             params![now, transport.as_str(), ip.to_string(), token, channel, holder],
         )?;
         Ok(())
+    }
+
+    /// Move every later `record` onto one writer thread (idempotent). The INSERT then never
+    /// runs on an async worker; a full queue drops and counts the row
+    /// (`ct_edge_deferred_writes_dropped_total{store="audit_log"}`).
+    pub fn defer_writes(&self) {
+        let conn = self.conn.clone();
+        let _ = self.deferred.get_or_init(|| {
+            crate::blocking_writer::BlockingWriter::new("audit_log", AUDIT_QUEUE_CAPACITY, move |r: AuditRow| {
+                let res = conn
+                    .lock_safe()
+                    .execute(AUDIT_INSERT, params![r.now, r.transport, r.ip, r.token, r.channel, r.holder]);
+                if let Err(e) = res {
+                    eprintln!("ct-edge: audit-log record failed: {e} (#603)");
+                }
+            })
+        });
+    }
+
+    /// Wait for queued rows to be written (shutdown, tests).
+    pub fn flush_writes(&self) {
+        if let Some(w) = self.deferred.get() {
+            w.flush();
+        }
     }
 
     /// Delete rows older than `cutoff` (unix seconds); returns the count removed.
@@ -144,6 +198,11 @@ impl SqliteAuditLog {
                 return Ok(total);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_connection_for_test(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
     }
 
     #[cfg(test)]
@@ -219,6 +278,21 @@ mod tests {
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn deferred_record_never_blocks_on_the_store_and_loses_nothing() {
+        let s = store();
+        s.defer_writes();
+        let held = s.hold_connection_for_test(); // a slow disk
+        let started = std::time::Instant::now();
+        for n in 0..500 {
+            s.record(ConnTransport::QuicRelayAgent, ip(203, 0, 113, 9), n, None, None, None).unwrap();
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "record returns without touching SQLite");
+        drop(held);
+        s.flush_writes();
+        assert_eq!(s.row_count().unwrap(), 500);
     }
 
     #[test]

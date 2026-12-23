@@ -156,6 +156,12 @@ impl SqliteTunnelHistory {
 
     /// Open an ephemeral in-memory store (tests, and the fallback when the configured
     /// path is not writable -- see [`open_with_fallback`]).
+    /// Test-only: hold the store's connection, like a slow disk would.
+    #[cfg(test)]
+    pub(crate) fn hold_connection_for_test(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }
@@ -856,6 +862,41 @@ pub fn open_with_fallback(path: &str) -> Option<(SqliteTunnelHistory, bool)> {
 
 pub(crate) use ct_common::time::now_secs_i64 as now_secs;
 
+/// One store operation handed to the deferred writer (see [`deferred_writer`]).
+pub enum HistoryOp {
+    Open { token_hex: String, transport: &'static str, now: i64 },
+    Close { token_hex: String, now: i64, reason: String },
+    Bytes { token_hex: String, delta_in: u64, delta_out: u64, now: i64 },
+}
+
+/// How many operations may wait for the writer thread before new ones are dropped (and
+/// counted). One registration is two to three operations.
+pub const DEFERRED_QUEUE_CAPACITY: usize = 16_384;
+
+/// A writer thread that applies [`HistoryOp`]s to `history` in submission order, so the
+/// receipt chain and the open/close pairing are what inline calls would have produced,
+/// but SQLite (and the receipt signing) never runs on an async worker or under the
+/// registration lock.
+pub fn deferred_writer(history: Arc<SqliteTunnelHistory>) -> crate::blocking_writer::BlockingWriter<HistoryOp> {
+    crate::blocking_writer::BlockingWriter::new("tunnel_history", DEFERRED_QUEUE_CAPACITY, move |op| match op {
+        HistoryOp::Open { token_hex, transport, now } => {
+            if let Err(e) = history.open_session(&token_hex, transport, now) {
+                eprintln!("ct-edge: tunnel history: failed to open a session row: {e} (#776)");
+            }
+        }
+        HistoryOp::Close { token_hex, now, reason } => {
+            if let Err(e) = history.close_session(&token_hex, now, &reason) {
+                eprintln!("ct-edge: tunnel history: failed to close a session row: {e} (#776)");
+            }
+        }
+        HistoryOp::Bytes { token_hex, delta_in, delta_out, now } => {
+            if let Err(e) = history.add_session_bytes(&token_hex, delta_in, delta_out, now) {
+                eprintln!("ct-edge: tunnel history: byte flush failed: {e} (#776)");
+            }
+        }
+    })
+}
+
 /// #776: the periodic flush + eviction task, spawned from `serve::run_edge` next to the
 /// audit retention loop. Every 60 s it (a) writes each token's byte delta since the last
 /// flush into its open session row, and (b) evicts from the in-memory maps every token
@@ -881,7 +922,14 @@ pub async fn run_tunnel_history_flush_loop<H: Clone + Send + Sync + 'static>(
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
                 let now = now_secs();
-                let (flushed, evicted) = state.flush_tunnel_history(now.max(0) as u64, idle_evict_secs);
+                // Off the async workers: the pass takes std locks (and, without a deferred
+                // writer, runs SQLite).
+                let st = state.clone();
+                let Ok((flushed, evicted)) =
+                    tokio::task::spawn_blocking(move || st.flush_tunnel_history(now.max(0) as u64, idle_evict_secs)).await
+                else {
+                    continue;
+                };
                 if evicted > 0 {
                     eprintln!(
                         "ct-edge: tunnel history flushed {flushed} token(s), evicted {evicted} idle token(s) \
@@ -889,24 +937,29 @@ pub async fn run_tunnel_history_flush_loop<H: Clone + Send + Sync + 'static>(
                     );
                 }
                 if ticks % PRUNE_EVERY_TICKS == 0 {
-                    let cutoff = now.saturating_sub(retention_secs);
-                    match history.prune_closed_older_than(cutoff) {
-                        Ok(n) if n > 0 => eprintln!(
-                            "ct-edge: tunnel-history retention pruned {n} closed session(s) older than {retention_secs}s (#776)"
-                        ),
-                        Ok(_) => {}
-                        Err(e) => eprintln!("ct-edge: tunnel-history retention sweep failed: {e} (#776)"),
-                    }
-                    if history.receipts_enabled() {
-                        if let Err(e) = history.emit_bytes_snapshots(now) {
-                            eprintln!("ct-edge: receipts: hourly bytes snapshot failed: {e} (#782)");
-                        }
-                        match history.prune_receipts_older_than(cutoff) {
-                            Ok(n) if n > 0 => eprintln!("ct-edge: receipts: retention pruned {n} receipt(s) (#782)"),
+                    // Hourly SQLite maintenance runs off the async workers.
+                    let history = history.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let cutoff = now.saturating_sub(retention_secs);
+                        match history.prune_closed_older_than(cutoff) {
+                            Ok(n) if n > 0 => eprintln!(
+                                "ct-edge: tunnel-history retention pruned {n} closed session(s) older than {retention_secs}s (#776)"
+                            ),
                             Ok(_) => {}
-                            Err(e) => eprintln!("ct-edge: receipts: retention sweep failed: {e} (#782)"),
+                            Err(e) => eprintln!("ct-edge: tunnel-history retention sweep failed: {e} (#776)"),
                         }
-                    }
+                        if history.receipts_enabled() {
+                            if let Err(e) = history.emit_bytes_snapshots(now) {
+                                eprintln!("ct-edge: receipts: hourly bytes snapshot failed: {e} (#782)");
+                            }
+                            match history.prune_receipts_older_than(cutoff) {
+                                Ok(n) if n > 0 => eprintln!("ct-edge: receipts: retention pruned {n} receipt(s) (#782)"),
+                                Ok(_) => {}
+                                Err(e) => eprintln!("ct-edge: receipts: retention sweep failed: {e} (#782)"),
+                            }
+                        }
+                    })
+                    .await;
                 }
                 ticks = ticks.wrapping_add(1);
             }
