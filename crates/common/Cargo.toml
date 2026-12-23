@@ -83,7 +83,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sy
 rcgen = { version = "0.13", features = ["zeroize"] }
 # Independent ML-KEM-768 and ML-DSA-65 implementations for the cross tests
 # (tests/ctwrap_cross.rs). Test-only; never part of a production or wasm32 build.
-ml-kem = { version = "=0.3.5" }
+ml-kem = { version = "=0.3.7" }
 ml-dsa = { version = "=0.1.3" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

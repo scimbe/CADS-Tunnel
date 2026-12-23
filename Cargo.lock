@@ -666,7 +666,7 @@ dependencies = [
  "libp2p-stream",
  "manifest-core",
  "quinn",
- "rand 0.8.7",
+ "rand 0.8.8",
  "rcgen",
  "reqwest",
  "ring",
@@ -724,7 +724,7 @@ dependencies = [
  "ml-dsa",
  "ml-kem",
  "quinn",
- "rand 0.8.7",
+ "rand 0.8.8",
  "rand_chacha 0.3.1",
  "rcgen",
  "rustls",
@@ -753,7 +753,7 @@ dependencies = [
  "jsonwebtoken",
  "r2d2",
  "r2d2_sqlite",
- "rand 0.8.7",
+ "rand 0.8.8",
  "reqwest",
  "rsa",
  "rusqlite",
@@ -796,7 +796,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "quinn",
- "rand 0.8.7",
+ "rand 0.8.8",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -2256,7 +2256,7 @@ dependencies = [
  "parking_lot",
  "pin-project",
  "quick-protobuf",
- "rand 0.8.7",
+ "rand 0.8.8",
  "rw-stream-sink",
  "thiserror 2.0.21",
  "tracing",
@@ -2334,7 +2334,7 @@ dependencies = [
  "hkdf",
  "multihash",
  "prost",
- "rand 0.8.7",
+ "rand 0.8.8",
  "sha2",
  "thiserror 2.0.21",
  "tracing",
@@ -2359,7 +2359,7 @@ dependencies = [
  "libp2p-swarm",
  "quick-protobuf",
  "quick-protobuf-codec",
- "rand 0.8.7",
+ "rand 0.8.8",
  "sha2",
  "smallvec",
  "thiserror 2.0.21",
@@ -2380,7 +2380,7 @@ dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm",
- "rand 0.8.7",
+ "rand 0.8.8",
  "smallvec",
  "socket2 0.5.10",
  "tokio",
@@ -2420,7 +2420,7 @@ dependencies = [
  "multiaddr",
  "multihash",
  "quick-protobuf",
- "rand 0.8.7",
+ "rand 0.8.8",
  "snow",
  "static_assertions",
  "thiserror 2.0.21",
@@ -2443,7 +2443,7 @@ dependencies = [
  "libp2p-tls",
  "quinn",
  "quinn-proto",
- "rand 0.8.7",
+ "rand 0.8.8",
  "ring",
  "rustls",
  "socket2 0.5.10",
@@ -2469,7 +2469,7 @@ dependencies = [
  "libp2p-swarm",
  "quick-protobuf",
  "quick-protobuf-codec",
- "rand 0.8.7",
+ "rand 0.8.8",
  "static_assertions",
  "thiserror 2.0.21",
  "tracing",
@@ -2486,7 +2486,7 @@ dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm",
- "rand 0.8.7",
+ "rand 0.8.8",
  "tracing",
 ]
 
@@ -2505,7 +2505,7 @@ dependencies = [
  "libp2p-identity",
  "libp2p-swarm-derive",
  "multistream-select",
- "rand 0.8.7",
+ "rand 0.8.8",
  "smallvec",
  "tokio",
  "tracing",
@@ -2747,9 +2747,9 @@ dependencies = [
 
 [[package]]
 name = "ml-kem"
-version = "0.3.5"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16c845dc1e952bf98a67f27a046bdeff42b5d99bd6594ea21dbe5b6d927bc305"
+checksum = "db23cb70644d33429056b818d723b97a1c4f830086d8240a6650c6e87331f7f1"
 dependencies = [
  "hybrid-array",
  "kem",
@@ -2956,7 +2956,7 @@ dependencies = [
  "num-integer",
  "num-iter",
  "num-traits",
- "rand 0.8.7",
+ "rand 0.8.8",
  "smallvec",
  "zeroize",
 ]
@@ -3432,9 +3432,9 @@ dependencies = [
 
 [[package]]
 name = "r2d2_sqlite"
-version = "0.37.0"
+version = "0.37.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d3cff2fda108496f77a43ecd8cb2e0e33a3957f9239c273ff649b401bb4085d"
+checksum = "a89832adb95bd6369b0bd49a854688cbb4053df4485b25b3faab3a4ede7ab86e"
 dependencies = [
  "r2d2",
  "rusqlite",
@@ -3443,9 +3443,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.8.7"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f6172bdec972074665ed81ed53b71da00bfc44b65a753cfde883ec4c702a1a"
+checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha 0.3.1",
@@ -4555,7 +4555,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "rand 0.8.7",
+ "rand 0.8.8",
  "sha1",
  "thiserror 1.0.69",
  "utf-8",
@@ -5125,7 +5125,7 @@ dependencies = [
  "nohash-hasher",
  "parking_lot",
  "pin-project",
- "rand 0.8.7",
+ "rand 0.8.8",
  "static_assertions",
 ]
 
