@@ -32,15 +32,17 @@ pub(crate) fn sha(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 /// `threshold` and `recovery` are reserved now because the id commits to them, and an id cannot
 /// be changed later. This build knows one owner key and no recovery path: a threshold other than
 /// 1 would mean the owner wants more than one signature, which this build would silently not
-/// ask for, so it refuses such a genesis ("newer version needed"). A recovery key adds a way
-/// to act that this build does not offer; it is carried and covered by the id, and unused.
+/// ask for, so it refuses such a genesis ("newer version needed"). The same holds for a
+/// recovery key: it would add a way to act that this build does not define, so a genesis that
+/// names one is refused until a version defines it. Both fields are in the encoding now so
+/// that ids made later can use them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Genesis {
     pub meta: Meta,
     pub owner: HybridPublicKey,
     /// How many owner signatures are needed. Always 1 in this version.
     pub threshold: u8,
-    /// Reserved: a key that may replace the owner key. Not used by this version.
+    /// Reserved: a key that may replace the owner key. Must be `None`: this version refuses a genesis that names one.
     pub recovery: Option<HybridPublicKey>,
     /// Random, chosen by the owner; two topologies of one owner differ by it.
     pub nonce: [u8; 32],
@@ -76,7 +78,8 @@ impl Genesis {
         if threshold != 1 {
             return Err(d.err_at("threshold", NEWER_VERSION));
         }
-        let recovery = if d.flag()? { Some(read_key(&mut d, "recovery")?) } else { None };
+        // A recovery key would add a way to act that this version does not define: refused until it is.
+        let recovery = if d.flag()? { return Err(d.err_at("recovery", NEWER_VERSION)) } else { None };
         let nonce = d.array::<32>()?;
         let meta = Meta::read_tail(&mut d, head)?;
         d.finish()?;

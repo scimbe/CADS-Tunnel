@@ -84,6 +84,8 @@ pub enum LeaseError {
     FromFuture,
     /// `valid_until` is not after `issued_at`, or the period is over 7 days.
     BadPeriod,
+    /// The renewal is not a delegation of the key and epoch that signed the head.
+    RenewalNotForTheHead,
     Expired,
 }
 
@@ -97,20 +99,39 @@ impl std::fmt::Display for LeaseError {
             LeaseError::NotTheHead => "freshness proof is not for the current head",
             LeaseError::FromFuture => "freshness proof is dated in the future",
             LeaseError::BadPeriod => "freshness proof has an impossible period",
-            LeaseError::Expired => "freshness proof has run out",
+            LeaseError::RenewalNotForTheHead => "issuer renewal is not for the key and epoch of the head",
+            LeaseError::Expired => "freshness proof has run out, or the issuer of the head has no delegation in force",
         })
     }
 }
 
 impl std::error::Error for LeaseError {}
 
+/// A valid proof: until when the head counts as current, and the state with the time advanced
+/// (keep it: the highest time seen is part of it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub until: u64,
+    pub state: ChainState,
+}
+
 /// Is `lease` a valid proof at `now` that the reader's head is current? On success returns the
-/// time at which the reader must stop treating the head as current (see the module text).
-/// A `now` below the highest time the state has seen is raised to it: a clock turned back does
-/// not make an old proof valid again.
-pub fn verify_lease(state: &ChainState, lease: &SignedLease, delegation: &SignedDelegation, now: u64) -> Result<u64, LeaseError> {
+/// time at which the reader must stop treating the head as current, and the advanced state.
+///
+/// A head counts as current only while **both** its lease signer and its issuer have a
+/// delegation in force: the end is the earliest of the signer's `valid_until`, the period the
+/// revision allows, the end of the lease key's delegation, and the end of the issuer's
+/// delegation (`state.current_until()`). `issuer_renewal` may extend the last: a delegation
+/// of the same key under the same epoch, signed by the owner (the owner renews instead of
+/// replacing the key). Without it, an issuer key whose delegation ran out stops the head being
+/// current; the owner or a new issuer then signs the next revision, or the owner a checkpoint.
+/// History is not affected: revisions are still checked as of their own place in the chain.
+///
+/// See [`ChainState::clock`] for how `now` is used: a clock a little behind what the state has
+/// seen does not revive an old proof, a clock far behind is taken as the truth.
+pub fn verify_lease(state: &ChainState, lease: &SignedLease, delegation: &SignedDelegation, issuer_renewal: Option<&SignedDelegation>, now: u64) -> Result<Verified, LeaseError> {
     let l = &lease.body;
-    let now = now.max(state.seen());
+    let now = state.clock(now);
     delegation.verify(state.genesis(), KeyRole::Lease, now).map_err(LeaseError::Delegation)?;
     if l.topology != state.id() {
         return Err(LeaseError::WrongTopology);
@@ -139,9 +160,17 @@ pub fn verify_lease(state: &ChainState, lease: &SignedLease, delegation: &Signed
     if l.valid_until - l.issued_at > MAX_LEASE_SECS {
         return Err(LeaseError::BadPeriod);
     }
-    let end = l.valid_until.min(l.issued_at.saturating_add(state.lease_secs().min(MAX_LEASE_SECS))).min(delegation.body.not_after);
+    let mut issuer_end = state.current_until();
+    if let Some(r) = issuer_renewal {
+        r.verify(state.genesis(), KeyRole::Issuer, now).map_err(LeaseError::Delegation)?;
+        if r.body.key.fingerprint() != *state.issuer() || r.body.epoch != state.epoch() {
+            return Err(LeaseError::RenewalNotForTheHead);
+        }
+        issuer_end = issuer_end.max(r.body.not_after);
+    }
+    let end = l.valid_until.min(l.issued_at.saturating_add(state.lease_secs().min(MAX_LEASE_SECS))).min(delegation.body.not_after).min(issuer_end);
     if now >= end {
         return Err(LeaseError::Expired);
     }
-    Ok(end)
+    Ok(Verified { until: end, state: state.advanced(now) })
 }

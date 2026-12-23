@@ -504,6 +504,10 @@ fn what_the_provider_reads_holds_no_names() {
 
 // ------------------------------------------------------------------------------ the lease
 
+fn vl(st: &ChainState, l: &SignedLease, d: &SignedDelegation, now: u64) -> Result<u64, LeaseError> {
+    verify_lease(st, l, d, None, now).map(|v| v.until)
+}
+
 fn lease_for(w: &World, st: &ChainState, seed: u8) -> (SignedLease, SignedDelegation) {
     let body = Lease { meta: Meta::default(), topology: w.genesis.id(), epoch: st.epoch(), number: st.number(), head: *st.head(), issued_at: NOW, valid_until: NOW + DAY };
     (SignedLease::sign(&key(seed), body, [6; 32]), deleg(w, KeyRole::Lease, 1, seed, st.epoch(), NOW + 365 * DAY))
@@ -514,47 +518,47 @@ fn a_lease_proves_the_head_for_a_time_and_nothing_more() {
     let w = world();
     let (_, s1) = first(&w);
     let (l, d) = lease_for(&w, &s1, 4);
-    assert_eq!(verify_lease(&s1, &l, &d, NOW + 10), Ok(NOW + DAY));
-    assert_eq!(verify_lease(&s1, &l, &d, NOW + DAY), Err(LeaseError::Expired));
+    assert_eq!(vl(&s1, &l, &d, NOW + 10), Ok(NOW + DAY));
+    assert_eq!(vl(&s1, &l, &d, NOW + DAY), Err(LeaseError::Expired));
     let ahead = SignedLease::sign(&key(4), Lease { issued_at: NOW + DAY, valid_until: NOW + 2 * DAY, ..l.body.clone() }, [6; 32]);
-    assert_eq!(verify_lease(&s1, &ahead, &d, NOW + 10), Err(LeaseError::FromFuture));
+    assert_eq!(vl(&s1, &ahead, &d, NOW + 10), Err(LeaseError::FromFuture));
 
     // The provider cannot lengthen it.
     let mut longer = l.clone();
     longer.body.valid_until += 30 * DAY;
-    assert_eq!(verify_lease(&s1, &longer, &d, NOW + DAY + 5), Err(LeaseError::BadSignature));
+    assert_eq!(vl(&s1, &longer, &d, NOW + DAY + 5), Err(LeaseError::BadSignature));
     // And a signer cannot write more than seven days.
     let body = Lease { valid_until: NOW + 8 * DAY, ..l.body.clone() };
     let too_long = SignedLease::sign(&key(4), body, [6; 32]);
-    assert_eq!(verify_lease(&s1, &too_long, &d, NOW), Err(LeaseError::BadPeriod));
+    assert_eq!(vl(&s1, &too_long, &d, NOW), Err(LeaseError::BadPeriod));
     let body = Lease { valid_until: NOW, ..l.body.clone() };
-    assert_eq!(verify_lease(&s1, &SignedLease::sign(&key(4), body, [6; 32]), &d, NOW), Err(LeaseError::BadPeriod));
+    assert_eq!(vl(&s1, &SignedLease::sign(&key(4), body, [6; 32]), &d, NOW), Err(LeaseError::BadPeriod));
 
     // A proof for the old head is of no use once there is a newer one.
     let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW).unwrap();
-    assert_eq!(verify_lease(&s2, &l, &d, NOW + 10), Err(LeaseError::NotTheHead));
+    assert_eq!(vl(&s2, &l, &d, NOW + 10), Err(LeaseError::NotTheHead));
     let renumbered = SignedLease::sign(&key(4), Lease { number: 5, ..l.body.clone() }, [6; 32]);
-    assert_eq!(verify_lease(&s1, &renumbered, &d, NOW + 10), Err(LeaseError::NotTheHead));
+    assert_eq!(vl(&s1, &renumbered, &d, NOW + 10), Err(LeaseError::NotTheHead));
     let mut forked = l.clone();
     forked.body.head = [2; 32];
     let forked = SignedLease::sign(&key(4), forked.body, [6; 32]);
-    assert_eq!(verify_lease(&s1, &forked, &d, NOW + 10), Err(LeaseError::NotTheHead));
+    assert_eq!(vl(&s1, &forked, &d, NOW + 10), Err(LeaseError::NotTheHead));
 
     // Signed by a key that holds the issuer role, not the lease role.
     let issuer_deleg = deleg(&w, KeyRole::Issuer, 1, 4, 1, NOW + DAY);
-    assert_eq!(verify_lease(&s1, &l, &issuer_deleg, NOW + 10), Err(LeaseError::Delegation(DelegationError::WrongRole)));
+    assert_eq!(vl(&s1, &l, &issuer_deleg, NOW + 10), Err(LeaseError::Delegation(DelegationError::WrongRole)));
     // Signed by a key the owner did not delegate.
     let stranger = SignedLease::sign(&key(8), l.body.clone(), [6; 32]);
-    assert_eq!(verify_lease(&s1, &stranger, &d, NOW + 10), Err(LeaseError::BadSignature));
+    assert_eq!(vl(&s1, &stranger, &d, NOW + 10), Err(LeaseError::BadSignature));
     // Another topology, another epoch.
     let mut b = l.body.clone();
     b.topology = TopologyId([3; 32]);
-    assert_eq!(verify_lease(&s1, &SignedLease::sign(&key(4), b, [6; 32]), &d, NOW + 10), Err(LeaseError::WrongTopology));
+    assert_eq!(vl(&s1, &SignedLease::sign(&key(4), b, [6; 32]), &d, NOW + 10), Err(LeaseError::WrongTopology));
     let mut b = l.body.clone();
     b.epoch = 0;
-    assert_eq!(verify_lease(&s1, &SignedLease::sign(&key(4), b, [6; 32]), &d, NOW + 10), Err(LeaseError::EpochNotCurrent));
+    assert_eq!(vl(&s1, &SignedLease::sign(&key(4), b, [6; 32]), &d, NOW + 10), Err(LeaseError::EpochNotCurrent));
     let old_epoch_deleg = deleg(&w, KeyRole::Lease, 1, 4, 0, NOW + DAY);
-    assert_eq!(verify_lease(&s1, &l, &old_epoch_deleg, NOW + 10), Err(LeaseError::EpochNotCurrent));
+    assert_eq!(vl(&s1, &l, &old_epoch_deleg, NOW + 10), Err(LeaseError::EpochNotCurrent));
 }
 
 // ------------------------------------------------------------ strict decoders and the fuzz
@@ -678,6 +682,7 @@ fn checkpoint_with(w: &World, owner_seed: u8, epoch: u64, at: &ChainState, snap:
         head: *at.head(),
         state_hash: snap.hash(),
         lease_secs: at.lease_secs(),
+        current_until: NOW + 365 * DAY,
         issued_at,
     };
     CheckpointBundle { checkpoint: SignedCheckpoint::sign(&key(owner_seed), body, [8; 32]), state: snap }
@@ -834,18 +839,88 @@ fn expect_refused_at(st: &ChainState, name: &str, b: &Bundle, now: u64, want: &C
 }
 
 #[test]
-fn a_clock_turned_back_does_not_revive_an_old_proof() {
+fn a_clock_a_little_behind_does_not_revive_a_proof_and_a_jump_ahead_does_not_pin_the_state() {
     let w = world();
     let (_, s0) = first(&w);
-    // The reader is shown the head at a time 3 days on.
-    let s1 = accept(&s0, &draft(&w, &s0).seal(), NOW + 3 * DAY).unwrap();
-    assert_eq!(s1.seen(), NOW + 3 * DAY);
-    // A later call with an earlier time does not take the highest time seen back.
-    let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW + 10).unwrap();
-    assert_eq!(s2.seen(), NOW + 3 * DAY);
+    // The head is shown to the reader a little after its proof ran out (the proof: NOW to NOW + 1 day).
+    let s1 = accept(&s0, &draft(&w, &s0).seal(), NOW + DAY + 3600).unwrap();
+    assert_eq!(s1.seen(), NOW + DAY + 3600);
     let (l1, d1) = lease_for(&w, &s1, 4);
-    // Then somebody feeds it the time of the proof.
-    assert_eq!(verify_lease(&s1, &l1, &d1, NOW + 10), Err(LeaseError::Expired), "the proof ran out at NOW + 1 day");
+    // A call with a time up to a day behind does not take the state's time back.
+    assert_eq!(vl(&s1, &l1, &d1, NOW + DAY - 100), Err(LeaseError::Expired));
+    let s2 = accept(&s1, &draft(&w, &s1).seal(), NOW + DAY + 60).unwrap();
+    assert_eq!(s2.seen(), NOW + DAY + 3600);
+    // Far behind (more than MAX_CLOCK_BACKSTEP_SECS), the caller's clock is the truth: the
+    // price of being able to recover. A clock that far back is not a glitch.
+    assert_eq!(vl(&s1, &l1, &d1, NOW + 10), Ok(NOW + DAY));
+    assert_eq!(s1.clock(NOW + DAY + 3600 - MAX_CLOCK_BACKSTEP_SECS), s1.seen());
+    assert_eq!(s1.clock(NOW + DAY + 3600 - MAX_CLOCK_BACKSTEP_SECS - 1), NOW + DAY + 3600 - MAX_CLOCK_BACKSTEP_SECS - 1);
+
+    // One call with a time 50 years ahead moves the state there ...
+    let far = NOW + 50 * 365 * DAY;
+    let pinned = accept(&s0, &draft(&w, &s0).seal(), far).unwrap();
+    assert_eq!(pinned.seen(), far);
+    // ... and the real time brings it back at the next call.
+    let back = accept(&pinned, &draft(&w, &pinned).seal(), NOW + 60).unwrap();
+    assert_eq!(back.seen(), NOW + 60);
+    // The advanced state is what verify_lease hands back.
+    let ok = verify_lease(&s1, &l1, &d1, None, NOW + 10).unwrap();
+    assert_eq!(ok.state.seen(), NOW + 10);
+}
+
+#[test]
+fn a_head_is_current_only_while_its_issuer_has_a_delegation_in_force() {
+    let w = world();
+    let (_, s0) = first(&w);
+    // Revision 1 was signed under a delegation of the issuer key that ends one hour after it.
+    let mut d = draft(&w, &s0);
+    d.delegation = deleg(&w, KeyRole::Issuer, 1, 2, 1, NOW + 3600);
+    let s1 = accept(&s0, &d.seal(), NOW).unwrap();
+    assert_eq!(s1.current_until(), NOW + 3600);
+    let (l, ld) = lease_for(&w, &s1, 4); // the signer wrote a day
+    assert_eq!(vl(&s1, &l, &ld, NOW + 10), Ok(NOW + 3600), "the proof ends with the issuer's delegation");
+    assert_eq!(vl(&s1, &l, &ld, NOW + 3600), Err(LeaseError::Expired));
+
+    // The owner renews the delegation of the same key and epoch: the head is current again.
+    let renewal = deleg(&w, KeyRole::Issuer, 1, 2, 1, NOW + 10 * DAY);
+    let v = verify_lease(&s1, &l, &ld, Some(&renewal), NOW + 7200).unwrap();
+    assert_eq!(v.until, NOW + DAY, "now the lease itself is what ends it");
+    // A renewal of another key, another epoch, one the owner did not sign, or one that ran out.
+    for (name, r, want) in [
+        ("another key", deleg(&w, KeyRole::Issuer, 1, 3, 1, NOW + 10 * DAY), LeaseError::RenewalNotForTheHead),
+        ("another epoch", deleg(&w, KeyRole::Issuer, 1, 2, 2, NOW + 10 * DAY), LeaseError::RenewalNotForTheHead),
+        ("not the owner's", deleg(&w, KeyRole::Issuer, 5, 2, 1, NOW + 10 * DAY), LeaseError::Delegation(DelegationError::NotSignedByOwner)),
+        ("ran out", deleg(&w, KeyRole::Issuer, 1, 2, 1, NOW + 7000), LeaseError::Delegation(DelegationError::Expired)),
+        ("lease role", deleg(&w, KeyRole::Lease, 1, 2, 1, NOW + 10 * DAY), LeaseError::Delegation(DelegationError::WrongRole)),
+    ] {
+        assert_eq!(verify_lease(&s1, &l, &ld, Some(&r), NOW + 7200).unwrap_err(), want, "{name}");
+    }
+
+    // The attack: the expired key back-dates a revision to the last second of its delegation.
+    // As a step of the chain it is valid when replayed days later ...
+    let later = NOW + 5 * DAY;
+    let mut d = draft(&w, &s1);
+    d.delegation = deleg(&w, KeyRole::Issuer, 1, 2, 1, NOW + 3600);
+    d.body.issued_at = NOW + 3600;
+    let s2 = accept(&s1, &d.seal(), later).expect("history is checked as of its place");
+    // ... but nobody can make it current: a proof signed days later is not enough.
+    let lease = SignedLease::sign(&key(4), Lease { meta: Meta::default(), topology: w.genesis.id(), epoch: 1, number: s2.number(), head: *s2.head(), issued_at: later, valid_until: later + DAY }, [6; 32]);
+    let lease_deleg = deleg(&w, KeyRole::Lease, 1, 4, 1, later + 30 * DAY);
+    assert_eq!(vl(&s2, &lease, &lease_deleg, later + 10), Err(LeaseError::Expired));
+
+    // After a checkpoint the owner states how long the head counts as current, and there is no issuer to renew.
+    let mut cp = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW + 5);
+    cp.checkpoint.body.current_until = NOW + 500;
+    cp.checkpoint = SignedCheckpoint::sign(&key(1), cp.checkpoint.body.clone(), [8; 32]);
+    let at = apply_checkpoint(&s1, &cp, NOW + 6).unwrap();
+    assert_eq!(at.current_until(), NOW + 500);
+    let (l2, ld2) = {
+        let body = Lease { meta: Meta::default(), topology: w.genesis.id(), epoch: 2, number: at.number(), head: *at.head(), issued_at: NOW, valid_until: NOW + DAY };
+        (SignedLease::sign(&key(4), body, [6; 32]), deleg(&w, KeyRole::Lease, 1, 4, 2, NOW + 365 * DAY))
+    };
+    assert_eq!(vl(&at, &l2, &ld2, NOW + 10), Ok(NOW + 500));
+    let r = deleg(&w, KeyRole::Issuer, 1, 2, 2, NOW + 10 * DAY);
+    assert_eq!(verify_lease(&at, &l2, &ld2, Some(&r), NOW + 10).unwrap_err(), LeaseError::RenewalNotForTheHead);
 }
 
 // ---------------------------------------------------------------------------- the lease
@@ -860,13 +935,13 @@ fn the_revision_limits_the_lease_and_the_lease_never_outlives_its_key() {
     assert_eq!(s1.lease_secs(), 3600);
     // The signer wrote a day; the revision allows an hour.
     let (l, d1) = lease_for(&w, &s1, 4);
-    assert_eq!(verify_lease(&s1, &l, &d1, NOW + 10), Ok(NOW + 3600));
-    assert_eq!(verify_lease(&s1, &l, &d1, NOW + 3600), Err(LeaseError::Expired));
+    assert_eq!(vl(&s1, &l, &d1, NOW + 10), Ok(NOW + 3600));
+    assert_eq!(vl(&s1, &l, &d1, NOW + 3600), Err(LeaseError::Expired));
     // A delegation that ends sooner ends the proof with it.
     let short = deleg(&w, KeyRole::Lease, 1, 4, 1, NOW + 100);
-    assert_eq!(verify_lease(&s1, &l, &short, NOW + 10), Ok(NOW + 100));
-    assert_eq!(verify_lease(&s1, &l, &short, NOW + 100), Err(LeaseError::Expired));
-    assert_eq!(verify_lease(&s1, &l, &short, NOW + 101), Err(LeaseError::Delegation(DelegationError::Expired)));
+    assert_eq!(vl(&s1, &l, &short, NOW + 10), Ok(NOW + 100));
+    assert_eq!(vl(&s1, &l, &short, NOW + 100), Err(LeaseError::Expired));
+    assert_eq!(vl(&s1, &l, &short, NOW + 101), Err(LeaseError::Delegation(DelegationError::Expired)));
 
     // The period itself is bounded in the revision.
     for bad in [0, MAX_LEASE_SECS + 1, u64::MAX] {
@@ -882,7 +957,7 @@ fn the_revision_limits_the_lease_and_the_lease_never_outlives_its_key() {
 // -------------------------------------------------------------------- versions and the reserved fields
 
 fn newer() -> Meta {
-    Meta { version: 2, min_reader: 2, ext: vec![] }
+    Meta::critical(2)
 }
 
 #[test]
@@ -938,7 +1013,7 @@ fn what_a_newer_writer_marks_as_ignorable_is_kept_verbatim_and_current_objects_h
     let w = world();
     let (_, s0) = first(&w);
     // Version 2 that an old reader may read (min_reader 1) with an extension block.
-    let ext = Meta { version: 2, min_reader: 1, ext: vec![1, 2, 3] };
+    let ext = Meta::ignorable(2, vec![1, 2, 3]).unwrap();
     let mut d = draft(&w, &s0);
     d.body.meta = ext.clone();
     d.delegation = SignedDelegation::sign(&key(1), Delegation { meta: ext.clone(), ..d.delegation.body.clone() }, [3; 32]);
@@ -949,34 +1024,68 @@ fn what_a_newer_writer_marks_as_ignorable_is_kept_verbatim_and_current_objects_h
     let s1 = accept(&s0, &decoded, NOW).expect("accepted with the extension unread");
     assert_eq!(*s1.head(), b.revision.head_hash());
 
-    // The same bytes in an object of the version this build writes are content nobody agreed on.
-    let mut body = b.revision.body.clone();
-    body.meta = Meta { version: 1, min_reader: 1, ext: vec![1] };
-    let e = SignedRevision::decode(&SignedRevision::sign(&key(2), body, [5; 32]).encode()).unwrap_err();
+    // The same bytes in an object of the version this build writes are content nobody agreed on:
+    // patched in at the byte level, as no constructor makes it.
+    let plain = draft(&w, &s0).seal();
+    let body_bytes = plain.revision.body.encode();
+    let with_ext = |version: u8, min: u8, ext: &[u8]| {
+        let mut v = body_bytes[..body_bytes.len() - 4].to_vec();
+        v[0] = version;
+        v[1] = min;
+        v.extend((ext.len() as u32).to_le_bytes());
+        v.extend(ext);
+        v.extend(plain.revision.signature.encode());
+        SignedRevision::decode(&v)
+    };
+    let e = with_ext(1, 1, &[1]).unwrap_err();
     assert!(!e.needs_newer_version() && e.reason.contains("extension"), "{e}");
     // A header that contradicts itself is damage, not a newer version.
-    for bad in [Meta { version: 1, min_reader: 0, ext: vec![] }, Meta { version: 1, min_reader: 2, ext: vec![] }] {
-        let mut body = b.revision.body.clone();
-        body.meta = bad;
-        let e = SignedRevision::decode(&SignedRevision::sign(&key(2), body, [5; 32]).encode()).unwrap_err();
+    for (v, m) in [(1, 0), (1, 2)] {
+        let e = with_ext(v, m, &[]).unwrap_err();
         assert!(e.reason.contains("malformed version header"), "{e}");
     }
     // The extension is bounded.
-    let mut body = b.revision.body.clone();
-    body.meta = Meta { version: 2, min_reader: 1, ext: vec![0; 257] };
-    let e = SignedRevision::decode(&SignedRevision::sign(&key(2), body, [5; 32]).encode()).unwrap_err();
-    assert_eq!(e.reason, "longer than allowed");
+    assert_eq!(with_ext(2, 1, &[0; 257]).unwrap_err().reason, "longer than allowed");
+    assert!(with_ext(2, 1, &[0; 256]).is_ok());
+    assert!(Meta::ignorable(2, vec![0; 257]).is_err());
 }
 
 #[test]
-fn the_genesis_reserves_a_recovery_key_that_the_id_covers() {
+fn no_constructor_makes_critical_content_under_a_low_min_reader() {
+    // The rule for writers: critical content raises min_reader to its version, only what may be
+    // ignored goes into ext. The fields are private; these are the ways to make a header.
+    for v in 1..=6u8 {
+        let c = Meta::critical(v);
+        assert_eq!((c.version(), c.min_reader()), (v, v));
+        assert!(c.ext().is_empty(), "critical content has no extension block to hide in");
+        match Meta::ignorable(v, vec![9]) {
+            Ok(m) => {
+                assert!(v > ct_topology::codec::FORMAT_VERSION);
+                assert_eq!(m.min_reader(), ct_topology::codec::FORMAT_VERSION, "ignorable means an older reader may read the rest");
+                assert_eq!(m.ext(), &[9]);
+            }
+            Err(_) => assert!(v <= ct_topology::codec::FORMAT_VERSION, "an extension is refused for the versions this build defines"),
+        }
+    }
+    assert_eq!(Meta::default(), Meta::current());
+    // A reader of this build refuses every critical object above its version, by name.
+    let w = world();
+    for v in 2..=6u8 {
+        let mut g = w.genesis.clone();
+        g.meta = Meta::critical(v);
+        assert!(Genesis::decode(&g.encode()).unwrap_err().needs_newer_version());
+    }
+}
+
+#[test]
+fn a_genesis_with_a_recovery_key_is_refused_until_a_version_defines_it() {
     let w = world();
     let mut with = w.genesis.clone();
     with.recovery = Some(key(5).public().clone());
-    assert_eq!(Genesis::decode(&with.encode()).unwrap(), with);
     assert_ne!(with.id(), w.genesis.id(), "the id commits to it");
-    // Carried and unused: a reader of this build starts from it like from any other.
-    assert!(ChainState::start(with.id(), &with.encode()).is_ok());
+    let e = Genesis::decode(&with.encode()).unwrap_err();
+    assert!(e.needs_newer_version(), "{e}");
+    assert!(matches!(ChainState::start(with.id(), &with.encode()), Err(StartError::Genesis(_))), "no reader starts from it");
 }
 
 // ------------------------------------------------------------------------- head and split views
@@ -1016,23 +1125,24 @@ fn two_readers_compare_positions_and_equivocation_has_a_proof() {
     let sa = accept(&s1, &a, NOW).unwrap();
     let sb = accept(&s1, &b, NOW).unwrap();
     assert_eq!(compare(&sa.position(), &sb.position()), Relation::Diverged);
-    let proof = prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&b.revision, &b.delegation)).expect("proof");
+    let Split::Equivocation(proof) = classify_split(&w.genesis, (&a.revision, &a.delegation), (&b.revision, &b.delegation)).expect("proof") else { panic!("one key signed both: equivocation") };
     assert_eq!((proof.epoch, proof.number), (1, 2));
+    assert_eq!(proof.issuer, key(2).public().fingerprint());
     assert_eq!(proof.heads, [a.revision.head_hash(), b.revision.head_hash()]);
 
     // The same revision signed twice is not equivocation.
     let again = Bundle { revision: SignedRevision::sign(&key(2), a.revision.body.clone(), [99; 32]), ..a.clone() };
-    assert_eq!(prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&again.revision, &again.delegation)), Err(EquivocationError::SameRevision));
+    assert_eq!(classify_split(&w.genesis, (&a.revision, &a.delegation), (&again.revision, &again.delegation)), Err(EquivocationError::SameRevision));
     // Different numbers or epochs are a catch-up or an old branch, not proof.
     let c = draft(&w, &s2).seal();
-    assert_eq!(prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&c.revision, &c.delegation)), Err(EquivocationError::DifferentNumber));
+    assert_eq!(classify_split(&w.genesis, (&a.revision, &a.delegation), (&c.revision, &c.delegation)), Err(EquivocationError::DifferentNumber));
     let e2 = under_epoch_2(&w, &s1).seal();
-    assert_eq!(prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&e2.revision, &e2.delegation)), Err(EquivocationError::DifferentEpoch));
+    assert_eq!(classify_split(&w.genesis, (&a.revision, &a.delegation), (&e2.revision, &e2.delegation)), Err(EquivocationError::DifferentEpoch));
     // A revision nobody delegated cannot be part of a proof; the provider cannot frame the issuer.
     let mut forged = b.clone();
     forged.revision.body.slices_root = [0x66; 32];
     assert_eq!(
-        prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&forged.revision, &forged.delegation)),
+        classify_split(&w.genesis, (&a.revision, &a.delegation), (&forged.revision, &forged.delegation)),
         Err(EquivocationError::NotAValidRevision(1, ChainErrorKind::BadSignature))
     );
     // Each other way a revision can fail to be one of the issuer's: another topology, an epoch
@@ -1048,7 +1158,7 @@ fn two_readers_compare_positions_and_equivocation_has_a_proof() {
         tweak(&mut d, &w);
         let odd = d.seal();
         assert_eq!(
-            prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&odd.revision, &odd.delegation)),
+            classify_split(&w.genesis, (&a.revision, &a.delegation), (&odd.revision, &odd.delegation)),
             Err(EquivocationError::NotAValidRevision(1, kind)),
             "{name}"
         );
@@ -1056,7 +1166,7 @@ fn two_readers_compare_positions_and_equivocation_has_a_proof() {
     let mut stranger = d_sign_with(&w, &s1, 6);
     stranger.delegation = a.delegation.clone();
     assert_eq!(
-        prove_equivocation(&w.genesis, (&a.revision, &a.delegation), (&stranger.revision, &stranger.delegation)),
+        classify_split(&w.genesis, (&a.revision, &a.delegation), (&stranger.revision, &stranger.delegation)),
         Err(EquivocationError::NotAValidRevision(1, ChainErrorKind::IssuerNotDelegate))
     );
 }
@@ -1159,21 +1269,20 @@ fn nothing_overflows_at_the_last_value() {
     // Times at the end of the range: a proof dated at the last second, the clock at the last second.
     let lease = SignedLease::sign(&key(4), Lease { meta: Meta::default(), topology: w.genesis.id(), epoch: u64::MAX, number: u64::MAX, head: [3; 32], issued_at: u64::MAX - 5, valid_until: u64::MAX }, [6; 32]);
     let ld = SignedDelegation::sign(&key(1), Delegation { meta: Meta::default(), topology: w.genesis.id(), role: KeyRole::Lease, key: key(4).public().clone(), epoch: u64::MAX, not_after: u64::MAX }, [3; 32]);
-    assert_eq!(verify_lease(&end, &lease, &ld, u64::MAX), Err(LeaseError::Expired));
-    assert_eq!(verify_lease(&end, &lease, &ld, 0), Err(LeaseError::Expired), "the state has seen the last second");
+    assert_eq!(vl(&end, &lease, &ld, u64::MAX), Err(LeaseError::Expired));
+    assert_eq!(vl(&end, &lease, &ld, u64::MAX - 10), Err(LeaseError::Expired), "the state has seen the last second");
 }
 
 // --------------------------------------------------------------------------- more fuzz
 
 #[test]
-fn fuzz_the_decoders_of_checkpoint_position_and_genesis_with_recovery() {
+fn fuzz_the_decoders_of_checkpoint_position_and_genesis() {
     let w = world();
     let (_, s1) = first(&w);
     let cp = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW);
     fuzz_bytes(11, &cp.encode(), |x| CheckpointBundle::decode(x).ok().map(|v| v.encode()), 1500);
     fuzz_bytes(12, &s1.position().encode(), |x| Position::decode(x).ok().map(|v| v.encode()), 1500);
-    let mut g = w.genesis.clone();
-    g.recovery = Some(key(5).public().clone());
+    let g = w.genesis.clone();
     fuzz_bytes(13, &g.encode(), |x| Genesis::decode(x).ok().map(|v| v.encode()), 2000);
     fuzz_bytes(14, &s1.snapshot().encode(), |x| CheckpointState::decode(x).ok().map(|v| v.encode()), 1500);
     assert_eq!(CheckpointBundle::decode(&cp.encode()).unwrap(), cp);
@@ -1185,4 +1294,88 @@ fn fuzz_the_decoders_of_checkpoint_position_and_genesis_with_recovery() {
     bytes[first..first + 64].copy_from_slice(&b);
     bytes[second..second + 64].copy_from_slice(&a);
     assert!(CheckpointState::decode(&bytes).unwrap_err().reason.contains("strictly increasing"));
+}
+
+// ----------------------------------------------------------- races, conflicts, signer, age
+
+#[test]
+fn two_keys_of_one_epoch_racing_is_a_conflict_and_not_proof_against_either() {
+    let w = world();
+    let (_, s1) = first(&w);
+    let a = draft(&w, &s1).seal();
+    // A second keeper, with a key the owner delegated under the same epoch, signs another revision 2.
+    let mut d = draft(&w, &s1);
+    d.delegation = deleg(&w, KeyRole::Issuer, 1, 3, 1, NOW + 365 * DAY);
+    d.signer = key(3);
+    d.body.issuer = key(3).public().fingerprint();
+    d.body.slices_root = [0x31; 32];
+    let b = d.seal();
+    let Split::KeeperRace(r) = classify_split(&w.genesis, (&a.revision, &a.delegation), (&b.revision, &b.delegation)).unwrap() else { panic!("two keys: a race, not equivocation") };
+    assert_eq!(r.issuers, [key(2).public().fingerprint(), key(3).public().fingerprint()]);
+    assert_eq!((r.epoch, r.number), (1, 2));
+    // One key signing different content for one number is equivocation, also after a lost upload.
+    let mut d = draft(&w, &s1);
+    d.body.slices_root = [0x32; 32];
+    let c = d.seal();
+    assert!(matches!(classify_split(&w.genesis, (&a.revision, &a.delegation), (&c.revision, &c.delegation)), Ok(Split::Equivocation(p)) if p.issuer == key(2).public().fingerprint()));
+}
+
+#[test]
+fn one_checkpoint_per_epoch_the_signer_refuses_and_readers_report() {
+    let w = world();
+    let (_, s1) = first(&w);
+    // Signer side.
+    let mut signer = CheckpointSigner::new(None);
+    let body = |epoch: u64, at: u64| checkpoint_with(&w, 1, epoch, &s1, s1.snapshot(), at).checkpoint.body;
+    assert!(signer.sign(&key(1), body(2, NOW + 1), [8; 32]).is_ok());
+    assert_eq!(signer.highest(), Some(2));
+    assert_eq!(signer.sign(&key(1), body(2, NOW + 2), [8; 32]).unwrap_err(), SignerError::EpochNotAbove { highest: 2 });
+    assert_eq!(signer.sign(&key(1), body(1, NOW + 2), [8; 32]).unwrap_err(), SignerError::EpochNotAbove { highest: 2 });
+    assert_eq!(signer.highest(), Some(2), "a refusal changes nothing");
+    assert!(signer.sign(&key(1), body(3, NOW + 3), [8; 32]).is_ok());
+    // A signer restored from storage keeps the rule.
+    assert!(CheckpointSigner::new(Some(3)).sign(&key(1), body(3, NOW + 4), [8; 32]).is_err());
+
+    // Reader side: an owner that signed twice anyway (lost state, two machines).
+    let one = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW + 1);
+    let two = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW + 2);
+    let (h1, h2) = (one.checkpoint.body.hash(), two.checkpoint.body.hash());
+    assert_ne!(h1, h2);
+    let at = apply_checkpoint(&s1, &one, NOW + 6).unwrap();
+    assert_eq!(apply_checkpoint(&at, &two, NOW + 7).unwrap_err(), ChainError::CheckpointConflict { epoch: 2, first: h1, second: h2 });
+    assert_eq!(apply_checkpoint(&at, &one, NOW + 7).unwrap_err(), ChainError::CheckpointNotNewer { have: 2, got: 2 }, "the same one again is a replay, not a conflict");
+    // The reader that had the other first reports the same pair the other way round.
+    let at_two = apply_checkpoint(&s1, &two, NOW + 6).unwrap();
+    assert_eq!(apply_checkpoint(&at_two, &one, NOW + 7).unwrap_err(), ChainError::CheckpointConflict { epoch: 2, first: h2, second: h1 });
+    // After revisions of the epoch the conflict is still reported.
+    let next = accept(&at, &under_epoch_2(&w, &at).seal(), NOW + 8).unwrap();
+    assert!(matches!(apply_checkpoint(&next, &two, NOW + 9), Err(ChainError::CheckpointConflict { epoch: 2, .. })));
+    // The epoch bump is the only correction: both kinds of reader take it.
+    let fix = checkpoint_with(&w, 1, 3, &s1, s1.snapshot(), NOW + 10);
+    assert_eq!(apply_checkpoint(&at, &fix, NOW + 11).unwrap().epoch(), 3);
+    assert_eq!(apply_checkpoint(&at_two, &fix, NOW + 11).unwrap().epoch(), 3);
+    assert_eq!(apply_checkpoint(&next, &fix, NOW + 11).unwrap().epoch(), 3);
+
+    // Anybody with the genesis can check the pair.
+    assert_eq!(prove_checkpoint_conflict(&w.genesis, &one.checkpoint, &two.checkpoint), Some((2, [h1, h2])));
+    assert_eq!(prove_checkpoint_conflict(&w.genesis, &one.checkpoint, &one.checkpoint), None);
+    assert_eq!(prove_checkpoint_conflict(&w.genesis, &one.checkpoint, &fix.checkpoint), None, "other epochs");
+    let forged = checkpoint_with(&w, 2, 2, &s1, s1.snapshot(), NOW + 3);
+    assert_eq!(prove_checkpoint_conflict(&w.genesis, &one.checkpoint, &forged.checkpoint), None, "signed by somebody else");
+}
+
+#[test]
+fn a_reader_that_has_seen_nothing_takes_only_a_checkpoint_that_is_not_too_old() {
+    let w = world();
+    let (_, s1) = first(&w);
+    let cp = checkpoint_with(&w, 1, 2, &s1, s1.snapshot(), NOW);
+    let fresh = ChainState::start(w.genesis.id(), &w.genesis.encode()).unwrap();
+    let at_limit = NOW + DEFAULT_MAX_CHECKPOINT_AGE_SECS;
+    assert!(apply_checkpoint(&fresh, &cp, at_limit).is_ok());
+    assert_eq!(apply_checkpoint(&fresh, &cp, at_limit + 1).unwrap_err(), ChainError::CheckpointTooOld);
+    // The caller sets its own limit, either way.
+    assert!(apply_checkpoint_with(&fresh, &cp, at_limit + 1, DEFAULT_MAX_CHECKPOINT_AGE_SECS + 10).is_ok());
+    assert_eq!(apply_checkpoint_with(&fresh, &cp, NOW + 101, 100).unwrap_err(), ChainError::CheckpointTooOld);
+    // A reader that already follows the chain is not bound by it: the checkpoint is newer by epoch.
+    assert!(apply_checkpoint(&s1, &cp, at_limit + 1).is_ok());
 }

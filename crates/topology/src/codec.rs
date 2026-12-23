@@ -46,20 +46,58 @@ impl DecodeError {
 /// a newer format adds that an older reader may ignore go into `ext`, which is kept verbatim
 /// (so the signature and hashes still check) and must be empty in the object of a version this
 /// build knows: an extension in a current object would be content nobody agreed to read.
+///
+/// **Rule for writers.** Content that an older reader must not ignore (it changes what the
+/// object means or what it allows) is *critical*: the writer raises `min_reader` to the version
+/// that defines it, so every older reader refuses the object. Only content that may be ignored
+/// without changing what the object means goes into `ext`, and `min_reader` then stays at the
+/// oldest version that reads the rest. The fields are private and the only constructors are
+/// [`Meta::current`], [`Meta::critical`] and [`Meta::ignorable`], none of which can produce
+/// critical content under a low `min_reader`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
-    pub version: u8,
-    pub min_reader: u8,
-    pub ext: Vec<u8>,
+    version: u8,
+    min_reader: u8,
+    ext: Vec<u8>,
 }
 
 impl Default for Meta {
     fn default() -> Self {
-        Meta { version: FORMAT_VERSION, min_reader: FORMAT_VERSION, ext: Vec::new() }
+        Meta::current()
     }
 }
 
 impl Meta {
+    /// The version this build writes, readable by every reader of that version.
+    pub fn current() -> Self {
+        Meta { version: FORMAT_VERSION, min_reader: FORMAT_VERSION, ext: Vec::new() }
+    }
+    /// An object of `version` whose content an older reader must not ignore: `min_reader` is
+    /// `version` itself, and there is no extension block.
+    pub fn critical(version: u8) -> Self {
+        Meta { version: version.max(1), min_reader: version.max(1), ext: Vec::new() }
+    }
+    /// An object of a newer `version` that this build's readers (version [`FORMAT_VERSION`])
+    /// can read by ignoring `ext`. Refused for a version this build defines itself, and for an
+    /// extension longer than [`MAX_EXT`].
+    pub fn ignorable(version: u8, ext: Vec<u8>) -> Result<Self, &'static str> {
+        if version <= FORMAT_VERSION {
+            return Err("an extension belongs to a newer version than this build defines");
+        }
+        if ext.len() > MAX_EXT {
+            return Err("extension longer than allowed");
+        }
+        Ok(Meta { version, min_reader: FORMAT_VERSION, ext })
+    }
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+    pub fn min_reader(&self) -> u8 {
+        self.min_reader
+    }
+    pub fn ext(&self) -> &[u8] {
+        &self.ext
+    }
     /// First two bytes of the object.
     pub fn put_head(&self, e: &mut Enc) {
         e.u8(self.version).u8(self.min_reader);

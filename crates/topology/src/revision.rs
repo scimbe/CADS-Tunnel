@@ -32,6 +32,13 @@ pub const MAX_HOLDERS: usize = limits::MAX_ADMISSIONS;
 pub const MAX_REVOKED: usize = 10_000;
 /// The lease period an issuer writes when it has no reason for another (ADR-0029 D9).
 pub const DEFAULT_LEASE_SECS: u64 = 24 * 3600;
+/// How far behind the highest time a state has seen a caller's clock may be and still be
+/// treated as the same clock (a step back, a glitch): the state keeps its time. Further behind,
+/// the caller's clock is taken as the truth and the state follows it, so one wrong call with a
+/// time far ahead cannot pin a state in the future for good.
+pub const MAX_CLOCK_BACKSTEP_SECS: u64 = 24 * 3600;
+/// Oldest checkpoint a reader that has seen nothing takes, unless its caller says otherwise.
+pub const DEFAULT_MAX_CHECKPOINT_AGE_SECS: u64 = 30 * 24 * 3600;
 pub const MAX_REPAIRS: usize = 256;
 /// How far in the future a time stamp may lie (clock difference between machines).
 pub const MAX_SKEW_SECS: u64 = 300;
@@ -474,14 +481,22 @@ pub struct CheckpointBody {
     pub state_hash: [u8; 32],
     /// The lease period that goes with that head, as its revision stated.
     pub lease_secs: u64,
+    /// Until when the head counts as current without another word from an issuer: the owner
+    /// states it, as the issuer's delegation does for a revision. A fresh checkpoint or a
+    /// revision under a delegation that runs on extends it.
+    pub current_until: u64,
     pub issued_at: u64,
 }
 
 impl CheckpointBody {
+    pub fn hash(&self) -> [u8; 32] {
+        sha(CHECKPOINT_DOMAIN, &[&self.encode()])
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut e = Enc::new();
         self.meta.put_head(&mut e);
-        e.raw(&self.topology.0).u64(self.epoch).u64(self.number).raw(&self.head).raw(&self.state_hash).u64(self.lease_secs).u64(self.issued_at);
+        e.raw(&self.topology.0).u64(self.epoch).u64(self.number).raw(&self.head).raw(&self.state_hash).u64(self.lease_secs).u64(self.current_until).u64(self.issued_at);
         self.meta.put_tail(&mut e);
         e.finish()
     }
@@ -507,10 +522,55 @@ impl SignedCheckpoint {
         let h = d.array::<32>()?;
         let state_hash = d.array::<32>()?;
         let lease_secs = d.u64()?;
+        let current_until = d.u64()?;
         let issued_at = d.u64()?;
         let meta = Meta::read_tail(d, head)?;
         let signature = read_sig(d, "signature")?;
-        Ok(SignedCheckpoint { body: CheckpointBody { meta, topology, epoch, number, head: h, state_hash, lease_secs, issued_at }, signature })
+        Ok(SignedCheckpoint { body: CheckpointBody { meta, topology, epoch, number, head: h, state_hash, lease_secs, current_until, issued_at }, signature })
+    }
+}
+
+/// The signer side of the rule *one checkpoint per epoch*. Two owner-signed checkpoints of one
+/// epoch with different content split readers for good (each keeps the first it saw), and the
+/// only correction is a checkpoint of a higher epoch. This helper holds the state the rule
+/// needs: the highest epoch ever signed. The caller **must store [`CheckpointSigner::highest`]
+/// durably before it publishes the checkpoint**, and load it again before the next signing;
+/// a signer that lost it must take an epoch above anything it may have signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointSigner {
+    highest: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignerError {
+    /// An epoch not above the highest this signer has signed.
+    EpochNotAbove { highest: u64 },
+}
+
+impl fmt::Display for SignerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SignerError::EpochNotAbove { highest } => write!(f, "a checkpoint of epoch {highest} or above was signed already; raise the epoch"),
+        }
+    }
+}
+
+impl CheckpointSigner {
+    pub fn new(highest_signed: Option<u64>) -> Self {
+        CheckpointSigner { highest: highest_signed }
+    }
+    pub fn highest(&self) -> Option<u64> {
+        self.highest
+    }
+    /// Sign, and remember the epoch. On error nothing was signed and nothing changed.
+    pub fn sign(&mut self, owner: &HybridSigningKey, body: CheckpointBody, rnd: [u8; 32]) -> Result<SignedCheckpoint, SignerError> {
+        if let Some(h) = self.highest {
+            if body.epoch <= h {
+                return Err(SignerError::EpochNotAbove { highest: h });
+            }
+        }
+        self.highest = Some(body.epoch);
+        Ok(SignedCheckpoint::sign(owner, body, rnd))
     }
 }
 
@@ -575,6 +635,13 @@ pub struct ChainState {
     last_issued: u64,
     seen: u64,
     lease_secs: u64,
+    /// Fingerprint of the key that signed the head (zeros after a checkpoint).
+    issuer: [u8; 32],
+    /// The head counts as current at most until here: the end of its issuer's delegation, or
+    /// what the owner stated in a checkpoint.
+    current_until: u64,
+    /// Epoch and body hash of the last checkpoint taken.
+    last_checkpoint: Option<(u64, [u8; 32])>,
 }
 
 impl ChainState {
@@ -596,6 +663,9 @@ impl ChainState {
             last_issued: 0,
             seen: 0,
             lease_secs: DEFAULT_LEASE_SECS,
+            issuer: [0; 32],
+            current_until: 0,
+            last_checkpoint: None,
         })
     }
 
@@ -626,6 +696,23 @@ impl ChainState {
     /// does not bring an expired proof back.
     pub fn seen(&self) -> u64 {
         self.seen
+    }
+    /// The time to use for a call that was given `now`: the highest time seen, unless the
+    /// caller's clock is more than [`MAX_CLOCK_BACKSTEP_SECS`] behind it, in which case the
+    /// caller's clock is the truth (see there).
+    pub fn clock(&self, now: u64) -> u64 {
+        if now >= self.seen || self.seen - now > MAX_CLOCK_BACKSTEP_SECS { now } else { self.seen }
+    }
+    /// Until when the head counts as current at most, whatever proofs say.
+    pub fn current_until(&self) -> u64 {
+        self.current_until
+    }
+    /// Fingerprint of the issuer key of the head (zeros after a checkpoint).
+    pub fn issuer(&self) -> &[u8; 32] {
+        &self.issuer
+    }
+    pub(crate) fn advanced(&self, now: u64) -> ChainState {
+        ChainState { seen: now, ..self.clone() }
     }
     /// The lease period the head's revision allows.
     pub fn lease_secs(&self) -> u64 {
@@ -690,6 +777,11 @@ pub enum ChainError {
     Widened { connection: Option<Name>, member: Ref, role: Role },
     /// A checkpoint of another epoch than a newer one: it would put the reader back.
     CheckpointNotNewer { have: u64, got: u64 },
+    /// A reader that has seen nothing is offered a checkpoint older than it accepts.
+    CheckpointTooOld,
+    /// Two checkpoints of one epoch with different content: the owner signed twice. The
+    /// reader keeps the first; only a checkpoint of a higher epoch corrects it.
+    CheckpointConflict { epoch: u64, first: [u8; 32], second: [u8; 32] },
     CheckpointNotOwner,
     /// The state that came with a checkpoint is not the one its hash covers.
     CheckpointStateMismatch,
@@ -727,6 +819,8 @@ impl fmt::Display for ChainError {
                 None => write!(f, "admission of place {} as {role:?} on a channel the signed topology does not have", short(member)),
             },
             ChainError::CheckpointNotNewer { have, got } => write!(f, "checkpoint of epoch {got} does not replace epoch {have}"),
+            ChainError::CheckpointTooOld => f.write_str("checkpoint is older than a reader that has seen nothing accepts"),
+            ChainError::CheckpointConflict { epoch, .. } => write!(f, "two different checkpoints of epoch {epoch}: the owner signed twice; a checkpoint of a higher epoch is the only correction"),
             ChainError::CheckpointNotOwner => f.write_str("checkpoint is not signed by the owner's key"),
             ChainError::CheckpointStateMismatch => f.write_str("checkpoint state does not match its hash"),
         }
@@ -758,7 +852,7 @@ fn lease_secs_ok(v: u64) -> bool {
 pub fn accept(state: &ChainState, b: &Bundle, now: u64) -> Result<ChainState, ChainError> {
     let rev = &b.revision.body;
     let id = state.id();
-    let now = now.max(state.seen);
+    let now = state.clock(now);
 
     // Who signed: the owner delegated this key as issuer, and it was in force when the revision says it was made.
     b.delegation.verify(&state.genesis, KeyRole::Issuer, rev.issued_at).map_err(ChainError::Delegation)?;
@@ -865,17 +959,33 @@ pub fn accept(state: &ChainState, b: &Bundle, now: u64) -> Result<ChainState, Ch
         last_issued: rev.issued_at.max(state.last_issued),
         seen: now,
         lease_secs: rev.lease_secs,
+        issuer: rev.issuer,
+        current_until: b.delegation.body.not_after,
+        last_checkpoint: state.last_checkpoint,
     })
 }
 
-/// Take the owner's checkpoint: the state is replaced by the one it states, whatever the reader
-/// held before. Only a newer epoch replaces a state (a reader that has seen nothing takes any):
-/// an old checkpoint replayed by a provider is refused, and a checkpoint cannot be used to hold
-/// a reader at an epoch it already left. Revisions of epochs below the checkpoint's are refused
-/// afterwards, so a stolen issuer key of an earlier epoch is out for every reader that got this.
+/// Take the owner's checkpoint, with the default maximum age for a reader that has seen
+/// nothing ([`DEFAULT_MAX_CHECKPOINT_AGE_SECS`]).
 pub fn apply_checkpoint(state: &ChainState, c: &CheckpointBundle, now: u64) -> Result<ChainState, ChainError> {
+    apply_checkpoint_with(state, c, now, DEFAULT_MAX_CHECKPOINT_AGE_SECS)
+}
+
+/// Take the owner's checkpoint: the state is replaced by the one it states, whatever the reader
+/// held before. Only a newer epoch replaces a state (a reader that has seen nothing takes any,
+/// if it is not older than `max_age_secs`): an old checkpoint replayed by a provider is refused,
+/// and a checkpoint cannot be used to hold a reader at an epoch it already left. Revisions of
+/// epochs below the checkpoint's are refused afterwards, so a stolen issuer key of an earlier
+/// epoch is out for every reader that got this.
+///
+/// **One checkpoint per epoch.** If the reader has taken a checkpoint of this epoch and is
+/// offered another with different content, the owner has signed twice: the reader keeps what
+/// it has and answers [`ChainError::CheckpointConflict`], which is a report, not a choice.
+/// Only a checkpoint of a higher epoch corrects it ([`CheckpointSigner`] keeps the owner's
+/// side from doing it by accident).
+pub fn apply_checkpoint_with(state: &ChainState, c: &CheckpointBundle, now: u64, max_age_secs: u64) -> Result<ChainState, ChainError> {
     let cp = &c.checkpoint.body;
-    let now = now.max(state.seen);
+    let now = state.clock(now);
     if cp.topology != state.id() {
         return Err(ChainError::WrongTopology);
     }
@@ -885,8 +995,16 @@ pub fn apply_checkpoint(state: &ChainState, c: &CheckpointBundle, now: u64) -> R
     if c.state.hash() != cp.state_hash {
         return Err(ChainError::CheckpointStateMismatch);
     }
+    if let Some((epoch, hash)) = state.last_checkpoint {
+        if cp.epoch == epoch && cp.hash() != hash {
+            return Err(ChainError::CheckpointConflict { epoch, first: hash, second: cp.hash() });
+        }
+    }
     if !state.is_fresh() && cp.epoch <= state.epoch {
         return Err(ChainError::CheckpointNotNewer { have: state.epoch, got: cp.epoch });
+    }
+    if state.is_fresh() && now.saturating_sub(cp.issued_at) > max_age_secs {
+        return Err(ChainError::CheckpointTooOld);
     }
     if cp.issued_at > now.saturating_add(MAX_SKEW_SECS) {
         return Err(ChainError::FromFuture);
@@ -910,7 +1028,21 @@ pub fn apply_checkpoint(state: &ChainState, c: &CheckpointBundle, now: u64) -> R
         last_issued: cp.issued_at,
         seen: now,
         lease_secs: cp.lease_secs,
+        issuer: [0; 32],
+        current_until: cp.current_until,
+        last_checkpoint: Some((cp.epoch, cp.hash())),
     })
+}
+
+/// Two owner-signed checkpoints of one epoch with different content: proof, for anybody who
+/// holds the genesis, that the owner's key signed twice.
+pub fn prove_checkpoint_conflict(genesis: &Genesis, a: &SignedCheckpoint, b: &SignedCheckpoint) -> Option<(u64, [[u8; 32]; 2])> {
+    let ok = |c: &SignedCheckpoint| c.body.topology == genesis.id() && genesis.owner.verify(CHECKPOINT_DOMAIN, &c.body.encode(), &c.signature).is_ok();
+    if ok(a) && ok(b) && a.body.epoch == b.body.epoch && a.body.hash() != b.body.hash() {
+        Some((a.body.epoch, [a.body.hash(), b.body.hash()]))
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------------------------------------ split views
@@ -959,7 +1091,7 @@ pub enum Relation {
     PeerAhead,
     PeerBehind,
     /// Same number, different head: two views of one revision number. Exchange the signed
-    /// revisions and ask [`prove_equivocation`]; if they are of different epochs it is the
+    /// revisions and ask [`classify_split`]; if they are of different epochs it is the
     /// abandoned branch of an earlier key set, and the owner's checkpoint settles it.
     Diverged,
     OtherTopology,
@@ -977,15 +1109,38 @@ pub fn compare(mine: &Position, theirs: &Position) -> Relation {
     }
 }
 
-/// Two revisions of one epoch and one number, with different contents, both signed by a key the
-/// owner delegated as issuer (and in force when the revisions say they were made). An honest
-/// issuer never produces them; whoever holds them can show it to anybody who holds the genesis.
+/// Two revisions of one epoch and one number, with different contents, both signed by **one
+/// and the same** key the owner delegated as issuer (and in force when the revisions say they
+/// were made). A single key that signs two different contents for one number is equivocation:
+/// an honest issuer never does it, and whoever holds the pair can show it to anybody who holds
+/// the genesis. This includes a keeper that lost an upload and then signed different content:
+/// **a keeper must store what it signed before it uploads it** (AP-15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EquivocationProof {
     pub topology: TopologyId,
+    /// Fingerprint of the issuer key that signed both.
+    pub issuer: [u8; 32],
     pub epoch: u64,
     pub number: u64,
     pub heads: [[u8; 32]; 2],
+}
+
+/// Two revisions of one epoch and one number signed by **two different** delegated issuer keys:
+/// two keepers raced. It is a conflict the owner has to settle (a checkpoint of a higher
+/// epoch), not proof against either key, because the owner delegated both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeeperRace {
+    pub topology: TopologyId,
+    pub epoch: u64,
+    pub number: u64,
+    pub issuers: [[u8; 32]; 2],
+    pub heads: [[u8; 32]; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Split {
+    Equivocation(EquivocationProof),
+    KeeperRace(KeeperRace),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,10 +1180,10 @@ fn signed_by_issuer(g: &Genesis, rev: &SignedRevision, d: &SignedDelegation) -> 
     Ok(())
 }
 
-/// Is this pair of signed revisions proof that the issuers of one epoch showed two readers two
-/// different revisions under one number? The heads are the hashes of the bodies, so a revision
-/// signed twice (different randomness) is the same revision and no proof.
-pub fn prove_equivocation(genesis: &Genesis, a: (&SignedRevision, &SignedDelegation), b: (&SignedRevision, &SignedDelegation)) -> Result<EquivocationProof, EquivocationError> {
+/// What two signed revisions of one epoch and number are: equivocation of one key, or a race of
+/// two keys. The heads are the hashes of the bodies, so a revision signed twice (different
+/// randomness) is the same revision and neither.
+pub fn classify_split(genesis: &Genesis, a: (&SignedRevision, &SignedDelegation), b: (&SignedRevision, &SignedDelegation)) -> Result<Split, EquivocationError> {
     signed_by_issuer(genesis, a.0, a.1).map_err(|k| EquivocationError::NotAValidRevision(0, k))?;
     signed_by_issuer(genesis, b.0, b.1).map_err(|k| EquivocationError::NotAValidRevision(1, k))?;
     if a.0.body.epoch != b.0.body.epoch {
@@ -1041,7 +1196,13 @@ pub fn prove_equivocation(genesis: &Genesis, a: (&SignedRevision, &SignedDelegat
     if heads[0] == heads[1] {
         return Err(EquivocationError::SameRevision);
     }
-    Ok(EquivocationProof { topology: genesis.id(), epoch: a.0.body.epoch, number: a.0.body.number, heads })
+    let (epoch, number, topology) = (a.0.body.epoch, a.0.body.number, genesis.id());
+    let issuers = [a.0.body.issuer, b.0.body.issuer];
+    Ok(if issuers[0] == issuers[1] {
+        Split::Equivocation(EquivocationProof { topology, issuer: issuers[0], epoch, number, heads })
+    } else {
+        Split::KeeperRace(KeeperRace { topology, epoch, number, issuers, heads })
+    })
 }
 
 /// For a reader that holds the topology in clear (the editor, the keeper): the admission list is

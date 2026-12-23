@@ -55,7 +55,21 @@ for old in [
 ]:
     m(rev, old, "if false {")
 m(rev, "let Some(next) = state.number.checked_add(1) else { return Err(ChainError::NumberOverflow) };", "let next = state.number.wrapping_add(1);")
-m(rev, "let now = now.max(state.seen);\n\n    // Who signed", "let now = now;\n\n    // Who signed", "accept forgets the highest time seen")
+m(rev, "let now = state.clock(now);\n\n    // Who signed", "let now = now;\n\n    // Who signed", "accept forgets the highest time seen")
+m(rev, "if now >= self.seen || self.seen - now > MAX_CLOCK_BACKSTEP_SECS { now } else { self.seen }", "self.seen.max(now)", "a clock far ahead pins the state for good")
+m(rev, "if now >= self.seen || self.seen - now > MAX_CLOCK_BACKSTEP_SECS { now } else { self.seen }", "now", "the clock may go back any distance")
+m(rev, "        issuer: rev.issuer,\n", "        issuer: [0; 32],\n", "issuer of the head is not remembered")
+m(rev, "current_until: b.delegation.body.not_after,", "current_until: u64::MAX,", "head current whatever its issuer's delegation")
+m(rev, "if cp.epoch == epoch && cp.hash() != hash {", "if false {")
+m(rev, "if state.is_fresh() && now.saturating_sub(cp.issued_at) > max_age_secs {", "if false {")
+m(rev, "current_until: cp.current_until,", "current_until: u64::MAX,", "checkpoint current_until ignored")
+m(rev, "last_checkpoint: Some((cp.epoch, cp.hash())),", "last_checkpoint: None,", "last checkpoint not remembered")
+m(rev, "if body.epoch <= h {", "if false {")
+m(rev, "self.highest = Some(body.epoch);", "let _ = 0;", "signer forgets the epoch it signed")
+m(rev, "Ok(if issuers[0] == issuers[1] {", "Ok(if true {", "a race of two keys counts as equivocation")
+m(rev, "Ok(if issuers[0] == issuers[1] {", "Ok(if false {", "equivocation of one key counts as a race")
+m(rev, "a.body.epoch == b.body.epoch && a.body.hash() != b.body.hash()", "a.body.epoch == b.body.epoch", "conflict proof for equal checkpoints")
+m(rev, "if ok(a) && ok(b) &&", "if true &&", "conflict proof without signatures")
 m(rev, "Some(prev) if prev != r.holder =>", "Some(prev) if false =>")
 m(rev, "&& state.genesis.owner.verify(REPAIR_DOMAIN, &r.body.encode(), &r.signature).is_ok();", "&& true;")
 m(rev, "&& r.body.number == rev.number", "&& true")
@@ -107,9 +121,12 @@ cod = "codec.rs"
 m(cod, "if min_reader == 0 || min_reader > version {", "if false {")
 m(cod, "if min_reader > FORMAT_VERSION {", "if false {")
 m(cod, "if head.0 <= FORMAT_VERSION && !ext.is_empty() {", "if false {")
+m(cod, "if version <= FORMAT_VERSION {\n            return Err(\"an extension", "if false {\n            return Err(\"an extension", "extension for a defined version")
+m(cod, "if ext.len() > MAX_EXT {\n            return Err(\"extension longer", "if false {\n            return Err(\"extension longer", "unbounded extension")
 # genesis.rs
 gen = "genesis.rs"
 m(gen, "if threshold != 1 {", "if false {")
+m(gen, 'return Err(d.err_at("recovery", NEWER_VERSION))', 'Some(read_key(&mut d, "recovery")?)', "recovery key accepted")
 for old in [
     "if self.body.topology != genesis.id() {",
     "if self.body.role != role {",
@@ -120,7 +137,10 @@ for old in [
 # lease.rs
 ls = "lease.rs"
 m(ls, "delegation.verify(state.genesis(), KeyRole::Lease, now).map_err(LeaseError::Delegation)?;", "let _ = delegation.verify(state.genesis(), KeyRole::Lease, now);")
-m(ls, "let now = now.max(state.seen());", "let now = now;", "lease forgets the highest time seen")
+m(ls, "let now = state.clock(now);", "let now = now;", "lease forgets the highest time seen")
+m(ls, "issuer_end = issuer_end.max(r.body.not_after);", "issuer_end = issuer_end;", "renewal does not extend")
+m(ls, "if r.body.key.fingerprint() != *state.issuer() || r.body.epoch != state.epoch() {", "if false {")
+m(ls, "r.verify(state.genesis(), KeyRole::Issuer, now).map_err(LeaseError::Delegation)?;", "let _ = r.verify(state.genesis(), KeyRole::Issuer, now);")
 for old in [
     "if l.topology != state.id() {",
     "if delegation.body.epoch != state.epoch() {",
@@ -134,7 +154,8 @@ for old in [
     "if now >= end {",
 ]:
     m(ls, old, "if false {")
-m(ls, ".min(delegation.body.not_after);", ";", "lease outlives its delegation")
+m(ls, ".min(delegation.body.not_after).min(issuer_end);", ".min(issuer_end);", "lease outlives its delegation")
+m(ls, ".min(delegation.body.not_after).min(issuer_end);", ".min(delegation.body.not_after);", "head current without its issuer's delegation")
 m(ls, "l.valid_until.min(l.issued_at.saturating_add(state.lease_secs().min(MAX_LEASE_SECS)))", "l.valid_until", "lease ignores the period of the revision")
 # validate.rs: silence each error rule in turn
 CLOSURE = "let mut add = |sev, code, element: String, message: String| out.push(Finding { severity: sev, code, element, message });"
