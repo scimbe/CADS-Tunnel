@@ -340,6 +340,201 @@ pub fn verify_registration(
         .map_err(|_| AgentBindingError::BadSignature)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Enrolment: how an agent gets a binding from the control plane (scimbe/ct-agent#524)
+// ---------------------------------------------------------------------------------------------
+//
+// The caller proves two things in one request: it knows the routing token (sent in a header
+// over TLS, a bearer) and it holds the private half of the key it asks to have bound -- a
+// signature over a server challenge, the token hash, the purpose and the new public key, so a
+// signature made for one purpose, token or key is worth nothing for another. A key change needs
+// the old key's signature over the same challenge (`RotateFromOld`) or the owner's reset.
+//
+// The challenge is stateless: `issued_at | nonce | MAC`, the MAC keyed with a secret only the
+// control plane knows, so issuing one costs no storage (an unauthenticated endpoint that wrote a
+// row per call is the shape `channel_challenges` once had to be fixed for).
+
+/// How long a server challenge is accepted after it was minted.
+pub const ENROL_CHALLENGE_TTL_SECS: u64 = 120;
+
+/// Wire size of a server challenge: `issued_at(u64 BE) | nonce(16) | mac(32)`.
+pub const ENROL_CHALLENGE_LEN: usize = 8 + 16 + 32;
+
+/// A server challenge for the enrolment exchange.
+pub type EnrolChallenge = [u8; ENROL_CHALLENGE_LEN];
+
+/// What the signature on an enrolment request is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrolPurpose {
+    /// Signed by the key to be bound: "I hold this key and want it bound to this token".
+    Bind,
+    /// Signed by the key currently bound, over the new key: "replace me with that one".
+    RotateFromOld,
+}
+
+impl EnrolPurpose {
+    fn label(self) -> &'static [u8] {
+        match self {
+            EnrolPurpose::Bind => b"bind",
+            EnrolPurpose::RotateFromOld => b"rotate-from-old",
+        }
+    }
+}
+
+fn enrol_mac(secret: &[u8; 32], issued_at: u64, nonce: &[u8; 16]) -> [u8; 32] {
+    Sha256::digest(
+        Preimage::new(b"ct-agent-enrol-challenge:v1")
+            .fixed(secret)
+            .u64(issued_at)
+            .fixed(nonce)
+            .finish(),
+    )
+    .into()
+}
+
+/// Mint a challenge at `now` from a fresh `nonce`.
+pub fn enrol_challenge_mint(secret: &[u8; 32], now: UnixSeconds, nonce: &[u8; 16]) -> EnrolChallenge {
+    let mut out = [0u8; ENROL_CHALLENGE_LEN];
+    out[..8].copy_from_slice(&now.to_be_bytes());
+    out[8..24].copy_from_slice(nonce);
+    out[24..].copy_from_slice(&enrol_mac(secret, now, nonce));
+    out
+}
+
+/// Whether `challenge` was minted with `secret`, at most [`ENROL_CHALLENGE_TTL_SECS`] ago (and
+/// not more than [`CLOCK_SKEW_SECS`] in the future).
+pub fn enrol_challenge_check(secret: &[u8; 32], challenge: &EnrolChallenge, now: UnixSeconds) -> bool {
+    let issued_at = u64::from_be_bytes(challenge[..8].try_into().expect("8 bytes"));
+    let nonce: [u8; 16] = challenge[8..24].try_into().expect("16 bytes");
+    let mac_ok = crate::ct::eq(&challenge[24..], &enrol_mac(secret, issued_at, &nonce));
+    mac_ok
+        && issued_at <= now.saturating_add(CLOCK_SKEW_SECS)
+        && now.saturating_sub(issued_at) <= ENROL_CHALLENGE_TTL_SECS
+}
+
+/// The routing token's hash as bindings and the control plane name it: `sha256(token)`.
+pub fn token_hash(token: &[u8]) -> [u8; 32] {
+    Sha256::digest(token).into()
+}
+
+/// Canonical bytes both keys sign in the enrolment exchange.
+pub fn enrol_signing_bytes(
+    challenge: &EnrolChallenge,
+    token_hash: &[u8; 32],
+    purpose: EnrolPurpose,
+    new_pubkey: &[u8; 32],
+) -> Vec<u8> {
+    Preimage::new(b"ct-agent-enrol:v1")
+        .fixed(challenge)
+        .fixed(token_hash)
+        .var_bytes(purpose.label())
+        .fixed(new_pubkey)
+        .finish()
+}
+
+/// Sign an enrolment request as `signing_key` (the new key for `Bind`, the old one for
+/// `RotateFromOld`).
+pub fn sign_enrol(
+    signing_key: &SigningKey,
+    challenge: &EnrolChallenge,
+    token_hash: &[u8; 32],
+    purpose: EnrolPurpose,
+    new_pubkey: &[u8; 32],
+) -> [u8; 64] {
+    signing_key
+        .sign(&enrol_signing_bytes(challenge, token_hash, purpose, new_pubkey))
+        .to_bytes()
+}
+
+/// Whether `signature` is `signer_pubkey`'s signature for exactly this request.
+pub fn verify_enrol(
+    signer_pubkey: &[u8; 32],
+    challenge: &EnrolChallenge,
+    token_hash: &[u8; 32],
+    purpose: EnrolPurpose,
+    new_pubkey: &[u8; 32],
+    signature: &[u8; 64],
+) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(signer_pubkey) else {
+        return false;
+    };
+    vk.verify_strict(
+        &enrol_signing_bytes(challenge, token_hash, purpose, new_pubkey),
+        &Signature::from_bytes(signature),
+    )
+    .is_ok()
+}
+
+#[cfg(test)]
+mod enrol_tests {
+    use super::*;
+
+    const SECRET: [u8; 32] = [7; 32];
+
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    #[test]
+    fn a_challenge_is_good_for_two_minutes_and_only_with_its_secret() {
+        let c = enrol_challenge_mint(&SECRET, 1_000, &[1; 16]);
+        assert!(enrol_challenge_check(&SECRET, &c, 1_000));
+        assert!(enrol_challenge_check(&SECRET, &c, 1_000 + ENROL_CHALLENGE_TTL_SECS));
+        assert!(!enrol_challenge_check(&SECRET, &c, 1_000 + ENROL_CHALLENGE_TTL_SECS + 1), "expired");
+        assert!(!enrol_challenge_check(&SECRET, &c, 1_000 - CLOCK_SKEW_SECS - 1), "from the future");
+        assert!(!enrol_challenge_check(&[8; 32], &c, 1_000), "another secret");
+        let mut forged = c;
+        forged[3] ^= 1; // a later timestamp with the old MAC
+        assert!(!enrol_challenge_check(&SECRET, &forged, 1_000));
+        let mut renonced = c;
+        renonced[9] ^= 1;
+        assert!(!enrol_challenge_check(&SECRET, &renonced, 1_000));
+    }
+
+    #[test]
+    fn a_signature_is_for_one_challenge_token_purpose_and_new_key() {
+        let new = key(1);
+        let new_pub = new.verifying_key().to_bytes();
+        let c = enrol_challenge_mint(&SECRET, 1_000, &[1; 16]);
+        let th = token_hash(b"token-a");
+        let sig = sign_enrol(&new, &c, &th, EnrolPurpose::Bind, &new_pub);
+        assert!(verify_enrol(&new_pub, &c, &th, EnrolPurpose::Bind, &new_pub, &sig));
+        let other_c = enrol_challenge_mint(&SECRET, 1_001, &[1; 16]);
+        assert!(!verify_enrol(&new_pub, &other_c, &th, EnrolPurpose::Bind, &new_pub, &sig), "another challenge");
+        assert!(!verify_enrol(&new_pub, &c, &token_hash(b"token-b"), EnrolPurpose::Bind, &new_pub, &sig), "another token");
+        assert!(!verify_enrol(&new_pub, &c, &th, EnrolPurpose::RotateFromOld, &new_pub, &sig), "another purpose");
+        let elsewhere = key(2).verifying_key().to_bytes();
+        assert!(!verify_enrol(&new_pub, &c, &th, EnrolPurpose::Bind, &elsewhere, &sig), "another key to bind");
+        assert!(!verify_enrol(&elsewhere, &c, &th, EnrolPurpose::Bind, &new_pub, &sig), "another signer");
+    }
+
+    #[test]
+    fn enrolment_signatures_never_verify_as_registration_proofs_and_back() {
+        let k = key(3);
+        let pubkey = k.verifying_key().to_bytes();
+        let c = enrol_challenge_mint(&SECRET, 1_000, &[1; 16]);
+        let th = token_hash(b"token-a");
+        let sig = sign_enrol(&k, &c, &th, EnrolPurpose::Bind, &pubkey);
+        // As a v2 registration signature over the same bytes' worth of nonce: different domain.
+        let nonce = [0u8; 32];
+        assert!(verify_registration_v2_sig(&pubkey, b"token-a", &nonce, &sig).is_err());
+    }
+
+    fn verify_registration_v2_sig(
+        pubkey: &[u8; 32],
+        token: &[u8],
+        nonce: &[u8; 32],
+        sig: &[u8; 64],
+    ) -> Result<(), ()> {
+        let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| ())?;
+        vk.verify_strict(
+            &registration_challenge_bytes_v2(nonce, token, &[0u8; CHANNEL_BINDING_LEN]),
+            &Signature::from_bytes(sig),
+        )
+        .map_err(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
