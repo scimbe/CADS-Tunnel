@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -1295,6 +1295,7 @@ pub fn authed_topology_router(
         .route("/me/topologies/:id/edges/channel", axum::routing::put(topology_edge_channel))
         .route("/me/topologies/:id/share", post(topology_share_add))
         .route("/me/topologies/:id/share/:email/remove", post(topology_share_remove))
+        .route("/net/:net_uuid", get(topology_status_page))
         .with_state(AuthedTopologyState { topologies, verifier, session_key, channels, tunnels, audit })
 }
 
@@ -3565,29 +3566,62 @@ fn render_topology_editor(
     )
 }
 
-/// Build the public **topology live-status** router (#107-subdomain): `GET /net/:net_uuid`
-/// resolves the topology by its net-uuid and renders [`render_topology_status`]. UUID-only
-/// access for now (an owner auth-gate is a tracked follow); the eventual
-/// `<net_uuid>.<zone>` subdomain routing reuses the Browser-Plane / #38 DL2 pipeline.
-pub fn topology_status_router(topologies: Arc<SqliteTopologyStore>) -> Router {
-    Router::new()
-        .route("/net/:net_uuid", get(topology_status_page))
-        .with_state(topologies)
-}
-
+/// `GET /net/:net_uuid` (#107-subdomain): the live-status page of one topology, resolved by its
+/// net-uuid. **Private** (decision E6, AP-02): it needs a portal session and shows the page only to
+/// the owner and to the people the topology is shared with (the same rule as the editor). The
+/// net-uuid in a link used to be the whole credential, and the page lists agent keys and links.
+/// Whoever opens an old shared link gets a page that says so, not the topology.
 async fn topology_status_page(
-    State(topologies): State<Arc<SqliteTopologyStore>>,
+    State(state): State<AuthedTopologyState>,
+    headers: HeaderMap,
     Path(net_uuid): Path<String>,
 ) -> Response {
-    match topologies.topology_by_uuid(&net_uuid) {
-        Ok(Some(t)) => {
-            let agents = topologies.agents_in(&t.id).unwrap_or_default();
-            let edges = topologies.edges(&t.id).unwrap_or_default();
-            axum::response::Html(render_topology_status(&t, &agents, &edges)).into_response()
-        }
-        Ok(None) => (StatusCode::NOT_FOUND, "no such topology").into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let Some(claims) = crate::portal::session_claims_for(&state.session_key, &headers) else {
+        return private_net_page(StatusCode::UNAUTHORIZED, true);
+    };
+    let t = match state.topologies.topology_by_uuid(&net_uuid) {
+        Ok(Some(t)) => t,
+        Ok(None) => return private_net_page(StatusCode::NOT_FOUND, false),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let allowed = t.owner == claims.subject
+        || match claims.email.as_deref() {
+            Some(email) => state.topologies.is_shared_with(&t.id, email).unwrap_or(false),
+            None => false,
+        };
+    if !allowed {
+        // Same answer as an unknown uuid: no oracle for which uuids exist.
+        return private_net_page(StatusCode::NOT_FOUND, false);
     }
+    let agents = state.topologies.agents_in(&t.id).unwrap_or_default();
+    let edges = state.topologies.edges(&t.id).unwrap_or_default();
+    let mut resp = axum::response::Html(render_topology_status(&t, &agents, &edges)).into_response();
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp
+}
+
+/// What a visitor without access to `/net/:uuid` sees. Nothing from the request is echoed and
+/// nothing about the topology is revealed; it only says that the page is private on purpose.
+fn private_net_page(status: StatusCode, offer_sign_in: bool) -> Response {
+    let action = if offer_sign_in {
+        r#"<p><a href="/portal/login">Sign in</a> to open it with your account.</p>"#
+    } else {
+        r#"<p>If it is yours, open it from <a href="/portal/topologies">your topologies</a>.</p>"#
+    };
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex\"><title>Private page</title></head><body>\
+         <h1>This page is private</h1>\
+         <p>Topology pages are no longer public. A link to one only works for the owner and for the \
+         people it is shared with, after they sign in. Links that were shared earlier stopped working \
+         on purpose.</p>{action}</body></html>"
+    );
+    let mut resp = (status, axum::response::Html(html)).into_response();
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(axum::http::header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -7478,8 +7512,6 @@ pub fn persistent_control_plane_router(
         // ct-wrap: the public records of `legacy-forward` channels (manifest, invitation,
         // redemption deposit and pickup, status reports). Only in a build with the feature.
         .merge(wrap_public_routes(&channels))
-        // #107-subdomain: the public UUID-only topology live-status page (/net/:net_uuid).
-        .merge(topology_status_router(topologies.clone()))
         .merge(payment_webhook_router(ledger.clone(), verifier))
         .merge(status)
         .merge(landing_router())
@@ -11465,41 +11497,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn topology_status_page_is_public_and_resolves_by_net_uuid() {
-        // #107-subdomain: the live-status page is addressed by net-uuid, no auth, and
-        // renders the overlay's agents + links; an unknown uuid is 404.
+    async fn topology_status_page_is_private_to_the_owner_and_the_people_it_is_shared_with() {
+        // AP-02 / E6: `/net/:net_uuid` used to be readable by anyone with the link. Now: no session
+        // -> a page that says so (401), a stranger or an unknown uuid -> the same page (404), the
+        // owner and a sharee -> the topology. The private page never shows keys or links.
         use axum::body::{to_bytes, Body};
         use axum::http::Request;
         use tower::ServiceExt;
 
+        let session_key = b"test-session-key".as_slice();
         let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
         topologies.create_topology("alice", "t1", "uuid-live").unwrap();
         topologies.assign("alice", "agent-1", "t1").unwrap();
         topologies.assign("alice", "agent-2", "t1").unwrap();
         topologies.add_edge("alice", "t1", "agent-1", "agent-2").unwrap();
-        let app = topology_status_router(topologies);
+        assert!(topologies.share_add("alice", "t1", "sam@example.com", 1).unwrap());
+        let app = authed_topology_router(
+            topologies,
+            OidcVerifierHandle::new(Some(Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct")))),
+            Arc::from(session_key),
+            Arc::new(SqliteChannelStore::open_in_memory().unwrap()),
+            Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap()),
+            None,
+        );
+        let get = |path: &str, cookie: Option<String>| {
+            let mut r = Request::get(path.to_string());
+            if let Some(c) = cookie {
+                r = r.header("cookie", c);
+            }
+            app.clone().oneshot(r.body(Body::empty()).unwrap())
+        };
+        let text = |resp: Response| async move {
+            String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 16).await.unwrap()).to_string()
+        };
+        let cookie_of = |sub: &str, email: Option<&str>| {
+            format!("ct_portal_session={}", match email { Some(e) => crate::portal::sign_session_with_email_for_test(session_key, sub, e), None => crate::portal::sign_session_for_test(session_key, sub) })
+        };
 
-        // Known net-uuid -> 200 HTML showing the agents + the link (no bearer needed).
-        let resp = app
-            .clone()
-            .oneshot(Request::get("/net/uuid-live").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "public UUID access");
-        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert!(ct.contains("text/html"), "html content-type: {ct}");
-        let body = to_bytes(resp.into_body(), 1 << 16).await.unwrap();
-        let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(html.contains("uuid-live"), "shows the net-uuid");
-        assert!(html.contains("agent-1") && html.contains("agent-2"), "lists the member agents");
-        assert!(html.contains("agent-1</code> &mdash; <code>agent-2"), "renders the link");
+        // Without a session: 401, the page says it is private on purpose, and shows nothing of the topology.
+        let resp = get("/net/uuid-live", None).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let html = text(resp).await;
+        assert!(html.contains("This page is private") && html.contains("stopped working on purpose"), "{html}");
+        assert!(html.contains(r#"href="/portal/login""#));
+        for secret in ["agent-1", "agent-2", "uuid-live"] {
+            assert!(!html.contains(secret), "the private page must not show {secret}: {html}");
+        }
 
-        // Unknown net-uuid -> 404.
-        let miss = app
-            .oneshot(Request::get("/net/nope").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(miss.status(), StatusCode::NOT_FOUND, "unknown uuid -> 404");
+        // A signed-in stranger and an unknown uuid get the very same answer.
+        let eve = cookie_of("eve", Some("eve@example.com"));
+        let resp = get("/net/uuid-live", Some(eve.clone())).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let stranger = text(resp).await;
+        let resp = get("/net/nope", Some(eve)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(text(resp).await, stranger, "no oracle for which uuids exist");
+        assert!(!stranger.contains("agent-1"));
+
+        // The owner sees the topology; so does the person it is shared with.
+        for cookie in [cookie_of("alice", None), cookie_of("sam", Some("sam@example.com"))] {
+            let resp = get("/net/uuid-live", Some(cookie)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("private, no-store"));
+            let html = text(resp).await;
+            assert!(html.contains("uuid-live") && html.contains("agent-1") && html.contains("agent-2"), "{html}");
+            assert!(html.contains("agent-1</code> &mdash; <code>agent-2"), "renders the link");
+        }
     }
 
     #[tokio::test]
