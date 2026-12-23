@@ -39,6 +39,11 @@
 #   # becomes an env var of the same name; missing keys stay empty.
 #   kubectl -n ct-system create secret generic ct-keycloak-idp --from-env-file=idp.env
 #
+# The hop image (ct-keycloak-proxy, built from docker/deploy/keycloak-proxy.Dockerfile like the
+# compose service) is referenced as `ct-keycloak-proxy:unset-use-kustomize-images`; set it in
+# your overlay, exactly like the base's ct-testbed image:
+#   kustomize edit set image ct-keycloak-proxy=<registry>/ct-keycloak-proxy:<tag>@sha256:<digest>
+#
 # The realm's login theme (ct-bunsenbrenner) is not shipped here; without it
 # Keycloak renders its built-in theme. Bake docker/deploy/keycloak/themes into
 # a derived image under /opt/keycloak/themes for the branded pages.
@@ -52,6 +57,7 @@ resources:
   - keycloak-config.yaml
   - keycloak-postgres.yaml
   - keycloak-deployment.yaml
+  - keycloak-hop.yaml
   - keycloak-networkpolicy.yaml
   - auth-certificate.yaml
 patches:

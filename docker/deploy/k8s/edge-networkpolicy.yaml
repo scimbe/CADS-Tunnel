@@ -35,7 +35,7 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Public data plane: mesh-relay (4433), front door (443/80), Agent-Fabric
+    # Public data plane: mesh-relay (4433), front door (443/80 on the Service, pod ports 8443/8080), Agent-Fabric
     # channel broker (4435/4436) -- all reachable from anywhere via the
     # ct-edge LoadBalancer Service (edge-service.yaml). No `from` -- these are
     # meant to be internet-reachable, same posture as 4433 already had.
@@ -44,10 +44,14 @@ spec:
           port: 4433
         - protocol: TCP
           port: 4433
+        # A NetworkPolicy matches the POD port (after the Service's targetPort): the front door
+        # listens on 8443 and the HTTP redirect on 8080 (CT_FRONT_DOOR / CT_EDGE_HTTP_REDIRECT,
+        # edge-config.yaml); the Service publishes them as 443/80. 443/80 here matched nothing and
+        # default-deny dropped the front door.
         - protocol: TCP
-          port: 443
+          port: 8443
         - protocol: TCP
-          port: 80
+          port: 8080
         - protocol: UDP
           port: 4435
         - protocol: TCP

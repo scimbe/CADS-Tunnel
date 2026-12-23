@@ -1,5 +1,6 @@
 # Holes in the base's default-deny ingress for the SSO component: the edge's
-# front door reaches Keycloak on :8080 (the auth host route); only Keycloak
+# front door reaches the hop on :8080 (the auth host route), and ONLY the hop reaches
+# Keycloak (it is the one that sets the trusted X-Forwarded-* headers); only Keycloak
 # reaches its Postgres. The control plane reaches Keycloak through the public
 # auth host (the edge), the same path the browser uses, so it needs no rule here.
 apiVersion: networking.k8s.io/v1
@@ -14,6 +15,29 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: ct-keycloak
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ct-keycloak-hop
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ct-keycloak-hop
+  namespace: ct-system
+  labels:
+    app.kubernetes.io/name: ct-keycloak-hop
+    app.kubernetes.io/part-of: CADS-Tunnel
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ct-keycloak-hop
   policyTypes:
     - Ingress
   ingress:
