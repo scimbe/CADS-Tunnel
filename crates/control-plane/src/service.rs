@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -1295,6 +1295,7 @@ pub fn authed_topology_router(
         .route("/me/topologies/:id/edges/channel", axum::routing::put(topology_edge_channel))
         .route("/me/topologies/:id/share", post(topology_share_add))
         .route("/me/topologies/:id/share/:email/remove", post(topology_share_remove))
+        .route("/net/:net_uuid", get(topology_status_page))
         .with_state(AuthedTopologyState { topologies, verifier, session_key, channels, tunnels, audit })
 }
 
@@ -2412,6 +2413,41 @@ struct EdgeReq {
     b: String,
 }
 
+/// The channel an edge `a`--`b` of topology `id` names (derived from the topology's operator key,
+/// only once one is bound), and the holders among `a`/`b` the channel owner removed from it.
+/// `None` when nothing is removed.
+fn removed_holders_named_by_edge(
+    state: &AuthedTopologyState,
+    id: &str,
+    a: &str,
+    b: &str,
+    channel: Option<ChannelId>,
+) -> Result<Option<(ChannelId, Vec<[u8; 32]>)>, (StatusCode, String)> {
+    let (Some(ha), Some(hb)) = (hex_decode_32(a), hex_decode_32(b)) else {
+        return Ok(None);
+    };
+    let cid = match channel {
+        Some(c) => c,
+        None => {
+            let Some(op) = state
+                .topologies
+                .operator(id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            ct_common::channel::channel_id_for_link(&op, &ha, &hb)
+        }
+    };
+    let mut named = Vec::new();
+    for h in [ha, hb] {
+        if state.channels.is_removed_member(&cid, &h).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+            named.push(h);
+        }
+    }
+    Ok((!named.is_empty()).then_some((cid, named)))
+}
+
 async fn topology_add_edge(
     State(state): State<AuthedTopologyState>,
     headers: HeaderMap,
@@ -2421,6 +2457,19 @@ async fn topology_add_edge(
     let (subject, email) = topology_actor_of(&state.session_key, &state.verifier, &headers)?;
     crate::topology::validate_agent_id(&req.a).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     crate::topology::validate_agent_id(&req.b).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // An edge that names someone the channel owner removed is a decision about that person. Drawn
+    // after the removal by the owner it takes them back; a collaborator may not make it.
+    let removed = removed_holders_named_by_edge(&state, &id, &req.a, &req.b, None)?;
+    let is_owner = state.topologies.topology(&id).ok().flatten().is_some_and(|t| t.owner == subject);
+    if removed.is_some() && !is_owner {
+        // Only people who can see the topology learn this much.
+        if viewable_topology(&state, &subject, email.as_deref(), &id).is_ok() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "this link names a member the channel owner removed; only the topology owner can draw it again".to_string(),
+            ));
+        }
+    }
     // #107-complex: owner OR shared collaborator may wire an edge.
     let added = state
         .topologies
@@ -2428,6 +2477,20 @@ async fn topology_add_edge(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // false → the caller can't edit the topology, a self-loop, or a duplicate edge.
     if added {
+        if let Some((cid, holders)) = removed {
+            if !state
+                .channels
+                .clear_removed_marks(&cid, &subject, &holders)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                // The topology owner is not the channel's owner: the mark stands, and the edge
+                // alone does not admit anyone (the mark is checked first).
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "the link was drawn, but a member on it was removed by the channel owner and stays out until that owner takes them back".to_string(),
+                ));
+            }
+        }
         Ok(StatusCode::OK)
     } else {
         Err((StatusCode::CONFLICT, "edge not added (no edit access, self-loop, or duplicate)".to_string()))
@@ -2522,6 +2585,17 @@ async fn topology_edge_channel(
         .set_edge_channel(&subject, &id, &req.a, &req.b, channel_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if ok {
+        // Re-assigning an edge to a channel is the owner's deliberate act too: it takes back
+        // whoever it names that was removed from that channel (existing edges never do).
+        if let Some(raw) = channel_id {
+            let cid = ChannelId(raw);
+            if let Some((cid, holders)) = removed_holders_named_by_edge(&state, &id, &req.a, &req.b, Some(cid))? {
+                state
+                    .channels
+                    .clear_removed_marks(&cid, &subject, &holders)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+        }
         let detail = format!(
             "edge={}..{} channel={}",
             req.a.to_ascii_lowercase(),
@@ -3492,29 +3566,62 @@ fn render_topology_editor(
     )
 }
 
-/// Build the public **topology live-status** router (#107-subdomain): `GET /net/:net_uuid`
-/// resolves the topology by its net-uuid and renders [`render_topology_status`]. UUID-only
-/// access for now (an owner auth-gate is a tracked follow); the eventual
-/// `<net_uuid>.<zone>` subdomain routing reuses the Browser-Plane / #38 DL2 pipeline.
-pub fn topology_status_router(topologies: Arc<SqliteTopologyStore>) -> Router {
-    Router::new()
-        .route("/net/:net_uuid", get(topology_status_page))
-        .with_state(topologies)
-}
-
+/// `GET /net/:net_uuid` (#107-subdomain): the live-status page of one topology, resolved by its
+/// net-uuid. **Private** (decision E6, AP-02): it needs a portal session and shows the page only to
+/// the owner and to the people the topology is shared with (the same rule as the editor). The
+/// net-uuid in a link used to be the whole credential, and the page lists agent keys and links.
+/// Whoever opens an old shared link gets a page that says so, not the topology.
 async fn topology_status_page(
-    State(topologies): State<Arc<SqliteTopologyStore>>,
+    State(state): State<AuthedTopologyState>,
+    headers: HeaderMap,
     Path(net_uuid): Path<String>,
 ) -> Response {
-    match topologies.topology_by_uuid(&net_uuid) {
-        Ok(Some(t)) => {
-            let agents = topologies.agents_in(&t.id).unwrap_or_default();
-            let edges = topologies.edges(&t.id).unwrap_or_default();
-            axum::response::Html(render_topology_status(&t, &agents, &edges)).into_response()
-        }
-        Ok(None) => (StatusCode::NOT_FOUND, "no such topology").into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let Some(claims) = crate::portal::session_claims_for(&state.session_key, &headers) else {
+        return private_net_page(StatusCode::UNAUTHORIZED, true);
+    };
+    let t = match state.topologies.topology_by_uuid(&net_uuid) {
+        Ok(Some(t)) => t,
+        Ok(None) => return private_net_page(StatusCode::NOT_FOUND, false),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let allowed = t.owner == claims.subject
+        || match claims.email.as_deref() {
+            Some(email) => state.topologies.is_shared_with(&t.id, email).unwrap_or(false),
+            None => false,
+        };
+    if !allowed {
+        // Same answer as an unknown uuid: no oracle for which uuids exist.
+        return private_net_page(StatusCode::NOT_FOUND, false);
     }
+    let agents = state.topologies.agents_in(&t.id).unwrap_or_default();
+    let edges = state.topologies.edges(&t.id).unwrap_or_default();
+    let mut resp = axum::response::Html(render_topology_status(&t, &agents, &edges)).into_response();
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp
+}
+
+/// What a visitor without access to `/net/:uuid` sees. Nothing from the request is echoed and
+/// nothing about the topology is revealed; it only says that the page is private on purpose.
+fn private_net_page(status: StatusCode, offer_sign_in: bool) -> Response {
+    let action = if offer_sign_in {
+        r#"<p><a href="/portal/login">Sign in</a> to open it with your account.</p>"#
+    } else {
+        r#"<p>If it is yours, open it from <a href="/portal/topologies">your topologies</a>.</p>"#
+    };
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex\"><title>Private page</title></head><body>\
+         <h1>This page is private</h1>\
+         <p>Topology pages are no longer public. A link to one only works for the owner and for the \
+         people it is shared with, after they sign in. Links that were shared earlier stopped working \
+         on purpose.</p>{action}</body></html>"
+    );
+    let mut resp = (status, axum::response::Html(html)).into_response();
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(axum::http::header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -4096,6 +4203,10 @@ fn holder_authorized(
 ) -> rusqlite::Result<bool> {
     if channels.authorize_holder(channel, holder)?.is_some() {
         return Ok(true);
+    }
+    // Taken out of the channel on purpose: a drawn edge does not bring the holder back.
+    if channels.is_removed_member(channel, holder)? {
+        return Ok(false);
     }
     Ok(topologies.topology_authorizes(channel, holder)?.is_some())
 }
@@ -7401,8 +7512,6 @@ pub fn persistent_control_plane_router(
         // ct-wrap: the public records of `legacy-forward` channels (manifest, invitation,
         // redemption deposit and pickup, status reports). Only in a build with the feature.
         .merge(wrap_public_routes(&channels))
-        // #107-subdomain: the public UUID-only topology live-status page (/net/:net_uuid).
-        .merge(topology_status_router(topologies.clone()))
         .merge(payment_webhook_router(ledger.clone(), verifier))
         .merge(status)
         .merge(landing_router())
@@ -7845,6 +7954,10 @@ async fn channel_authorize(
         // to authorization, consulted only when the channel-membership registry has no
         // match -- a bound topology never removes an existing channel's authorization,
         // it only ever ADDS one for a channel its own drawn edges name.
+        // A holder the owner removed (or that left) stays out although an edge still names it.
+        if channels.is_removed_member(&cid, &holder)? {
+            return Ok(AuthorizeLookup::NotMember);
+        }
         let Some(operator) = topologies.topology_authorizes(&cid, &holder)? else {
             return Ok(AuthorizeLookup::NotMember);
         };
@@ -11384,41 +11497,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn topology_status_page_is_public_and_resolves_by_net_uuid() {
-        // #107-subdomain: the live-status page is addressed by net-uuid, no auth, and
-        // renders the overlay's agents + links; an unknown uuid is 404.
+    async fn topology_status_page_is_private_to_the_owner_and_the_people_it_is_shared_with() {
+        // AP-02 / E6: `/net/:net_uuid` used to be readable by anyone with the link. Now: no session
+        // -> a page that says so (401), a stranger or an unknown uuid -> the same page (404), the
+        // owner and a sharee -> the topology. The private page never shows keys or links.
         use axum::body::{to_bytes, Body};
         use axum::http::Request;
         use tower::ServiceExt;
 
+        let session_key = b"test-session-key".as_slice();
         let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
         topologies.create_topology("alice", "t1", "uuid-live").unwrap();
         topologies.assign("alice", "agent-1", "t1").unwrap();
         topologies.assign("alice", "agent-2", "t1").unwrap();
         topologies.add_edge("alice", "t1", "agent-1", "agent-2").unwrap();
-        let app = topology_status_router(topologies);
+        assert!(topologies.share_add("alice", "t1", "sam@example.com", 1).unwrap());
+        let app = authed_topology_router(
+            topologies,
+            OidcVerifierHandle::new(Some(Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct")))),
+            Arc::from(session_key),
+            Arc::new(SqliteChannelStore::open_in_memory().unwrap()),
+            Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap()),
+            None,
+        );
+        let get = |path: &str, cookie: Option<String>| {
+            let mut r = Request::get(path.to_string());
+            if let Some(c) = cookie {
+                r = r.header("cookie", c);
+            }
+            app.clone().oneshot(r.body(Body::empty()).unwrap())
+        };
+        let text = |resp: Response| async move {
+            String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 16).await.unwrap()).to_string()
+        };
+        let cookie_of = |sub: &str, email: Option<&str>| {
+            format!("ct_portal_session={}", match email { Some(e) => crate::portal::sign_session_with_email_for_test(session_key, sub, e), None => crate::portal::sign_session_for_test(session_key, sub) })
+        };
 
-        // Known net-uuid -> 200 HTML showing the agents + the link (no bearer needed).
-        let resp = app
-            .clone()
-            .oneshot(Request::get("/net/uuid-live").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "public UUID access");
-        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert!(ct.contains("text/html"), "html content-type: {ct}");
-        let body = to_bytes(resp.into_body(), 1 << 16).await.unwrap();
-        let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(html.contains("uuid-live"), "shows the net-uuid");
-        assert!(html.contains("agent-1") && html.contains("agent-2"), "lists the member agents");
-        assert!(html.contains("agent-1</code> &mdash; <code>agent-2"), "renders the link");
+        // Without a session: 401, the page says it is private on purpose, and shows nothing of the topology.
+        let resp = get("/net/uuid-live", None).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let html = text(resp).await;
+        assert!(html.contains("This page is private") && html.contains("stopped working on purpose"), "{html}");
+        assert!(html.contains(r#"href="/portal/login""#));
+        for secret in ["agent-1", "agent-2", "uuid-live"] {
+            assert!(!html.contains(secret), "the private page must not show {secret}: {html}");
+        }
 
-        // Unknown net-uuid -> 404.
-        let miss = app
-            .oneshot(Request::get("/net/nope").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(miss.status(), StatusCode::NOT_FOUND, "unknown uuid -> 404");
+        // A signed-in stranger and an unknown uuid get the very same answer.
+        let eve = cookie_of("eve", Some("eve@example.com"));
+        let resp = get("/net/uuid-live", Some(eve.clone())).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let stranger = text(resp).await;
+        let resp = get("/net/nope", Some(eve)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(text(resp).await, stranger, "no oracle for which uuids exist");
+        assert!(!stranger.contains("agent-1"));
+
+        // The owner sees the topology; so does the person it is shared with.
+        for cookie in [cookie_of("alice", None), cookie_of("sam", Some("sam@example.com"))] {
+            let resp = get("/net/uuid-live", Some(cookie)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("private, no-store"));
+            let html = text(resp).await;
+            assert!(html.contains("uuid-live") && html.contains("agent-1") && html.contains("agent-2"), "{html}");
+            assert!(html.contains("agent-1</code> &mdash; <code>agent-2"), "renders the link");
+        }
     }
 
     #[tokio::test]
@@ -15491,5 +15635,123 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_removed_member_stays_out_although_a_drawn_edge_still_names_it() {
+        // AP-03: `remove_member` deleted the member row, but a bound topology's edge is a second path
+        // in (`topology_authorizes`), so the holder was authorized again right away.
+        use ed25519_dalek::{Signer, SigningKey};
+        let channels = SqliteChannelStore::open_in_memory().unwrap();
+        let topologies = SqliteTopologyStore::open_in_memory().unwrap();
+        let op_key = SigningKey::from_bytes(&[0x41u8; 32]);
+        let op = op_key.verifying_key().to_bytes();
+        let a = SigningKey::from_bytes(&[0x42u8; 32]).verifying_key().to_bytes();
+        let b = SigningKey::from_bytes(&[0x43u8; 32]).verifying_key().to_bytes();
+        let c = SigningKey::from_bytes(&[0x44u8; 32]).verifying_key().to_bytes();
+        let tid = "tap03";
+        assert!(topologies.create_topology("owner", tid, "net-ap03").unwrap());
+        assert!(topologies.add_edge("owner", tid, &hex_encode(&a), &hex_encode(&b)).unwrap());
+        assert!(topologies.add_edge("owner", tid, &hex_encode(&a), &hex_encode(&c)).unwrap());
+        let proof = op_key.sign(&ct_common::channel::topology_operator_binding_bytes(tid, &op)).to_bytes();
+        assert!(topologies.set_operator("owner", tid, &op, &proof).unwrap());
+        let ab = ct_common::channel::channel_id_for_link(&op, &a, &b);
+        assert!(channels.register_channel(&ab, &op, "owner").unwrap());
+        assert!(channels.add_member(&ab, "owner", &b, &[7u8; 32], &[0u8; 64]).unwrap());
+
+        // Only drawn, never a member: admitted through the topology (#235), as before.
+        assert!(holder_authorized(&channels, &topologies, &ab, &a).unwrap(), "topology-only holder keeps working");
+        assert!(holder_authorized(&channels, &topologies, &ab, &b).unwrap());
+
+        // Explicitly removed: the edge does not bring it back.
+        assert!(channels.remove_member(&ab, "owner", &b).unwrap());
+        assert!(channels.is_removed_member(&ab, &b).unwrap());
+        assert!(!holder_authorized(&channels, &topologies, &ab, &b).unwrap(), "removed means removed");
+        assert!(holder_authorized(&channels, &topologies, &ab, &a).unwrap(), "the other endpoint is unaffected");
+        // ... on this channel only.
+        let ac = ct_common::channel::channel_id_for_link(&op, &a, &c);
+        assert!(!channels.is_removed_member(&ac, &b).unwrap());
+
+        // Taking it in again clears the mark.
+        assert!(channels.add_member(&ab, "owner", &b, &[7u8; 32], &[0u8; 64]).unwrap());
+        assert!(!channels.is_removed_member(&ab, &b).unwrap());
+        assert!(holder_authorized(&channels, &topologies, &ab, &b).unwrap());
+    }
+
+    #[tokio::test]
+    async fn drawing_an_edge_that_names_a_removed_holder_is_the_owners_readmission_only() {
+        // AP-03: an edge drawn AFTER a removal, by the topology/channel owner, takes the holder
+        // back; a collaborator gets an explanation and changes nothing; existing edges never do.
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use ed25519_dalek::{Signer, SigningKey};
+        use tower::ServiceExt;
+
+        let key = b"test-session-key".as_slice();
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+        let op_key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let op = op_key.verifying_key().to_bytes();
+        let a = SigningKey::from_bytes(&[0x52u8; 32]).verifying_key().to_bytes();
+        let b = SigningKey::from_bytes(&[0x53u8; 32]).verifying_key().to_bytes();
+        let c = SigningKey::from_bytes(&[0x54u8; 32]).verifying_key().to_bytes();
+        let d = SigningKey::from_bytes(&[0x55u8; 32]).verifying_key().to_bytes();
+        let tid = "tap03e";
+        assert!(topologies.create_topology("alice", tid, "net-ap03e").unwrap());
+        for k in [&a, &b, &c, &d] {
+            topologies.assign("alice", &hex_encode(k), tid).unwrap();
+        }
+        assert!(topologies.add_edge("alice", tid, &hex_encode(&a), &hex_encode(&b)).unwrap());
+        let proof = op_key.sign(&ct_common::channel::topology_operator_binding_bytes(tid, &op)).to_bytes();
+        assert!(topologies.set_operator("alice", tid, &op, &proof).unwrap());
+        assert!(topologies.share_add("alice", tid, "sam@example.com", 1).unwrap());
+        // `a` was a member of the channels of a--b, a--c and a--d and was removed from all three.
+        let ch = |x: &[u8; 32], y: &[u8; 32]| ct_common::channel::channel_id_for_link(&op, x, y);
+        for (x, y) in [(&a, &b), (&a, &c), (&a, &d)] {
+            assert!(channels.register_channel(&ch(x, y), &op, "alice").unwrap());
+            assert!(channels.add_member(&ch(x, y), "alice", &a, &[7u8; 32], &[0u8; 64]).unwrap());
+            assert!(channels.remove_member(&ch(x, y), "alice", &a).unwrap());
+        }
+        let app = authed_topology_router(
+            topologies.clone(),
+            OidcVerifierHandle::new(Some(Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct")))),
+            Arc::from(key),
+            channels.clone(),
+            Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap()),
+            None,
+        );
+        let alice = format!("ct_portal_session={}", crate::portal::sign_session_for_test(key, "alice"));
+        let sam = format!("ct_portal_session={}", crate::portal::sign_session_with_email_for_test(key, "sam", "sam@example.com"));
+        let draw = |cookie: &str, x: &[u8; 32], y: &[u8; 32]| {
+            let body = format!(r#"{{"a":"{}","b":"{}"}}"#, hex_encode(x), hex_encode(y));
+            app.clone().oneshot(
+                Request::post(format!("/me/topologies/{tid}/edges"))
+                    .header("content-type", "application/json")
+                    .header("cookie", cookie.to_string())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+
+        // The existing a--b edge does not bring `a` back.
+        assert!(channels.is_removed_member(&ch(&a, &b), &a).unwrap());
+        // A collaborator drawing a--c is told why and nothing changes.
+        let resp = draw(&sam, &a, &c).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let msg = String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 16).await.unwrap()).to_string();
+        assert!(msg.contains("removed") && msg.contains("topology owner"), "{msg}");
+        assert!(channels.is_removed_member(&ch(&a, &c), &a).unwrap());
+        assert!(!topologies.edges(tid).unwrap().iter().any(|(x, y)| x == &hex_encode(&c) || y == &hex_encode(&c)), "no edge was added");
+        // A collaborator may still draw an edge that names nobody removed (b--c).
+        assert_eq!(draw(&sam, &b, &c).await.unwrap().status(), StatusCode::OK);
+        // The owner drawing a--c readmits: that channel's mark is gone, the others stay.
+        assert_eq!(draw(&alice, &a, &c).await.unwrap().status(), StatusCode::OK);
+        assert!(!channels.is_removed_member(&ch(&a, &c), &a).unwrap());
+        assert!(channels.is_removed_member(&ch(&a, &b), &a).unwrap(), "the old edge a--b never cleared it");
+        assert!(channels.is_removed_member(&ch(&a, &d), &a).unwrap());
+        // Re-drawing the same edge again (a duplicate) is not a new decision.
+        assert!(channels.remove_member(&ch(&a, &c), "alice", &a).unwrap());
+        assert_eq!(draw(&alice, &a, &c).await.unwrap().status(), StatusCode::CONFLICT, "a duplicate edge");
+        assert!(channels.is_removed_member(&ch(&a, &c), &a).unwrap(), "a duplicate edge is no new decision");
     }
 }

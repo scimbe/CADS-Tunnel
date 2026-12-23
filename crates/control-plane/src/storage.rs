@@ -6531,6 +6531,9 @@ pub struct RedeemedLink {
 pub enum ClaimOutcome {
     /// Membership written (first claim, or the same subject rotating its own key).
     Claimed,
+    /// The owner removed this holder, this account or this e-mail from the channel and has not
+    /// taken them back (add the member or the e-mail again).
+    RemovedByOwner,
     /// This email is not on the channel's allow-list (covers an unknown channel).
     NotAllowlisted,
     /// This `(channel, holder)` was already claimed by a DIFFERENT portal subject.
@@ -6547,7 +6550,8 @@ impl ClaimOutcome {
 
 /// Every table keyed by `channel` that must not outlive its channel row. Constant
 /// names, so interpolating them into SQL carries no injection surface.
-const CHANNEL_DEPENDENT_TABLES: [&str; 6] = [
+const CHANNEL_DEPENDENT_TABLES: [&str; 7] = [
+    "channel_removed_members",
     "channel_grant_revocations",
     "channel_members",
     "channel_allowlist",
@@ -6608,6 +6612,19 @@ impl SqliteChannelStore {
              CREATE TABLE IF NOT EXISTS channel_members (
                  channel BLOB NOT NULL,
                  holder  BLOB NOT NULL,
+                 PRIMARY KEY (channel, holder)
+             );
+             -- Holders the owner (or the holder itself, on leave) explicitly took out of a channel.
+             -- A declared topology edge must not authorize them again behind that decision: see
+             -- `is_removed_member`. Cleared when the holder is admitted again.
+             CREATE TABLE IF NOT EXISTS channel_removed_members (
+                 channel    BLOB NOT NULL,
+                 holder     BLOB NOT NULL,
+                 removed_at INTEGER NOT NULL,
+                 -- Who held it, where known (channel_member_subjects): a claim by the same
+                 -- account or e-mail with a NEW holder key is refused as well.
+                 subject    TEXT,
+                 email      TEXT,
                  PRIMARY KEY (channel, holder)
              );
              CREATE TABLE IF NOT EXISTS consumed_invitations (
@@ -6701,6 +6718,9 @@ impl SqliteChannelStore {
              CREATE INDEX IF NOT EXISTS idx_channel_member_subjects_subject
                  ON channel_member_subjects (subject);",
         )?;
+        // The e-mail the allow-list claim came through, so a removal can take that allow-list
+        // entry with it. Rows from before stay NULL.
+        ensure_column(&conn, "channel_member_subjects", "email", "TEXT")?;
         // #514 (claim-invite decision, 2026-09-06): a channel OWNER's automation (a
         // demo bridge, over its service-account token) mints a short-lived, single-use
         // invitation bound to one (channel, holder, Noise key, label); the participant
@@ -7066,6 +7086,11 @@ impl SqliteChannelStore {
              VALUES (?1, ?2, ?3, ?4)",
             params![&channel.0[..], &holder[..], &noise_pubkey[..], &noise_attestation[..]],
         )?;
+        // Admitted again: the earlier removal no longer stands.
+        conn.execute(
+            "DELETE FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+            params![&channel.0[..], &holder[..]],
+        )?;
         Ok(true)
     }
 
@@ -7403,6 +7428,17 @@ impl SqliteChannelStore {
         if !is_owner {
             return Ok(false); // tx rolls back on drop -- nothing was written
         }
+        // Who held it (where the store knows), read before the rows go: the mark also refuses the
+        // same account or e-mail with a new holder key, and the allow-list entry the member came in
+        // through is taken out with it.
+        let (subject, email): (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT subject, email FROM channel_member_subjects WHERE channel = ?1 AND holder = ?2",
+                params![&channel.0[..], &holder[..]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
         // Revocation must be COMPLETE, in one transaction. Deleting only the
         // `channel_members` row left the holder's deposited grant re-fetchable
         // (`channel_grant_deposits`) and its subject->holder claim link
@@ -7424,8 +7460,123 @@ impl SqliteChannelStore {
             "DELETE FROM channel_member_subjects WHERE channel = ?1 AND holder = ?2",
             params![&channel.0[..], &holder[..]],
         )?;
+        // Remember the removal: a drawn topology edge is a second way in (`topology_authorizes`)
+        // and used to let the holder straight back.
+        tx.execute(
+            "INSERT OR REPLACE INTO channel_removed_members (channel, holder, removed_at, subject, email) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![&channel.0[..], &holder[..], ct_common::time::now_secs_i64(), subject, email],
+        )?;
+        if let Some(email) = &email {
+            tx.execute(
+                "DELETE FROM channel_allowlist WHERE channel = ?1 AND email = ?2",
+                params![&channel.0[..], email],
+            )?;
+        }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The allow-list e-mail a member's membership came in through, if the store knows it
+    /// (what a removal would take out of the allow-list as well).
+    pub fn member_claim_email(&self, channel: &ChannelId, holder: &[u8; 32]) -> rusqlite::Result<Option<String>> {
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT email FROM channel_member_subjects WHERE channel = ?1 AND holder = ?2",
+                params![&channel.0[..], &holder[..]],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Is a claim by `holder` / `subject` / `email` on `channel` refused because the owner removed
+    /// that holder, that account or that e-mail? With `since`, only removals AFTER that time count
+    /// (a claim invitation the owner minted after the removal is the owner's own decision).
+    pub fn removal_blocks_claim(
+        &self,
+        channel: &ChannelId,
+        holder: &[u8; 32],
+        subject: Option<&str>,
+        email: Option<&str>,
+        since: Option<u64>,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.read();
+        Self::removal_blocks_on(&conn, channel, holder, subject, email, since)
+    }
+
+    fn removal_blocks_on(
+        conn: &Connection,
+        channel: &ChannelId,
+        holder: &[u8; 32],
+        subject: Option<&str>,
+        email: Option<&str>,
+        since: Option<u64>,
+    ) -> rusqlite::Result<bool> {
+        let email = email.map(|e| e.to_ascii_lowercase());
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM channel_removed_members \
+                 WHERE channel = ?1 AND removed_at > ?5 \
+                   AND (holder = ?2 OR (subject IS NOT NULL AND subject = ?3) OR (email IS NOT NULL AND email = ?4))",
+                params![&channel.0[..], &holder[..], subject, email, since.map_or(-1, |s| s as i64)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The owner takes the removal marks of `holders` off `channel` (they drew an edge that names
+    /// them again). `false` -- and nothing written -- unless `owner` owns the channel.
+    pub fn clear_removed_marks(&self, channel: &ChannelId, owner: &str, holders: &[[u8; 32]]) -> rusqlite::Result<bool> {
+        let conn = self.writer.lock_safe();
+        let is_owner = conn
+            .query_row("SELECT 1 FROM channels WHERE channel = ?1 AND owner = ?2", params![&channel.0[..], owner], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !is_owner {
+            return Ok(false);
+        }
+        for h in holders {
+            conn.execute(
+                "DELETE FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+                params![&channel.0[..], &h[..]],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// An invitation the owner minted (at `since`) is being redeemed by `holder`/`subject`/`email`:
+    /// the owner's own decision, so removals older than the invitation no longer stand.
+    pub fn clear_removals_for_invite(
+        &self,
+        channel: &ChannelId,
+        holder: &[u8; 32],
+        subject: Option<&str>,
+        email: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let email = email.map(|e| e.to_ascii_lowercase());
+        self.writer.lock_safe().execute(
+            "DELETE FROM channel_removed_members WHERE channel = ?1 \
+             AND (holder = ?2 OR (subject IS NOT NULL AND subject = ?3) OR (email IS NOT NULL AND email = ?4))",
+            params![&channel.0[..], &holder[..], subject, email],
+        )?;
+        Ok(())
+    }
+
+    /// Was `holder` explicitly removed from `channel` (and not admitted again since)? Consulted
+    /// before the topology path may authorize it.
+    pub fn is_removed_member(&self, channel: &ChannelId, holder: &[u8; 32]) -> rusqlite::Result<bool> {
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT 1 FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+                params![&channel.0[..], &holder[..]],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Add `email` (case-insensitively) to `channel`'s self-service **allow-list**
@@ -7467,6 +7618,11 @@ impl SqliteChannelStore {
             "INSERT OR REPLACE INTO channel_allowlist (channel, email, added_by, added_at) VALUES (?1, ?2, ?3, ?4)",
             params![&channel.0[..], email, owner, now as i64],
         )?;
+        // Putting the e-mail on the list again is the owner's decision to let that person back.
+        conn.execute(
+            "DELETE FROM channel_removed_members WHERE channel = ?1 AND email = ?2",
+            params![&channel.0[..], email],
+        )?;
         Ok(AddOutcome::Added)
     }
 
@@ -7493,6 +7649,10 @@ impl SqliteChannelStore {
             "INSERT OR REPLACE INTO channel_allowlist (channel, email, added_by, added_at) \
              VALUES (?1, ?2, ?3, ?4)",
             params![&channel.0[..], email.to_ascii_lowercase(), owner, now as i64],
+        )?;
+        conn.execute(
+            "DELETE FROM channel_removed_members WHERE channel = ?1 AND email = ?2",
+            params![&channel.0[..], email.to_ascii_lowercase()],
         )?;
         Ok(true)
     }
@@ -7596,6 +7756,10 @@ impl SqliteChannelStore {
         if !allowed {
             return Ok(ClaimOutcome::NotAllowlisted);
         }
+        // Removed means removed: not through the allow-list, and not with a new holder key either.
+        if Self::removal_blocks_on(&conn, channel, holder, subject, Some(email), None)? {
+            return Ok(ClaimOutcome::RemovedByOwner);
+        }
         // #577: the allow-list authorizes an EMAIL; the row this writes is keyed on
         // `(channel, holder)`, and `holder` comes from the caller with nothing binding the
         // two. The attestation check upstream stops a FORGED key, not a REPLAYED one: every
@@ -7631,6 +7795,10 @@ impl SqliteChannelStore {
             params![&channel.0[..], &holder[..], &noise_pubkey[..], &noise_attestation[..]],
         )?;
         conn.execute(
+            "DELETE FROM channel_removed_members WHERE channel = ?1 AND holder = ?2",
+            params![&channel.0[..], &holder[..]],
+        )?;
+        conn.execute(
             "UPDATE channel_allowlist SET claimed_at = ?3 WHERE channel = ?1 AND email = ?2",
             params![&channel.0[..], email.to_ascii_lowercase(), now as i64],
         )?;
@@ -7640,9 +7808,9 @@ impl SqliteChannelStore {
         // that have no session identity to record.
         if let Some(subject) = subject {
             conn.execute(
-                "INSERT OR REPLACE INTO channel_member_subjects (channel, holder, subject, claimed_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![&channel.0[..], &holder[..], subject, now as i64],
+                "INSERT OR REPLACE INTO channel_member_subjects (channel, holder, subject, claimed_at, email) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&channel.0[..], &holder[..], subject, now as i64, email.to_ascii_lowercase()],
             )?;
         }
         Ok(ClaimOutcome::Claimed)
@@ -14384,6 +14552,9 @@ mod tests {
         assert_eq!(s.deposit_grant(&ch, "alice", &m2, "aa", 2_100).unwrap(), GrantDepositOutcome::Deposited);
         assert_eq!(s.revoke_grant(&ch, &[0x77u8; 32], 9_999_999_999, 2_200).unwrap(), Some(true));
         let (token, _) = s.mint_claim_invite(&ch, "alice", &[0xa3u8; 32], &[0xb3u8; 32], &[0u8; 64], Some("l"), 2_300).unwrap().unwrap();
+        // A member taken out again leaves its removal mark behind (the last dependent table).
+        assert!(s.add_member(&ch, "alice", &[0xa5u8; 32], &[0u8; 32], &[0u8; 64]).unwrap());
+        assert!(s.remove_member(&ch, "alice", &[0xa5u8; 32]).unwrap());
         let before = channel_rows(&s, &ch);
         assert!(before.iter().all(|n| *n >= 1), "fixture fills every dependent table: {before:?}");
 
@@ -14647,5 +14818,62 @@ mod tests {
         assert!(!n.put_capped("alice", "b", &net, 1).unwrap(), "a second network is over the cap");
         assert!(n.put_capped("alice", "a", &net, 1).unwrap(), "replacing the one they have is always allowed");
         assert!(n.put_capped("alice", "a", &net, 0).unwrap(), "even above a cap lowered later");
+    }
+
+    #[test]
+    fn removed_means_removed_also_through_the_allow_list_and_with_a_new_key() {
+        let s = SqliteChannelStore::open_in_memory().unwrap();
+        let ch = ChannelId([0x61; 32]);
+        let (k1, k2, k3) = ([0xa1u8; 32], [0xa2u8; 32], [0xa3u8; 32]);
+        let n = [0xb1u8; 32];
+        assert!(s.register_channel(&ch, &[0x71u8; 32], "owner").unwrap());
+        assert!(s.allowlist_add(&ch, "owner", "Nat@Example.com", 1_000).unwrap());
+        assert!(s.allowlist_add(&ch, "owner", "other@example.com", 1_000).unwrap());
+        assert!(s.claim_via_allowlist(&ch, "nat@example.com", &k1, &n, &[0u8; 64], 2_000, Some("subj-nat")).unwrap().claimed());
+        assert_eq!(s.member_claim_email(&ch, &k1).unwrap().as_deref(), Some("nat@example.com"));
+
+        // Removing the member takes the allow-list entry it came through with it.
+        assert!(s.remove_member(&ch, "owner", &k1).unwrap());
+        assert!(!s.allowlist_contains(&ch, "nat@example.com").unwrap(), "the allow-list entry goes too");
+        assert!(s.allowlist_contains(&ch, "other@example.com").unwrap(), "other entries stay");
+
+        // Same key, a NEW key of the same account, a new key with the same e-mail on a new account:
+        // all refused, even though the e-mail is put back on the list by someone else's route
+        // (simulated by a direct row, as the owner's own add would clear the mark).
+        s.writer.lock_safe().execute(
+            "INSERT INTO channel_allowlist (channel, email, added_by, added_at) VALUES (?1, 'nat@example.com', 'owner', 1)",
+            params![&ch.0[..]],
+        ).unwrap();
+        for (holder, subject) in [(&k1, Some("subj-nat")), (&k2, Some("subj-nat")), (&k2, Some("subj-other")), (&k3, None)] {
+            assert_eq!(
+                s.claim_via_allowlist(&ch, "nat@example.com", holder, &n, &[0u8; 64], 3_000, subject).unwrap(),
+                ClaimOutcome::RemovedByOwner,
+                "{holder:?} {subject:?}"
+            );
+            assert!(!s.is_member(&ch, holder).unwrap());
+        }
+        // Somebody else on the list is unaffected.
+        assert!(s.claim_via_allowlist(&ch, "other@example.com", &k3, &n, &[0u8; 64], 3_000, Some("subj-o")).unwrap().claimed());
+
+        // The same account, other e-mail on the list, new key: refused by the account.
+        assert!(s.allowlist_add(&ch, "owner", "nat2@example.com", 4_000).unwrap());
+        assert_eq!(
+            s.claim_via_allowlist(&ch, "nat2@example.com", &k2, &n, &[0u8; 64], 4_100, Some("subj-nat")).unwrap(),
+            ClaimOutcome::RemovedByOwner
+        );
+
+        // Only the owner's deliberate act clears it: adding the e-mail again ...
+        assert!(s.allowlist_add(&ch, "owner", "nat@example.com", 5_000).unwrap());
+        assert!(s.claim_via_allowlist(&ch, "nat@example.com", &k2, &n, &[0u8; 64], 5_100, Some("subj-nat")).unwrap().claimed());
+        // ... or adding the member (here a removed holder without any known account).
+        assert!(s.add_member(&ch, "owner", &k3, &n, &[0u8; 64]).unwrap());
+        assert!(s.remove_member(&ch, "owner", &k3).unwrap());
+        assert!(s.removal_blocks_claim(&ch, &k3, None, None, None).unwrap());
+        assert!(s.add_member(&ch, "owner", &k3, &n, &[0u8; 64]).unwrap());
+        assert!(!s.removal_blocks_claim(&ch, &k3, None, None, None).unwrap());
+        // `since`: an invitation minted after the removal is the owner's own decision.
+        assert!(s.remove_member(&ch, "owner", &k3).unwrap());
+        assert!(s.removal_blocks_claim(&ch, &k3, None, None, Some(1)).unwrap());
+        assert!(!s.removal_blocks_claim(&ch, &k3, None, None, Some(u32::MAX as u64)).unwrap());
     }
 }

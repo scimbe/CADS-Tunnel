@@ -8682,6 +8682,8 @@ to your OWN holder pubkey when you run it, see
 <a href="https://docs.bunsenbrenner.org/how-to/serve-your-own-service-solo/" target="_blank"
 rel="noopener">Serve your own service, solo</a> for why that's sound.</p>
 <h3>Members</h3>
+<p class="help">Removing a member also removes the allow-list entry it joined through, and keeps that
+person -- also with a new key -- from joining again until you add them (or their e-mail) back.</p>
 {member_rows}
 <h3>Add a member</h3>
 {search_block}
@@ -9076,6 +9078,11 @@ async fn do_claim(st: &ClaimState, headers: &HeaderMap, channel_hex: &str, req: 
             StatusCode::FORBIDDEN,
             "this email is not allow-listed for this channel".to_string(),
         )),
+        crate::storage::ClaimOutcome::RemovedByOwner => Err((
+            StatusCode::FORBIDDEN,
+            "the channel owner removed this member -- ask the owner to add you (or your e-mail) again"
+                .to_string(),
+        )),
         crate::storage::ClaimOutcome::HolderClaimedByAnother => Err((
             StatusCode::CONFLICT,
             "this holder identity was already claimed by a different account — claim your \
@@ -9405,12 +9412,28 @@ async fn claim_invite_confirm(
             None,
         );
     };
+    // Removed means removed -- unless the owner minted this invitation AFTER the removal (their
+    // own, deliberate decision). Checked before the single-use token is spent.
+    match st.channels.removal_blocks_claim(&invite.channel, &invite.holder, Some(&claims.subject), Some(email), Some(invite.created_at)) {
+        Ok(false) => {}
+        Ok(true) => {
+            return claim_invite_problem(
+                StatusCode::FORBIDDEN,
+                "The channel owner removed this member. Ask the owner to add you again; this invitation does not bring you back.",
+                Some(email),
+            );
+        }
+        Err(e) => return internal_error("claim_invite_confirm/removal_blocks", e).into_response(),
+    }
     match st.channels.consume_claim_invite(&form.invite, now) {
         Ok(true) => {}
         Ok(false) => {
             return claim_invite_problem(StatusCode::GONE, "This invitation has already been used.", Some(email));
         }
         Err(e) => return internal_error("claim_invite_confirm/consume", e).into_response(),
+    }
+    if let Err(e) = st.channels.clear_removals_for_invite(&invite.channel, &invite.holder, Some(&claims.subject), Some(email)) {
+        return internal_error("claim_invite_confirm/clear_removals", e).into_response();
     }
     match st.channels.allowlist_add(&invite.channel, &invite.minted_by, email, now) {
         Ok(true) => {}
@@ -17388,5 +17411,28 @@ mod tests {
             assert!(!html.contains(&format!("+ ({field}) +")), "{field} concatenated raw");
         }
         assert!(html.contains("function esc(v)"), "the helper is defined next to its use");
+    }
+
+    #[tokio::test]
+    async fn claim_invite_does_not_bring_back_a_member_removed_after_it_was_minted() {
+        use crate::portal::sign_session_with_email_for_test;
+        let (channels, app, ch, holder, noise, attest) = claim_invite_fixture();
+        let now = unix_now();
+        let nat = format!("ct_portal_session={}", sign_session_with_email_for_test(KEY, "subj-nat", "nat@example.com"));
+        // The holder was a member, the owner removed it, and an invitation minted BEFORE does not undo that.
+        assert!(channels.add_member(&ch, "alice-owner", &holder, &noise, &attest).unwrap());
+        let (old, _) = channels.mint_claim_invite(&ch, "alice-owner", &holder, &noise, &attest, None, now - 60).unwrap().unwrap();
+        assert!(channels.remove_member(&ch, "alice-owner", &holder).unwrap());
+        let resp = post_invite_confirm(&app, &old, &nat).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(!channels.is_member(&ch, &holder).unwrap());
+        assert!(!channels.allowlist_contains(&ch, "nat@example.com").unwrap(), "nothing was allow-listed");
+        // The refusal came before the token was spent: it is still redeemable data-wise.
+        assert!(matches!(channels.claim_invite(&old, now).unwrap(), crate::storage::ClaimInviteLookup::Valid(_)));
+        // An invitation the owner mints after the removal is their deliberate decision.
+        let (fresh, _) = channels.mint_claim_invite(&ch, "alice-owner", &holder, &noise, &attest, None, now + 5).unwrap().unwrap();
+        let resp = post_invite_confirm(&app, &fresh, &nat).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "a newer invitation readmits");
+        assert!(channels.is_member(&ch, &holder).unwrap());
     }
 }
