@@ -47,7 +47,7 @@ spec:
       containers:
         - name: keycloak
           # Same pinned release as compose.sso.yml; bump both together.
-          image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504  # 2026-12-21 critical CVEs, see compose.sso.yml
+          image: quay.io/keycloak/keycloak:26.8.4@sha256:2fb894a2f22d48cecaf538fa7c552e6cbd8958dbd4f39f5c2718fbdf37778b17  # 2026-12-21 critical CVEs, see compose.sso.yml
           # --import-realm is IGNORE_EXISTING: it seeds a fresh database and is a
           # no-op once the realm exists (#307), so accounts survive restarts.
           args: ["start", "--import-realm"]
