@@ -1175,6 +1175,25 @@ pub struct AuthedTopologyState {
     /// itself is set from `/portal/tunnels` (`crate::portal_api::link_topology_route`),
     /// never here (this router has no tunnel-mutation route, read-only use only).
     tunnels: Arc<crate::storage::SqliteTunnelStore>,
+    /// The admin audit log: owner-only topology changes (agent removal, topology
+    /// deletion, an edge's channel being re-pointed) leave a row. `None` in tests / when no
+    /// audit log is configured; best-effort like every other audit record.
+    audit: Option<Arc<crate::audit_log::SqliteAuditLog>>,
+}
+
+/// Record one topology change in the audit log, if there is one. The actor is the
+/// session's verified e-mail when it has one, else the subject.
+fn audit_topology(
+    state: &AuthedTopologyState,
+    subject: &str,
+    email: Option<&str>,
+    action: &str,
+    topology: &str,
+    detail: Option<&str>,
+) {
+    if let Some(audit) = &state.audit {
+        let _ = audit.record(email.unwrap_or(subject), action, Some(topology), detail);
+    }
 }
 
 /// Build the **authenticated** Topology Editor router (#107-rest): compose an overlay by
@@ -1188,6 +1207,8 @@ pub struct AuthedTopologyState {
 /// * `GET  /me/topologies/:id` → a composite view `{id, net_uuid, agents, edges}`
 /// * `POST /me/topologies/:id/agents` `{agent}` → assign (exclusive; `409` if already in a topology)
 /// * `PUT  /me/topologies/:id/agents/:agent/label` `{label}` → set/clear an alias (#698 finding 6)
+/// * `DELETE /me/topologies/:id` → delete the topology (owner-only)
+/// * `DELETE /me/topologies/:id/agents/:agent` → take an agent out of the topology (owner-only)
 /// * `POST /me/topologies/:id/edges` `{a, b}` → wire an undirected edge
 pub fn authed_topology_router(
     topologies: Arc<SqliteTopologyStore>,
@@ -1195,22 +1216,24 @@ pub fn authed_topology_router(
     session_key: Arc<[u8]>,
     channels: Arc<SqliteChannelStore>,
     tunnels: Arc<crate::storage::SqliteTunnelStore>,
+    audit: Option<Arc<crate::audit_log::SqliteAuditLog>>,
 ) -> Router {
     Router::new()
         .route("/me/topologies", post(topology_create).get(topology_list))
         .route("/me/topologies/shared", get(topology_shared_list))
-        .route("/me/topologies/:id", get(topology_view))
+        .route("/me/topologies/:id", get(topology_view).delete(topology_delete))
         .route("/me/topologies/:id/mode", axum::routing::put(topology_set_mode))
         .route("/me/topologies/:id/operator", axum::routing::put(topology_set_operator))
         .route("/me/topologies/:id/suggest", post(topology_suggest))
         .route("/me/topologies/:id/editor", get(topology_editor))
         .route("/me/topologies/:id/agents", post(topology_assign))
+        .route("/me/topologies/:id/agents/:agent", delete(topology_remove_agent))
         .route("/me/topologies/:id/agents/:agent/label", axum::routing::put(topology_set_agent_label))
         .route("/me/topologies/:id/edges", post(topology_add_edge).delete(topology_remove_edge))
         .route("/me/topologies/:id/edges/channel", axum::routing::put(topology_edge_channel))
         .route("/me/topologies/:id/share", post(topology_share_add))
         .route("/me/topologies/:id/share/:email/remove", post(topology_share_remove))
-        .with_state(AuthedTopologyState { topologies, verifier, session_key, channels, tunnels })
+        .with_state(AuthedTopologyState { topologies, verifier, session_key, channels, tunnels, audit })
 }
 
 /// State for real self-service M2M credentials (2026-08-04): an account owner
@@ -2208,6 +2231,7 @@ async fn topology_assign(
     // (view access is the prerequisite for wiring in an agent at all); viewable_topology
     // 404s otherwise, same owner/share isolation idiom as everywhere else in this router.
     viewable_topology(&state, &subject, email.as_deref(), &id)?;
+    crate::topology::validate_agent_id(&req.agent).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     state.topologies.assign(&subject, &req.agent, &id).map_err(|e| {
         use crate::topology::AssignError;
         let code = match e {
@@ -2268,6 +2292,47 @@ async fn topology_set_agent_label(
     }
 }
 
+/// `DELETE /me/topologies/:id/agents/:agent` — owner-only: take `agent` out of the topology
+/// (and drop every link touching it). `404` indistinguishably when the topology isn't the
+/// caller's or the agent isn't in it.
+async fn topology_remove_agent(
+    State(state): State<AuthedTopologyState>,
+    headers: HeaderMap,
+    Path((id, agent)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (subject, email) = topology_actor_of(&state.session_key, &state.verifier, &headers)?;
+    let removed = state
+        .topologies
+        .remove_agent_from_topology(&subject, &id, &agent)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if removed {
+        audit_topology(&state, &subject, email.as_deref(), "topology_agent_removed", &id, Some(&format!("agent={agent}")));
+        Ok(StatusCode::OK)
+    } else {
+        Err((StatusCode::NOT_FOUND, "agent not removed (not the owner, or not in this topology)".to_string()))
+    }
+}
+
+/// `DELETE /me/topologies/:id` — owner-only: delete the topology with its links and share
+/// list; its agents return to unassigned. `404` when it isn't the caller's.
+async fn topology_delete(
+    State(state): State<AuthedTopologyState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (subject, email) = topology_actor_of(&state.session_key, &state.verifier, &headers)?;
+    let removed = state
+        .topologies
+        .delete_topology(&subject, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if removed {
+        audit_topology(&state, &subject, email.as_deref(), "topology_deleted", &id, None);
+        Ok(StatusCode::OK)
+    } else {
+        Err((StatusCode::NOT_FOUND, "no such topology".to_string()))
+    }
+}
+
 #[derive(Deserialize)]
 struct EdgeReq {
     a: String,
@@ -2281,6 +2346,8 @@ async fn topology_add_edge(
     Json(req): Json<EdgeReq>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let (subject, email) = topology_actor_of(&state.session_key, &state.verifier, &headers)?;
+    crate::topology::validate_agent_id(&req.a).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    crate::topology::validate_agent_id(&req.b).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     // #107-complex: owner OR shared collaborator may wire an edge.
     let added = state
         .topologies
@@ -2327,8 +2394,9 @@ struct EdgeChannelReq {
 }
 
 /// `PUT /me/topologies/:id/edges/channel {a, b, channel}` (#107-complex link info): attach
-/// (or, with `channel: null`/absent, clear) an edge's explicitly-associated channel. Owner
-/// or shared collaborator, like the edge wiring endpoints. Validates `channel` (when
+/// (or, with `channel: null`/absent, clear) an edge's explicitly-associated channel.
+/// **Owner-only**: a shared collaborator (who may wire edges) gets `403`, a caller with no
+/// view access at all gets `404`. Validates `channel` (when
 /// present) is 64-hex AND a channel the caller either owns or is a member of — "account
 /// related channels or shared to account channels", never an arbitrary channel id the
 /// caller has no relationship to at all.
@@ -2339,6 +2407,10 @@ async fn topology_edge_channel(
     Json(req): Json<EdgeChannelReq>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let (subject, email) = topology_actor_of(&state.session_key, &state.verifier, &headers)?;
+    let t = viewable_topology(&state, &subject, email.as_deref(), &id)?;
+    if t.owner != subject {
+        return Err((StatusCode::FORBIDDEN, "only the topology owner may change an edge's channel".to_string()));
+    }
     let channel_id = match req.channel.as_deref().filter(|c| !c.is_empty()) {
         Some(hex) => {
             let raw = hex_decode_32(hex).ok_or((StatusCode::BAD_REQUEST, "channel must be 64 hex chars".to_string()))?;
@@ -2374,9 +2446,16 @@ async fn topology_edge_channel(
     };
     let ok = state
         .topologies
-        .set_edge_channel(&subject, email.as_deref(), &id, &req.a, &req.b, channel_id)
+        .set_edge_channel(&subject, &id, &req.a, &req.b, channel_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if ok {
+        let detail = format!(
+            "edge={}..{} channel={}",
+            req.a.to_ascii_lowercase(),
+            req.b.to_ascii_lowercase(),
+            channel_id.map(|c| hex_encode(&c)).unwrap_or_else(|| "none".to_string())
+        );
+        audit_topology(&state, &subject, email.as_deref(), "topology_edge_channel_set", &id, Some(&detail));
         Ok(StatusCode::OK)
     } else {
         Err((StatusCode::NOT_FOUND, "edge not updated (no edit access or no such edge)".to_string()))
@@ -2702,6 +2781,8 @@ const EDITOR_JS: &str = r#"
  var tid=document.body.getAttribute('data-tid');
  var msg=document.getElementById('msg');
  function say(t){if(msg)msg.textContent=t;}
+ // Surface the server's own error text (textContent, never markup) next to the status.
+ function fail(prefix,r){r.text().then(function(t){say(prefix+' ('+r.status+')'+(t?': '+String(t).slice(0,200):''));}).catch(function(){say(prefix+' ('+r.status+')');});}
  var modeSel=document.getElementById('mode');
  var budgetWrap=document.getElementById('budgetwrap');
  var budgetInput=document.getElementById('shortcutBudget');
@@ -2709,7 +2790,7 @@ const EDITOR_JS: &str = r#"
  if(modeSel){modeSel.addEventListener('change',function(){
   syncBudgetVisibility();
   fetch('/me/topologies/'+encodeURIComponent(tid)+'/mode',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({mode:modeSel.value})})
-   .then(function(r){say(r.ok?'mode: '+modeSel.value:'mode change failed ('+r.status+')');});
+   .then(function(r){if(r.ok){say('mode: '+modeSel.value);}else{fail('mode change failed',r);}});
  });}
  var sug=document.getElementById('suggest');
  if(sug){sug.addEventListener('click',function(){
@@ -2727,14 +2808,14 @@ const EDITOR_JS: &str = r#"
  // #107-ui-compose: click-to-connect — toggle Connect, then click two agents to draw a new
  // overlay link; it POSTs the existing owner `…/edges` endpoint and the edge appears live.
  var src=null;
- function xesc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');}
+ function xesc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
  function shortId(s){s=String(s);return s.length>14?s.slice(0,10)+'…':s;}
  function clearSrc(){if(src){src.classList.remove('linking');src=null;}}
  function edgeExists(a,b){var f=false;svg.querySelectorAll('.edge').forEach(function(ed){var x=ed.getAttribute('data-a'),y=ed.getAttribute('data-b');if((x===a&&y===b)||(x===b&&y===a))f=true;});return f;}
  function updateEdgeCount(){var el=document.getElementById('edgecount');if(!el)return;var n=svg.querySelectorAll('.edge').length;el.textContent=n+' link'+(n===1?'':'s');}
  function addEdgeEl(a,b){var first=svg.querySelector('.node');if(!first)return;first.insertAdjacentHTML('beforebegin','<path data-a="'+xesc(a)+'" data-b="'+xesc(b)+'"/>');var np=first.previousElementSibling;if(np)np.setAttribute('class','edge');redraw();updateEdgeCount();}
- function linkPick(g){var id=g.getAttribute('data-node');if(!src){src=g;g.classList.add('linking');say('connect: pick the target agent');return;}var a=src.getAttribute('data-node');clearSrc();if(a===id){say('connect: pick two different agents');return;}if(edgeExists(a,id)){say('already linked');return;}fetch('/me/topologies/'+encodeURIComponent(tid)+'/edges',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({a:a,b:id})}).then(function(r){if(r.ok){addEdgeEl(a,id);say('linked '+shortId(a)+' — '+shortId(id));}else{say('link failed ('+r.status+')');}}).catch(function(){say('link failed');});}
- function removeEdge(ed){var a=ed.getAttribute('data-a'),b=ed.getAttribute('data-b');fetch('/me/topologies/'+encodeURIComponent(tid)+'/edges',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({a:a,b:b})}).then(function(r){if(r.ok){ed.remove();var dot=liveDotFor(a,b);if(dot)dot.remove();updateEdgeCount();say('unlinked '+shortId(a)+' — '+shortId(b));}else{say('unlink failed ('+r.status+')');}}).catch(function(){say('unlink failed');});}
+ function linkPick(g){var id=g.getAttribute('data-node');if(!src){src=g;g.classList.add('linking');say('connect: pick the target agent');return;}var a=src.getAttribute('data-node');clearSrc();if(a===id){say('connect: pick two different agents');return;}if(edgeExists(a,id)){say('already linked');return;}fetch('/me/topologies/'+encodeURIComponent(tid)+'/edges',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({a:a,b:id})}).then(function(r){if(r.ok){addEdgeEl(a,id);say('linked '+shortId(a)+' — '+shortId(id));}else{fail('link failed',r);}}).catch(function(){say('link failed');});}
+ function removeEdge(ed){var a=ed.getAttribute('data-a'),b=ed.getAttribute('data-b');fetch('/me/topologies/'+encodeURIComponent(tid)+'/edges',{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({a:a,b:b})}).then(function(r){if(r.ok){ed.remove();var dot=liveDotFor(a,b);if(dot)dot.remove();updateEdgeCount();say('unlinked '+shortId(a)+' — '+shortId(b));}else{fail('unlink failed',r);}}).catch(function(){say('unlink failed');});}
  function findEdgeEl(a,b){var f=null;svg.querySelectorAll('.edge').forEach(function(ed){var x=ed.getAttribute('data-a'),y=ed.getAttribute('data-b');if((x===a&&y===b)||(x===b&&y===a))f=ed;});return f;}
  // Video-conferencing feature (#276-video-call, the browser-originated channel case):
  // a channel a browser ct-agent registered via POST /me/channels is otherwise invisible
@@ -2785,6 +2866,13 @@ const EDITOR_JS: &str = r#"
    });
   }).catch(function(s){say('sync failed ('+s+')');});
  }
+ var delBtn=document.getElementById('deltopo');
+ if(delBtn)delBtn.addEventListener('click',function(){
+  if(!confirm('Delete this topology? Its links and share list are removed and its agents are released.'))return;
+  fetch('/me/topologies/'+encodeURIComponent(tid),{method:'DELETE'})
+   .then(function(r){if(r.ok){location.href='/portal/topologies';}else{fail('delete failed',r);}})
+   .catch(function(){say('delete failed');});
+ });
  var syncBtn=document.getElementById('syncchan');
  if(syncBtn)syncBtn.addEventListener('click',syncChannels);
  // Live status: for every edge with an attached channel, a small dot at its midpoint
@@ -2822,13 +2910,13 @@ const EDITOR_JS: &str = r#"
  // (the server lays out the new node with correct geometry). Exclusive-membership 409 is surfaced.
  var addBtn=document.getElementById('addagent'),agIn=document.getElementById('agent');
  var kindIn=document.getElementById('agentkind');
- if(addBtn&&agIn){addBtn.addEventListener('click',function(){var a=agIn.value.trim();if(!a){say('enter an agent id');return;}var kind=(kindIn&&kindIn.checked)?'super-peer':'peer';fetch('/me/topologies/'+encodeURIComponent(tid)+'/agents',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({agent:a,kind:kind})}).then(function(r){if(r.ok){return r.json().then(function(p){var warn=p&&p.verified===false?' -- not a known channel member on your account, check the id':'';say('added '+shortId(a)+warn);location.reload();});}else if(r.status===409){say('that agent is already in a topology');}else{say('add failed ('+r.status+')');}}).catch(function(){say('add failed');});});}
+ if(addBtn&&agIn){addBtn.addEventListener('click',function(){var a=agIn.value.trim();if(!a){say('enter an agent id');return;}var kind=(kindIn&&kindIn.checked)?'super-peer':'peer';fetch('/me/topologies/'+encodeURIComponent(tid)+'/agents',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({agent:a,kind:kind})}).then(function(r){if(r.ok){return r.json().then(function(p){var warn=p&&p.verified===false?' -- not a known channel member on your account, check the id':'';say('added '+shortId(a)+warn);location.reload();});}else if(r.status===409){say('that agent is already in a topology');}else{fail('add failed',r);}}).catch(function(){say('add failed');});});}
  // #107-complex: owner-only share management.
  var shareBtn=document.getElementById('shareBtn'),shareEmail=document.getElementById('shareEmail'),sharesEl=document.getElementById('shares');
  function addShareRow(email){if(!sharesEl)return;var s=document.createElement('span');s.className='sharee';s.textContent=email+' ';var btn=document.createElement('button');btn.className='unshare';btn.setAttribute('data-email',email);btn.setAttribute('aria-label','stop sharing with '+email);btn.textContent='×';btn.addEventListener('click',function(){unshare(email,s);});s.appendChild(btn);sharesEl.appendChild(s);}
- function unshare(email,el){fetch('/me/topologies/'+encodeURIComponent(tid)+'/share/'+encodeURIComponent(email)+'/remove',{method:'POST'}).then(function(r){if(r.ok){if(el&&el.remove)el.remove();say('unshared '+email);}else{say('unshare failed ('+r.status+')');}}).catch(function(){say('unshare failed');});}
+ function unshare(email,el){fetch('/me/topologies/'+encodeURIComponent(tid)+'/share/'+encodeURIComponent(email)+'/remove',{method:'POST'}).then(function(r){if(r.ok){if(el&&el.remove)el.remove();say('unshared '+email);}else{fail('unshare failed',r);}}).catch(function(){say('unshare failed');});}
  if(sharesEl){sharesEl.querySelectorAll('.unshare').forEach(function(btn){btn.addEventListener('click',function(){unshare(btn.getAttribute('data-email'),btn.closest('.sharee'));});});}
- if(shareBtn&&shareEmail){shareBtn.addEventListener('click',function(){var email=shareEmail.value.trim();if(!email){say('enter an email address');return;}fetch('/me/topologies/'+encodeURIComponent(tid)+'/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:email})}).then(function(r){if(r.ok){addShareRow(email);shareEmail.value='';say('shared with '+email);}else{say('share failed ('+r.status+')');}}).catch(function(){say('share failed');});});}
+ if(shareBtn&&shareEmail){shareBtn.addEventListener('click',function(){var email=shareEmail.value.trim();if(!email){say('enter an email address');return;}fetch('/me/topologies/'+encodeURIComponent(tid)+'/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:email})}).then(function(r){if(r.ok){addShareRow(email);shareEmail.value='';say('shared with '+email);}else{fail('share failed',r);}}).catch(function(){say('share failed');});});}
 
  // #698 finding 1: the "Bind an operator key" panel -- wires PUT …/operator with the
  // pubkey/proof `ct-agent channel bind-topology` prints. On success, flips
@@ -2848,7 +2936,7 @@ const EDITOR_JS: &str = r#"
      renderGuide();
      say('operator key bound');
     }else{
-     say(r.status===404?'bind failed: not owner, no such topology, or invalid proof-of-possession':'bind failed ('+r.status+')');
+     if(r.status===404){say('bind failed: not owner, no such topology, or invalid proof-of-possession');}else{fail('bind failed',r);}
     }
    }).catch(function(){say('bind failed');});
  });}
@@ -2880,7 +2968,7 @@ const EDITOR_JS: &str = r#"
  // the edge host is a best-effort default (this page's own hostname) the
  // drawer lets you correct -- never asserted as fact, the edge can genuinely
  // be on a different host.
- function esc2(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+ function esc2(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
  function cmdBlock(title,body){return '<div class="cmd-block"><h3>'+esc2(title)+'</h3><pre><code>'+esc2(body)+'</code></pre><button type="button" class="copy">Copy</button></div>';}
  function wireCopyButtons(root){root.querySelectorAll('.copy').forEach(function(btn){btn.addEventListener('click',function(){var pre=btn.previousElementSibling;var text=pre?pre.textContent:'';var done=function(){var o=btn.textContent;btn.textContent='Copied';setTimeout(function(){btn.textContent=o;},1400);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done).catch(function(){});}});});}
  var netInfo=null;
@@ -2889,6 +2977,7 @@ const EDITOR_JS: &str = r#"
  function brokerPort(){return netInfo?netInfo.channel_broker_port:4435;}
 
  var guide=document.getElementById('guide');
+ function isOwner(){return document.body.getAttribute('data-owner')==='true';}
  function operatorBound(){return document.body.getAttribute('data-operator-bound')==='true';}
  function graphState(){
   var agents=svg.querySelectorAll('.node').length;
@@ -2973,8 +3062,16 @@ const EDITOR_JS: &str = r#"
    html+=cmdBlock('Run this super-peer','CT_CHANNEL_SUPER_PEER_LISTEN=0.0.0.0:9443 \\\nCT_CHANNEL_SUPER_PEER_UPSTREAM='+host+':'+port+' \\\nct-agent channel super-peer');
   }
   html+=cmdBlock('Re-derive this agent’s identity (if needed)','ct-agent channel init');
+  if(isOwner())html+='<div class="row2" style="margin-top:.9rem"><button type="button" id="agentRemove">Remove from topology</button></div><p class="lede" style="margin-top:.4rem">Takes this agent out of the topology and drops its links.</p>';
   html+='<p class="drawer-foot">More: docs.bunsenbrenner.org/how-to/run-a-super-peer</p>';
   openDrawer('Agent '+(label?esc2(label):shortId(id)),html);
+  var agentRemove=document.getElementById('agentRemove');
+  if(agentRemove)agentRemove.addEventListener('click',function(){
+   if(!confirm('Remove this agent from the topology? Its links are dropped too.'))return;
+   fetch('/me/topologies/'+encodeURIComponent(tid)+'/agents/'+encodeURIComponent(id),{method:'DELETE'})
+    .then(function(r){if(r.ok){say('agent removed');location.reload();}else{fail('remove failed',r);}})
+    .catch(function(){say('remove failed');});
+  });
   var labelIn=document.getElementById('labelIn'),labelSave=document.getElementById('labelSave');
   if(labelSave)labelSave.addEventListener('click',function(){
    var next=(labelIn.value||'').trim();
@@ -2982,7 +3079,7 @@ const EDITOR_JS: &str = r#"
     // Reload rather than a partial DOM patch: an alias appearing/disappearing shifts
     // the node's own label/sub-label layout (see render_topology_editor's label_y),
     // which the server is the single source of truth for.
-    .then(function(r){if(r.ok){say(next?'alias set':'alias cleared');location.reload();}else{say('alias update failed ('+r.status+')');}})
+    .then(function(r){if(r.ok){say(next?'alias set':'alias cleared');location.reload();}else{fail('alias update failed',r);}})
     .catch(function(){say('alias update failed');});
   });
  }
@@ -2993,7 +3090,8 @@ const EDITOR_JS: &str = r#"
   var wire='# run on '+shortA+' (repeat with roles swapped on the other machine)\nCT_CHANNEL_OPERATOR_PUBKEY=<operator pubkey> \\\nCT_CHANNEL_BRIDGE_HOLDER='+b+' \\\nCT_CHANNEL_HOLDER_KEY=<'+shortA+' own holder private key, from its own channel init> \\\nCT_CHANNEL_NOISE_PUBKEY=<'+shortA+' own noise public key, from its own channel init> \\\nct-agent channel member-material';
   var html=cmdBlock('Wire this connection',wire);
   html+='<label style="margin-top:.9rem">Attached channel id (optional link info)</label>';
-  html+='<div class="row2"><input id="chanIn" placeholder="64 hex chars, or blank" value="'+esc2(cur)+'"><button type="button" id="chanSave">Save</button></div>';
+  html+='<div class="row2"><input id="chanIn" placeholder="64 hex chars, or blank" value="'+esc2(cur)+'"'+(isOwner()?'':' readonly')+'>'+(isOwner()?'<button type="button" id="chanSave">Save</button>':'')+'</div>';
+  if(!isOwner())html+='<p class="lede" style="margin-top:.5rem">Only the topology owner can change which channel a connection is attached to.</p>';
   html+='<p class="lede" style="margin-top:.5rem">Purely informational -- notes which real channel this edge represents. The edge’s actual authorization is always derived from the two agent ids, with or without this set.</p>';
   html+='<p class="drawer-foot">More: docs.bunsenbrenner.org/how-to/tunnel-plus-channel</p>';
   openDrawer('Link '+shortId(a)+' ↔ '+shortId(b),html);
@@ -3002,7 +3100,7 @@ const EDITOR_JS: &str = r#"
    var next=(chanIn.value||'').trim();
    if(next&&!/^[0-9a-fA-F]{64}$/.test(next)){say('channel id must be 64 hex chars');return;}
    fetch('/me/topologies/'+encodeURIComponent(tid)+'/edges/channel',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({a:a,b:b,channel:next?next:null})})
-    .then(function(r){if(r.ok){ed.setAttribute('data-channel',next);say(next?'channel attached':'channel cleared');closeDrawer();}else{say('link-info update failed ('+r.status+')');}})
+    .then(function(r){if(r.ok){ed.setAttribute('data-channel',next);say(next?'channel attached':'channel cleared');closeDrawer();}else{fail('link-info update failed',r);}})
     .catch(function(){say('link-info update failed');});
   });
  }
@@ -3289,6 +3387,7 @@ fn render_topology_editor(
          <label class=\"sp\"><input type=\"checkbox\" id=\"agentkind\"/> super-peer</label>\
          <button id=\"addagent\">Add</button>\
          <button id=\"syncchan\" class=\"primary\">Sync my channels</button>\
+         {delete_btn}\
          <label class=\"flex-only\" id=\"budgetwrap\" style=\"display:{budget_display}\">shortcuts \
          <input id=\"shortcutBudget\" type=\"number\" min=\"0\" max=\"{max_budget}\" value=\"0\" \
          aria-label=\"shortcut budget (extra links suggest may add beyond the min-latency tree)\"/></label>\
@@ -3305,6 +3404,7 @@ fn render_topology_editor(
          <script>{js}</script></body></html>",
         uuid = esc(&t.net_uuid),
         tid = esc(&t.id),
+        delete_btn = if is_owner { "<button id=\"deltopo\" class=\"flex-only\">Delete topology</button>" } else { "" },
         mode_dis = if is_owner { "" } else { " disabled" },
         op_status = if operator_bound { "bound" } else { "not bound" },
         budget_display = if mode == "shortcut" { "" } else { "none" },
@@ -7435,7 +7535,7 @@ pub fn persistent_control_plane_router(
                 },
             ))
             .merge(authed_network_router(networks, oidc.clone()))
-            .merge(authed_topology_router(topologies.clone(), oidc.clone(), Arc::from(session_key), channels.clone(), tunnels.clone()))
+            .merge(authed_topology_router(topologies.clone(), oidc.clone(), Arc::from(session_key), channels.clone(), tunnels.clone(), Some(admin_audit.clone())))
             // Real self-service M2M credentials -- an account owner's own
             // Keycloak service-account clients, /me/service-accounts*. `None`
             // kc_admin (no KEYCLOAK_PUBLIC_URL/KC_ADMIN_*) means every handler
@@ -9800,6 +9900,7 @@ mod tests {
             Arc::from(b"test-session-key".as_slice()),
             channels,
             tunnels,
+            None,
         );
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -10051,6 +10152,7 @@ mod tests {
             Arc::from(session_key),
             channels,
             tunnels,
+            None,
         );
 
         let alice_cookie = format!("ct_portal_session={}", crate::portal::sign_session_for_test(session_key, "alice"));
@@ -10138,6 +10240,7 @@ mod tests {
             Arc::from(session_key),
             channels,
             tunnels.clone(),
+            None,
         );
 
         let alice_cookie = format!("ct_portal_session={}", crate::portal::sign_session_for_test(session_key, "alice"));
@@ -10200,6 +10303,7 @@ mod tests {
             Arc::from(session_key),
             channels,
             tunnels,
+            None,
         );
         let alice_cookie = format!("ct_portal_session={}", crate::portal::sign_session_with_email_for_test(session_key, "alice", "alice@example.test"));
         let bob_cookie = format!("ct_portal_session={}", crate::portal::sign_session_with_email_for_test(session_key, "bob", "bob@example.test"));
@@ -10329,6 +10433,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn topology_hardening_validates_ids_limits_channel_changes_to_the_owner_and_audits_removals() {
+        // Input handling and permission hardening for the editor API: agent ids are
+        // validated on write, only the owner re-points an edge's channel, the owner can
+        // take an agent out or delete the topology, and those changes are audited.
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let session_key = b"test-session-key".as_slice();
+        let verifier = Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct"));
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+        let audit = Arc::new(crate::audit_log::SqliteAuditLog::open_in_memory().unwrap());
+        let app = authed_topology_router(
+            topologies.clone(),
+            OidcVerifierHandle::new(Some(verifier)),
+            Arc::from(session_key),
+            Arc::new(SqliteChannelStore::open_in_memory().unwrap()),
+            Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap()),
+            Some(audit.clone()),
+        );
+        let cookie = |sub: &str| {
+            format!(
+                "ct_portal_session={}",
+                crate::portal::sign_session_with_email_for_test(session_key, sub, &format!("{sub}@example.test"))
+            )
+        };
+        let (alice, bob, stranger) = (cookie("alice"), cookie("bob"), cookie("stranger"));
+        let send = |method: &str, path: String, ck: &str, body: String| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header("content-type", "application/json")
+                    .header("cookie", ck)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+
+        let created = send("POST", "/me/topologies".into(), &alice, String::new()).await.unwrap();
+        let tid = serde_json::from_slice::<TopologyCreatedResp>(&to_bytes(created.into_body(), 1 << 16).await.unwrap())
+            .unwrap()
+            .id;
+        let r = send("POST", format!("/me/topologies/{tid}/share"), &alice, r#"{"email":"bob@example.test"}"#.into()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Agent ids: markup is refused, real 64-hex ids and the legacy plain tokens still work.
+        let bad = r#"{"agent":"x\" onmouseover=\"alert(1)"}"#;
+        for ck in [&alice, &bob] {
+            let r = send("POST", format!("/me/topologies/{tid}/agents"), ck, bad.into()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "an id with an attribute breakout is refused");
+        }
+        let hex_a = "ab".repeat(32);
+        for agent in [hex_a.as_str(), "agent-1"] {
+            let r = send("POST", format!("/me/topologies/{tid}/agents"), &alice, format!(r#"{{"agent":"{agent}"}}"#)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{agent} stays accepted");
+        }
+        let r = send("POST", format!("/me/topologies/{tid}/edges"), &bob, r#"{"a":"<b>","b":"agent-1"}"#.into()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "edge endpoints are validated too");
+        let edge = format!(r#"{{"a":"{hex_a}","b":"agent-1"}}"#);
+        let r = send("POST", format!("/me/topologies/{tid}/edges"), &bob, edge).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Channel on an edge: a collaborator who may wire edges still may not re-point it.
+        let chan_clear = format!(r#"{{"a":"{hex_a}","b":"agent-1","channel":null}}"#);
+        let r = send("PUT", format!("/me/topologies/{tid}/edges/channel"), &bob, chan_clear.clone()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "a collaborator gets 403");
+        let body = String::from_utf8_lossy(&to_bytes(r.into_body(), 1 << 16).await.unwrap()).to_string();
+        assert!(body.contains("owner"), "the refusal says why: {body}");
+        let r = send("PUT", format!("/me/topologies/{tid}/edges/channel"), &stranger, chan_clear.clone()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "a caller with no access still learns nothing");
+        let r = send("PUT", format!("/me/topologies/{tid}/edges/channel"), &alice, chan_clear).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "the owner may");
+
+        // Removing an agent: owner-only, drops its links, frees it for assignment again.
+        let r = send("DELETE", format!("/me/topologies/{tid}/agents/agent-1"), &bob, String::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "a collaborator cannot remove an agent");
+        let r = send("DELETE", format!("/me/topologies/{tid}/agents/agent-1"), &alice, String::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let view = send("GET", format!("/me/topologies/{tid}"), &alice, String::new()).await.unwrap();
+        let v: TopologyView = serde_json::from_slice(&to_bytes(view.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert!(v.agents.iter().all(|a| a.id != "agent-1"), "agent gone from the view");
+        assert!(v.edges.is_empty(), "its link went with it");
+        let r = send("DELETE", format!("/me/topologies/{tid}/agents/agent-1"), &alice, String::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "already removed");
+        let r = send("POST", format!("/me/topologies/{tid}/agents"), &alice, r#"{"agent":"agent-1"}"#.into()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "the removed agent can be assigned again");
+
+        // Deleting the topology: owner-only.
+        let r = send("DELETE", format!("/me/topologies/{tid}"), &bob, String::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "a collaborator cannot delete it");
+        let r = send("DELETE", format!("/me/topologies/{tid}"), &alice, String::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = send("GET", format!("/me/topologies/{tid}"), &alice, String::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let actions: Vec<String> = audit.recent(20).unwrap().into_iter().map(|e| e.action).collect();
+        for expected in ["topology_edge_channel_set", "topology_agent_removed", "topology_deleted"] {
+            assert_eq!(actions.iter().filter(|a| *a == expected).count(), 1, "{expected} audited once: {actions:?}");
+        }
+    }
+
+    #[test]
+    fn editor_scripts_escape_quotes_in_every_inline_html_helper() {
+        // A helper that escapes only & and < lets a quote break out of a double-quoted
+        // attribute built by string concatenation. Every client-side escaping helper in the
+        // editor and the portal pages must also escape > " and '.
+        let amp = ".replace(/&/g,'&amp;')";
+        let pages: [(&str, &str); 2] = [
+            ("service.rs", include_str!("service.rs")),
+            ("portal_api.rs", include_str!("portal_api.rs")),
+        ];
+        let mut helpers = 0;
+        for (name, src) in pages {
+            for line in src.lines().filter(|l| l.contains(amp) && l.contains("String(")) {
+                helpers += 1;
+                for needle in [".replace(/</g,'&lt;')", ".replace(/>/g,'&gt;')", ".replace(/\"/g,'&quot;')", ".replace(/'/g,'&#39;')"] {
+                    assert!(line.contains(needle), "{name}: helper lacks {needle}: {line}");
+                }
+            }
+        }
+        assert!(helpers >= 8, "found the helpers ({helpers})");
+    }
+
+    #[tokio::test]
     async fn topology_edge_channel_association_requires_a_real_owned_or_member_channel_107_complex() {
         // #107-complex link info: attaching a channel to an edge must be a real channel the
         // caller owns or is a member of ("account related channels or shared to account
@@ -10366,6 +10595,7 @@ mod tests {
             Arc::from(session_key),
             channels,
             tunnels,
+            None,
         );
         let alice_cookie = format!(
             "ct_portal_session={}",
@@ -10474,6 +10704,7 @@ mod tests {
             Arc::from(session_key),
             channels,
             tunnels,
+            None,
         );
         let alice_cookie = format!(
             "ct_portal_session={}",

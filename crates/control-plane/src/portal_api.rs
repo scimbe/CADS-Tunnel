@@ -2666,7 +2666,7 @@ caveat as the Traffic monitor page applies here too.</p>
 <script>
 var CT_KNOWN_ZONES = {known_zones_json};
 (function(){{
- function esc(s){{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }}
+ function esc(s){{ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }}
  function zoneFor(hostname){{
   if(!hostname) return null;
   var best = null;
@@ -3080,7 +3080,7 @@ connection has been up.</p>
 <div id="tunnelsTable" class="help">Loading…</div>
 <script>
 (function(){
- function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
  function transportBadge(t){
   return t === 'direct_p2p'
    ? '<span class="badge ok">direct P2P (advertised)</span>'
@@ -3584,7 +3584,7 @@ sie bleiben beim Agenten (ADR-0016) und tauchen hier nur indirekt auf (z.&nbsp;B
 <div id="agentsTable" class="help">Lade…</div>
 <script>
 (function(){
- function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
  var data = null;
  function ago(ts){
   if(!ts) return 'nie';
@@ -3814,7 +3814,7 @@ fetch('/admin-ui/health').then(function(r){{return r.ok?r.json():Promise.reject(
    + '<div class="kpi"><div class="label">Edge</div><div class="value" style="font-size:1.1rem">' + edgeBadge + '</div></div>';
   if(edge.active_tunnels != null){{ stats += '<div class="kpi"><div class="label">Active tunnels</div><div class="value">' + edge.active_tunnels + '</div></div>'; }}
   if(edge.active_agents != null){{ stats += '<div class="kpi"><div class="label">Active agents</div><div class="value">' + edge.active_agents + '</div></div>'; }}
-  if(edge.detail){{ stats += '<div class="kpi help" style="grid-column:1/-1">' + String(edge.detail).replace(/&/g,'&amp;').replace(/</g,'&lt;') + '</div>'; }}
+  if(edge.detail){{ stats += '<div class="kpi help" style="grid-column:1/-1">' + String(edge.detail).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;') + '</div>'; }}
   document.getElementById('health').innerHTML = stats;
  }})
  .catch(function(s){{ document.getElementById('health').innerHTML = '<div class="kpi msg err">could not load health (' + s + ')</div>'; }});
@@ -7151,7 +7151,7 @@ this.textContent=willExpand?'Collapse all':'Expand all';
     let topology_select_script = if owned_count > 0 {
         r#"<script>
 (function(){
- function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
  var selects = document.querySelectorAll('.topology-select');
  if(!selects.length) return;
  fetch('/me/topologies').then(function(r){ return r.ok ? r.json() : Promise.reject(r.status); })
@@ -7638,7 +7638,7 @@ existing tunnels/channels or anyone else's data.</p>
 <script>
 (function(){
  var list=document.getElementById('sa-list'),msg=document.getElementById('sa-msg'),secretBox=document.getElementById('sa-secret-box');
- function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+ function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
  function say(t){if(msg)msg.textContent=t;}
  function showSecret(clientId,secret){
   secretBox.style.display='block';
@@ -8145,7 +8145,7 @@ to compose it together -- they wire in their own agents, never yours.</p>
 <script>
 (function(){
  var list=document.getElementById('list'),shared=document.getElementById('sharedlist'),msg=document.getElementById('msg');
- function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+ function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
  function say(t){if(msg)msg.textContent=t;}
  function rows(items){
   return items.map(function(t){
