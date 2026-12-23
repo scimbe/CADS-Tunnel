@@ -2038,6 +2038,8 @@ pub async fn serve_front_door(
                     return Ok(());
                 }
             }
+            // #1253: taken while the socket is still in reach, i.e. before TLS owns it.
+            let path = crate::path_watch::PathWatch::for_socket(&inbound);
             let joined = Prepend {
                 pre: hello,
                 pos: 0,
@@ -2099,6 +2101,7 @@ pub async fn serve_front_door(
                 &ctx.pairer,
                 permit,
                 keepalive,
+                path,
             )
             .await
             {

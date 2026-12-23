@@ -64,7 +64,7 @@ async fn park_pump_ticks_nuls_on_schedule_while_client_writes_without_reading_02
     let (client_end, real) = tokio::io::duplex(4096);
     let boxed: BoxedChannelStream = Box::pin(real);
     let (_lv, dead) = ParkLiveness::monitored();
-    let mut parked_end = spawn_park_keepalive_pump(boxed, true, dead);
+    let mut parked_end = spawn_park_keepalive_pump(boxed, true, dead, None);
     let (mut client_r, mut client_w) = tokio::io::split(client_end);
 
     // Client writes continuously (auf direction) without ever draining its own ticks;
@@ -107,7 +107,7 @@ async fn park_pump_ack_chunk_arrives_with_no_nul_inside_or_trailing_027() {
     let (client_end, real) = tokio::io::duplex(4096);
     let boxed: BoxedChannelStream = Box::pin(real);
     let (_lv, dead) = ParkLiveness::monitored();
-    let mut parked_end = spawn_park_keepalive_pump(boxed, true, dead);
+    let mut parked_end = spawn_park_keepalive_pump(boxed, true, dead, None);
     let (mut client_r, _client_w) = tokio::io::split(client_end);
 
     // Two parked intervals pass first (two NULs), then the ack chunk lands.
@@ -154,7 +154,7 @@ async fn park_pump_dead_flag_reflects_eof_only_on_a_still_parked_keepalive_leg_0
         let (mut client_end, real) = tokio::io::duplex(4096);
         let boxed: BoxedChannelStream = Box::pin(real);
         let (lv, dead) = ParkLiveness::monitored();
-        let _parked_end = spawn_park_keepalive_pump(boxed, true, dead);
+        let _parked_end = spawn_park_keepalive_pump(boxed, true, dead, None);
         client_end.shutdown().await.expect("client half-close");
         wait_for_dead_flag_settle(&lv).await;
         assert!(
@@ -168,7 +168,7 @@ async fn park_pump_dead_flag_reflects_eof_only_on_a_still_parked_keepalive_leg_0
         let (mut client_end, real) = tokio::io::duplex(4096);
         let boxed: BoxedChannelStream = Box::pin(real);
         let (lv, dead) = ParkLiveness::monitored();
-        let _parked_end = spawn_park_keepalive_pump(boxed, false, dead);
+        let _parked_end = spawn_park_keepalive_pump(boxed, false, dead, None);
         client_end.shutdown().await.expect("client half-close");
         wait_for_dead_flag_settle(&lv).await;
         assert!(
@@ -182,7 +182,7 @@ async fn park_pump_dead_flag_reflects_eof_only_on_a_still_parked_keepalive_leg_0
         let (mut client_end, real) = tokio::io::duplex(4096);
         let boxed: BoxedChannelStream = Box::pin(real);
         let (lv, dead) = ParkLiveness::monitored();
-        let mut parked_end = spawn_park_keepalive_pump(boxed, true, dead);
+        let mut parked_end = spawn_park_keepalive_pump(boxed, true, dead, None);
         parked_end.write_all(b"OK").await.expect("ack");
         parked_end.flush().await.expect("flush");
         wait_for_dead_flag_settle(&lv).await;
@@ -209,7 +209,7 @@ async fn park_pump_still_delivers_a_full_chunk_to_a_half_closed_plain_client_027
     let (client_end, real) = tokio::io::duplex(4096);
     let boxed: BoxedChannelStream = Box::pin(real);
     let (lv, dead) = ParkLiveness::monitored();
-    let mut parked_end = spawn_park_keepalive_pump(boxed, false, dead);
+    let mut parked_end = spawn_park_keepalive_pump(boxed, false, dead, None);
     let (mut client_r, mut client_w) = tokio::io::split(client_end);
 
     client_w
@@ -243,7 +243,7 @@ async fn park_pump_teardown_on_drop_closes_the_real_connection_to_the_client_027
     let (mut client_end, real) = tokio::io::duplex(4096);
     let boxed: BoxedChannelStream = Box::pin(real);
     let (_lv, dead) = ParkLiveness::monitored();
-    let parked_end = spawn_park_keepalive_pump(boxed, false, dead);
+    let parked_end = spawn_park_keepalive_pump(boxed, false, dead, None);
     drop(parked_end);
 
     let mut buf = Vec::new();
@@ -274,8 +274,8 @@ async fn park_pump_relays_32mib_each_way_with_256k_client_duplex_auf027() {
     let (client_b, real_b) = tokio::io::duplex(256 * 1024);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), false, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), false, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), false, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), false, dead_b, None);
     let _splice =
         tokio::spawn(async move { crate::relay::relay_streams(leg_a, leg_b, "auf027_f1").await });
     let (mut a_r, mut a_w) = tokio::io::split(client_a);
@@ -354,8 +354,8 @@ async fn park_pump_far_leg_sees_eof_after_peer_close_auf027() {
     let (mut client_b, real_b) = tokio::io::duplex(4096);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b, None);
     let _splice =
         tokio::spawn(
             async move { crate::relay::relay_streams(leg_a, leg_b, "auf027_f2_arm1").await },
@@ -393,8 +393,8 @@ async fn park_pump_far_leg_sees_eof_after_peer_close_with_stalled_down_leg_auf02
     let (client_b, real_b) = tokio::io::duplex(4096);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b, None);
     let _splice =
         tokio::spawn(
             async move { crate::relay::relay_streams(leg_a, leg_b, "auf027_f2_arm2").await },
@@ -453,8 +453,8 @@ async fn park_pump_far_leg_sees_eof_when_up_leg_is_blocked_in_write_auf027() {
     let (client_b, real_b) = tokio::io::duplex(4096);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b, None);
     let _splice =
         tokio::spawn(
             async move { crate::relay::relay_streams(leg_a, leg_b, "auf027_f2_arm3").await },
@@ -525,8 +525,8 @@ async fn park_pump_far_leg_sees_eof_after_peer_close_256k_auf002() {
     let (mut client_b, real_b) = tokio::io::duplex(256 * 1024);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b, None);
     let _splice = tokio::spawn(async move {
         crate::relay::relay_streams(leg_a, leg_b, "auf002_f2_arm1_256k").await
     });
@@ -560,8 +560,8 @@ async fn park_pump_far_leg_sees_eof_after_peer_close_with_stalled_down_leg_256k_
     let (client_b, real_b) = tokio::io::duplex(256 * 1024);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b, None);
     let _splice = tokio::spawn(async move {
         crate::relay::relay_streams(leg_a, leg_b, "auf002_f2_arm2_256k").await
     });
@@ -613,8 +613,8 @@ async fn park_pump_far_leg_sees_eof_when_up_leg_is_blocked_in_write_256k_auf002(
     let (client_b, real_b) = tokio::io::duplex(256 * 1024);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(real_a), true, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), true, dead_b, None);
     let _splice = tokio::spawn(async move {
         crate::relay::relay_streams(leg_a, leg_b, "auf002_f2_arm3_256k").await
     });
@@ -677,8 +677,8 @@ async fn spliced_pair(keepalive: bool) -> (tokio::io::DuplexStream, tokio::io::D
     let (mut client_b, real_b) = tokio::io::duplex(128 * 1024);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let mut leg_a = spawn_park_keepalive_pump(Box::pin(real_a), keepalive, dead_a);
-    let mut leg_b = spawn_park_keepalive_pump(Box::pin(real_b), keepalive, dead_b);
+    let mut leg_a = spawn_park_keepalive_pump(Box::pin(real_a), keepalive, dead_a, None);
+    let mut leg_b = spawn_park_keepalive_pump(Box::pin(real_b), keepalive, dead_b, None);
     for (leg, client) in [(&mut leg_a, &mut client_a), (&mut leg_b, &mut client_b)] {
         leg.write_all(b"OK").await.expect("ack");
         leg.flush().await.expect("flush");
@@ -760,7 +760,7 @@ async fn a_half_close_while_parked_reaches_the_far_end_only_after_the_first_chun
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (client_end, real) = tokio::io::duplex(128 * 1024);
     let (lv, dead) = ParkLiveness::monitored();
-    let mut parked_end = spawn_park_keepalive_pump(Box::pin(real), false, dead);
+    let mut parked_end = spawn_park_keepalive_pump(Box::pin(real), false, dead, None);
     let (mut client_r, mut client_w) = tokio::io::split(client_end);
 
     client_w.shutdown().await.expect("client half-closes while parked");
@@ -798,7 +798,7 @@ async fn half_close_on_a_keepalive_leg_after_the_ack_keeps_the_return_path() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (client_end, real) = tokio::io::duplex(128 * 1024);
     let (lv, dead) = ParkLiveness::monitored();
-    let mut parked_end = spawn_park_keepalive_pump(Box::pin(real), true, dead);
+    let mut parked_end = spawn_park_keepalive_pump(Box::pin(real), true, dead, None);
     let (mut client_r, mut client_w) = tokio::io::split(client_end);
 
     parked_end.write_all(b"OK").await.expect("ack");
@@ -887,8 +887,8 @@ async fn a_read_error_tears_the_leg_down_at_once_instead_of_lingering() {
     let (mut client_b, real_b) = tokio::io::duplex(128 * 1024);
     let (_la, dead_a) = ParkLiveness::monitored();
     let (_lb, dead_b) = ParkLiveness::monitored();
-    let leg_a = spawn_park_keepalive_pump(Box::pin(ResetStream), false, dead_a);
-    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), false, dead_b);
+    let leg_a = spawn_park_keepalive_pump(Box::pin(ResetStream), false, dead_a, None);
+    let leg_b = spawn_park_keepalive_pump(Box::pin(real_b), false, dead_b, None);
     tokio::spawn(async move { crate::relay::relay_streams(leg_a, leg_b, "reset").await });
 
     // Real clock: far below the idle bound, b must see its leg end.

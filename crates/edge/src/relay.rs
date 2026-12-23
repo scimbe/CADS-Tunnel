@@ -10,6 +10,7 @@ use ct_common::fallback_framing::{
     POST_PEER_FIN_IDLE_BOUND,
 };
 use quinn::{RecvStream, SendStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use tokio::io::{
     copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
@@ -125,7 +126,7 @@ fn relay_io_error(e: std::io::Error, dir: &str, label: &str) -> std::io::Error {
     std::io::Error::new(kind, format!("relay {label} {dir}: {}", with_cause_chain(&e)))
 }
 
-async fn pump_dir<R, W>(mut r: R, mut w: W, dir: &str, label: &str) -> std::io::Result<u64>
+async fn pump_dir<R, W>(mut r: R, mut w: W, dir: &str, label: &str, tally: &DirTally) -> std::io::Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -136,12 +137,14 @@ where
         let n = r.read(&mut buf).await.map_err(|e| relay_io_error(e, dir, label))?;
         if n == 0 {
             let _ = w.shutdown().await;
+            tally.complete.store(true, Relaxed);
             break;
         }
         if total == 0 {
             relay_trace(format_args!("relay {label} {dir}: first {n} bytes"));
         }
         total += n as u64;
+        tally.bytes.store(total, Relaxed);
         w.write_all(&buf[..n]).await.map_err(|e| relay_io_error(e, dir, label))?;
         if n < buf.len() {
             w.flush().await.map_err(|e| relay_io_error(e, dir, label))?;
@@ -149,6 +152,29 @@ where
     }
     relay_trace(format_args!("relay {label} {dir}: {total} bytes total then EOF"));
     Ok(total)
+}
+
+/// What one direction of a relay has done so far, readable while it still runs and after it was
+/// dropped.
+#[derive(Default)]
+struct DirTally {
+    bytes: AtomicU64,
+    /// The source ended its side and the writer was told so: nothing is missing at its end.
+    complete: AtomicBool,
+}
+
+/// [`DirTally`] of both directions of a relay between `a` and `b`.
+#[derive(Default)]
+pub(crate) struct RelayTally {
+    a_to_b: DirTally,
+    b_to_a: DirTally,
+}
+
+impl RelayTally {
+    /// `(bytes a→b, bytes b→a)`.
+    pub(crate) fn bytes(&self) -> (u64, u64) {
+        (self.a_to_b.bytes.load(Relaxed), self.b_to_a.bytes.load(Relaxed))
+    }
 }
 
 /// Relay both directions between an `a` side (`a_recv`/`a_send`) and a `b` side,
@@ -160,6 +186,7 @@ async fn relay_pair<AR, AW, BR, BW>(
     b_recv: BR,
     b_send: BW,
     label: &str,
+    tally: &RelayTally,
 ) -> std::io::Result<(u64, u64)>
 where
     AR: AsyncRead + Unpin,
@@ -167,8 +194,8 @@ where
     BR: AsyncRead + Unpin,
     BW: AsyncWrite + Unpin,
 {
-    let fwd = pump_dir(a_recv, b_send, "a->b", label);
-    let rev = pump_dir(b_recv, a_send, "b->a", label);
+    let fwd = pump_dir(a_recv, b_send, "a->b", label, &tally.a_to_b);
+    let rev = pump_dir(b_recv, a_send, "b->a", label, &tally.b_to_a);
     tokio::try_join!(fwd, rev)
 }
 
@@ -184,7 +211,7 @@ pub async fn relay_quic(
     label: &str,
 ) -> std::io::Result<(u64, u64)> {
     // a = client, b = agent: a→b is client→agent, b→a is agent→client.
-    relay_pair(client_recv, client_send, agent_recv, agent_send, label).await
+    relay_pair(client_recv, client_send, agent_recv, agent_send, label, &RelayTally::default()).await
 }
 
 /// Splice two channel members' connections through the edge relay (#72
@@ -259,8 +286,79 @@ async fn relay_initiator_to_acceptor_with_timeout(
     // Open the data stream toward the acceptor; it becomes visible to the acceptor's
     // accept_bi as soon as relay_quic writes the first relayed bytes into it.
     let (send_a, recv_a) = next_session_bi_with_timeout(acceptor_conn, false, label, setup_timeout).await?;
+    let drain_i = QuicLegDrain::new(initiator_conn, &send_i);
+    let drain_a = QuicLegDrain::new(acceptor_conn, &send_a);
     // a = initiator, b = acceptor: recv_i (msg1…) → send_a, recv_a (msg2…) → send_i.
-    relay_quic(send_i, recv_i, send_a, recv_a, label).await
+    let tally = RelayTally::default();
+    let relayed = relay_pair(recv_i, send_i, recv_a, send_a, label, &tally).await;
+    drain_quic_legs(&tally, Some(drain_i), Some(drain_a), label).await;
+    relayed
+}
+
+/// How long a QUIC leg whose peer has acknowledged everything stays open for the peer to close
+/// it, which an agent does once its session is over. An acknowledgement says the bytes reached
+/// the peer's QUIC stack, not its application. quinn hands out what it has buffered even after
+/// the close, so this only spares a member an error; the edge's other holds for a last message
+/// (#753) last as long.
+const QUIC_CLOSE_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Keeps one QUIC leg open until its peer has what the relay wrote to it (#1254).
+///
+/// Dropping the last handle of a `quinn::Connection` closes it, and a close discards everything
+/// still in its send buffer. `finish()` only queues the end of a stream, so without this the
+/// tail of a transfer was lost whenever both directions ended close together.
+pub(crate) struct QuicLegDrain {
+    conn: quinn::Connection,
+    /// Resolves once the peer has acknowledged the whole stream, stopped it, or is gone.
+    delivered: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<quinn::VarInt>, quinn::StoppedError>> + Send>>,
+}
+
+impl QuicLegDrain {
+    /// To be taken before the relay consumes `send`.
+    pub(crate) fn new(conn: &quinn::Connection, send: &SendStream) -> Self {
+        Self { conn: conn.clone(), delivered: Box::pin(send.stopped()) }
+    }
+
+    /// Waits as long as the peer keeps taking data. A peer that is gone ends this through the
+    /// connection's idle timeout, one that is there but takes nothing through `stall`.
+    async fn run(mut self, stall: std::time::Duration, linger: std::time::Duration, label: &str) {
+        loop {
+            let sent = self.conn.stats().frame_tx.stream;
+            match tokio::time::timeout(stall, &mut self.delivered).await {
+                Ok(Ok(_)) => break,
+                Ok(Err(_)) => return, // the connection is gone
+                Err(_) if self.conn.stats().frame_tx.stream != sent => {}
+                Err(_) => {
+                    eprintln!(
+                        "ct-edge: relay {label}: closing a leg to {} whose peer took no data for {stall:?} (#1254)",
+                        self.conn.remote_address()
+                    );
+                    return;
+                }
+            }
+        }
+        let _ = tokio::time::timeout(linger, self.conn.closed()).await;
+    }
+}
+
+/// Runs the [`QuicLegDrain`] of each leg that was sent a complete direction, both at once. A
+/// direction cut short is not waited for: its reader must see the connection end, not a stream
+/// that looks finished.
+pub(crate) async fn drain_quic_legs(
+    tally: &RelayTally,
+    a: Option<QuicLegDrain>,
+    b: Option<QuicLegDrain>,
+    label: &str,
+) {
+    let drain = |leg: Option<QuicLegDrain>, sent_to_it: &DirTally| {
+        let leg = leg.filter(|_| sent_to_it.complete.load(Relaxed));
+        async move {
+            if let Some(leg) = leg {
+                leg.run(crate::channel_broker::PARK_HALF_CLOSE_LINGER, QUIC_CLOSE_LINGER, label).await;
+            }
+        }
+    };
+    tokio::join!(drain(a, &tally.b_to_a), drain(b, &tally.a_to_b));
 }
 
 /// #591 (#495 U2 slice 2): ONE side's fresh session bi-stream under the direct-path role
@@ -325,9 +423,24 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    relay_streams_tallied(a, b, label, &RelayTally::default()).await
+}
+
+/// [`relay_streams`] with the caller's [`RelayTally`], for a caller that may end the relay
+/// itself or has a [`QuicLegDrain`] to run afterwards.
+pub(crate) async fn relay_streams_tallied<A, B>(
+    a: A,
+    b: B,
+    label: &str,
+    tally: &RelayTally,
+) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let (a_recv, a_send) = tokio::io::split(a);
     let (b_recv, b_send) = tokio::io::split(b);
-    relay_pair(a_recv, a_send, b_recv, b_send, label).await
+    relay_pair(a_recv, a_send, b_recv, b_send, label, tally).await
 }
 
 /// The codec's dead-peer bound ([`KEEPALIVE_DEAD_AFTER`], 24s = 3x the cadence)
@@ -1054,7 +1167,7 @@ mod tests {
             flushed: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
 
-        let total = pump_dir(src_r, w, "a->b", "bulk-test").await.unwrap();
+        let total = pump_dir(src_r, w, "a->b", "bulk-test", &DirTally::default()).await.unwrap();
 
         assert_eq!(total, 3 * 16 * 1024, "all bytes were read from the source");
         assert_eq!(
@@ -1089,7 +1202,8 @@ mod tests {
             flushed: flushed.clone(),
         };
 
-        let pump_task = tokio::spawn(pump_dir(src_r, w, "a->b", "short-chunk-test"));
+        let pump_task =
+            tokio::spawn(async move { pump_dir(src_r, w, "a->b", "short-chunk-test", &DirTally::default()).await });
 
         src_w.write_all(b"handshake-reply").await.unwrap();
         // Source deliberately stays open -- pump_dir's next read() blocks.
@@ -1309,7 +1423,7 @@ mod tests {
         let (ea_r, ea_w) = split(edge_agent);
 
         let relay_task =
-            tokio::spawn(async move { relay_pair(ec_r, ec_w, ea_r, ea_w, "test").await });
+            tokio::spawn(async move { relay_pair(ec_r, ec_w, ea_r, ea_w, "test", &RelayTally::default()).await });
 
         // Client sends msg1 and keeps its stream OPEN (no shutdown).
         client.write_all(b"msg1").await.unwrap();

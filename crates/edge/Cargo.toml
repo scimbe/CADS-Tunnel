@@ -80,6 +80,11 @@ sha2 = "0.10"
 # feature, so this adds no crate to the tree -- just a direct edge.
 serde_json = "1"
 
+# path_watch.rs reads TCP_INFO (#1253), which socket2 does not offer. Already in the tree via
+# tokio and socket2, so this adds no crate -- just a direct edge.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Phase-2 PR3 (CADS-Tunnel/ct-agent consolidation): the channel-wire contract tests in
 # channel_broker.rs drive ct-common's SHARED client half (`channel_wire`, `channel_quic`
