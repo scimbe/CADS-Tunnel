@@ -144,6 +144,10 @@ pub fn validate_agent_id(id: &str) -> Result<(), String> {
     if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')) {
         return Err("agent id may only contain letters, digits and - _ . :".to_string());
     }
+    // "." and ".." vanish from a URL path, so such an agent could not be removed again.
+    if !id.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return Err("agent id needs at least one letter or digit".to_string());
+    }
     Ok(())
 }
 
@@ -224,7 +228,7 @@ mod tests {
             assert!(validate_agent_id(ok).is_ok(), "{ok}");
         }
         let long = "a".repeat(MAX_AGENT_ID_LEN + 1);
-        for bad in ["", "a\"b", "x\" onmouseover=\"alert(1)", "<img>", "a b", "it's", "a/b", "\u{e9}", long.as_str()] {
+        for bad in ["", "a\"b", "x\" onmouseover=\"alert(1)", "<img>", "a b", "it's", "a/b", ".", "..", "-", "\u{e9}", long.as_str()] {
             assert!(validate_agent_id(bad).is_err(), "{bad:?}");
         }
     }

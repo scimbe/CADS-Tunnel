@@ -2326,6 +2326,10 @@ async fn topology_delete(
         .delete_topology(&subject, &id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if removed {
+        // The tunnels live in their own store; a failure here leaves only a stale label.
+        if let Err(e) = state.tunnels.clear_topology_links(&subject, &id) {
+            eprintln!("ct-control-plane: topology {id} deleted, but its tunnel links were not cleared: {e}");
+        }
         audit_topology(&state, &subject, email.as_deref(), "topology_deleted", &id, None);
         Ok(StatusCode::OK)
     } else {
@@ -2800,8 +2804,8 @@ const EDITOR_JS: &str = r#"
   // (previously silently 0 in EVERY mode, so picking "shortcuts" never actually added any).
   var budget=(modeSel&&modeSel.value==='shortcut'&&budgetInput)?(parseInt(budgetInput.value,10)||0):0;
   fetch('/me/topologies/'+encodeURIComponent(tid)+'/suggest',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({links:links,shortcut_budget:budget})})
-   .then(function(r){return r.ok?r.json():Promise.reject(r.status);})
-   .then(function(p){say('suggested '+p.links.length+' links, cost '+p.total_cost+(p.connected?' (connected)':' (partition)'));})
+   .then(function(r){if(!r.ok){fail('suggest unavailable',r);return null;}return r.json();})
+   .then(function(p){if(!p)return;say('suggested '+p.links.length+' links, cost '+p.total_cost+(p.connected?' (connected)':' (partition)'));})
    .catch(function(s){say('suggest unavailable ('+s+')');});
  });}
  syncBudgetVisibility();
@@ -2848,18 +2852,19 @@ const EDITOR_JS: &str = r#"
      Promise.all(missing.map(ensureAgent)).then(function(){say('added '+missing.length+' agent(s) from your channels — syncing links…');location.reload();});
      return;
     }
-    var linked=0;
+    var linked=0,refused=0;
     function attachNext(i){
-     if(i>=pairs.length){say(linked?('synced '+linked+' channel link(s)'):'channels already synced');renderGuide();return;}
+     if(i>=pairs.length){say(!isOwner()&&pairs.length?'connections synced; only the topology owner can attach channels':refused?('synced '+linked+' channel link(s), '+refused+' refused'):linked?('synced '+linked+' channel link(s)'):'channels already synced');renderGuide();return;}
      var p=pairs[i];
      var doEdge=edgeExists(p.a,p.b)?Promise.resolve(true):fetch('/me/topologies/'+encodeURIComponent(tid)+'/edges',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({a:p.a,b:p.b})}).then(function(r){return r.ok||r.status===409;}).catch(function(){return false;});
      doEdge.then(function(ok){
       if(!ok){attachNext(i+1);return;}
       if(!edgeExists(p.a,p.b))addEdgeEl(p.a,p.b);
+      if(!isOwner()){attachNext(i+1);return;}
       fetch('/me/topologies/'+encodeURIComponent(tid)+'/edges/channel',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({a:p.a,b:p.b,channel:p.ch})}).then(function(r){
-       if(r.ok){linked++;var ed=findEdgeEl(p.a,p.b);if(ed)ed.setAttribute('data-channel',p.ch);}
+       if(r.ok){linked++;var ed=findEdgeEl(p.a,p.b);if(ed)ed.setAttribute('data-channel',p.ch);}else{refused++;}
        attachNext(i+1);
-      }).catch(function(){attachNext(i+1);});
+      }).catch(function(){refused++;attachNext(i+1);});
      });
     }
     attachNext(0);
@@ -3064,7 +3069,7 @@ const EDITOR_JS: &str = r#"
   html+=cmdBlock('Re-derive this agent’s identity (if needed)','ct-agent channel init');
   if(isOwner())html+='<div class="row2" style="margin-top:.9rem"><button type="button" id="agentRemove">Remove from topology</button></div><p class="lede" style="margin-top:.4rem">Takes this agent out of the topology and drops its links.</p>';
   html+='<p class="drawer-foot">More: docs.bunsenbrenner.org/how-to/run-a-super-peer</p>';
-  openDrawer('Agent '+(label?esc2(label):shortId(id)),html);
+  openDrawer('Agent '+(label||shortId(id)),html);
   var agentRemove=document.getElementById('agentRemove');
   if(agentRemove)agentRemove.addEventListener('click',function(){
    if(!confirm('Remove this agent from the topology? Its links are dropped too.'))return;
@@ -10430,6 +10435,43 @@ mod tests {
             StatusCode::NOT_FOUND,
             "de-listed -> access revoked"
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_topology_unlinks_the_owners_tunnels() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let session_key = b"test-session-key".as_slice();
+        let verifier = Arc::new(OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct"));
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+        let tunnels = Arc::new(crate::storage::SqliteTunnelStore::open_in_memory().unwrap());
+        topologies.create_topology("alice", "t1", "u1").unwrap();
+        let linked_to = |topo: &str| {
+            let t = tunnels.create("alice", topo, None).unwrap().created().unwrap();
+            assert!(tunnels.set_topology_link("alice", &t.id, Some(topo)).unwrap());
+            t.id
+        };
+        let (gone, kept) = (linked_to("t1"), linked_to("other"));
+        let app = authed_topology_router(
+            topologies,
+            OidcVerifierHandle::new(Some(verifier)),
+            Arc::from(session_key),
+            Arc::new(SqliteChannelStore::open_in_memory().unwrap()),
+            tunnels.clone(),
+            None,
+        );
+        let ck = crate::portal::sign_session_with_email_for_test(session_key, "alice", "alice@example.test");
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/me/topologies/t1")
+            .header("cookie", format!("ct_portal_session={ck}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(tunnels.topology_link("alice", &gone).unwrap(), None);
+        assert_eq!(tunnels.topology_link("alice", &kept).unwrap().as_deref(), Some("other"));
     }
 
     #[tokio::test]

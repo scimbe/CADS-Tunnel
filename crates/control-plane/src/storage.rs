@@ -3818,6 +3818,14 @@ impl SqliteTunnelStore {
         Ok(n > 0)
     }
 
+    /// Unlink every tunnel of `subject` from a topology that is gone.
+    pub fn clear_topology_links(&self, subject: &str, topology_id: &str) -> rusqlite::Result<usize> {
+        self.writer.lock_safe().execute(
+            "UPDATE subject_tunnels SET topology_id = NULL WHERE subject = ?1 AND topology_id = ?2",
+            params![subject, topology_id],
+        )
+    }
+
     /// The topology id a tunnel the caller owns is linked to, if any. `None` also
     /// for an unknown/foreign tunnel id -- same "existence leaks nothing" posture
     /// as `require_login`.
