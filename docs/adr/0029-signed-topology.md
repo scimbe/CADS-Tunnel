@@ -232,25 +232,49 @@ the bounded state cannot tell, and need not.
 
 **D20. Sealed objects (`ct-seal/1`, AP-12).** A sealed object is one envelope: the
 author encrypts the content once under a fresh content key, wraps that key once per
-recipient (one entry each, 1 200 bytes) and signs the whole envelope with the hybrid
-signature of the signed objects. The wrap is the construction of `ct-e2e/1`
-(`Noise_Npsk0_25519_ChaChaPoly_BLAKE2s` with an ML-KEM-768 secret as the PSK), so no new
-primitive and no new combiner exists; the body uses the ChaCha20-Poly1305 of the same
-library. **This replaces the plan's wish for a hybrid HPKE:** no HPKE crate is in the
-repository, a new one needs a decision, and the suite byte lets the format move to the
-final draft later. Until an independent review the format carries no promise of its own
-(the claims rest on the review, ADR-0028). Header, author and all entries are bound into
-the body; header and author into every wrap; a reader states which topology, kind,
-object, epoch and serial it asked for and gets a refusal by name if the envelope says
-another. The signature is checked before any key operation. Padding to 16, 64, 256 or
-1 024 KiB, canonical (zero padding, smallest bucket, recipients ascending).
+recipient (one entry each, 1 200 bytes), commits to the content key in the header and
+signs the whole envelope with the hybrid signature of the signed objects. **No primitive
+is new, the combination is:** the wrap is Noise `Npsk0` over X25519 with an ML-KEM-768
+secret as the PSK, the PSK hashed with the header and the author. That follows the idea of
+`psk0` in `ct-e2e/1` but is a different pattern and a different binding, so the review of
+`ct-e2e/1` does not carry over; an independent review of `ct-seal/1` itself found no
+forgery, swap, replay or operator read and asked for the fixes now in it. The body uses
+the ChaCha20-Poly1305 of the same library with a fixed nonce, which is safe only because
+the content key is fresh per object; no public function lets a caller choose it (the
+test hook that does exists only in this crate's test build). This replaces the plan's
+wish for a hybrid HPKE: no HPKE crate is in the repository and a new one needs a
+decision; the suite byte lets the format move later. Header (with the commitment), author
+and all entries are bound into the body; header and author into every wrap; a reader
+states which topology, kind, object, epoch and serial it asked for and gets a refusal by
+name if the envelope says another. The signature is checked before any key operation. X25519
+keys of small order are refused (as recipient keys when sealing, as the sender's `e` when
+opening). Padding to 16, 64, 256 or 1 024 KiB, canonical (zero padding, smallest bucket,
+recipients ascending). A store that wants to order or index by the header uses the verified
+header (one signature check); the unverified one is for hints.
+
+*Key commitment.* The header holds `SHA-256(label ‖ content key ‖ the 89 header bytes
+before it)`. Every recipient checks it after unwrapping and before the body. It gives:
+all recipients that open an object read the same plaintext; an author who wrapped another
+key for one of them is told apart, by its own error (`KeyCommitment`), from transit
+damage and from a foreign signature; the Poly1305 partitioning construction (one
+ciphertext that opens under two keys) does not reach a recipient. It does not give: an
+honest author (the content may be wrong, an entry for somebody else may be garbage, a
+recipient may be left out), nor knowledge to a recipient that the others can open.
+
 *Not hidden:* the sizes (to the bucket), the number of recipients and their key
 fingerprints, the author's fingerprint, topology id, kind, epoch, serial, and when
-objects are stored and fetched. *Not provided:* forward secrecy (a recorded object
-opens if a recipient's static keys leak later); retraction (a removed recipient keeps
-what it read, only later objects exclude it); authorisation of the author (the caller
-checks the author key against the chain); freshness (the caller compares serial and
-epoch).
+objects are stored and fetched. *Not provided:* **forward secrecy.** The wrap is to the
+recipient's static keys because a stored object must open later for a recipient that was
+offline when it was written; there is no round trip for an ephemeral key of the recipient. The
+sender's ephemeral key does not help: whoever later holds the recipient's static X25519
+secret and ML-KEM secret recomputes the wrap key, so a recorded envelope opens if both
+leak. No retraction (a removed recipient keeps what it read, only later objects exclude
+it); no authorisation of the author (the caller checks the author key against the chain);
+no freshness (the caller compares serial and epoch). *Key hygiene:* our own secrets are
+wiped on drop and the recipient's X25519 secret is handed over by value, but `snow` 0.9.7
+does not wipe its internal keys (handshake and cipher state hold copies of the PSK, the
+ephemeral and the content key), so a memory dump of a live process may still show key
+material.
 
 ## Consequences
 
