@@ -161,9 +161,45 @@ pub(crate) async fn serve_listener<F, Fut>(
     F: Fn(TcpStream, SocketAddr, Option<tokio::sync::OwnedSemaphorePermit>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_listener_guarded(
+        listener,
+        cap,
+        None,
+        label,
+        handshake_timeout,
+        shutdown,
+        heartbeat,
+        move |stream, addr, permit, _slot| handler(stream, addr, permit),
+    )
+    .await
+}
+
+/// [`serve_listener`] plus a per-source allowance of not-yet-admitted connections: the
+/// handler gets the connection's [`SourceSlot`](crate::source_guard::SourceSlot) and calls
+/// `admit()` once the peer is admitted (registered, proven, or routed to a long-lived
+/// path); the slot is returned when the handler ends either way. A source already at its
+/// allowance is dropped here, before anything is spawned or read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_listener_guarded<F, Fut>(
+    listener: TcpListener,
+    cap: Option<crate::state::ConnectionCap>,
+    source_cap: Option<crate::source_guard::SourceCap>,
+    label: &'static str,
+    handshake_timeout: Option<std::time::Duration>,
+    shutdown: crate::shutdown::ShutdownSignal,
+    heartbeat: Option<Arc<crate::state::BrokerHeartbeat>>,
+    handler: F,
+) where
+    F: Fn(TcpStream, SocketAddr, Option<tokio::sync::OwnedSemaphorePermit>, Option<crate::source_guard::SourceSlot>) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     serve_listener_with_tick(
         listener,
         cap,
+        source_cap,
         label,
         handshake_timeout,
         shutdown,
@@ -183,6 +219,7 @@ pub(crate) async fn serve_listener<F, Fut>(
 async fn serve_listener_with_tick<F, Fut>(
     listener: TcpListener,
     cap: Option<crate::state::ConnectionCap>,
+    source_cap: Option<crate::source_guard::SourceCap>,
     label: &'static str,
     handshake_timeout: Option<std::time::Duration>,
     shutdown: crate::shutdown::ShutdownSignal,
@@ -190,7 +227,10 @@ async fn serve_listener_with_tick<F, Fut>(
     tick: std::time::Duration,
     handler: F,
 ) where
-    F: Fn(TcpStream, SocketAddr, Option<tokio::sync::OwnedSemaphorePermit>) -> Fut + Send + Sync + 'static,
+    F: Fn(TcpStream, SocketAddr, Option<tokio::sync::OwnedSemaphorePermit>, Option<crate::source_guard::SourceSlot>) -> Fut
+        + Send
+        + Sync
+        + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let handler = Arc::new(handler);
@@ -253,10 +293,22 @@ async fn serve_listener_with_tick<F, Fut>(
             },
             None => None,
         };
+        // Per-source allowance for connections that are not yet admitted. The TCP
+        // accept implies a real (non-forged) source address.
+        let slot = match &source_cap {
+            Some(sc) => match sc.try_enter(addr.ip(), label) {
+                Some(slot) => Some(slot),
+                None => {
+                    drop(stream);
+                    continue;
+                }
+            },
+            None => None,
+        };
         apply_tcp_keepalive(&stream);
         let handler = handler.clone();
         tokio::spawn(async move {
-            let fut = handler(stream, addr, permit);
+            let fut = handler(stream, addr, permit, slot);
             match handshake_timeout {
                 Some(d) => {
                     if tokio::time::timeout(d, fut).await.is_err() {
@@ -611,6 +663,66 @@ mod tests {
     // ---- serve_listener (#452 shared accept-loop helper) ---------------------------------
 
     #[tokio::test]
+    async fn serve_listener_guarded_limits_unadmitted_connections_per_source_and_frees_them_on_admit() {
+        use tokio::io::AsyncReadExt;
+        let source = crate::source_guard::SourceCap::new(2);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handled_h = handled.clone();
+        // The handler admits a connection once the peer sends one byte, then holds it.
+        tokio::spawn(serve_listener_guarded(
+            listener,
+            None,
+            Some(source.clone()),
+            "test-guarded",
+            None,
+            crate::shutdown::ShutdownSignal::never(),
+            None,
+            move |mut s, _addr, _permit, slot| {
+                let handled_h = handled_h.clone();
+                async move {
+                    handled_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut b = [0u8; 1];
+                    if s.read_exact(&mut b).await.is_ok() {
+                        if let Some(slot) = &slot {
+                            slot.admit();
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                }
+            },
+        ));
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        // Two silent connections use the allowance; the third is dropped unread.
+        let _a = TcpStream::connect(addr).await.unwrap();
+        let mut b = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(source.held_by(lo), 2);
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf))
+            .await
+            .expect("the shed connection is closed promptly")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 2, "the third never reached the handler");
+        // Admitting one of the two (it sends a byte) frees a slot, and 50 admitted
+        // connections in a row from the same address are then fine.
+        b.write_all(b"x").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(source.held_by(lo), 1);
+        let mut admitted = Vec::new();
+        for _ in 0..50 {
+            let mut d = TcpStream::connect(addr).await.unwrap();
+            d.write_all(b"x").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            admitted.push(d);
+        }
+        assert_eq!(source.held_by(lo), 1, "admitted connections do not count; the one silent connection still does");
+    }
+
+    #[tokio::test]
     async fn serve_listener_enforces_its_cap_and_admits_again_once_a_slot_frees_452() {
         // The core policy #452's shared helper exists to apply consistently everywhere: a
         // full `ConnectionCap` sheds (the connection never reaches `handler` at all), and a
@@ -821,12 +933,13 @@ mod tests {
         tokio::spawn(serve_listener_with_tick(
             listener,
             None,
+            None,
             "test-listener",
             None,
             crate::shutdown::ShutdownSignal::never(),
             Some(hb_loop),
             std::time::Duration::from_millis(50),
-            move |_s, _addr, _permit| async move {},
+            move |_s, _addr, _permit, _slot| async move {},
         ));
 
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
