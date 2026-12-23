@@ -47,7 +47,8 @@ for f in "$@"; do
   # #991: `network_mode: host` publishes every listening port on that service
   # without ever going through a `ports:` mapping at all -- a service using it
   # could pass the check above while being directly reachable on the host.
-  net_hits="$(grep -nE '^\s*network_mode:\s*["'"'"']?host["'"'"']?\s*$' "$f" || true)"
+  # (a trailing `# comment` after the value must not hide it)
+  net_hits="$(grep -nE '^\s*network_mode:\s*["'"'"']?host["'"'"']?\s*(#.*)?$' "$f" || true)"
   if [ -n "$net_hits" ]; then
     fail=1
     echo "✗ $f uses network_mode: host (breaks the tunnel-only invariant, #219 -- publishes every port without a ports: mapping):"

@@ -5,7 +5,8 @@ The control plane once ran `curl https://get.acme.sh | sh` (later a mutable git 
 process whose environment held the zone-wide deSEC token. Rules, all deterministic:
 
   R1  a download (curl/wget) piped into a shell or interpreter (sh, bash, python, node, ...),
-      incl. `sh <(curl ...)` and `bash -c "$(curl ...)"`, also across `\\` line continuations
+      incl. `sh <(curl ...)`, `bash -c "$(curl ...)"`, `eval "$(curl ...)"`,
+      `python3 -c "$(curl ...)"` (also with backticks), also across `\\` line continuations
   R2  Dockerfile `ADD <http(s)-url>` (unverified remote content baked into an image)
   R3  any reference to the acme.sh installer endpoint `get.acme.sh`, or to the acmesh-official
       repo outside scripts/install-acme-sh.sh (the single place that downloads it, and only
@@ -22,7 +23,7 @@ import sys
 
 root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent)
 SCAN_DIRS = ["scripts", "docker", ".github"]
-SKIP_NAMES = {"check-no-remote-exec.py", "check-no-remote-exec.test.sh"}
+SKIP_NAMES = {"check-no-remote-exec.py", "check-no-remote-exec.test.sh", "guard-gaps.test.sh"}
 SUFFIXES = {".sh", ".yml", ".yaml", ".py", ".bash", ".mjs", ".js"}
 INSTALLER = "scripts/install-acme-sh.sh"
 
@@ -36,6 +37,10 @@ R1 = [
     re.compile(r"\b(?:curl|wget)\b[^|\n]*\|\s*" + TARGET),
     re.compile(r"\b(?:ba|z|da|k|a)?sh\b[^|\n]*<\(\s*(?:curl|wget)\b"),
     re.compile(r"\b(?:ba|z|da|k|a)?sh\s+-c\s+[\"']?\$\(\s*(?:curl|wget)\b"),
+    # The command substitution IS the program text: `eval "$(curl ...)"`, `python3 -c "$(curl ...)"`,
+    # `node -e "$(wget ...)"`, also with backticks and with `source <(curl ...)` / `. <(curl ...)`.
+    re.compile(r"\b(?:eval|(?:python3?|perl|ruby|node|php)\s+-[ceE])\s+[\"']?(?:\$\(|`)\s*(?:curl|wget)\b"),
+    re.compile(r"(?:\bsource|(?:^|[;&|(]\s*|\s)\.)\s+<\(\s*(?:curl|wget)\b"),
 ]
 # Reviewed exceptions: (path, substring of the line) -> reason. Keep this list short.
 ALLOW = {

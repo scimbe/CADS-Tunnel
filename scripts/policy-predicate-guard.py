@@ -83,6 +83,71 @@ CFG_CASES = [
 ]
 
 
+def code_only(lines):
+    """Per line: the Rust CODE, with comments and string/char literals blanked out.
+
+    A predicate name followed by `(` inside a `// comment`, a `/* block */` or a string is not
+    a call (a doc comment saying "see host_auth_required(...)" made a dead predicate look
+    wired). Handles `//`, non-nested `/* */`, "..." with escapes (also across lines), r#"..."#
+    raw strings and the char literal '"'. Line numbers are preserved.
+    """
+    out = []
+    in_block = False
+    in_str = False
+    raw_hashes = None
+    for line in lines:
+        buf = []
+        i, n = 0, len(line)
+        while i < n:
+            c = line[i]
+            two = line[i:i + 2]
+            if in_block:
+                if two == "*/":
+                    in_block = False
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if raw_hashes is not None:
+                if line.startswith('"' + "#" * raw_hashes, i):
+                    i += 1 + raw_hashes
+                    raw_hashes = None
+                else:
+                    i += 1
+                continue
+            if in_str:
+                if c == "\\":
+                    i += 2
+                elif c == '"':
+                    in_str = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+            if two == "//":
+                break
+            if two == "/*":
+                in_block = True
+                i += 2
+                continue
+            if line.startswith("'\"'", i):
+                i += 3
+                continue
+            m = re.match(r'b?r(#*)"', line[i:])
+            if m and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+                raw_hashes = len(m.group(1))
+                i += m.end()
+                continue
+            if c == '"':
+                in_str = True
+                i += 1
+                continue
+            buf.append(c)
+            i += 1
+        out.append("".join(buf))
+    return out
+
+
 def main() -> int:
     for attr, want in CFG_CASES:
         if survey.is_test_only_cfg(attr) != want:
@@ -115,6 +180,7 @@ def main() -> int:
     ]
 
     decls = {}
+    dup_names = set()
     for p in files:
         try:
             lines = p.read_text(errors="replace").splitlines()
@@ -125,6 +191,8 @@ def main() -> int:
             m = DECL.match(line)
             if not m or any(a <= i <= b for a, b in spans):
                 continue
+            if m.group(1) in decls:
+                dup_names.add(m.group(1))
             decls[m.group(1)] = f"{p.relative_to(REPO)}:{i}"
 
     if len(decls) < MIN_PREDICATES:
@@ -143,7 +211,7 @@ def main() -> int:
         except OSError:
             continue
         spans = survey.test_spans(p)
-        for i, line in enumerate(lines, 1):
+        for i, line in enumerate(code_only(lines), 1):
             if any(a <= i <= b for a, b in spans) or DECL.match(line):
                 continue
             for n in decls:
@@ -151,6 +219,12 @@ def main() -> int:
                     prod_calls[n] += 1
 
     unreachable = {n for n, c in prod_calls.items() if c == 0}
+    if dup_names:
+        # The call count is per bare name: a call to any same-named function counts for all of
+        # them, so a dead twin can hide behind a live one. Not a failure (the baseline is by
+        # name too), but say so instead of staying silent.
+        print(f"Hinweis: {len(dup_names)} Name(n) mehrfach deklariert, Aufrufe werden je Name "
+              f"gezaehlt (ein toter Zwilling kann sich verstecken): {', '.join(sorted(dup_names))}")
 
     known = {}
     if BASELINE.exists():
