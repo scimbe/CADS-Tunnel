@@ -671,6 +671,16 @@ pub struct DbNote {
     pub sig: [u8; 64],
 }
 
+/// Which control-plane database, and which note key, this Edge accepts notes from. Taken from the
+/// first answer of a control plane it reached (or an operator's decision later), kept in a file of
+/// its own: the notes in the state file are checked against THIS, never against a key that came
+/// in the same file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorityPin {
+    pub db: [u8; 16],
+    pub key: [u8; 32],
+}
+
 /// Hash of a Routing Token: the key every agent-key counter is kept under, so
 /// the token itself never enters a counter map, a snapshot or a log line.
 pub fn agent_key_token_hash(token: &RoutingToken) -> [u8; 32] {
@@ -764,6 +774,14 @@ pub struct ProvenKey {
     pub key: [u8; 32],
     /// `UnixSeconds` (`ct_common::credential`) of the binding that proved it.
     pub issued_at: u64,
+}
+
+/// One parked TCP-fallback slot: the way to hand it a Client, and the key it proved when it
+/// parked (`None`: parked without a proof -- an agent that has none, or a proof that failed in
+/// log mode). What lets a replaced or reset key take only ITS parks with it.
+struct TcpPark {
+    tx: oneshot::Sender<BoxedStream>,
+    proof: Option<ProvenKey>,
 }
 
 // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049
@@ -892,7 +910,7 @@ pub struct EdgeState<H> {
     /// one, dropping every other simultaneous request). Each entry is still
     /// single-use (one Client per registration) -- `deliver_to_tcp_agent`
     /// pops the oldest.
-    tcp_agents: Mutex<HashMap<RoutingToken, std::collections::VecDeque<oneshot::Sender<BoxedStream>>>>,
+    tcp_agents: Mutex<HashMap<RoutingToken, std::collections::VecDeque<TcpPark>>>,
     /// Woken every time [`park_tcp_agent`](Self::park_tcp_agent) adds a fresh
     /// registration, for any token. Lets [`wait_for_tcp_agent`](Self::wait_for_tcp_agent)
     /// block briefly instead of polling when a Client arrives between two of the
@@ -1241,9 +1259,11 @@ pub struct EdgeState<H> {
     agent_key_floors: Mutex<HashMap<[u8; 32], FloorNote>>,
     /// The control plane's last signed database note (see [`DbNote`]); kept and reported as given.
     agent_key_db: Mutex<Option<DbNote>>,
-    /// The public key the notes are signed with, as the control plane announced it (and the state
-    /// file holds it): what the state file's notes are checked against when it is loaded.
-    agent_key_note_key: Mutex<Option<[u8; 32]>>,
+    /// The database and note key the notes are accepted from (see [`AuthorityPin`]).
+    agent_key_pin: Mutex<Option<AuthorityPin>>,
+    /// Answers or files that came from another database or under another note key than the pin
+    /// and were refused: floors stay as they are until an operator accepts the new one.
+    agent_key_authority_refused: AtomicU64,
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N15): the
     /// agent-key policy -- default mode, the tunnels on `Enforce`, the file
     /// that set is reloaded from and the accepted issuers. Its own mutex, so a
@@ -1327,7 +1347,8 @@ impl<H: Clone> EdgeState<H> {
             agent_key_cp_issuers: Mutex::new(Vec::new()),
             agent_key_floors: Mutex::new(HashMap::new()),
             agent_key_db: Mutex::new(None),
-            agent_key_note_key: Mutex::new(None),
+            agent_key_pin: Mutex::new(None),
+            agent_key_authority_refused: AtomicU64::new(0),
             agent_key_policy: Mutex::new(AgentKeyPolicy::default()),
             agent_key_enforce_proven: AtomicBool::new(false),
             active_tunnels_gauge: AtomicU64::new(0),
@@ -2033,8 +2054,13 @@ impl<H: Clone> EdgeState<H> {
     /// the Agent-side pool holds several of these open concurrently on
     /// purpose, so more than one simultaneous Client can be served).
     pub fn park_tcp_agent(&self, token: RoutingToken) -> oneshot::Receiver<BoxedStream> {
+        self.park_tcp_agent_tagged(token, None)
+    }
+
+    /// [`park_tcp_agent`](Self::park_tcp_agent), remembering the key the slot proved.
+    fn park_tcp_agent_tagged(&self, token: RoutingToken, proof: Option<ProvenKey>) -> oneshot::Receiver<BoxedStream> {
         let (tx, rx) = oneshot::channel();
-        self.tcp_agents.lock_safe().entry(token.clone()).or_default().push_back(tx);
+        self.tcp_agents.lock_safe().entry(token.clone()).or_default().push_back(TcpPark { tx, proof });
         // ADR-0025 Decision 6: a fallback-only tunnel (never QUIC-registered) must
         // still show up as connected/uptime-tracked -- see `note_connected`'s doc.
         self.note_connected(&token, Self::wall_now(), crate::tunnel_history::TRANSPORT_TCP_FALLBACK);
@@ -2078,7 +2104,7 @@ impl<H: Clone> EdgeState<H> {
         let Some(queue) = agents.get_mut(token) else {
             return Err(stream);
         };
-        let Some(tx) = queue.pop_front() else {
+        let Some(TcpPark { tx, .. }) = queue.pop_front() else {
             return Err(stream);
         };
         if queue.is_empty() {
@@ -2140,7 +2166,7 @@ impl<H: Clone> EdgeState<H> {
         let mut reaped = 0u64;
         agents.retain(|_token, queue| {
             let before = queue.len();
-            queue.retain(|tx| !tx.is_closed());
+            queue.retain(|park| !park.tx.is_closed());
             reaped += (before - queue.len()) as u64;
             !queue.is_empty()
         });
@@ -3022,6 +3048,8 @@ impl<H: Clone> EdgeState<H> {
                 PinOutcome::Repinned => {
                     proves_pin = true;
                     removed = self.take_registrations_locked(&token);
+                    // The replaced key's TCP parks go too; one proven with the key now pinned stays.
+                    self.drop_tcp_parks_locked(&token, |parked| parked.as_ref().is_some_and(|k| k.key == p.key));
                     self.note_agent_key_violation(
                         &token,
                         AgentKeyReason::ForeignKey,
@@ -3180,6 +3208,26 @@ impl<H: Clone> EdgeState<H> {
         v.into_iter().map(|(_, handle)| handle).collect()
     }
 
+    /// Drop the TCP-fallback parks of `token` that `keep` does not want (registration_lock held),
+    /// as [`enforce_tunnel_locked`](Self::enforce_tunnel_locked) drops the whole pool: the Agent's
+    /// wait ends and it registers again. A park of the key now in force is what `keep` is for --
+    /// a replaced or reset key takes only its own parks with it. Returns how many went.
+    fn drop_tcp_parks_locked(&self, token: &RoutingToken, keep: impl Fn(&Option<ProvenKey>) -> bool) -> usize {
+        let mut pool = self.tcp_agents.lock_safe();
+        let Some(queue) = pool.get_mut(token) else { return 0 };
+        let before = queue.len();
+        queue.retain(|park| keep(&park.proof));
+        let gone = before - queue.len();
+        if queue.is_empty() {
+            pool.remove(token);
+        }
+        drop(pool);
+        for _ in 0..gone {
+            saturating_dec(&self.tcp_parked_gauge);
+        }
+        gone
+    }
+
     /// [`park_tcp_agent`], but atomically refuses a revoked token (#411): the
     /// TCP-fallback registration path previously had no revocation check at
     /// all, so a revoked token could still be queued as a waiting agent
@@ -3267,12 +3315,14 @@ impl<H: Clone> EdgeState<H> {
         let action = if refusing { AgentKeyAction::Refused } else { AgentKeyAction::Admitted };
         let mut removed: Vec<H> = Vec::new();
         let mut proves_pin = false;
+        let outcome_key = outcome.as_ref().ok().cloned();
         match outcome {
             Ok(p) => match self.pin_proven_locked(&token, &p) {
                 PinOutcome::Accepted => proves_pin = true,
                 PinOutcome::Repinned => {
                     proves_pin = true;
                     removed = self.take_registrations_locked(&token);
+                    self.drop_tcp_parks_locked(&token, |parked| parked.as_ref().is_some_and(|k| k.key == p.key));
                     self.note_agent_key_violation(&token, AgentKeyReason::ForeignKey, AgentKeyAction::Repinned, mode, remote);
                 }
                 PinOutcome::Rejected(reason) => {
@@ -3292,7 +3342,8 @@ impl<H: Clone> EdgeState<H> {
         if proves_pin && mode == AgentKeyMode::Log && self.agent_key_mode_for(&token) == AgentKeyMode::Enforce {
             removed.extend(self.enforce_tunnel_locked(&token));
         }
-        let parked = self.park_tcp_agent(token.clone());
+        let tag = if proves_pin { outcome_key } else { None };
+        let parked = self.park_tcp_agent_tagged(token.clone(), tag);
         if proves_pin {
             // What makes a tunnel ready for `Enforce` (the same count a QUIC proof makes).
             self.note_agent_key_proven(&token);
@@ -3395,12 +3446,18 @@ impl<H: Clone> EdgeState<H> {
     /// key stops serving as soon as the owner's reset reaches this Edge.
     pub fn merge_agent_key_floors(&self, floors: HashMap<[u8; 32], FloorNote>) -> Vec<H> {
         let _guard = self.registration_lock.lock_safe();
+        // The tunnels whose floor rose with this merge (an owner's reset, an operator's change).
+        let mut raised: HashMap<[u8; 32], u64> = HashMap::new();
         {
             let mut held = self.agent_key_floors.lock_safe();
             for (hash, note) in floors {
-                match held.get(&hash) {
-                    Some(have) if have.seq >= note.seq => {}
+                let have = held.get(&hash).map(|n| (n.seq, n.floor));
+                match have {
+                    Some((seq, _)) if seq >= note.seq => {}
                     _ => {
+                        if note.floor > have.map_or(0, |(_, f)| f) {
+                            raised.insert(hash, note.floor);
+                        }
                         held.insert(hash, note);
                     }
                 }
@@ -3408,6 +3465,17 @@ impl<H: Clone> EdgeState<H> {
             // Gone for good: a revoked token never registers again, its floor is dead weight.
             for token in self.revoked.read_safe().iter() {
                 held.remove(&agent_key_token_hash(token));
+            }
+        }
+        // A reset key's TCP parks end with it: those proven by a binding at or below the new floor,
+        // and those that proved nothing (a thief's parks in log mode look like this). A park proven
+        // by a binding issued after the floor stays.
+        if !raised.is_empty() {
+            let pooled: Vec<RoutingToken> = self.tcp_agents.lock_safe().keys().cloned().collect();
+            for token in pooled {
+                if let Some(&floor) = raised.get(&agent_key_token_hash(&token)) {
+                    self.drop_tcp_parks_locked(&token, |parked| parked.as_ref().is_some_and(|k| k.issued_at > floor));
+                }
             }
         }
         let tokens: Vec<RoutingToken> = self.agent_pins.lock_safe().keys().cloned().collect();
@@ -3464,29 +3532,48 @@ impl<H: Clone> EdgeState<H> {
         *self.agent_key_db.lock_safe()
     }
 
-    /// Take over a database note: a higher counter of the same database replaces it; another
-    /// database (the control plane was rebuilt) replaces it too -- the control plane is the one
-    /// that says which database it is.
+    /// Take over a database note: a higher counter of the held database replaces it. A note of
+    /// ANOTHER database is not taken here (the caller settles that through the pin, see
+    /// [`adopt_agent_key_authority`](Self::adopt_agent_key_authority)): it must never clear the
+    /// floors on its own.
     pub fn note_agent_key_db(&self, note: DbNote) {
         let mut held = self.agent_key_db.lock_safe();
         match *held {
-            Some(have) if have.id == note.id && have.counter >= note.counter => {}
-            Some(have) if have.id != note.id => {
-                // Another database (the control plane was rebuilt): the floor notes of the old one
-                // mean nothing to it and would only be reported back to be ignored.
-                self.agent_key_floors.lock_safe().clear();
-                *held = Some(note);
-            }
+            Some(have) if have.id != note.id => {}
+            Some(have) if have.counter >= note.counter => {}
             _ => *held = Some(note),
         }
     }
 
-    pub fn agent_key_note_key(&self) -> Option<[u8; 32]> {
-        *self.agent_key_note_key.lock_safe()
+    pub fn agent_key_pin(&self) -> Option<AuthorityPin> {
+        *self.agent_key_pin.lock_safe()
     }
 
-    pub fn set_agent_key_note_key(&self, key: [u8; 32]) {
-        *self.agent_key_note_key.lock_safe() = Some(key);
+    /// The note key in force (the pinned one).
+    pub fn agent_key_note_key(&self) -> Option<[u8; 32]> {
+        self.agent_key_pin().map(|p| p.key)
+    }
+
+    /// First contact: remember which database and note key notes are accepted from.
+    pub fn pin_agent_key_authority(&self, pin: AuthorityPin) {
+        *self.agent_key_pin.lock_safe() = Some(pin);
+    }
+
+    /// An operator's decision to accept another database (a control plane rebuilt on purpose):
+    /// the pin moves, and the floors and database note of the old one -- which mean nothing to
+    /// the new one -- go.
+    pub fn adopt_agent_key_authority(&self, pin: AuthorityPin) {
+        self.agent_key_floors.lock_safe().clear();
+        *self.agent_key_db.lock_safe() = None;
+        *self.agent_key_pin.lock_safe() = Some(pin);
+    }
+
+    pub fn note_agent_key_authority_refused(&self) {
+        self.agent_key_authority_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn agent_key_authority_refused(&self) -> u64 {
+        self.agent_key_authority_refused.load(Ordering::Relaxed)
     }
 
     /// The issuers the control plane announced last (for the state file).
@@ -4555,6 +4642,82 @@ mod tests {
         );
     }
 
+    /// A replaced key's TCP parks go with it (as enforcing a tunnel drops its whole pool), without
+    /// costing the tunnel anything beyond a normal re-registration: the park that replaces the key
+    /// stays, and so does one proven with the key in force.
+    #[test]
+    fn a_repinned_key_takes_only_its_own_tcp_parks_with_it_524() {
+        let state = EdgeState::<u32>::new();
+        let t = token(70);
+        let ok = |k: u8, at: u64| Ok(proof(k, at));
+        let log = AgentKeyMode::Log;
+        let (a, _) = state.park_tcp_agent_proven(t.clone(), log, ok(1, 100), None);
+        let (b, _) = state.park_tcp_agent_proven(t.clone(), log, ok(1, 100), None);
+        let unproven = state.park_tcp_agent(t.clone());
+        assert_eq!(state.tcp_parked_for(&t), 3);
+        // The same key again (a pool grows): nothing leaves.
+        let (c, _) = state.park_tcp_agent_proven(t.clone(), log, ok(1, 100), None);
+        assert_eq!(state.tcp_parked_for(&t), 4);
+        // A newer key replaces it: all of the old key's parks and the unproven one go, the new one parks.
+        let (d, _) = state.park_tcp_agent_proven(t.clone(), log, ok(2, 200), None);
+        assert_eq!(state.tcp_parked_for(&t), 1, "only the park of the key now in force");
+        // The dropped parks' waiting ends (their senders are gone).
+        for mut rx in [a.unwrap(), b.unwrap(), c.unwrap(), unproven] {
+            assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        }
+        let mut d = d.unwrap();
+        assert!(matches!(d.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "the new key's park is alive");
+        assert_eq!(state.tcp_parked_gauge.load(Ordering::Relaxed), 1);
+    }
+
+    /// The same when the key is replaced by a QUIC registration: the old key's TCP parks go too.
+    #[test]
+    fn a_key_replaced_over_quic_ends_the_tcp_parks_of_the_old_one_524() {
+        let state = EdgeState::<u32>::new();
+        let t = token(72);
+        let log = AgentKeyMode::Log;
+        let (old, _) = state.park_tcp_agent_proven(t.clone(), log, Ok(proof(1, 100)), None);
+        let mut old = old.unwrap();
+        // The same key registering over QUIC takes nothing with it.
+        state.register_with_candidate_checked(t.clone(), 10, cand(1), log, Some(proof(1, 100)), None).unwrap();
+        assert_eq!(state.tcp_parked_for(&t), 1);
+        // A newer key takes the tunnel over: the old key's park ends.
+        state.register_with_candidate_checked(t.clone(), 11, cand(2), log, Some(proof(2, 200)), None).unwrap();
+        assert_eq!(state.tcp_parked_for(&t), 0);
+        assert!(matches!(old.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+    }
+
+    /// An owner's reset (a floor raised) ends the TCP parks of the reset key and the parks that
+    /// proved nothing; a park proven by a binding issued after the floor stays.
+    #[test]
+    fn a_raised_floor_ends_the_tcp_parks_of_the_reset_key_only_524() {
+        let state = EdgeState::<u32>::new();
+        let t = token(71);
+        let log = AgentKeyMode::Log;
+        let (old, _) = state.park_tcp_agent_proven(t.clone(), log, Ok(proof(1, 100)), None);
+        let mut unproven = state.park_tcp_agent(t.clone());
+        assert_eq!(state.tcp_parked_for(&t), 2);
+        // The first sight of a floor of 0 raises nothing.
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(0, 1))]));
+        assert_eq!(state.tcp_parked_for(&t), 2);
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(150, 2))]));
+        assert_eq!(state.tcp_parked_for(&t), 0, "the reset key's park and the unproven one are gone");
+        let mut old = old.unwrap();
+        assert!(matches!(old.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(matches!(unproven.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        // The owner's new key parks proven (issued after the floor), and survives the same floor again
+        // and a further rise below its binding.
+        let (fresh, _) = state.park_tcp_agent_proven(t.clone(), log, Ok(proof(2, 200)), None);
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(150, 2))]));
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(180, 3))]));
+        assert_eq!(state.tcp_parked_for(&t), 1, "proven with the current key: stays");
+        let mut fresh = fresh.unwrap();
+        assert!(matches!(fresh.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        // A floor above it takes it too.
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(250, 4))]));
+        assert_eq!(state.tcp_parked_for(&t), 0);
+    }
+
     #[test]
     fn a_floor_refuses_older_bindings_also_for_a_fresh_pin_and_drops_the_old_pin_524() {
         let state = EdgeState::<u32>::new();
@@ -4613,8 +4776,11 @@ mod tests {
         state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&other), note(50, 9))]));
         assert_eq!(state.agent_key_floor_for(&other), 50);
         state.note_agent_key_db(db(2, 1));
-        assert_eq!(state.agent_key_db_note().unwrap().id, [2; 16], "a rebuilt control plane says so itself");
-        assert_eq!(state.agent_key_floor_for(&other), 0, "and the old database's notes go with it");
+        assert_eq!(state.agent_key_db_note().unwrap().id, [1; 16], "another database does not replace the note on its own");
+        assert_eq!(state.agent_key_floor_for(&other), 50, "and clears nothing");
+        state.adopt_agent_key_authority(AuthorityPin { db: [2; 16], key: [5; 32] });
+        assert_eq!(state.agent_key_floor_for(&other), 0, "only an operator's acceptance drops the old database's notes");
+        assert!(state.agent_key_db_note().is_none());
     }
 
     #[test]

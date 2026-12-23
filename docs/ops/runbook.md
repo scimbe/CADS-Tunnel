@@ -238,7 +238,7 @@ browser login. A follow-up should add a Keycloak k8s Deployment (mirroring
 | `CT_CP_UNAUTH_WRITE_PER_MIN` | control plane | **opt-in** per-IP rate cap on the unauthenticated DB-writer endpoints, bounding disk-DoS from a single address (#87); positive integer ⇒ on, unset ⇒ off |
 | `CT_CP_EDGE_ADMIN_TOKEN` | control plane | **required for multi-edge** 64-hex shared admin token. **Unset ⇒ the edge-mesh routes `/internal/edges/*` are not mounted at all (404) and the control plane logs `ERROR #934` at startup (#934)**; it gates the machine/operator writer endpoints (`/enroll/issue`, `/registry/register`, `POST /registry/agents`, `/accounts/open`, `/payment/intent`, `/billing/issue`, `/bootstrap/mint`) (#87/#90/#161); unset ⇒ those routes stay open (dev/back-compat). Reads, customer `/me/*`, and the portal are unaffected. The front-door overlay sets it from `CT_EDGE_ADMIN_TOKEN`, so the edge and control plane share one value |
 | `CT_BRIDGE_HOLDER_KEY` / `CT_BRIDGE_NOISE_KEY` | control plane | Agent-bridges-v2 — this deployment's own shared identity for dialing a tunnel owner's agent (over the platform's own channel broker) on their behalf, from the portal's "Agent bridges" page. 64 hex chars each (`openssl rand -hex 32` twice). **Optional, graceful** — unlike `CT_ADMIN_SUPER_EMAIL` above, unset or malformed just disables the dialer (the two Agent-bridges portal routes 503 clearly); it does **not** stop the process from booting |
-| `CT_CP_AGENT_BINDING_ISSUER_KEY` / `CT_CP_AGENT_BINDING_ISSUER_PUBKEY_PREVIOUS` | control plane | scimbe/ct-agent#524 — the key that signs agent-key bindings (64 hex, `openssl rand -hex 32`; lives in `.env` and so in the backup snapshot with every other key). **Optional, graceful**: unset ⇒ the enrolment endpoints (`/agent-key/*`) are not mounted and agents keep registering as before. Edges with `CT_EDGE_CP_URL` fetch the public key and the per-tunnel reset floors from `/internal/agent-key/state` (every 30 s and at boot), so no edge restart is needed; `CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS` still works and is merged. To rotate the issuer key: set `…_PUBKEY_PREVIOUS` to the old public key, replace `…_KEY`, restart the control plane, remove the previous key after 14 days (the binding lifetime). Nothing is enforced until a tunnel is on the edge's enforce list (`CT_EDGE_AGENT_KEY_ENFORCE_FILE`); the default stays `log`. The owner's reset is on the tunnel's "Agent key" page and is audited as `agent_key_reset` `CT_CP_AGENT_BINDING_LIFETIME_SECS` (optional, 60 s to 30 days, default 14 days; agents renew at five sevenths of it) sets how long a binding lives. Edge side: `CT_EDGE_AGENT_KEY_STATE_FILE` (optional, a path on the edge's persistent volume) keeps the last issuer keys and floors the edge fetched, so an edge restart while the control plane is down does not lose them. |
+| `CT_CP_AGENT_BINDING_ISSUER_KEY` / `CT_CP_AGENT_BINDING_ISSUER_PUBKEY_PREVIOUS` | control plane | scimbe/ct-agent#524 — the key that signs agent-key bindings (64 hex, `openssl rand -hex 32`; lives in `.env` and so in the backup snapshot with every other key). **Optional, graceful**: unset ⇒ the enrolment endpoints (`/agent-key/*`) are not mounted and agents keep registering as before. Edges with `CT_EDGE_CP_URL` fetch the public key and the per-tunnel reset floors from `/internal/agent-key/state` (every 30 s and at boot), so no edge restart is needed; `CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS` still works and is merged. To rotate the issuer key: set `…_PUBKEY_PREVIOUS` to the old public key, replace `…_KEY`, restart the control plane, remove the previous key after 14 days (the binding lifetime). Nothing is enforced until a tunnel is on the edge's enforce list (`CT_EDGE_AGENT_KEY_ENFORCE_FILE`); the default stays `log`. The owner's reset is on the tunnel's "Agent key" page and is audited as `agent_key_reset` `CT_CP_AGENT_BINDING_LIFETIME_SECS` (optional, 60 s to 30 days, default 14 days; agents renew at five sevenths of it) sets how long a binding lives. Edge side: `CT_EDGE_AGENT_KEY_STATE_FILE` (optional, a path on the edge's persistent volume) keeps the last issuer keys and floors the edge fetched, so an edge restart while the control plane is down does not lose them; the note key is pinned on first contact in `<file>.pin`, and `CT_EDGE_AGENT_KEY_ACCEPT_DB` (database id, hex) is how an operator accepts a control plane rebuilt on purpose (see "After a restore: agent keys"). |
 | `CT_CHANNEL_BROKER` | control plane | Agent-bridges-v2 — `host:port` of the Agent-Fabric channel broker the bridge dialer above connects through; unset ⇒ defaults to this deployment's own production broker address (`bunsenbrenner.org:4435`) — not a secret, override only for a different/self-hosted broker |
 | `CT_PORTAL_BASE_URL` | control plane | public base URL embedded in the customer install one-liner (`/portal/tunnels/{id}/install`), e.g. `https://<zone>`; **unset ⇒ silently defaults to `https://localhost`** (warned at startup, #68). The front-door overlay wires it from `PORTAL_PUBLIC_HOST` |
 | `CT_RELEASE_BASE` | control plane | base URL the served `/install.sh` + `/install.ps1` scripts download the `ct-agent` binary from (#75); unset ⇒ GitHub Releases `latest/download`. Point at a mirror or pinned tag to override |
@@ -1491,7 +1491,11 @@ random id and a change counter -- and the edges keep and report exactly that, in
 `CT_EDGE_AGENT_KEY_STATE_FILE`, at every poll (30 s). The notes are signed with a key pair of their
 own that lives in the database (so a restore brings it back and a changed issuer key does not
 matter); its public half comes to the edges with the state. An edge verifies the notes when it loads
-its state file and drops what does not verify. The control plane believes only
+its state file and drops what does not verify, against the note key it **pinned on its first contact
+with a control plane** (a file `<state file>.pin` next to the state file, which holds the database id
+and note key; the key a state file carries itself is never what checks that file). So a state file
+without its `.pin` is not believed until the control plane has answered once (an edge from before the
+pin takes its floors from the control plane's next answer). The control plane believes only
 its own signatures for its own database id; anything else (made up, another installation, a staging
 edge pointed here) is ignored and counted. So an edge can prove a restore but not invent one. A
 control plane that finds an edge holding a note it never issued puts the tunnels it cannot vouch for
@@ -1510,6 +1514,23 @@ After every start of the control plane, first keys wait (HTTP 503, the agent ret
 `a first key for tunnel ... waits -- no edge has reported`) until one edge has reported to that
 process. There is no time limit: a tunnel cannot register without an edge anyway. Renewals and
 registrations never wait. `CT_CP_AGENT_BINDING_WAIT_FOR_EDGE=0` turns the wait off.
+
+**A control plane that was rebuilt on purpose** (another database id or another note key): an edge
+holding the pin of the previous one does NOT take the new one silently. It keeps the floors it holds,
+counts `ct_edge_agent_key_authority_refused_total` and logs `WARNING -- agent-key: ... its notes are
+refused and the floors held stay`. To accept the new database, name it on the edge:
+`CT_EDGE_AGENT_KEY_ACCEPT_DB=<the database id from the log line, 32 hex>` and restart the edge; it then
+drops the old database's floors, takes the new ones and moves the pin. A restore of the same
+database (same id and key) needs nothing. Taking the variable out again afterwards is fine; leaving it
+changes nothing as long as the control plane stays the one it names.
+
+A restore burns the tunnels it finds changed **as of the moment it is found**, not as of the
+floor the edge held: a binding the first comer got in the window is cut off at the edges at once, not
+after its 14 days.
+
+When an owner resets a key (or a restore burns one), the edge also ends that key's parked TCP-fallback
+connections (and those that proved nothing); the agent registers again at once, a parked connection
+proven with the new key stays.
 
 **A clock that jumped.** No floor further in the future than 5 minutes is ever signed or accepted. If
 a reset happened while the control plane's clock was far ahead, the tunnel's floor is in the future,

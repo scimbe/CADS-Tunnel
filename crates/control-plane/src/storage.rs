@@ -4415,6 +4415,7 @@ impl SqliteTunnelStore {
         &self,
         edge_counter: Option<u64>,
         edge_floors: &[([u8; 32], u64, u64, [u8; 16])],
+        now: u64,
     ) -> rusqlite::Result<Option<AgentKeyRestore>> {
         use sha2::{Digest, Sha256};
         let mut guard = self.writer.lock_safe();
@@ -4471,7 +4472,10 @@ impl SqliteTunnelStore {
             )?;
         }
         for (id, floor) in &ahead {
-            agent_key_burn_in(&tx, id, *floor, None)?;
+            // Burned as of NOW, not as of the edge's floor: what the thief bound in the window since
+            // the backup was issued before now, and a floor at the edge's (old) value would leave
+            // that binding valid for up to its whole lifetime.
+            agent_key_burn_in(&tx, id, (*floor).max(now), None)?;
             report.changed_after_copy += 1;
         }
         for (id, _) in &live {
