@@ -267,6 +267,22 @@ impl Default for BrokerHeartbeat {
     }
 }
 
+/// The penalty is kept per IPv4 address and per IPv6 `/64` (one customer's allocation
+/// is at least that large and would otherwise rotate through it); an IPv4-mapped IPv6
+/// address counts as the IPv4 address.
+fn penalty_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => {
+            let mut o = v6.octets();
+            for b in &mut o[8..] {
+                *b = 0;
+            }
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(o))
+        }
+        v4 => v4,
+    }
+}
+
 /// The per-source-IP definitive-refusal tracker behind [`EdgeState::join_penalized`] --
 /// a standalone, `Arc`-shareable type (rather than a private `EdgeState` field only)
 /// because TWO accept paths must consult the SAME budget: the `:443` front door's
@@ -286,7 +302,7 @@ pub struct JoinRefusalPenalty {
 impl JoinRefusalPenalty {
     pub fn new() -> Self {
         Self {
-            limiter: Mutex::new(KeyedRateLimiter::with_max_tracked_keys(
+            limiter: Mutex::new(KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(
                 JOIN_REFUSALS_PER_MINUTE,
                 JOIN_REFUSAL_MAX_TRACKED_IPS,
             )),
@@ -304,6 +320,7 @@ impl JoinRefusalPenalty {
     /// be recorded here: they can hit well-behaved clients on bad networks, and
     /// shedding on them would turn a flaky link into a lockout.
     pub fn note_definitive_refusal(&self, ip: std::net::IpAddr, now_secs: u64) -> bool {
+        let ip = penalty_key(ip);
         let window = now_secs / JOIN_REFUSAL_WINDOW_SECS;
         let mut limiter = self.limiter.lock_safe();
         // The escalation is the over-limit TRANSITION (this refusal makes the count
@@ -321,6 +338,7 @@ impl JoinRefusalPenalty {
     /// the current window. Read-only: checking never consumes budget, so the
     /// enforcement path can't penalize an IP by itself.
     pub fn penalized(&self, ip: std::net::IpAddr, now_secs: u64) -> bool {
+        let ip = penalty_key(ip);
         let window = now_secs / JOIN_REFUSAL_WINDOW_SECS;
         self.limiter.lock_safe().over_limit(&ip, window)
     }
@@ -345,12 +363,11 @@ impl JoinRefusalPenalty {
     /// #551: how many distinct source IPs are currently tracked, bounded by
     /// [`JOIN_REFUSAL_MAX_TRACKED_IPS`].
     ///
-    /// This is the number that says whether the penalty can still *work*. The table
-    /// evicts FIFO at the bound, so an attacker spreading definitive refusals across more
-    /// than that many sources within one window pushes each entry out before it reaches
-    /// the per-IP budget -- the penalty then never engages. That is the defence failing
-    /// under precisely the conditions it exists for, and without this it fails silently:
-    /// a saturated table and an idle one both report nothing at all.
+    /// This is the number that says how close the penalty runs to its bound. At the bound
+    /// the table evicts the oldest entry that is NOT over its budget; an over-budget entry
+    /// is never evicted for a fresh source (finding 12), and if every tracked entry is
+    /// penalised a global backstop sheds untracked sources for the rest of the window. A
+    /// saturated table still means sources below the budget are forgotten oldest-first.
     pub fn tracked_ips(&self) -> usize {
         self.limiter.lock_safe().tracked_keys()
     }
@@ -3316,6 +3333,25 @@ mod tests {
     }
 
     #[test]
+    fn join_penalty_is_per_v6_slash_64_and_survives_a_flood_of_fresh_sources() {
+        let p = JoinRefusalPenalty::new();
+        let t0 = 1_000_000u64;
+        let bad: std::net::IpAddr = "2001:db8:aa:bb::1".parse().unwrap();
+        for _ in 0..JOIN_REFUSALS_PER_MINUTE {
+            p.note_definitive_refusal(bad, t0);
+        }
+        let same_64: std::net::IpAddr = "2001:db8:aa:bb:dead:beef::9".parse().unwrap();
+        assert!(p.penalized(same_64, t0), "another address of the same /64 is shed too");
+        // 3 x the table size of fresh sources, each refused once, must not release it.
+        for n in 0..(3 * JOIN_REFUSAL_MAX_TRACKED_IPS as u32) {
+            let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000u32 + n));
+            p.note_definitive_refusal(ip, t0);
+        }
+        assert!(p.penalized(bad, t0), "the penalised /64 stays penalised");
+        assert!(p.tracked_ips() <= JOIN_REFUSAL_MAX_TRACKED_IPS);
+    }
+
+    #[test]
     fn agent_key_count_049_counts_and_proofs_are_per_tunnel() {
         // B2: the tally is keyed by sha256(token), so tunnel A's observations
         // never show up on tunnel B -- the whole point of binding a join
@@ -5442,7 +5478,7 @@ mod tests {
     /// #551: the penalty's two observable numbers, and — the point of the exercise — proof
     /// that the tracked-IP bound is a REAL degradation and not a theoretical one.
     #[test]
-    fn join_refusal_penalty_exposes_sheds_and_shows_the_table_bound_evicting_a_penalized_ip_551() {
+    fn join_refusal_penalty_exposes_sheds_and_a_saturated_table_no_longer_evicts_a_penalized_ip_551() {
         let p = JoinRefusalPenalty::new();
         let window = 60;
 
@@ -5475,16 +5511,13 @@ mod tests {
         );
         assert_eq!(p.max_tracked_ips(), JOIN_REFUSAL_MAX_TRACKED_IPS);
 
-        // ...and this is the cost of that bound: the genuinely abusive IP was pushed out
-        // FIFO by traffic that was individually harmless, so it is no longer shed even
-        // though its behaviour has not changed and the window has not turned over. The
-        // penalty is degraded exactly when it is needed most, which is why the gauge above
-        // must be read against its max rather than reported as a bare number.
+        // The bound used to cost exactly this: the abusive IP was pushed out FIFO by traffic
+        // that was individually harmless and was no longer shed (the audit's finding 12). Now
+        // an over-budget entry is never evicted for a fresh one, so the penalty holds while the
+        // table is saturated; the metric above still says how close to the bound it runs.
         assert!(
-            !p.penalized(victim, window),
-            "a saturated table drops an already-penalized IP -- if this ever starts passing \
-             as `true`, the eviction policy changed and the #551 metric's documented meaning \
-             must change with it"
+            p.penalized(victim, window),
+            "a saturated table must not drop an already-penalized IP (finding 12)"
         );
     }
 
