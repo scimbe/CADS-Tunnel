@@ -659,6 +659,13 @@ async fn admin_transfer_tunnel(
             return (StatusCode::UNPROCESSABLE_ENTITY, "to_subject has no account yet (it must log in to the portal once)")
                 .into_response()
         }
+        Ok(Out::PairConflict) => {
+            return (
+                StatusCode::CONFLICT,
+                "the move would split a web application host from its key origin (or a name from its -keys partner) between two accounts",
+            )
+                .into_response()
+        }
         Err(e) => return internal_error("admin_transfer_tunnel/transfer", e).into_response(),
     };
     if !already {

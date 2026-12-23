@@ -2609,6 +2609,9 @@ pub enum TransferTunnelOutcome {
     /// The `target_exists` check, evaluated inside the transaction, said the target
     /// account does not exist. Nothing written.
     TargetMissing,
+    /// ADR-0029: the move would split a web application host from its key origin (or an
+    /// ordinary `x` / `x-keys` pair) between two accounts. Nothing written.
+    PairConflict,
 }
 
 /// What a successful [`SqliteTunnelStore::transfer_tunnel`] changed.
@@ -3834,11 +3837,21 @@ impl SqliteTunnelStore {
     pub fn routing_tokens_pairing(&self, name: &str) -> rusqlite::Result<Vec<String>> {
         use ct_common::keyhost::{app_host, key_host};
         let conn = self.read();
-        let mut out = Vec::new();
-        for n in std::iter::once(name.to_string()).chain(key_host(name)).chain(app_host(name)) {
+        let by = |n: &str| -> rusqlite::Result<Vec<String>> {
             let mut stmt =
                 conn.prepare("SELECT routing_token FROM subject_tunnels WHERE hostname = ?1 COLLATE NOCASE OR key_host = ?1 COLLATE NOCASE")?;
-            out.extend(stmt.query_map(params![n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+            let rows = stmt.query_map(params![n], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        // A name with a row of its own is decided by that row alone (an account may hold an
+        // ordinary pair `x` / `x-keys` as two tunnels with two tokens, each authorizing its own).
+        let own = by(name)?;
+        if !own.is_empty() {
+            return Ok(own);
+        }
+        let mut out = Vec::new();
+        for n in key_host(name).into_iter().chain(app_host(name)) {
+            out.extend(by(&n)?);
         }
         out.sort();
         out.dedup();
@@ -4061,6 +4074,11 @@ impl SqliteTunnelStore {
         // right before the write).
         if !target_exists()? {
             return Ok(TransferTunnelOutcome::TargetMissing);
+        }
+        if let Some(host) = &tunnel.hostname {
+            if host_claim_refusal(&tx, to_subject, host, false)?.is_some() {
+                return Ok(TransferTunnelOutcome::PairConflict);
+            }
         }
         tx.execute(
             "UPDATE subject_tunnels SET subject = ?1, topology_id = NULL WHERE id = ?2 AND subject = ?3",
@@ -15928,5 +15946,20 @@ mod key_host_tests {
             assert_eq!(rows.len(), 1, "round {round}: one row for the whole pair");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_account_with_an_ordinary_pair_authorizes_each_name_by_its_own_token_and_a_transfer_cannot_split_it() {
+        let s = SqliteTunnelStore::open_in_memory().unwrap();
+        let x = created(s.create("alice", "x", Some("x.example.org")));
+        let k = created(s.create("alice", "k", Some("x-keys.example.org")));
+        assert_eq!(s.routing_tokens_pairing("x.example.org").unwrap(), vec![x.routing_token.clone()]);
+        assert_eq!(s.routing_tokens_pairing("x-keys.example.org").unwrap(), vec![k.routing_token.clone()]);
+        let ok = || Ok(true);
+        assert_eq!(s.transfer_tunnel(&x.id, "alice", "bob", ok).unwrap(), TransferTunnelOutcome::PairConflict);
+        assert_eq!(s.list_for_subject("alice").unwrap().len(), 2, "nothing moved");
+        // Both together are fine, one after the other only if the partner is not left behind.
+        let y = created(s.create("alice", "y", Some("y.example.org")));
+        assert!(matches!(s.transfer_tunnel(&y.id, "alice", "bob", ok).unwrap(), TransferTunnelOutcome::Transferred(_)));
     }
 }

@@ -4226,6 +4226,23 @@ mod tests {
         assert_eq!(dump, vec![("a.test".to_string(), token(1)), ("b.test".to_string(), token(2))]);
     }
 
+    /// ADR-0029: a web application host and its key origin are two hostnames of one token, as
+    /// two replayed (token, hostname) pairs; revoking the token ends both.
+    #[test]
+    fn two_hostnames_of_one_token_replay_side_by_side_and_one_revoke_ends_both() {
+        let state = EdgeState::<u32>::new();
+        state.require_host_auth();
+        state.authorize_host("app.test", token(7));
+        state.authorize_host("app-keys.test", token(7));
+        state.authorize_host("other.test", token(8));
+        assert!(state.host_bind_allowed("app.test", &token(7)) && state.host_bind_allowed("app-keys.test", &token(7)));
+        assert!(!state.host_bind_allowed("app-keys.test", &token(8)), "not by another token");
+        state.revoke_token(&token(7));
+        assert!(!state.host_bind_allowed("app.test", &token(7)) && !state.host_bind_allowed("app-keys.test", &token(7)));
+        assert!(state.host_bind_allowed("other.test", &token(8)));
+        assert_eq!(state.dump_host_auth().unwrap(), vec![("other.test".to_string(), token(8))]);
+    }
+
     #[test]
     fn unauthorize_host_drops_exactly_that_entry_281() {
         let state = EdgeState::<u32>::new();
