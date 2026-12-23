@@ -11,8 +11,15 @@ use std::time::{Duration, Instant};
 use ct_edge::shutdown::EDGE_RESTARTING_CLOSE_CODE;
 use ct_edge::transport::build_client_endpoint;
 
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+/// A port free for UDP AND TCP: the edge binds its listen address for both.
+fn free_port() -> u16 {
+    loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20,31 +27,47 @@ async fn sigterm_closes_a_connected_agent_with_the_restart_code_1192() {
     let dir = std::env::temp_dir().join(format!("ct-edge-sigterm-1192-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cert_out = dir.join("edge-cert.der");
-    let port = free_udp_port();
+    let err_out = dir.join("stderr.log");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ct-edge"))
-        .env_clear()
-        .env("CT_EDGE_LISTEN", format!("127.0.0.1:{port}"))
-        .env("CT_EDGE_POW_DIFFICULTY", "1")
-        .env("CT_EDGE_CERT_OUT", &cert_out)
-        .env("CT_EDGE_SHUTDOWN_GRACE_SECS", "20")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn ct-edge");
-    let pid = child.id();
+    // Another test can take the port between the check and the edge's bind; the edge then exits at
+    // once. Seen as such (not as a missing certificate after 30 s) it only means: next port.
+    let mut attempts = 0;
+    let (mut child, port, der) = 'spawned: loop {
+        attempts += 1;
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ct-edge"))
+            .env_clear()
+            .env("CT_EDGE_LISTEN", format!("127.0.0.1:{port}"))
+            .env("CT_EDGE_POW_DIFFICULTY", "1")
+            .env("CT_EDGE_CERT_OUT", &cert_out)
+            .env("CT_EDGE_SHUTDOWN_GRACE_SECS", "20")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&err_out).unwrap())
+            .spawn()
+            .expect("spawn ct-edge");
 
-    // Wait for the published CA root, then connect like an agent would.
-    let t0 = Instant::now();
-    let der = loop {
-        if let Ok(b) = std::fs::read(&cert_out) {
-            if !b.is_empty() {
-                break b;
+        // Wait for the published CA root, then connect like an agent would.
+        let t0 = Instant::now();
+        loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                let log = std::fs::read_to_string(&err_out).unwrap_or_default();
+                assert!(log.contains("AddrInUse") && attempts < 5, "edge exited at start with {st:?}: {log}");
+                let _ = std::fs::remove_file(&cert_out);
+                continue 'spawned;
             }
+            if let Ok(b) = std::fs::read(&cert_out) {
+                if !b.is_empty() {
+                    break 'spawned (child, port, b);
+                }
+            }
+            if t0.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                panic!("edge did not publish its certificate: {}", std::fs::read_to_string(&err_out).unwrap_or_default());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(t0.elapsed() < Duration::from_secs(30), "edge did not publish its certificate");
-        tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    let pid = child.id();
     let client = build_client_endpoint(rustls::pki_types::CertificateDer::from(der)).unwrap();
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let conn = {
