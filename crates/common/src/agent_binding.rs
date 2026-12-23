@@ -12,8 +12,19 @@
 //! already-signed credential.
 //!
 //! Domain-separated from `ct-cred:v1`: a binding signs under `ct-agent-binding:v1`
-//! and a registration challenge under `ct-agent-reg:v1`, so neither a `Credential`
-//! signature nor a signature over one domain can ever verify as the other.
+//! and a registration challenge under `ct-agent-reg:v1` (v2 below), so neither a
+//! `Credential` signature nor a signature over one domain can ever verify as the other.
+//!
+//! **Registration challenge v2 (channel-bound).** The v1 challenge covers only the
+//! verifier's nonce and the token. A hostile or compromised edge that an agent
+//! connects to can therefore relay the nonce it received from a *real* edge to the
+//! agent and use the answer there: it holds the token and the binding (both are in
+//! the agent's request) and gets a valid proof as a signing oracle. v2 adds a value
+//! both ends of ONE QUIC connection derive from its TLS session (RFC 5705 / 8446
+//! exporter, [`CHANNEL_BINDING_LABEL`]): a proof made on the connection to the hostile
+//! edge does not verify on the connection from the hostile edge to the real one. The
+//! edge's `'V'` role speaks v2 only (no agent in the field spoke `'V'` before); the v1
+//! functions stay for the golden vectors.
 
 use crate::credential::UnixSeconds;
 use crate::preimage::Preimage;
@@ -240,6 +251,60 @@ pub fn registration_challenge_bytes(nonce: &[u8; 32], token: &[u8]) -> Vec<u8> {
         .fixed(nonce)
         .var_bytes(token)
         .finish()
+}
+
+/// TLS exporter label of the channel binding of a v2 registration challenge.
+pub const CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-ct-agent-reg:v2";
+
+/// Length of the exported channel binding.
+pub const CHANNEL_BINDING_LEN: usize = 32;
+
+/// Canonical bytes of a v2 registration challenge: [`registration_challenge_bytes`]
+/// plus the `channel_binding` of the connection it is answered on, under the
+/// `ct-agent-reg:v2` domain (a v1 signature never verifies as v2, nor the reverse).
+pub fn registration_challenge_bytes_v2(
+    nonce: &[u8; 32],
+    token: &[u8],
+    channel_binding: &[u8; CHANNEL_BINDING_LEN],
+) -> Vec<u8> {
+    Preimage::new(b"ct-agent-reg:v2")
+        .fixed(nonce)
+        .var_bytes(token)
+        .fixed(channel_binding)
+        .finish()
+}
+
+/// Sign a v2 registration challenge as the agent side of the exchange.
+pub fn sign_registration_v2(
+    agent_signing_key: &SigningKey,
+    nonce: &[u8; 32],
+    token: &[u8],
+    channel_binding: &[u8; CHANNEL_BINDING_LEN],
+) -> [u8; 64] {
+    agent_signing_key
+        .sign(&registration_challenge_bytes_v2(nonce, token, channel_binding))
+        .to_bytes()
+}
+
+/// [`verify_registration`] for the v2 challenge: the binding checks are the same,
+/// the possession signature must cover `channel_binding` of THIS connection.
+pub fn verify_registration_v2(
+    issuers: &[[u8; 32]],
+    signed: &SignedAgentBinding,
+    token: &[u8],
+    nonce: &[u8; 32],
+    channel_binding: &[u8; CHANNEL_BINDING_LEN],
+    signature: &[u8; 64],
+    now: UnixSeconds,
+) -> Result<(), AgentBindingError> {
+    verify_binding(issuers, signed, token, now)?;
+
+    let vk = VerifyingKey::from_bytes(&signed.binding.agent_pubkey)
+        .map_err(|_| AgentBindingError::BadKey)?;
+    let sig = Signature::from_bytes(signature);
+    let challenge = registration_challenge_bytes_v2(nonce, token, channel_binding);
+    vk.verify_strict(&challenge, &sig)
+        .map_err(|_| AgentBindingError::BadSignature)
 }
 
 /// Sign a registration challenge as the agent side of the exchange.
@@ -544,5 +609,76 @@ mod tests {
             verify_binding(&[issuer], &signed, b"token-a", 100),
             Err(AgentBindingError::UnknownIssuer)
         );
+    }
+
+    #[test]
+    fn v2_challenge_accepts_the_bound_key_on_the_same_channel() {
+        let issuer_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let agent_sk = SigningKey::from_bytes(&[12u8; 32]);
+        let issuer = issuer_sk.verifying_key().to_bytes();
+        let token = b"token-a";
+        let signed = test_binding(&agent_sk, "tunnel-a", token, 0, 1_000);
+        let signed = SignedAgentBinding::mint(&issuer_sk, signed.binding);
+        let (nonce, channel) = ([7u8; 32], [9u8; 32]);
+        let sig = sign_registration_v2(&agent_sk, &nonce, token, &channel);
+        assert_eq!(
+            verify_registration_v2(&[issuer], &signed, token, &nonce, &channel, &sig, 500),
+            Ok(())
+        );
+    }
+
+    /// Finding 6: a proof an agent made on its connection to a hostile edge must not
+    /// verify on the connection the hostile edge opens to a real one.
+    #[test]
+    fn v2_challenge_made_on_another_channel_is_rejected() {
+        let issuer_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let agent_sk = SigningKey::from_bytes(&[12u8; 32]);
+        let issuer = issuer_sk.verifying_key().to_bytes();
+        let token = b"token-a";
+        let signed = SignedAgentBinding::mint(
+            &issuer_sk,
+            test_binding(&agent_sk, "tunnel-a", token, 0, 1_000).binding,
+        );
+        let nonce = [7u8; 32];
+        let sig = sign_registration_v2(&agent_sk, &nonce, token, &[1u8; 32]);
+        assert_eq!(
+            verify_registration_v2(&[issuer], &signed, token, &nonce, &[2u8; 32], &sig, 500),
+            Err(AgentBindingError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn v1_and_v2_challenges_never_verify_as_each_other() {
+        let issuer_sk = SigningKey::from_bytes(&[11u8; 32]);
+        let agent_sk = SigningKey::from_bytes(&[12u8; 32]);
+        let issuer = issuer_sk.verifying_key().to_bytes();
+        let token = b"token-a";
+        let signed = SignedAgentBinding::mint(
+            &issuer_sk,
+            test_binding(&agent_sk, "tunnel-a", token, 0, 1_000).binding,
+        );
+        let (nonce, channel) = ([7u8; 32], [9u8; 32]);
+        let v1 = sign_registration(&agent_sk, &nonce, token);
+        assert_eq!(
+            verify_registration_v2(&[issuer], &signed, token, &nonce, &channel, &v1, 500),
+            Err(AgentBindingError::BadSignature)
+        );
+        let v2 = sign_registration_v2(&agent_sk, &nonce, token, &channel);
+        assert_eq!(
+            verify_registration(&[issuer], &signed, token, &nonce, &v2, 500),
+            Err(AgentBindingError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn v2_challenge_bytes_are_domain_nonce_token_channel() {
+        let bytes = registration_challenge_bytes_v2(&[1u8; 32], b"tok", &[2u8; 32]);
+        let expected = Preimage::new(b"ct-agent-reg:v2")
+            .fixed(&[1u8; 32])
+            .var_bytes(b"tok")
+            .fixed(&[2u8; 32])
+            .finish();
+        assert_eq!(bytes, expected);
+        assert_ne!(bytes, registration_challenge_bytes(&[1u8; 32], b"tok"));
     }
 }
