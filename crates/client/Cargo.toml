@@ -32,7 +32,7 @@ ct-edge = { path = "../edge" }
 # one does, same rev as crates/agent-tools's ct-agent dependency.
 ct-agent = { workspace = true }  # version: root Cargo.toml [workspace.dependencies]
 ct-control-plane = { path = "../control-plane", features = ["test-support"] }
-axum = "0.7"
+axum = "0.8"
 # `test-util` (dev-only) enables tokio's paused clock for the #367 racing
 # tests (`#[tokio::test(start_paused = true)]`), same purpose/pattern as
 # ct-edge's #111 Slowloris test and ct-common's #269 idle-timeout tests.

@@ -35,7 +35,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 # Already resolved in this workspace's Cargo.lock via ct-common's own dependency
 # (noise.rs); pinned to the identical version rather than risking drift.
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-axum = "0.7"
+axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
