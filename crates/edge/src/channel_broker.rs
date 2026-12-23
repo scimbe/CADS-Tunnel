@@ -165,6 +165,11 @@ pub struct WaitingMember<T> {
     pub liveness: ParkLiveness,
     /// #495 slice 2a: the park's protocol phase -- see [`ParkPhase`].
     pub phase: ParkPhase,
+    /// The direction of the member's grant, when the admission path knows it (`None` =
+    /// unknown: pairs with anything, as before). `ChannelPairer::offer` never pairs two
+    /// members whose directions cannot form a pairing, so a member with a same-direction
+    /// grant cannot consume (and have refused) a partner it could never pair with (#14).
+    pub direction: Option<Direction>,
     pub payload: T,
 }
 
@@ -427,6 +432,18 @@ const SIBLING_MIN_SIGHTINGS: u32 = 10;
 /// #508: a triple unseen this long is forgotten (the condition resolved).
 const SIBLING_PRUNE_SECS: u64 = 600;
 
+/// True unless both directions are known and cannot form a pairing (one side must be able to
+/// initiate and the other to accept -- the rule `authorize_channel_pair` applies afterwards).
+fn directions_can_pair(a: Option<Direction>, b: Option<Direction>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            (a.permits(Direction::Initiate) && b.permits(Direction::Accept))
+                || (b.permits(Direction::Initiate) && a.permits(Direction::Accept))
+        }
+        _ => true,
+    }
+}
+
 impl<T> ChannelPairer<T> {
     pub fn new() -> Self {
         Self {
@@ -462,7 +479,10 @@ impl<T> ChannelPairer<T> {
                 self.dead_dropped += 1;
                 continue; // same idx now holds the next member
             }
-            if queue[idx].holder != member.holder && queue[idx].phase.compatible(member.phase) {
+            if queue[idx].holder != member.holder
+                && queue[idx].phase.compatible(member.phase)
+                && directions_can_pair(queue[idx].direction, member.direction)
+            {
                 let candidate = queue.remove(idx).expect("idx < len just checked");
                 if queue.is_empty() {
                     self.waiting.remove(&member.channel);
@@ -3417,6 +3437,7 @@ where
             // stream members park Unmarked (pairs with anything = exactly the historical
             // behavior). The v0.4.14 client's relay-leg marker upgrades this to `Relay`.
             phase,
+            direction: Some(member.req.grant.grant.direction),
             payload: member,
         });
     match outcome {
@@ -4321,6 +4342,7 @@ pub(crate) async fn run_channel_broker_loop<F, Fut, N, C, CFut>(
                 // #495 slice 2a: the QUIC brokers' phase IS their port -- the loop is
                 // told which one it serves.
                 phase,
+                direction: Some(member.req.grant.grant.direction),
                 payload: member,
             });
             match outcome {
@@ -4668,6 +4690,7 @@ mod tests {
             deadline,
             liveness: ParkLiveness::default(),
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: tag,
         };
         let mut pairer: ChannelPairer<&'static str> = ChannelPairer::new();
@@ -4723,6 +4746,7 @@ mod tests {
             deadline,
             liveness: ParkLiveness::default(),
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: tag,
         };
         let mut pairer: ChannelPairer<&'static str> = ChannelPairer::new();
@@ -5777,6 +5801,7 @@ mod tests {
             deadline: 100,
             liveness: ParkLiveness::default(),
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: (),
         };
         let mut pairer: ChannelPairer<()> = ChannelPairer::new();
@@ -6223,6 +6248,7 @@ mod tests {
             deadline: 1_000,
             liveness: ParkLiveness::default(),
             phase,
+            direction: None,
             payload: tag,
         };
         let mut p = ChannelPairer::new();
@@ -6285,6 +6311,7 @@ mod tests {
             deadline: 1_000,
             liveness,
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: tag,
         };
         let (dead_liveness, dead_flag) = ParkLiveness::monitored();
@@ -6621,11 +6648,42 @@ mod tests {
             deadline: 100,
             liveness: ParkLiveness::default(),
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: (),
         });
         assert!(matches!(outcome, PairOutcome::Parked), "offer works through the poisoned lock");
         let expired = pairer.lock_safe().drain_expired(500);
         assert_eq!(expired.len(), 1, "the TTL sweep works through the poisoned lock too");
+    }
+
+    #[test]
+    fn a_same_direction_member_cannot_consume_a_parked_partner_it_could_never_pair_with_14() {
+        let m = |holder: u8, direction: Direction, tag: &'static str| WaitingMember {
+            channel: ChannelId([0x98u8; 32]),
+            holder: [holder; 32],
+            observed: None,
+            deadline: 1_000,
+            liveness: ParkLiveness::default(),
+            phase: ParkPhase::Unmarked,
+            direction: Some(direction),
+            payload: tag,
+        };
+        let mut p: ChannelPairer<&'static str> = ChannelPairer::new();
+        // An honest Accept-only member parks; a hostile one with the same direction arrives.
+        assert!(matches!(p.offer(m(1, Direction::Accept, "honest-acceptor")), PairOutcome::Parked));
+        assert!(
+            matches!(p.offer(m(2, Direction::Accept, "hostile-acceptor")), PairOutcome::Parked),
+            "same-direction members do not pair, so the honest park is not consumed"
+        );
+        // The honest partner (an initiator) still finds the honest acceptor first.
+        match p.offer(m(3, Direction::Initiate, "initiator")) {
+            PairOutcome::Paired(parked, arriving) => {
+                assert_eq!((parked.payload, arriving.payload), ("honest-acceptor", "initiator"));
+            }
+            _ => panic!("the initiator pairs with the oldest compatible park"),
+        }
+        // A bidirectional member pairs with anything.
+        assert!(matches!(p.offer(m(4, Direction::Both, "both")), PairOutcome::Paired(..)));
     }
 
     #[tokio::test]
@@ -8988,6 +9046,7 @@ mod tests {
             deadline: 100,
             liveness: ParkLiveness::default(),
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: FakeMember { _permit: p1 },
         });
         assert!(matches!(outcome, PairOutcome::Parked), "first offer parks");
@@ -9030,6 +9089,7 @@ mod tests {
             deadline: 100,
             liveness: ParkLiveness::default(),
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: FakeMember { _permit: p1 },
         });
         assert_eq!(sem.available_permits(), 0, "both permits are outstanding: 1 parked, 1 about to offer");
@@ -9041,6 +9101,7 @@ mod tests {
             deadline: 100,
             liveness: ParkLiveness::default(),
             phase: ParkPhase::Unmarked,
+            direction: None,
             payload: FakeMember { _permit: p2 },
         });
         let (a, b) = match outcome {
@@ -10390,12 +10451,12 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn unified_pairer_frames_the_pairing_refusal_for_quic_members_591() {
-            // #524/#753 parity on the new path: two :4436 members whose grants cannot pair
-            // (both Initiate) must each read the FRAMED `pairing` refusal -- which requires
-            // the completer to hold both connections open until the peer has read it, or
-            // the refusal is discarded with the dropped connection and the shared client
-            // misreads a definitive refusal as a retryable dropped leg.
+        async fn unified_pairer_does_not_pair_members_whose_grants_cannot_pair_591_14() {
+            // #524/#753 used to be shown here with two Initiate-only members that were paired
+            // and then both refused. Since #14 the pairer does not pair members whose
+            // directions cannot form a pairing at all: a member with a same-direction grant
+            // can no longer consume (and have refused) a partner it could never pair with.
+            // Both park instead, and the sweep ends them like any lone park.
             let chan = [0x97u8; 32];
             let shared = new_shared_channel_pairer();
             let l = spawn_relay_loop(chan, Some(shared.clone()));
@@ -10404,21 +10465,14 @@ mod tests {
                 let req = request(chan, &holder, Direction::Initiate, "203.0.113.9:7000");
                 let client = build_client_endpoint(cert).expect("client");
                 let conn = within("connect", client.connect(addr, "localhost").expect("cfg")).await.expect("conn");
-                within("shared QUIC join", present_channel_join_quic(&conn, &req, &holder, None))
-                    .await
-                    .expect("drives to an outcome")
+                let _ = present_channel_join_quic(&conn, &req, &holder, None).await;
             };
             let first = tokio::spawn(join(0x97, l.cert.clone(), l.addr));
             wait_until("first parks", || shared.lock().unwrap().len() == 1).await;
             let second = tokio::spawn(join(0x98, l.cert.clone(), l.addr));
-            for (who, task) in [("first", first), ("second", second)] {
-                let outcome = within(who, task).await.expect("join task");
-                assert_eq!(
-                    outcome,
-                    ChannelJoinOutcome::Refused { category: Some("pairing".to_string()) },
-                    "{who}: the framed pairing refusal reaches a QUIC member on the unified path"
-                );
-            }
+            wait_until("second parks next to the first", || shared.lock().unwrap().len() == 2).await;
+            first.abort();
+            second.abort();
             l.driver.abort();
         }
 

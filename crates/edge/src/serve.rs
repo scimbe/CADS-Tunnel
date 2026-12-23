@@ -6927,6 +6927,7 @@ mod tests {
             deadline: 100,
             liveness: crate::channel_broker::ParkLiveness::default(),
             phase: crate::channel_broker::ParkPhase::Unmarked,
+            direction: None,
             payload: 0u8,
         });
         assert_eq!(pairer.lock().unwrap().len(), 1, "parked before the reaper ticks");
