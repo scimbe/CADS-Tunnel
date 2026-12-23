@@ -26,7 +26,12 @@ backup_cp_db() {
     # root hat die Datenbank evtl. neu geoeffnet: Nebendateien, die dabei entstanden
     # sind, gehoeren dem Dienst, nicht root.
     own=$(stat -c %u:%g /d/control-plane.db)
-    for s in -wal -shm; do if [ -e "/d/control-plane.db$s" ]; then chown "$own" "/d/control-plane.db$s"; fi; done'
+    # Schliesst der Dienst seine letzte Verbindung, verschwinden sie wieder, auch zwischen
+    # Pruefung und chown: das ist kein Fehler, ein anderes Scheitern schon.
+    for s in -wal -shm; do
+      n=/d/control-plane.db$s
+      if [ -e "$n" ]; then chown "$own" "$n" 2>/dev/null || [ ! -e "$n" ]; fi
+    done'
 }
 
 # backup_volume <volume> <ausgabeverzeichnis>
@@ -47,7 +52,10 @@ backup_volume() {
       sqlite3 -cmd \".timeout 30000\" \"\$f\" \".backup '/stage/\$rel'\"
       own=\$(stat -c %u:%g \"\$f\")
       chown \"\$own\" \"/stage/\$rel\"
-      for s in -wal -shm; do if [ -e \"\$f\$s\" ]; then chown \"\$own\" \"\$f\$s\"; fi; done
+      # Nebendateien duerfen zwischen Pruefung und chown verschwinden (siehe backup_cp_db).
+      for s in -wal -shm; do
+        if [ -e \"\$f\$s\" ]; then chown \"\$own\" \"\$f\$s\" 2>/dev/null || [ ! -e \"\$f\$s\" ]; fi
+      done
     done
     tar czf \"/out/$v.tar.gz\" -C /stage .
   "
