@@ -334,20 +334,31 @@ pub async fn fetch_revoked_tokens(cp_url: &str, admin_token: &[u8; 32]) -> Revoc
 /// the issuer keys it signs with (the current one and, while a rotation rolls out, the
 /// previous one), per tunnel (named by `sha256(token)`, never the token) the floor at or below
 /// which no binding is accepted any more (raised when the owner resets the tunnel's agent key),
-/// and a generation that counts its changes. The state file holds the same shape: what this Edge
-/// has merged, not what the last answer said.
+/// and a note on the database itself. Floors and the database note are SIGNED by the control plane;
+/// the Edge keeps them exactly as given and reports them back, which is the only way it can show
+/// the control plane that it was restored from an older database (see `agent_key_issuer`). The
+/// state file holds the same shape: what this Edge has merged, not what the last answer said.
 #[derive(Serialize, Deserialize)]
 struct AgentKeyStateResp {
     issuers: Vec<String>,
     #[serde(default)]
-    generation: u64,
+    db: Option<AgentKeyDbNote>,
     floors: Vec<AgentKeyFloorEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AgentKeyDbNote {
+    id: String,
+    counter: u64,
+    sig: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct AgentKeyFloorEntry {
     token_hash: String,
     floor: u64,
+    seq: u64,
+    sig: String,
 }
 
 /// What one [`sync_agent_key_state`] attempt did.
@@ -373,26 +384,40 @@ fn agent_key_snapshot(state: &crate::state::EdgeState<quinn::Connection>) -> Age
     let mut floors: Vec<AgentKeyFloorEntry> = state
         .agent_key_floors_snapshot()
         .into_iter()
-        .map(|(h, floor)| AgentKeyFloorEntry { token_hash: hex(&h), floor })
+        .map(|(h, n)| AgentKeyFloorEntry { token_hash: hex(&h), floor: n.floor, seq: n.seq, sig: hex(&n.sig) })
         .collect();
     floors.sort_by(|a, b| a.token_hash.cmp(&b.token_hash));
     AgentKeyStateResp {
         issuers: state.agent_key_cp_issuers().iter().map(|k| hex(k)).collect(),
-        generation: state.agent_key_generation(),
+        db: state.agent_key_db_note().map(|d| AgentKeyDbNote { id: hex(&d.id), counter: d.counter, sig: hex(&d.sig) }),
         floors,
     }
 }
 
 /// Merge a state (a control-plane answer or the state file) into `state`: issuer keys replace the
-/// announced ones, floors and the generation only rise.
+/// announced ones, a floor note replaces the held one only with a higher `seq`, the database note
+/// only with a higher counter.
 fn apply_agent_key_state(body: &str, state: &crate::state::EdgeState<quinn::Connection>) -> Result<AgentKeySync, String> {
     let body: AgentKeyStateResp = serde_json::from_str(body).map_err(|e| format!("answer unreadable: {e}"))?;
     let issuers: Vec<[u8; 32]> = body.issuers.iter().filter_map(|k| hex_decode_32(k)).collect();
-    let floors: std::collections::HashMap<[u8; 32], u64> =
-        body.floors.iter().filter_map(|f| hex_decode_32(&f.token_hash).map(|h| (h, f.floor))).collect();
+    let floors: std::collections::HashMap<[u8; 32], crate::state::FloorNote> = body
+        .floors
+        .iter()
+        .filter_map(|f| {
+            let sig = <[u8; 64]>::try_from(ct_common::hex::decode(&f.sig)?).ok()?;
+            Some((hex_decode_32(&f.token_hash)?, crate::state::FloorNote { floor: f.floor, seq: f.seq, sig }))
+        })
+        .collect();
     let n_issuers = issuers.len();
     state.set_agent_key_cp_issuers(issuers);
-    state.note_agent_key_generation(body.generation);
+    if let Some(d) = &body.db {
+        if let (Some(id), Some(sig)) = (
+            ct_common::hex::decode(&d.id).and_then(|v| <[u8; 16]>::try_from(v).ok()),
+            ct_common::hex::decode(&d.sig).and_then(|v| <[u8; 64]>::try_from(v).ok()),
+        ) {
+            state.note_agent_key_db(crate::state::DbNote { id, counter: d.counter, sig });
+        }
+    }
     let removed = state.merge_agent_key_floors(floors);
     let closed = removed.len();
     for conn in removed {
@@ -420,8 +445,8 @@ fn agent_key_state_file() -> Option<std::path::PathBuf> {
 }
 
 /// Fetch the agent-key state once and put it in force on `state` (and in the state file, if one
-/// is configured). The request tells the control plane what this Edge holds (its generation and
-/// floors), which is how a control plane restored from an older database notices.
+/// is configured). The request tells the control plane what this Edge holds (the signed notes it
+/// was given), which is how a control plane restored from an older database notices.
 pub async fn sync_agent_key_state(
     cp_url: &str,
     admin_token: &[u8; 32],
@@ -441,7 +466,7 @@ async fn sync_agent_key_state_with(
     let resp = match SHARED_CLIENT
         .post(&url)
         .header("x-ct-admin-token", hex(admin_token))
-        .json(&serde_json::json!({ "generation": held.generation, "floors": held.floors }))
+        .json(&serde_json::json!({ "db": held.db, "floors": held.floors }))
         .send()
         .await
     {
@@ -698,9 +723,24 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn state_body(issuer: &str, generation: u64, floors: &[([u8; 32], u64)]) -> String {
-        let f: Vec<String> = floors.iter().map(|(t, f)| format!(r#"{{"token_hash":"{}","floor":{f}}}"#, hex(&crate::state::agent_key_token_hash(&ct_common::RoutingToken(*t))))).collect();
-        format!(r#"{{"issuers":["{issuer}","zz"],"generation":{generation},"floors":[{},{{"token_hash":"nothex","floor":9}}]}}"#, f.join(","))
+    /// A control-plane answer: `floors` are `(token, floor, seq)`; the signatures are placeholders
+    /// (the Edge keeps them as given, the control plane is the one that checks them).
+    fn state_body(issuer: &str, counter: u64, floors: &[([u8; 32], u64, u64)]) -> String {
+        let sig = "5a".repeat(64);
+        let f: Vec<String> = floors
+            .iter()
+            .map(|(t, f, q)| {
+                format!(
+                    r#"{{"token_hash":"{}","floor":{f},"seq":{q},"sig":"{sig}"}}"#,
+                    hex(&crate::state::agent_key_token_hash(&ct_common::RoutingToken(*t)))
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"issuers":["{issuer}","zz"],"db":{{"id":"{}","counter":{counter},"sig":"{sig}"}},"floors":[{},{{"token_hash":"nothex","floor":9,"seq":1,"sig":"{sig}"}}]}}"#,
+            "07".repeat(16),
+            f.join(",")
+        )
     }
 
     fn no_cp() -> Arc<Mutex<Vec<serde_json::Value>>> {
@@ -715,7 +755,7 @@ mod tests {
         let secret = [0x22u8; 32];
         let issuer = "ab".repeat(32);
         let t = ct_common::RoutingToken([0xcd; 32]);
-        let body = Arc::new(Mutex::new(state_body(&issuer, 4, &[([0xcd; 32], 1234)])));
+        let body = Arc::new(Mutex::new(state_body(&issuer, 4, &[([0xcd; 32], 1234, 4)])));
         let seen = no_cp();
         let base = spawn_mock_agent_key_state(secret, body.clone(), seen.clone()).await;
         let state: crate::state::EdgeState<quinn::Connection> = crate::state::EdgeState::new();
@@ -726,22 +766,27 @@ mod tests {
         assert_eq!(sync_agent_key_state(&base, &secret, &state).await, AgentKeySync::Applied { issuers: 1, floors: 1, closed: 0 });
         assert_eq!(state.agent_key_issuers(), vec![[0xab; 32]]);
         assert_eq!(state.agent_key_floor_for(&t), 1234);
-        assert_eq!(state.agent_key_generation(), 4);
+        assert_eq!(state.agent_key_db_note().unwrap().counter, 4);
         // The edge says what it holds on the next call (that is how a restored database notices).
         sync_agent_key_state(&base, &secret, &state).await;
         let last = seen.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(last["generation"], 4);
+        assert_eq!(last["db"]["counter"], 4);
         assert_eq!(last["floors"][0]["floor"], 1234);
+        assert_eq!(last["floors"][0]["sig"], "5a".repeat(64), "reported exactly as it was given");
         assert!(!last.to_string().contains(&"cd".repeat(32)), "hashes, never the token");
         // A restored older database answers with a lower floor, a lower generation and one entry fewer.
-        *body.lock().unwrap() = state_body(&issuer, 2, &[([0xee; 32], 10)]);
+        *body.lock().unwrap() = state_body(&issuer, 2, &[([0xee; 32], 10, 2), ([0xcd; 32], 9_999_999, 3)]);
         sync_agent_key_state(&base, &secret, &state).await;
-        assert_eq!(state.agent_key_floor_for(&t), 1234, "an answer with a lower or missing floor lowers nothing");
-        assert_eq!(state.agent_key_generation(), 4, "nor the generation");
+        assert_eq!(state.agent_key_floor_for(&t), 1234, "an older note lowers nothing (and a higher floor under an older number raises nothing)");
+        assert_eq!(state.agent_key_db_note().unwrap().counter, 4, "nor the counter");
         assert_eq!(state.agent_key_floor_for(&ct_common::RoutingToken([0xee; 32])), 10);
         *body.lock().unwrap() = r#"{"issuers":[],"floors":[]}"#.to_string();
         sync_agent_key_state(&base, &secret, &state).await;
         assert_eq!(state.agent_key_floor_for(&t), 1234, "an empty list lifts nothing");
+        // A newer note (the operator lowered the floor) does replace it.
+        *body.lock().unwrap() = state_body(&issuer, 9, &[([0xcd; 32], 1000, 8)]);
+        sync_agent_key_state(&base, &secret, &state).await;
+        assert_eq!(state.agent_key_floor_for(&t), 1000, "a newer number replaces the note, whichever way the floor goes");
         // An address nobody listens on, and a control plane without the endpoint (404): what was
         // applied stays.
         let dead = "http://127.0.0.1:1";
@@ -756,7 +801,7 @@ mod tests {
             format!("http://{a}")
         };
         assert_eq!(sync_agent_key_state(&old_cp, &secret, &state).await, AgentKeySync::NotOffered);
-        assert_eq!(state.agent_key_floor_for(&t), 1234);
+        assert_eq!(state.agent_key_floor_for(&t), 1000);
     }
 
     /// An Edge restart while the control plane is away -- or answers "not offered" -- keeps the
@@ -767,7 +812,7 @@ mod tests {
         let secret = [0x23u8; 32];
         let issuer = "ab".repeat(32);
         let t = ct_common::RoutingToken([0xcd; 32]);
-        let body = Arc::new(Mutex::new(state_body(&issuer, 6, &[([0xcd; 32], 777)])));
+        let body = Arc::new(Mutex::new(state_body(&issuer, 6, &[([0xcd; 32], 777, 6)])));
         let base = spawn_mock_agent_key_state(secret, body.clone(), no_cp()).await;
         let dir = std::env::temp_dir().join(format!("agentkey-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -787,7 +832,7 @@ mod tests {
         assert_eq!(boot_agent_key_state_with(dead, &secret, &restarted, Some(&file)).await, AgentKeySync::Applied { issuers: 1, floors: 1, closed: 0 });
         assert_eq!(restarted.agent_key_issuers(), vec![[0xab; 32]]);
         assert_eq!(restarted.agent_key_floor_for(&t), 777);
-        assert_eq!(restarted.agent_key_generation(), 6);
+        assert_eq!(restarted.agent_key_db_note().unwrap().counter, 6);
         // ... and one that answers 404 (an older control plane): the file stands as well.
         let old_cp = {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

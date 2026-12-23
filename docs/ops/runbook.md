@@ -1464,17 +1464,31 @@ agent keys after that time is not in it: a key that was bound for the first time
 reset, a tunnel handed to another account. Left alone, that would let whoever knows a tunnel's
 routing token bind a key of their own first -- and let a key the owner had reset away renew.
 
-Edges only ever raise what they hold (the per-tunnel floors and a generation, in
-`CT_EDGE_AGENT_KEY_STATE_FILE` and in memory) and tell the control plane at every poll (30 s). A
-control plane that finds an edge ahead of it puts the tunnels it cannot vouch for under the owner's
-reset code, logs `agent-key: database behind an edge: N tunnel(s) changed after the restored copy, M
-without a key row ...` and writes the audit entry `agent_key_restore_detected`:
+The control plane signs what it hands the edges -- per tunnel the floor (with a change number) and
+for the database a random id and a change counter -- and the edges keep and report exactly that, in
+memory and in `CT_EDGE_AGENT_KEY_STATE_FILE`, at every poll (30 s). The control plane believes only
+its own signatures for its own database id; anything else (made up, another installation, a staging
+edge pointed here) is ignored and counted. So an edge can prove a restore but not invent one. A
+control plane that finds an edge holding a note it never issued puts the tunnels it cannot vouch for
+under the owner's reset code, logs `agent-key: database behind an edge: N tunnel(s) changed after the
+restored copy, M without a key row ...` and writes the audit entry `agent_key_restore_detected`:
 
-* a tunnel the edge has a higher floor for (reset, rotated or transferred after the snapshot): its
-  bound key is burned, no key is bound without the owner's code;
+* a tunnel the edge has a newer floor note for (reset, rotated or transferred after the snapshot):
+  its bound key is burned, no key is bound without the owner's code;
 * a tunnel that has no key row in the snapshot: no key is bound for it without the owner's code
   (it may have been bound after the snapshot -- it is not left to the first comer). Tunnels created
   afterwards are first-key-wins as before.
+
+After every start of the control plane, first keys wait (HTTP 503, the agent retries) until one edge
+has reported or `CT_CP_AGENT_BINDING_FIRST_BIND_WAIT_SECS` (default 90, `0` = do not wait) have
+passed; renewals and registrations never wait.
+
+**A clock that jumped.** No floor further in the future than 5 minutes is ever signed or accepted. If
+a reset happened while the control plane's clock was far ahead, the tunnel's floor is in the future,
+is not handed out, and no usable binding can be issued for it. On the control-plane host run
+`ct-control-plane agent-key-lower-floor <tunnel-id> <unix-seconds>` (`CT_CONTROL_PLANE_DB` selects the
+database; audited as `agent_key_floor_set`): the floor is signed again under a newer number, which
+the edges take over the one they hold.
 
 Nothing stops a running tunnel at that moment: bindings that are out verify at the edge until they
 expire (14 days by default). **What the owner does**, per tunnel, on the tunnel's "Agent key" page:
@@ -1486,6 +1500,6 @@ restore announcement; the audit entries name the tunnels.
 Do this after a restore, in this order: restore, start the control plane, **keep at least one edge
 running with its state file** (do not delete `CT_EDGE_AGENT_KEY_STATE_FILE` on the edges), wait one
 poll (30 s) and look for the log line above. Limits: an edge that was off, or whose state file is
-gone, knows nothing the control plane does not; a change the edges did not yet see (the last 30 s
-before the loss) is not detectable. A restore that goes back only a few minutes is covered by the
-bindings' own 14-day lifetime and the edges' floors, not by the generation.
+gone, holds nothing to prove with; if every edge lost its state at the same time, nothing is
+detectable and the wait above is all there is. A change the edges did not yet see (the last 30 s
+before the loss) is not detectable either.

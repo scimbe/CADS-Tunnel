@@ -494,6 +494,44 @@ pub fn verify_enrol_with_code(
     .is_ok()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Signed state notes: what the control plane hands an edge to keep and to report back
+// ---------------------------------------------------------------------------------------------
+//
+// An edge tells the control plane what it holds so that a database restored from an older copy
+// notices. A report is only evidence when it cannot be made up: the control plane signs every
+// value it hands out (own domain tag, own database id) and believes only its own signatures. An
+// edge can therefore PROVE a restore -- it holds something this database never issued -- but not
+// invent one.
+
+/// The random id of one control-plane database. A restored copy keeps it; another installation
+/// has another.
+pub type DbId = [u8; 16];
+
+/// "This database had issued `counter` changes when it signed this."
+pub fn db_note_bytes(db_id: &DbId, counter: u64) -> Vec<u8> {
+    Preimage::new(b"ct-agent-db-note:v1").fixed(db_id).u64(counter).finish()
+}
+
+/// "In database `db_id`, tunnel `token_hash` has floor `floor`, set at change number `seq`." A
+/// larger `seq` replaces a smaller one whatever the floors say (that is how a floor is lowered).
+pub fn floor_note_bytes(db_id: &DbId, token_hash: &[u8; 32], floor: u64, seq: u64) -> Vec<u8> {
+    Preimage::new(b"ct-agent-floor-note:v1").fixed(db_id).fixed(token_hash).u64(floor).u64(seq).finish()
+}
+
+pub fn sign_note(signing_key: &SigningKey, bytes: &[u8]) -> [u8; 64] {
+    signing_key.sign(bytes).to_bytes()
+}
+
+/// Whether `signature` over `bytes` is by one of `issuers`.
+pub fn verify_note(issuers: &[[u8; 32]], bytes: &[u8], signature: &[u8; 64]) -> bool {
+    let sig = Signature::from_bytes(signature);
+    issuers
+        .iter()
+        .filter_map(|k| VerifyingKey::from_bytes(k).ok())
+        .any(|vk| vk.verify_strict(bytes, &sig).is_ok())
+}
+
 /// Sign an enrolment request as `signing_key` (the new key for `Bind`, the old one for
 /// `RotateFromOld`).
 pub fn sign_enrol(
@@ -952,5 +990,26 @@ mod tests {
             .finish();
         assert_eq!(bytes, expected);
         assert_ne!(bytes, registration_challenge_bytes(&[1u8; 32], b"tok"));
+    }
+
+    #[test]
+    fn notes_verify_only_for_what_was_signed_and_by_whom() {
+        let k = SigningKey::from_bytes(&[3; 32]);
+        let other = SigningKey::from_bytes(&[4; 32]);
+        let issuers = [k.verifying_key().to_bytes()];
+        let db = [7u8; 16];
+        let th = [9u8; 32];
+        let f = sign_note(&k, &floor_note_bytes(&db, &th, 100, 5));
+        assert!(verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 5), &f));
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 101, 5), &f), "floor");
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 6), &f), "seq");
+        assert!(!verify_note(&issuers, &floor_note_bytes(&[8u8; 16], &th, 100, 5), &f), "another database");
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &[1u8; 32], 100, 5), &f), "another tunnel");
+        let g = sign_note(&other, &floor_note_bytes(&db, &th, 100, 5));
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 100, 5), &g), "another key");
+        // The two kinds never stand in for each other.
+        let d = sign_note(&k, &db_note_bytes(&db, 5));
+        assert!(verify_note(&issuers, &db_note_bytes(&db, 5), &d));
+        assert!(!verify_note(&issuers, &floor_note_bytes(&db, &th, 5, 0), &d));
     }
 }

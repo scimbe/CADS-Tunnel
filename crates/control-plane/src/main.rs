@@ -99,6 +99,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         };
     }
+    // scimbe/ct-agent#524: host-local repair of a binding floor that a clock jump pushed into the
+    // future. A command on the host, not an endpoint, like edge-unbind.
+    if std::env::args().nth(1).as_deref() == Some("agent-key-lower-floor") {
+        let (id, floor) = (std::env::args().nth(2), std::env::args().nth(3).and_then(|v| v.parse::<u64>().ok()));
+        let (Some(id), Some(floor)) = (id, floor) else {
+            eprintln!("usage: ct-control-plane agent-key-lower-floor <tunnel-id> <unix-seconds>   (CT_CONTROL_PLANE_DB selects the database)");
+            std::process::exit(2);
+        };
+        let db = std::env::var("CT_CONTROL_PLANE_DB").unwrap_or_else(|_| "control-plane.db".to_string());
+        return match ct_control_plane::agent_key_issuer::lower_floor_on_host(&db, &id, floor) {
+            Ok(msg) => {
+                println!("{msg}");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("agent-key-lower-floor: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
     // Post-quantum hybrid TLS key exchange for every rustls/quinn config of this process
     // (CT_TLS_PQ_ONLY=1 drops the classical fallback); see ct_common::tls_provider.
     ct_common::tls_provider::install_default();

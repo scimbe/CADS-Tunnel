@@ -651,6 +651,24 @@ impl AgentKeyAction {
     }
 }
 
+/// A floor as the control plane signed it (`ct_common::agent_binding::floor_note_bytes`): the
+/// edge enforces `floor`, keeps the note as given and reports it back unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloorNote {
+    pub floor: u64,
+    pub seq: u64,
+    pub sig: [u8; 64],
+}
+
+/// "This control-plane database had issued `counter` changes" as it signed it
+/// (`ct_common::agent_binding::db_note_bytes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbNote {
+    pub id: [u8; 16],
+    pub counter: u64,
+    pub sig: [u8; 64],
+}
+
 /// Hash of a Routing Token: the key every agent-key counter is kept under, so
 /// the token itself never enters a counter map, a snapshot or a log line.
 pub fn agent_key_token_hash(token: &RoutingToken) -> [u8; 32] {
@@ -1218,9 +1236,9 @@ pub struct EdgeState<H> {
     /// control plane raises it when the owner resets the agent key, so a binding for the old
     /// key stays refused -- also after an Edge restart, which forgets the pin. Replaced as a
     /// whole by every sync; taken alone, never together with another agent-key lock.
-    agent_key_floors: Mutex<HashMap<[u8; 32], u64>>,
-    /// Highest `generation` the control plane has reported (it only rises; see `merge_agent_key_state`).
-    agent_key_generation: AtomicU64,
+    agent_key_floors: Mutex<HashMap<[u8; 32], FloorNote>>,
+    /// The control plane's last signed database note (see [`DbNote`]); kept and reported as given.
+    agent_key_db: Mutex<Option<DbNote>>,
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N15): the
     /// agent-key policy -- default mode, the tunnels on `Enforce`, the file
     /// that set is reloaded from and the accepted issuers. Its own mutex, so a
@@ -1303,7 +1321,7 @@ impl<H: Clone> EdgeState<H> {
             agent_pins: Mutex::new(HashMap::new()),
             agent_key_cp_issuers: Mutex::new(Vec::new()),
             agent_key_floors: Mutex::new(HashMap::new()),
-            agent_key_generation: AtomicU64::new(0),
+            agent_key_db: Mutex::new(None),
             agent_key_policy: Mutex::new(AgentKeyPolicy::default()),
             agent_key_enforce_proven: AtomicBool::new(false),
             active_tunnels_gauge: AtomicU64::new(0),
@@ -3284,20 +3302,26 @@ impl<H: Clone> EdgeState<H> {
     }
 
     /// scimbe/ct-agent#524: put the control plane's per-tunnel binding floors (`sha256(token)` ->
-    /// floor) in force. A floor only ever RISES here: for every tunnel the larger of what is held
-    /// and what is told wins, an answer with fewer entries lowers nothing, and an entry goes only
-    /// when its tunnel is gone for good (revoked). A control plane restored from an older database
-    /// can therefore not lift a reset. A binding issued at or before its tunnel's floor is refused
-    /// as `stale_binding`; a registration proven by a pin at or below the floor is dropped
-    /// (returned for the caller to close), so a leaked key stops serving as soon as the owner's
-    /// reset reaches this Edge.
-    pub fn merge_agent_key_floors(&self, floors: HashMap<[u8; 32], u64>) -> Vec<H> {
+    /// signed floor note) in force. Per tunnel the note with the higher `seq` wins, whatever the
+    /// floors say: a replayed or older answer (a control plane restored from an older database
+    /// signs lower numbers) lowers nothing, while a deliberate lowering by the operator carries a
+    /// higher one. An answer with fewer entries lowers nothing either, and an entry goes only when
+    /// its tunnel is gone for good (revoked). The notes are kept as given, signature included: the
+    /// control plane believes only its own signatures when they are reported back. A binding
+    /// issued at or before its tunnel's floor is refused as `stale_binding`; a registration proven
+    /// by a pin at or below the floor is dropped (returned for the caller to close), so a leaked
+    /// key stops serving as soon as the owner's reset reaches this Edge.
+    pub fn merge_agent_key_floors(&self, floors: HashMap<[u8; 32], FloorNote>) -> Vec<H> {
         let _guard = self.registration_lock.lock_safe();
         {
             let mut held = self.agent_key_floors.lock_safe();
-            for (hash, floor) in floors {
-                let e = held.entry(hash).or_insert(0);
-                *e = (*e).max(floor);
+            for (hash, note) in floors {
+                match held.get(&hash) {
+                    Some(have) if have.seq >= note.seq => {}
+                    _ => {
+                        held.insert(hash, note);
+                    }
+                }
             }
             // Gone for good: a revoked token never registers again, its floor is dead weight.
             for token in self.revoked.read_safe().iter() {
@@ -3345,21 +3369,28 @@ impl<H: Clone> EdgeState<H> {
 
     /// The floor of `token`'s tunnel, `0` when the control plane set none.
     pub fn agent_key_floor_for(&self, token: &RoutingToken) -> u64 {
-        self.agent_key_floors.lock_safe().get(&agent_key_token_hash(token)).copied().unwrap_or(0)
+        self.agent_key_floors.lock_safe().get(&agent_key_token_hash(token)).map_or(0, |n| n.floor)
     }
 
     /// Every floor held, for the state file and for telling the control plane what this Edge knows.
-    pub fn agent_key_floors_snapshot(&self) -> Vec<([u8; 32], u64)> {
-        self.agent_key_floors.lock_safe().iter().map(|(h, f)| (*h, *f)).collect()
+    pub fn agent_key_floors_snapshot(&self) -> Vec<([u8; 32], FloorNote)> {
+        self.agent_key_floors.lock_safe().iter().map(|(h, n)| (*h, *n)).collect()
     }
 
-    /// The highest control-plane generation seen; only rises.
-    pub fn agent_key_generation(&self) -> u64 {
-        self.agent_key_generation.load(Ordering::Relaxed)
+    /// The control plane's database note as last given; kept as given.
+    pub fn agent_key_db_note(&self) -> Option<DbNote> {
+        *self.agent_key_db.lock_safe()
     }
 
-    pub fn note_agent_key_generation(&self, generation: u64) {
-        self.agent_key_generation.fetch_max(generation, Ordering::Relaxed);
+    /// Take over a database note: a higher counter of the same database replaces it; another
+    /// database (the control plane was rebuilt) replaces it too -- the control plane is the one
+    /// that says which database it is.
+    pub fn note_agent_key_db(&self, note: DbNote) {
+        let mut held = self.agent_key_db.lock_safe();
+        match *held {
+            Some(have) if have.id == note.id && have.counter >= note.counter => {}
+            _ => *held = Some(note),
+        }
     }
 
     /// The issuers the control plane announced last (for the state file).
@@ -4282,6 +4313,10 @@ mod tests {
     }
 
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049
+    fn note(floor: u64, seq: u64) -> FloorNote {
+        FloorNote { floor, seq, sig: [0; 64] }
+    }
+
     fn proof(key: u8, issued_at: u64) -> ProvenKey {
         ProvenKey {
             key: [key; 32],
@@ -4431,7 +4466,7 @@ mod tests {
             .register_with_candidate_checked(t.clone(), 10, cand(1), AgentKeyMode::Enforce, Some(proof(1, 100)), None)
             .expect("pinned");
         // The owner resets the agent key at 150: the live registration under the old pin goes.
-        let removed = state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), 150)]));
+        let removed = state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(150, 1))]));
         assert_eq!(removed, vec![10], "the registration proven by the old pin is handed back to close");
         assert_eq!(state.route(&t), None);
         // The old key's binding is refused -- the pin is gone, so only the floor says no.
@@ -4454,25 +4489,32 @@ mod tests {
         state
             .register_with_candidate_checked(other.clone(), 20, cand(3), AgentKeyMode::Enforce, Some(proof(3, 100)), None)
             .expect("other tunnel");
-        // An answer without the tunnel, or with a lower floor, lowers nothing (a restored older
-        // control-plane database cannot lift a reset); only a revoked tunnel's entry goes.
+        // An answer without the tunnel, or with an older note, lowers nothing (a restored older
+        // control-plane database signs lower numbers); only a revoked tunnel's entry goes.
         assert!(state.merge_agent_key_floors(HashMap::new()).is_empty());
         assert_eq!(state.agent_key_floor_for(&t), 150);
-        assert!(state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), 90)])).is_empty());
-        assert_eq!(state.agent_key_floor_for(&t), 150, "a smaller floor does not lower the held one");
+        assert!(state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(90, 1))])).is_empty());
+        assert_eq!(state.agent_key_floor_for(&t), 150, "the same number does not replace the held note");
+        assert!(state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(9_000_000, 0))])).is_empty());
+        assert_eq!(state.agent_key_floor_for(&t), 150, "an older number does not, whatever its floor says");
         assert_eq!(
             state.register_with_candidate_checked(t.clone(), 14, cand(1), AgentKeyMode::Enforce, Some(proof(1, 100)), None),
             Err(AgentKeyReason::StaleBinding)
         );
-        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), 400)]));
-        assert_eq!(state.agent_key_floor_for(&t), 400, "a larger one raises it");
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(400, 2))]));
+        assert_eq!(state.agent_key_floor_for(&t), 400, "a newer note raises it");
+        state.merge_agent_key_floors(HashMap::from([(agent_key_token_hash(&t), note(120, 3))]));
+        assert_eq!(state.agent_key_floor_for(&t), 120, "and a still newer one (the operator's) lowers it");
         state.revoke_token(&t);
         state.merge_agent_key_floors(HashMap::new());
         assert_eq!(state.agent_key_floor_for(&t), 0, "the tunnel is gone for good: its entry goes");
         assert!(state.agent_key_floor_for(&other) == 0);
-        state.note_agent_key_generation(5);
-        state.note_agent_key_generation(3);
-        assert_eq!(state.agent_key_generation(), 5, "the generation only rises");
+        let db = |id: u8, counter: u64| DbNote { id: [id; 16], counter, sig: [0; 64] };
+        state.note_agent_key_db(db(1, 5));
+        state.note_agent_key_db(db(1, 3));
+        assert_eq!(state.agent_key_db_note().unwrap().counter, 5, "the counter of a database only rises");
+        state.note_agent_key_db(db(2, 1));
+        assert_eq!(state.agent_key_db_note().unwrap().id, [2; 16], "a rebuilt control plane says so itself");
     }
 
     #[test]
