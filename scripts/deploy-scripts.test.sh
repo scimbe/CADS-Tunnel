@@ -105,7 +105,7 @@ printf 'CT_MASQUE_PROXY_TOKEN=tok\nADMIN_UI_PUBLIC_HOST=admin.example\n' > "$T/s
 printf '#!/bin/sh\necho "$@" > "$DOCKER_LOG"\n' > "$T/bin/docker"; chmod +x "$T/bin/docker"
 {
   echo 'set -euo pipefail'
-  echo "SRC='$T/src'"
+  echo "SRC='$T/src'; KEYCLOAK=1"
   echo "source '$DIR/lib-compose.sh' 2>/dev/null || true"
   echo 'log() { :; }'
   sed -n '/^log "Stack stoppen/,/down 2>\/dev\/null || true$/p' "$DIR/restore-selfhost.sh"
@@ -115,6 +115,44 @@ check "#1020: restore-selfhost.sh baut mit frontdoor, sso und den .env-Overlays 
   bash -c 'for w in compose.selfhost.yml compose.frontdoor.yml compose.sso.yml compose.masque.yml compose.admin.yml " down"; do grep -q -- "$w" "$1" || exit 1; done; ! grep -q compose.relay.yml "$1"' _ "$T/docker.log"
 check "restore-selfhost.sh bindet lib-compose.sh ein und tut compose down damit" \
   bash -c 'grep -q "lib-compose.sh" "$1" && grep -q "compose_files " "$1" && ! grep -q "compose.sso.yml" "$1"' _ "$DIR/restore-selfhost.sh"
+
+# --- AP-07: Werte, die einen Betreiber nennen, haben keine Vorgabe ----------------------------
+# ensure_env und die echten Variablen-Zuweisungen am Kopf von deploy-selfhost.sh laufen gegen eine .env im
+# Temp-Verzeichnis: ohne die Werte bricht --frontdoor mit dem Namen des Werts ab, mit ihnen werden sie in der .env
+# behalten, ein zweiter Lauf braucht sie nicht mehr.
+mkdir -p "$T/ap07/docker/deploy"; : > "$T/ap07/docker/deploy/.env.example"
+ap07() { # ap07 <FRONTDOOR> <SKIP_CERT> [VAR=wert ...] -- Ausgabe in $T/ap07.out, Exit-Code als Rueckgabe
+  local fd="$1" sc="$2"; shift 2
+  {
+    echo 'set -euo pipefail'
+    echo "ROOT='$T/ap07'; DEPLOY_DIR='$T/ap07/docker/deploy'; ENV_FILE=\"\$DEPLOY_DIR/.env\"; ENV_EXAMPLE=\"\$DEPLOY_DIR/.env.example\"; DESEC_EXAMPLE=/nonexistent"
+    echo "FRONTDOOR=$fd; SKIP_CERT=$sc; SSO=0; HELP_SITE=0"
+    echo 'log() { :; }; ok() { :; }; warn() { :; }; die() { echo "die: $*" >&2; exit 1; }'
+    echo ". '$DIR/lib-operator-values.sh'"
+    sed -n '/^PORTAL_PUBLIC_HOST_SET=/,/^HEALTH_TIMEOUT=/p' "$DIR/deploy-selfhost.sh"
+    for f in env_get env_set resolve_persisted ensure_env; do extract_fn "$DIR/deploy-selfhost.sh" "$f"; done
+    echo 'ensure_env; echo "ok: ensure_env passed"'
+  } > "$T/ap07.sh"
+  env -i PATH="$PATH" HOME="$T/home" "$@" bash "$T/ap07.sh" > "$T/ap07.out" 2>&1
+}
+mkdir -p "$T/home"
+rm -f "$T/ap07/docker/deploy/.env"
+ap07 1 0 DESEC_TOKEN=x; rc=$?
+check "AP-07: --frontdoor ohne Betreiberwerte bricht ab" test $rc -ne 0
+check "AP-07: ... und nennt PORTAL_PUBLIC_HOST, CT_CP_DNS_EDGE_IP und ACME_EMAIL" bash -c 'grep -q "PORTAL_PUBLIC_HOST" "$1" && grep -q "CT_CP_DNS_EDGE_IP" "$1" && grep -q "ACME_EMAIL" "$1"' _ "$T/ap07.out"
+check "AP-07: ... und es wurde kein Betreiberwert erfunden" bash -c '! grep -rqE "bunsenbrenner|scimbe|57\.131" "$1/ap07/docker/deploy"' _ "$T"
+rm -f "$T/ap07/docker/deploy/.env"
+ap07 1 1 DESEC_TOKEN=x PORTAL_PUBLIC_HOST=portal.example; rc=$?
+check "AP-07: mit --skip-cert braucht es ACME_EMAIL nicht, CT_CP_DNS_EDGE_IP weiterhin" bash -c '[ "$1" -ne 0 ] && grep -q "CT_CP_DNS_EDGE_IP" "$2" && ! grep -q "ACME_EMAIL" "$2"' _ "$rc" "$T/ap07.out"
+rm -f "$T/ap07/docker/deploy/.env"
+ap07 1 0 DESEC_TOKEN=x PORTAL_PUBLIC_HOST=portal.example CT_CP_DNS_EDGE_IP=192.0.2.10 ACME_EMAIL=ops@example.org; rc=$?
+check "AP-07: mit allen drei Werten laeuft ensure_env durch" test $rc -eq 0
+check "AP-07: ... und behaelt sie in der .env" bash -c 'grep -q "^PORTAL_PUBLIC_HOST=portal.example$" "$1" && grep -q "^CT_CP_DNS_EDGE_IP=192.0.2.10$" "$1" && grep -q "^ACME_EMAIL=ops@example.org$" "$1"' _ "$T/ap07/docker/deploy/.env"
+ap07 1 0 DESEC_TOKEN=x; rc=$?
+check "AP-07: der zweite Lauf braucht die Werte nicht mehr (aus der .env)" test $rc -eq 0
+rm -f "$T/ap07/docker/deploy/.env"
+ap07 0 0; rc=$?
+check "AP-07: das Grundprofil ohne --frontdoor braucht keinen Betreiberwert" test $rc -eq 0
 
 # --- #946: grep-Pipelines unter pipefail ---------------------------------------------------
 # Die SMTP-Zeilen der vier Cron-/Mail-Skripte werden unveraendert ausgefuehrt, gegen eine .env
@@ -129,7 +167,7 @@ for f in backup-freshness-check backup-verify edge-watch mail-recovery-bundle; d
 done
 # issue-wildcard-cert.sh: fehlendes DESEC_TOKEN -> die Fehlermeldung, nicht stilles Ende.
 mkdir -p "$T/w/scripts" "$T/w/docker/deploy"
-cp "$DIR/issue-wildcard-cert.sh" "$T/w/scripts/"; : > "$T/w/docker/deploy/.env"
+cp "$DIR/issue-wildcard-cert.sh" "$DIR/lib-operator-values.sh" "$T/w/scripts/"; : > "$T/w/docker/deploy/.env"
 OUT="$(bash "$T/w/scripts/issue-wildcard-cert.sh" 2>&1)"
 check "#946: issue-wildcard-cert.sh meldet ein fehlendes DESEC_TOKEN" grep -q "DESEC_TOKEN not found" <<<"$OUT"
 # Regel fuer kuenftige Aenderungen: keine Zuweisung aus einer grep-Pipeline ohne Rueckfall.

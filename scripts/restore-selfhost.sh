@@ -28,12 +28,16 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-ops.sh"
 # shellcheck source=./lib-compose.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-compose.sh"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
 
-BACKUP_REPO="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
+# The backup repository names an operator and has no default. SRC_REPO is the product's own public
+# source; the other paths follow the invoking user's home and this checkout.
+BACKUP_REPO="${CADS_BACKUP_REPO:-}"
 SRC_REPO="${CADS_SRC_REPO:-https://github.com/scimbe/CADS-Tunnel.git}"
-PASSFILE="${CADS_BACKUP_PASSFILE:-/home/becke/.config/cads-backup/passphrase}"
-SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
-CERT_PARENT="${CADS_CERT_PARENT:-/home/becke}"
+PASSFILE="${CADS_BACKUP_PASSFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cads-backup/passphrase}"
+SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+CERT_PARENT="${CADS_CERT_PARENT:-$HOME}"
 WORK="${CADS_RESTORE_WORK:-/var/tmp/cads-restore}"
 
 log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
@@ -51,7 +55,7 @@ for arg in "$@"; do
 done
 
 # Read-only: the compose files a restore would take down / redeploy with, one per line, from the
-# .env on this host (frontdoor and sso forced, as below). Diff against
+# .env on this host (frontdoor and sso forced -- the full profile; a restore decides sso from the snapshot). Diff against
 #   docker inspect <edge> --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}'
 if [ "$PRINT_FILES" -eq 1 ]; then
   compose_files "$SRC/docker/deploy/.env" "$SRC/docker/deploy" 1 1 || exit 1
@@ -74,6 +78,7 @@ trap cleanup EXIT
 [ -r "$PASSFILE" ] || die "keine Passphrase unter $PASSFILE — ohne sie ist der Snapshot unbrauchbar"
 command -v docker >/dev/null || die "docker fehlt"
 
+[ -n "$BACKUP_REPO" ] || die "CADS_BACKUP_REPO ist nicht gesetzt (nur Umgebung: auf einer leeren Maschine gibt es noch keine .env; Adresse des Backup-Repositories, keine Vorgabe)"
 rm -rf "$WORK"; mkdir -p "$WORK"; chmod 700 "$WORK"
 log "Sicherungen holen"
 git clone -q --depth 1 "$BACKUP_REPO" "$WORK/backups" || die "clone des Backup-Repos fehlgeschlagen"
@@ -96,12 +101,21 @@ gpg --batch --quiet --decrypt --passphrase-file "$PASSFILE" "$SNAP" \
 # (scripts/lib-backup.sh) -- a snapshot verify declared "wiederherstellbar"
 # must never then fail restore partway through on a member verify never
 # actually looked for.
-for f in "${CADS_BACKUP_REQUIRED_MEMBERS[@]}"; do
+# MANIFEST.json names the profile: a snapshot of a deployment without Keycloak carries no dump.
+[ -f "$WORK/state/MANIFEST.json" ] || die "MANIFEST.json fehlt im Snapshot ($WORK/state/MANIFEST.json) -- siehe scripts/lib-backup.sh fuer die Pflichtliste"
+KEYCLOAK=$(backup_manifest_keycloak < "$WORK/state/MANIFEST.json")
+for f in $(backup_required_members "$KEYCLOAK"); do
   [ -f "$WORK/state/$f" ] || die "$f fehlt im Snapshot ($WORK/state/$f) -- siehe scripts/lib-backup.sh fuer die Pflichtliste"
 done
 
 COMMIT=$(python3 -c "import json;print(json.load(open('$WORK/state/MANIFEST.json'))['cads_tunnel_commit'])" 2>/dev/null || echo "")
 log "Snapshot gehört zu Quell-Commit ${COMMIT:0:12}"
+
+# The deploy below needs the operator's own values; they come from the snapshot's deploy.env or the
+# environment. An older snapshot may lack some (they used to have defaults): stop BEFORE anything
+# is stopped or overwritten, and name them.
+MISS=$(operator_values_missing "$WORK/state/deploy.env" PORTAL_PUBLIC_HOST CT_CP_DNS_EDGE_IP) \
+  || die "dem Snapshot fehlen Werte, die einen Betreiber nennen: ${MISS//$'\n'/, } -- als Umgebungsvariable mitgeben (diese Werte haben keine Vorgabe); es wurde nichts veraendert"
 
 if [ "$DRY" -eq 1 ]; then
   log "--dry-run: Inhalt geprüft, nichts verändert"
@@ -134,11 +148,11 @@ fi
 
 log "Stack stoppen (falls er läuft)"
 # The same file set deploy-selfhost.sh would use (#1020). frontdoor and sso are forced because
-# the restore redeploys with --frontdoor --sso below; the optional overlays (relay, masque,
+# the restore redeploys with --frontdoor (and --sso when the snapshot has Keycloak) below; the optional overlays (relay, masque,
 # admin) come from the .env of the stack being replaced -- masque-proxy shares the edge's
 # network namespace, so a `down` that does not know the overlay leaves it orphaned. Without a
 # previous .env there is no such overlay and nothing running to stop.
-compose_files "$SRC/docker/deploy/.env" "$SRC/docker/deploy" 1 1 \
+compose_files "$SRC/docker/deploy/.env" "$SRC/docker/deploy" 1 "$KEYCLOAK" \
   || die "Compose-Dateiliste nicht aufloesbar (siehe oben) -- Abbruch, bevor etwas angefasst wird"
 docker compose "${COMPOSE_FILE_ARGS[@]}" \
   --env-file "$SRC/docker/deploy/.env" down 2>/dev/null || true
@@ -174,21 +188,26 @@ done
 # restore into it. Keycloak is stopped again around its own restore: replaying a
 # dump under a running Keycloak fights its connection pool and its caches.
 log "Stack starten (baut die Images aus den Quellen)"
-( cd "$SRC" && ./scripts/deploy-selfhost.sh --frontdoor --sso --skip-cert ) || die "Deploy fehlgeschlagen"
+SSO_FLAG=""; [ "$KEYCLOAK" = "0" ] || SSO_FLAG="--sso"
+( cd "$SRC" && ./scripts/deploy-selfhost.sh --frontdoor $SSO_FLAG --skip-cert ) || die "Deploy fehlgeschlagen"
 
 log "Control-Plane-Datenbank zurückspielen"
 docker stop ct-selfhost-control-plane-1 >/dev/null
 restore_cp_db ct-selfhost_cpdata "$WORK/state" || die "Control-Plane-Datenbank nicht einspielbar"
 docker start ct-selfhost-control-plane-1 >/dev/null
 
-log "Keycloak-Datenbank zurückspielen"
-docker stop ct-selfhost-keycloak-1 >/dev/null
-docker cp "$WORK/state/keycloak.pgdump" ct-selfhost-keycloak-postgres-1:/tmp/kc.pgdump
-docker exec ct-selfhost-keycloak-postgres-1 sh -c \
-  'dropdb -U keycloak --if-exists keycloak && createdb -U keycloak keycloak && pg_restore -U keycloak -d keycloak /tmp/kc.pgdump' \
-  || die "pg_restore fehlgeschlagen"
-docker exec ct-selfhost-keycloak-postgres-1 rm -f /tmp/kc.pgdump
-docker start ct-selfhost-keycloak-1 >/dev/null
+if [ "$KEYCLOAK" = "0" ]; then
+  log "Profil ohne Keycloak: keine Keycloak-Datenbank zurückzuspielen"
+else
+  log "Keycloak-Datenbank zurückspielen"
+  docker stop ct-selfhost-keycloak-1 >/dev/null
+  docker cp "$WORK/state/keycloak.pgdump" ct-selfhost-keycloak-postgres-1:/tmp/kc.pgdump
+  docker exec ct-selfhost-keycloak-postgres-1 sh -c \
+    'dropdb -U keycloak --if-exists keycloak && createdb -U keycloak keycloak && pg_restore -U keycloak -d keycloak /tmp/kc.pgdump' \
+    || die "pg_restore fehlgeschlagen"
+  docker exec ct-selfhost-keycloak-postgres-1 rm -f /tmp/kc.pgdump
+  docker start ct-selfhost-keycloak-1 >/dev/null
+fi
 
 log "warten, bis die Dienste antworten"
 for i in $(seq 30); do

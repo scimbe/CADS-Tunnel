@@ -103,6 +103,16 @@ jobs:
           python3 scripts/check-testbed-binaries.py
           bash scripts/check-testbed-binaries.test.sh
 
+      - name: No value that names an operator is a default; backup and restore follow the Keycloak profile (AP-07)
+        # A deployment that forgets a domain, mailbox, IP or backup repository must stop and name it,
+        # not fall back to the original operator's. Backup/verify/restore run against a docker shim.
+        run: |
+          python3 scripts/check-provider-neutral.py
+          bash scripts/check-provider-neutral.test.sh
+          bash scripts/backup-restore-profile.test.sh
+          bash scripts/check-operator-values.test.sh
+          bash scripts/backup-freshness-check.test.sh
+
       - name: Backup publish never overwrites snapshots it did not see (#911, #947)
         # A failed fetch used to be treated like an empty remote and the force-push then
         # deleted every retained snapshot. Local bare repos, no docker/gpg/network.

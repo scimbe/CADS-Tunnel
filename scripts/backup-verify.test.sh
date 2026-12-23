@@ -106,5 +106,64 @@ exit 3' > "$T/alert.sh"
 run_verify "$T/bin1"; rc=$?
 check "Alarmkommando schlaegt fehl: Exit bleibt 1" test $rc -eq 1
 
+# ---- (8) Profil ohne Keycloak (AP-07): der Snapshot traegt keinen Dump und gilt trotzdem als wiederherstellbar;
+#      ohne Angabe im Manifest (aeltere Snapshots) und mit "keycloak": true bleibt der Dump Pflicht.
+remanifest() { # remanifest <dir> <manifest-json> <dump 0|1>
+  mksnap "$1"; mkdir -p "$1/x" && tar xzf "$1/snap.tar.gz" -C "$1/x"
+  printf '%s\n' "$2" > "$1/x/MANIFEST.json"
+  [ "$3" = 1 ] || rm "$1/x/keycloak.pgdump"
+  tar czf "$1/snap.tar.gz" -C "$1/x" .
+}
+remanifest "$T/nokc" '{"keycloak": false}' 0
+mkshims "$T/bin8" "$T/nokc"
+run_verify "$T/bin8"; rc=$?
+check "Profil ohne Keycloak: Exit 0 ($(tail -1 "$T/out" | cut -c1-90))" test $rc -eq 0
+check "Profil ohne Keycloak: kein Alarm" test ! -s "$T/alarm"
+check "Profil ohne Keycloak: der Dump wird nicht angefasst (kein pg_restore)" bash -c '! grep -q "TABLE DATA" "$1"' _ "$T/out"
+
+remanifest "$T/oldmanifest" '{}' 0
+mkshims "$T/bin9" "$T/oldmanifest"
+run_verify "$T/bin9"; rc=$?
+check "Manifest ohne Profilangabe und ohne Dump: Exit 1, Meldung nennt keycloak.pgdump" bash -c "[ $rc -eq 1 ] && grep -q 'fehlen Pflichtdateien: keycloak.pgdump' '$T/out'"
+
+remanifest "$T/kctrue" '{"keycloak": true}' 0
+mkshims "$T/bin10" "$T/kctrue"
+run_verify "$T/bin10"; rc=$?
+check "Profil mit Keycloak, Dump fehlt: Exit 1, Meldung nennt keycloak.pgdump" bash -c "[ $rc -eq 1 ] && grep -q 'fehlen Pflichtdateien: keycloak.pgdump' '$T/out'"
+
+remanifest "$T/kcgood" '{"keycloak": true}' 1
+mkshims "$T/bin11" "$T/kcgood"
+run_verify "$T/bin11"; rc=$?
+check "Profil mit Keycloak und Dump: Exit 0, Dump wurde geprueft" bash -c "[ $rc -eq 0 ] && grep -q 'Keycloak-Dump: 25 Tabellen' '$T/out'"
+
+# ---- (10) Ein Ort fuer die Werte: Repository und Empfaenger aus docker/deploy/.env, nichts im Crontab (AP-07)
+mkshims "$T/bin12" "$T/good"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$ALARM" >> "$ALERT_OUT"\n' > "$T/alert.sh"; chmod +x "$T/alert.sh"   # (6) hat ihn durch `exit 3` ersetzt
+stub "$T/bin12" 'echo "$*" >> "'"$T"'/git.log"; mkdir -p "${@: -1}/snapshots"; : > "${@: -1}/snapshots/2026-01-01T000000Z.tar.gz.gpg"' git
+verify_env() { # verify_env <bin> [VAR=wert ...]: ohne CADS_BACKUP_REPO/CADS_RECOVERY_TO in der Umgebung
+  local bin="$1"; shift
+  : > "$T/alarm"; : > "$T/git.log"
+  env -i PATH="$bin" HOME="$T" CADS_BACKUP_PASSFILE="$T/pass" CADS_TUNNEL_SRC="$T/src" CADS_ALERT_CMD="$T/alert.sh" ALERT_OUT="$T/alarm" "$@" \
+    bash "$HERE/backup-verify.sh" >"$T/out" 2>&1
+}
+printf 'CADS_BACKUP_REPO=ssh://backup.example/repo.git\nCADS_RECOVERY_TO=ops@example.org\n' > "$T/src/docker/deploy/.env"
+verify_env "$T/bin12"; rc=$?
+check "Repository aus der .env: Exit 0" test $rc -eq 0
+check "Repository aus der .env: git klont genau diese Adresse" grep -q 'ssh://backup.example/repo.git' "$T/git.log"
+verify_env "$T/bin12" CADS_BACKUP_REPO=ssh://other.example/r.git; rc=$?
+check "Die Umgebung hat Vorrang vor der .env" grep -q 'ssh://other.example/r.git' "$T/git.log"
+: > "$T/src/docker/deploy/.env"
+verify_env "$T/bin12"; rc=$?
+check "Weder Umgebung noch .env: Exit 1, Alarm nennt CADS_BACKUP_REPO, git wurde nicht gefragt" bash -c "[ $rc -eq 1 ] && grep -q CADS_BACKUP_REPO '$T/alarm' && [ ! -s '$T/git.log' ]"
+rm -f "$T/src/docker/deploy/.env"
+
+# ---- (9) Profil-Entscheidung des Backups (lib-backup.sh)
+# shellcheck source=./lib-backup.sh
+source "$HERE/lib-backup.sh"
+printf 'KC_ADMIN_PASSWORD=x\n' > "$T/env.kc"; : > "$T/env.base"
+check "Profil: Container da -> Keycloak" test "$(backup_keycloak_profile 1 "$T/env.kc")" = 1
+check "Profil: kein Container, .env ohne Keycloak -> Grundprofil" test "$(backup_keycloak_profile 0 "$T/env.base")" = 0
+check "Profil: kein Container, aber .env richtet Keycloak ein -> Abbruch statt Snapshot ohne Konten" bash -c 'source "$1"; ! backup_keycloak_profile 0 "$2" >/dev/null' _ "$HERE/lib-backup.sh" "$T/env.kc"
+
 if [ "$FAILS" -ne 0 ]; then echo "$FAILS Test(s) fehlgeschlagen"; exit 1; fi
 echo "alle Tests gruen"

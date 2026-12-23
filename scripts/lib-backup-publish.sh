@@ -85,7 +85,7 @@ Volumes, Zertifikate und \`.env\` zurück und startet den Stack neu.
 | \`MANIFEST.json\` | Quell-Commit, Release-Pin, laufende Images |
 EOF
 git add -A
-  git -c user.email=backup@bunsenbrenner.org -c user.name="CADS backup" \
+  git -c user.email=backup@localhost -c user.name="CADS backup" \
       commit -q -m "snapshot $stamp"
   git push -q --force-with-lease="refs/heads/main:$seen_sha" origin HEAD:main \
     || die "push fehlgeschlagen"

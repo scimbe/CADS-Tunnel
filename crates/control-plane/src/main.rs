@@ -360,57 +360,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // routes already 503 clearly in that case -- rather than aborting boot.
     let bridge_identity = match resolve_bridge_keys(std::env::var("CT_BRIDGE_HOLDER_KEY").ok(), std::env::var("CT_BRIDGE_NOISE_KEY").ok()) {
         Some((bridge_holder_key, noise_bytes)) => {
-            // Not a secret (a rendezvous address, same value ct-agent operators
-            // already set as their own CT_CHANNEL_BROKER) -- degrades to a
-            // sensible default instead of failing closed when unset.
-            let bridge_broker_host = std::env::var("CT_CHANNEL_BROKER")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_CHANNEL_BROKER.to_string());
-            match resolve_channel_addr("CT_CHANNEL_BROKER", &bridge_broker_host).await {
-                Ok(bridge_broker_addr) => {
-                    // #745: the dial is TWO hops -- rendezvous on the broker, then the
-                    // session on the relay port. Operators already configure the relay
-                    // for ct-agent as `CT_CHANNEL_RELAY=host:port` (the CP installer
-                    // emits it), so honor the same variable here; when unset, derive it
-                    // the way the edge itself does (same host, `CT_CP_CHANNEL_RELAY_PORT`
-                    // or 4436 -- `NetworkInfoResp` is the CP's own model of that port).
-                    let bridge_relay_host = std::env::var("CT_CHANNEL_RELAY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty());
-                    let relay = match &bridge_relay_host {
-                        Some(host) => resolve_channel_addr("CT_CHANNEL_RELAY", host).await,
-                        None => Ok(default_bridge_relay_addr(
-                            bridge_broker_addr,
-                            ct_control_plane::service::NetworkInfoResp::from_env().channel_relay_port,
-                        )),
-                    };
-                    match relay {
-                        Ok(bridge_relay_addr) => {
-                            eprintln!(
-                                "ct-control-plane: Agent bridges dialer enabled (holder={}, broker={bridge_broker_host}, relay={} ({}))",
-                                hex_encode_32(&bridge_holder_key.verifying_key().to_bytes()),
-                                bridge_relay_addr,
-                                bridge_relay_host.as_deref().unwrap_or("derived from the broker host")
-                            );
-                            Some((bridge_holder_key, noise_bytes, bridge_broker_addr, bridge_relay_addr))
+            // The broker is the operator's own rendezvous address (the value ct-agent operators
+            // set as their own CT_CHANNEL_BROKER). There is deliberately no default: a
+            // default would send this deployment's bridge traffic to whoever wrote it. Same
+            // graceful posture as the keys above -- name the missing value, disable the dialer.
+            match bridge_broker_from(std::env::var("CT_CHANNEL_BROKER").ok()) {
+                Err(msg) => {
+                    eprintln!("ct-control-plane: WARNING -- {msg} -- Agent bridges dialer disabled");
+                    None
+                }
+                Ok(bridge_broker_host) => {
+                    match resolve_channel_addr("CT_CHANNEL_BROKER", &bridge_broker_host).await {
+                        Ok(bridge_broker_addr) => {
+                            // #745: the dial is TWO hops -- rendezvous on the broker, then the
+                            // session on the relay port. Operators already configure the relay
+                            // for ct-agent as `CT_CHANNEL_RELAY=host:port` (the CP installer
+                            // emits it), so honor the same variable here; when unset, derive it
+                            // the way the edge itself does (same host, `CT_CP_CHANNEL_RELAY_PORT`
+                            // or 4436 -- `NetworkInfoResp` is the CP's own model of that port).
+                            let bridge_relay_host = std::env::var("CT_CHANNEL_RELAY")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty());
+                            let relay = match &bridge_relay_host {
+                                Some(host) => resolve_channel_addr("CT_CHANNEL_RELAY", host).await,
+                                None => Ok(default_bridge_relay_addr(
+                                    bridge_broker_addr,
+                                    ct_control_plane::service::NetworkInfoResp::from_env().channel_relay_port,
+                                )),
+                            };
+                            match relay {
+                                Ok(bridge_relay_addr) => {
+                                    eprintln!(
+                                        "ct-control-plane: Agent bridges dialer enabled (holder={}, broker={bridge_broker_host}, relay={} ({}))",
+                                        hex_encode_32(&bridge_holder_key.verifying_key().to_bytes()),
+                                        bridge_relay_addr,
+                                        bridge_relay_host.as_deref().unwrap_or("derived from the broker host")
+                                    );
+                                    Some((bridge_holder_key, noise_bytes, bridge_broker_addr, bridge_relay_addr))
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "ct-control-plane: WARNING -- CT_CHANNEL_RELAY={} did not resolve ({e}) \
+                                         -- Agent bridges dialer disabled",
+                                        bridge_relay_host.as_deref().unwrap_or("")
+                                    );
+                                    None
+                                }
+                            }
                         }
                         Err(e) => {
                             eprintln!(
-                                "ct-control-plane: WARNING -- CT_CHANNEL_RELAY={} did not resolve ({e}) \
-                                 -- Agent bridges dialer disabled",
-                                bridge_relay_host.as_deref().unwrap_or("")
+                                "ct-control-plane: WARNING -- CT_CHANNEL_BROKER={bridge_broker_host} \
+                                 did not resolve ({e}) -- Agent bridges dialer disabled"
                             );
                             None
                         }
                     }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "ct-control-plane: WARNING -- CT_CHANNEL_BROKER={bridge_broker_host} \
-                         did not resolve ({e}) -- Agent bridges dialer disabled"
-                    );
-                    None
                 }
             }
         }
@@ -584,14 +589,15 @@ where
     }
 }
 
-/// Agent-bridges-v2's own default `CT_CHANNEL_BROKER` when the operator hasn't set
-/// one -- this deployment's own production platform domain, on the standard
-/// Agent-Fabric channel-broker port (`CT_EDGE_CHANNEL_LISTEN`'s default, 4435; see
-/// `service.rs::NetworkInfoResp`'s doc for the port-naming convention). Not a
-/// secret, so it degrades to a sane default when unset, same as
-/// `CT_BRIDGE_HOLDER_KEY`/`CT_BRIDGE_NOISE_KEY` above degrade to a disabled dialer
-/// rather than failing closed.
-const DEFAULT_CHANNEL_BROKER: &str = "bunsenbrenner.org:4435";
+/// The channel broker the bridge dialer connects through (`CT_CHANNEL_BROKER`, `host:port`). It names
+/// an operator's infrastructure, so it has no default: unset or blank is an error that names the
+/// variable (the caller disables the dialer and says so, it does not abort boot).
+fn bridge_broker_from(value: Option<String>) -> Result<String, String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "CT_CHANNEL_BROKER is not set (host:port of this deployment's channel broker; there is no default)".to_string())
+}
 
 /// Parse a 64-hex-char environment variable's value into 32 raw bytes.
 ///
@@ -625,9 +631,8 @@ fn hex_encode_32(b: &[u8; 32]) -> String {
 }
 
 /// Resolve a channel-address variable's `host:port` (`CT_CHANNEL_BROKER` or, #745,
-/// `CT_CHANNEL_RELAY`; a DNS name, not necessarily a literal IP -- e.g. the default
-/// above, or the "bunsenbrenner.org:4435" example in this deployment's own operator
-/// docs) into a concrete [`SocketAddr`] once at startup, the way
+/// `CT_CHANNEL_RELAY`; a DNS name, not necessarily a literal IP -- e.g.
+/// `broker.example:4435`) into a concrete [`SocketAddr`] once at startup, the way
 /// `ct_common::channel_dial::dial_and_call` needs it. A plain `SocketAddr::from_str`
 /// can't do this (it only accepts a literal IP:port, not a hostname);
 /// `tokio::net::lookup_host` does the DNS lookup and this picks its first answer, same
@@ -850,6 +855,15 @@ mod tests {
             "must not wait anywhere near the stuck request's own duration: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn the_bridge_broker_has_no_default_and_the_error_names_the_variable() {
+        assert_eq!(super::bridge_broker_from(Some(" broker.example:4435 ".into())).unwrap(), "broker.example:4435");
+        for v in [None, Some(String::new()), Some("  ".into())] {
+            let e = super::bridge_broker_from(v).unwrap_err();
+            assert!(e.contains("CT_CHANNEL_BROKER"), "{e}");
+        }
     }
 
     #[test]

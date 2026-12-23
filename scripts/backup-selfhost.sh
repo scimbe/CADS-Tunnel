@@ -28,10 +28,15 @@ set -euo pipefail
 # work dir; this makes the fixed-path $STAGE match it.
 umask 077
 
-REPO_SSH="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
-PASSFILE="${CADS_BACKUP_PASSFILE:-/home/becke/.config/cads-backup/passphrase}"
-SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
-CERT_DIRS="${CADS_CERT_DIRS:-/home/becke/ct-certs}"
+# Nothing here names an operator: the backup repository has no default (required unless
+# --no-push); the other paths follow the invoking user's home and this checkout.
+PASSFILE="${CADS_BACKUP_PASSFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cads-backup/passphrase}"
+SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+# CADS_BACKUP_REPO: the environment, else docker/deploy/.env of this checkout -- one place, no crontab edit.
+REPO_SSH="$(operator_value CADS_BACKUP_REPO "$SRC/docker/deploy/.env")"
+CERT_DIRS="${CADS_CERT_DIRS:-$HOME/ct-certs}"
 WORK="${CADS_BACKUP_WORK:-/var/tmp/cads-backup}"
 KEEP="${CADS_BACKUP_KEEP:-7}"          # snapshots retained in the repo
 PUSH=1
@@ -41,10 +46,13 @@ PUSH=1
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
 # shellcheck source=./lib-backup-ops.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-ops.sh"
+# shellcheck source=./lib-backup.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "FEHLER: $*"; exit 1; }
 
+[ "$PUSH" -eq 0 ] || [ -n "$REPO_SSH" ] || die "CADS_BACKUP_REPO ist nicht gesetzt (Umgebung oder $SRC/docker/deploy/.env; Adresse des Backup-Repositories, es gibt keine Vorgabe)"
 [ -r "$PASSFILE" ] || die "keine Passphrase unter $PASSFILE"
 command -v gpg >/dev/null || die "gpg fehlt"
 
@@ -63,9 +71,19 @@ rm -rf "$STAGE"; mkdir -p "$STAGE/volumes"; chmod 700 "$STAGE"
 
 # --- Keycloak: logical dump, not a file copy. Copying a live Postgres data
 # directory yields a torn image; pg_dump is consistent by construction.
-log "Keycloak-Datenbank sichern"
-docker exec ct-selfhost-keycloak-postgres-1 pg_dump -U keycloak -d keycloak --format=custom \
-  > "$STAGE/keycloak.pgdump" || die "pg_dump fehlgeschlagen"
+# Only a deployment that runs Keycloak has one: the base profile is backed up without it, and
+# MANIFEST.json says which profile this snapshot is (backup-verify.sh and restore follow it).
+KC_PRESENT=0
+docker inspect ct-selfhost-keycloak-postgres-1 >/dev/null 2>&1 && KC_PRESENT=1
+KEYCLOAK=$(backup_keycloak_profile "$KC_PRESENT" "$SRC/docker/deploy/.env") \
+  || die "Keycloak ist in $SRC/docker/deploy/.env eingerichtet, aber ct-selfhost-keycloak-postgres-1 fehlt -- ein Snapshot ohne die Konten waere unbrauchbar"
+if [ "$KEYCLOAK" = "1" ]; then
+  log "Keycloak-Datenbank sichern"
+  docker exec ct-selfhost-keycloak-postgres-1 pg_dump -U keycloak -d keycloak --format=custom \
+    > "$STAGE/keycloak.pgdump" || die "pg_dump fehlgeschlagen"
+else
+  log "kein Keycloak in diesem Profil -- Keycloak-Dump entfaellt"
+fi
 
 # --- Control-plane: SQLite with WAL. `.backup` takes a consistent snapshot of a
 # database that is being written to; copying the .db file alone would miss the WAL.
@@ -121,6 +139,7 @@ tar czf "$STAGE/certs.tar.gz" -C "$(dirname "$CERT_DIRS")" "$(basename "$CERT_DI
 {
   echo "{"
   echo "  \"taken_at\": \"$STAMP\","
+  echo "  \"keycloak\": $([ "$KEYCLOAK" = "1" ] && echo true || echo false),"
   echo "  \"host\": \"$(hostname)\","
   echo "  \"cads_tunnel_commit\": \"$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)\","
   echo "  \"ct_agent_release\": \"$(cat "$SRC/CT_AGENT_RELEASE" 2>/dev/null || echo unknown)\","

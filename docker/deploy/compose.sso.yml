@@ -242,16 +242,18 @@ services:
       KC_GITHUB_CLIENT_SECRET: "${KC_GITHUB_CLIENT_SECRET:-}"
       KC_GITLAB_CLIENT_ID: "${KC_GITLAB_CLIENT_ID:-}"
       KC_GITLAB_CLIENT_SECRET: "${KC_GITLAB_CLIENT_SECRET:-}"
-      # Outbound mail (password reset / email verification) -- the realm JSON's
+      # Outbound mail (password reset / email verification). The mail provider and its account name an
+      # operator: KC_SMTP_HOST and KC_SMTP_USER have no default (scripts/deploy-selfhost.sh --check-values
+      # lists them for a deployment that runs Keycloak); the sender follows the portal host. The realm JSON's
       # smtpServer block resolves these via ${VAR:default} at import time. Empty
       # KC_SMTP_PASSWORD by default (mail just won't send, same as before this
       # existed); set real values in .env to enable it. Never commit real values.
-      KC_SMTP_HOST: "${KC_SMTP_HOST:-smtp.strato.de}"
+      KC_SMTP_HOST: "${KC_SMTP_HOST:-}"
       KC_SMTP_PORT: "${KC_SMTP_PORT:-465}"
-      KC_SMTP_FROM: "${KC_SMTP_FROM:-no-reply@bunsenbrenner.org}"
+      KC_SMTP_FROM: "${KC_SMTP_FROM:-no-reply@${PORTAL_PUBLIC_HOST:-localhost}}"
       KC_SMTP_SSL: "${KC_SMTP_SSL:-true}"
       KC_SMTP_STARTTLS: "${KC_SMTP_STARTTLS:-false}"
-      KC_SMTP_USER: "${KC_SMTP_USER:-no-reply@bunsenbrenner.org}"
+      KC_SMTP_USER: "${KC_SMTP_USER:-}"
       KC_SMTP_PASSWORD: "${KC_SMTP_PASSWORD:-}"
     volumes:
       # #307: persist Keycloak's own data dir (its H2 DB file lives here) across

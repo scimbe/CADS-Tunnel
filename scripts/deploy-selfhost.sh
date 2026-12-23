@@ -31,11 +31,14 @@
 # Required env for --frontdoor/--sso/--help-site (first run only — persisted
 # into docker/deploy/.env after that): DESEC_TOKEN=<deSEC API token scoped to
 # the zone>
-# Optional env: PORTAL_PUBLIC_HOST (default bunsenbrenner.org), DESEC_DOMAIN
-# (defaults to PORTAL_PUBLIC_HOST), PORTAL_CERT_DIR (default ~/ct-certs/portal),
-# AUTH_PUBLIC_HOST (default auth.<PORTAL_PUBLIC_HOST>), AUTH_CERT_DIR (default
-# ~/ct-certs/auth), KC_ADMIN_USER (default admin), ACME_EMAIL (default
-# scimbe@gmail.com), NO_COLOR.
+# Required env for --frontdoor, none of them has a default because each names an operator
+# (first run only -- persisted into docker/deploy/.env after that; the script stops and names
+# the value that is missing): PORTAL_PUBLIC_HOST=<the portal's DNS name>,
+# CT_CP_DNS_EDGE_IP=<the edge's public IP, the target of auto-created tunnel hostnames>,
+# ACME_EMAIL=<the mailbox of the certificate account> (not needed with --skip-cert).
+# Optional env: DESEC_DOMAIN (defaults to PORTAL_PUBLIC_HOST), PORTAL_CERT_DIR (default
+# ~/ct-certs/portal), AUTH_PUBLIC_HOST (default auth.<PORTAL_PUBLIC_HOST>), AUTH_CERT_DIR
+# (default ~/ct-certs/auth), KC_ADMIN_USER (default admin), NO_COLOR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +50,9 @@ DESEC_EXAMPLE="$ROOT/config/desec.env.example"
 # shared with restore-selfhost.sh (#1020): see compose_files in scripts/lib-compose.sh.
 # shellcheck source=lib-compose.sh
 . "$ROOT/scripts/lib-compose.sh"
+# Values that name an operator have no default: see scripts/lib-operator-values.sh.
+# shellcheck source=lib-operator-values.sh
+. "$ROOT/scripts/lib-operator-values.sh"
 
 FRESH=0
 FRONTDOOR=0
@@ -65,13 +71,16 @@ AUTH_PUBLIC_HOST_SET="${AUTH_PUBLIC_HOST+1}"
 AUTH_CERT_DIR_SET="${AUTH_CERT_DIR+1}"
 KC_ADMIN_USER_SET="${KC_ADMIN_USER+1}"
 DESEC_DOMAIN_SET="${DESEC_DOMAIN+1}"
-PORTAL_PUBLIC_HOST="${PORTAL_PUBLIC_HOST:-bunsenbrenner.org}"
+ACME_EMAIL_SET="${ACME_EMAIL+1}"
+CT_CP_DNS_EDGE_IP_SET="${CT_CP_DNS_EDGE_IP+1}"
+CT_CP_DNS_EDGE_IP="${CT_CP_DNS_EDGE_IP:-}"
+PORTAL_PUBLIC_HOST="${PORTAL_PUBLIC_HOST:-}"
 PORTAL_CERT_DIR="${PORTAL_CERT_DIR:-$HOME/ct-certs/portal}"
 AUTH_PUBLIC_HOST="${AUTH_PUBLIC_HOST:-auth.$PORTAL_PUBLIC_HOST}"
 AUTH_CERT_DIR="${AUTH_CERT_DIR:-$HOME/ct-certs/auth}"
 KC_ADMIN_USER="${KC_ADMIN_USER:-admin}"
 DESEC_DOMAIN="${DESEC_DOMAIN:-$PORTAL_PUBLIC_HOST}"
-ACME_EMAIL="${ACME_EMAIL:-scimbe@gmail.com}"
+ACME_EMAIL="${ACME_EMAIL:-}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-90}"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -218,14 +227,25 @@ ensure_env() {
   # hard-coded default — never the other way around (#951). PORTAL_PUBLIC_HOST
   # must resolve first since AUTH_PUBLIC_HOST/DESEC_DOMAIN's own defaults
   # derive from it, same as their original :-default expressions did.
-  resolve_persisted PORTAL_PUBLIC_HOST "$PORTAL_PUBLIC_HOST_SET" "bunsenbrenner.org"
+  resolve_persisted PORTAL_PUBLIC_HOST "$PORTAL_PUBLIC_HOST_SET" ""
   resolve_persisted PORTAL_CERT_DIR "$PORTAL_CERT_DIR_SET" "$HOME/ct-certs/portal"
   resolve_persisted AUTH_PUBLIC_HOST "$AUTH_PUBLIC_HOST_SET" "auth.$PORTAL_PUBLIC_HOST"
   resolve_persisted AUTH_CERT_DIR "$AUTH_CERT_DIR_SET" "$HOME/ct-certs/auth"
   resolve_persisted KC_ADMIN_USER "$KC_ADMIN_USER_SET" "admin"
   resolve_persisted DESEC_DOMAIN "$DESEC_DOMAIN_SET" "$PORTAL_PUBLIC_HOST"
 
-  env_set PORTAL_PUBLIC_HOST "$PORTAL_PUBLIC_HOST"
+  # Operator values: no default (AP-07). Stop at the first run that lacks one, and say which.
+  if [ "$FRONTDOOR" = "1" ]; then
+    resolve_persisted ACME_EMAIL "$ACME_EMAIL_SET" ""
+    resolve_persisted CT_CP_DNS_EDGE_IP "$CT_CP_DNS_EDGE_IP_SET" ""
+    local need=(PORTAL_PUBLIC_HOST CT_CP_DNS_EDGE_IP)
+    [ "$SKIP_CERT" = "1" ] || need+=(ACME_EMAIL)
+    local miss; miss="$(operator_values_missing "$ENV_FILE" "${need[@]}")" \
+      || die "no value for: ${miss//$'\n'/, } -- these name an operator and have no default; export them (they are kept in $ENV_FILE afterwards)"
+    env_set CT_CP_DNS_EDGE_IP "$CT_CP_DNS_EDGE_IP"
+    [ -z "$ACME_EMAIL" ] || env_set ACME_EMAIL "$ACME_EMAIL"
+  fi
+  [ -z "$PORTAL_PUBLIC_HOST" ] || env_set PORTAL_PUBLIC_HOST "$PORTAL_PUBLIC_HOST"
   env_set PORTAL_CERT_DIR "$PORTAL_CERT_DIR"
 
   local tok; tok="$(env_get CT_EDGE_ADMIN_TOKEN)"

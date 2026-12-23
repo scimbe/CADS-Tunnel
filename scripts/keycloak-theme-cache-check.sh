@@ -12,18 +12,23 @@
 # file twice (identity, gzip) and compares. Exit 1 if any differs, with the cache file to delete.
 # Only GET requests; nothing is submitted, nothing is changed.
 #
-#   scripts/keycloak-theme-cache-check.sh                       # auth.bunsenbrenner.org, 3 clients
+#   scripts/keycloak-theme-cache-check.sh                       # auth.<PORTAL_PUBLIC_HOST>, 3 clients
 #   KC=https://auth.example.org/realms/ct-demo scripts/keycloak-theme-cache-check.sh URL...
 set -euo pipefail
 
-KC="${KC:-https://auth.bunsenbrenner.org/realms/ct-demo}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+# The Keycloak realm URL names the operator: KC, else auth.<PORTAL_PUBLIC_HOST> from the environment or this checkout's .env.
+PORTAL_HOST="$(operator_value PORTAL_PUBLIC_HOST "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/docker/deploy/.env")"
+KC="${KC:-${PORTAL_HOST:+https://auth.$PORTAL_HOST/realms/ct-demo}}"
+[ -n "$KC" ] || { echo "KC ist nicht gesetzt und PORTAL_PUBLIC_HOST ist weder in der Umgebung noch in docker/deploy/.env zu finden" >&2; exit 2; }
 ORIGIN="$(printf '%s' "$KC" | sed -E 's#^(https?://[^/]+).*#\1#')"
 if [ $# -eq 0 ]; then
-  CH="$(head -c 32 /dev/urandom | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+  # Default: the portal's own client. Further clients (other products on this Keycloak) name their own
+  # hosts and are passed as URL arguments.
+  [ -n "$PORTAL_HOST" ] || { echo "ohne PORTAL_PUBLIC_HOST bleiben nur ausdrueckliche URLs" >&2; exit 2; }
   set -- \
-    "$KC/protocol/openid-connect/registrations?response_type=code&scope=openid&client_id=ct-portal&redirect_uri=https%3A%2F%2Fbunsenbrenner.org%2Fportal%2Fcallback" \
-    "$KC/protocol/openid-connect/registrations?response_type=code&scope=openid&client_id=praktikum-creator&redirect_uri=https%3A%2F%2Friisc.bunsenbrenner.org%2Foauth2%2Fcallback" \
-    "$KC/protocol/openid-connect/registrations?response_type=code&scope=openid&client_id=mydailyidea&redirect_uri=https%3A%2F%2Fbunsenbrenner.org%2Fgate%2Fcallback&code_challenge=$CH&code_challenge_method=S256"
+    "$KC/protocol/openid-connect/registrations?response_type=code&scope=openid&client_id=ct-portal&redirect_uri=https%3A%2F%2F$PORTAL_HOST%2Fportal%2Fcallback"
 fi
 
 paths="$(for u in "$@"; do curl -fsS -m 20 "$u"; done \

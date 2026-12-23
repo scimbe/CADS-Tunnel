@@ -39,9 +39,12 @@ SETTLE="${CT_WATCH_SETTLE_SECS:-90}"
 STATE_DIR="${CT_EDGE_WATCH_STATE:-/var/tmp/cads-edge-watch}"
 CERT_MIN_DAYS="${CT_EDGE_CERT_MIN_DAYS:-14}"   # #1041: Alarm, wenn die Edge-Leafs weniger Tage halten
 RENOTIFY_H="${CT_EDGE_RENOTIFY_H:-6}"     # gleiche Meldung höchstens alle N Stunden
-SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ENVFILE="$SRC/docker/deploy/.env"
-TO="${CADS_RECOVERY_TO:-scimbe@gmail.com}"
+# The recipient names an operator: environment, else .env of this checkout, no default.
+TO="$(operator_value CADS_RECOVERY_TO "$ENVFILE")"
 
 mkdir -p "$STATE_DIR"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
@@ -443,7 +446,12 @@ fi
 # gemeldet, waehrend die Seiten nicht erreichbar waren. Ein Waechter, der nur den
 # Prozess kennt, prueft nicht das, wofuer es die Anlage gibt.
 SITES="${CT_WATCH_SITES:-sort=200 help=200 llm-34a13a96=200 game2048=200 a2a-demo=200 auction-demo=200 cookbook=200 flappy-demo=200 devsystem-demo=302}"
-ZONE="${CT_WATCH_ZONE:-bunsenbrenner.org}"
+# The zone is the deployment's own portal host (environment, else .env); no operator's domain as a default.
+ZONE="${CT_WATCH_ZONE:-$(operator_value PORTAL_PUBLIC_HOST "$ENVFILE")}"
+if [ -z "$ZONE" ]; then
+  ALARMS+=("CT_WATCH_ZONE und PORTAL_PUBLIC_HOST sind nicht gesetzt (Umgebung oder $ENVFILE): die Dienstpruefung kennt keine Adressen und ist UNGEPRUEFT.")
+  SITES=""
+fi
 # SETTLE moved to the top config block (#599) -- was here, now defined before its
 # earlier use in the Park-Gauge check.
 # Vollstaendige URLs, die keine Demo-Subdomain sind -- und die beiden wichtigsten
@@ -453,7 +461,7 @@ ZONE="${CT_WATCH_ZONE:-bunsenbrenner.org}"
 # verhinderte -- ein Zustand, in dem Keycloak durchaus antworten kann, der Realm
 # aber fehlt. Ohne diese beiden Zeilen haette der Waechter jenen Ausfall nicht
 # gesehen (die Liste oben enthaelt nur die Demo-Tunnel).
-URLS="${CT_WATCH_URLS:-https://bunsenbrenner.org/=200 https://auth.bunsenbrenner.org/realms/ct-demo=200}"
+URLS="${CT_WATCH_URLS:-${ZONE:+https://$ZONE/=200 https://auth.$ZONE/realms/ct-demo=200}}"
 
 # Nur die kanonischen Namen aus dem Runbook -- Kurznamen wie `llm` haben keinen
 # DNS-Eintrag, und ein "konnte nicht aufloesen" darauf waere ein Falschalarm
@@ -604,7 +612,9 @@ if [ -r "$LAST_FILE" ]; then
 fi
 echo "$SIG $(date +%s)" > "$LAST_FILE"
 
-if [ -r "$ENVFILE" ]; then
+if [ -z "$TO" ]; then
+  log "Warnung: CADS_RECOVERY_TO ist nicht gesetzt (Umgebung oder $ENVFILE) -- der Alarm bleibt bei dieser Logzeile"
+elif [ -r "$ENVFILE" ]; then
   # `|| true`: a key absent from .env must reach the fallbacks below (Python's `SMTP_PORT or 465`,
   # the explicit error text), not end the script under `set -eo pipefail` (#946).
   SMTP_HOST=$(grep -E '^KC_SMTP_HOST=' "$ENVFILE" | cut -d= -f2- | tr -d '"' || true)

@@ -27,11 +27,16 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib-backup.sh"
 # shellcheck source=./lib-backup-image.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-backup-image.sh"
 
-REPO="${CADS_BACKUP_REPO:-https://github.com/scimbe/CADS-Tunnel-backups.git}"
-PASSFILE="${CADS_BACKUP_PASSFILE:-/home/becke/.config/cads-backup/passphrase}"
-SRC="${CADS_TUNNEL_SRC:-/home/becke/workspace/CADS-Tunnel}"
+# shellcheck source=./lib-operator-values.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-operator-values.sh"
+
+# Nothing here names an operator. The repository and the alarm recipient come from the environment, else
+# from this checkout's docker/deploy/.env (one place, no crontab edit); the paths follow the user.
+PASSFILE="${CADS_BACKUP_PASSFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cads-backup/passphrase}"
+SRC="${CADS_TUNNEL_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ENVFILE="$SRC/docker/deploy/.env"
-TO="${CADS_RECOVERY_TO:-scimbe@gmail.com}"
+REPO="$(operator_value CADS_BACKUP_REPO "$ENVFILE")"
+TO="$(operator_value CADS_RECOVERY_TO "$ENVFILE")"
 PGIMAGE="${CADS_PG_IMAGE:-postgres:16-alpine}"
 WORK="$(mktemp -d)"
 chmod 700 "$WORK"
@@ -49,6 +54,10 @@ send_alert() {
   ALERTED=1
   log "ALARM: $ALARM"
   export ALARM TO
+  if [ -z "$TO" ] && [ -z "${CADS_ALERT_CMD:-}" ]; then
+    log "Warnung: CADS_RECOVERY_TO ist nicht gesetzt (Umgebung oder $ENVFILE) -- der Alarm bleibt bei dieser Logzeile"
+    return 0
+  fi
   if [ -n "${CADS_ALERT_CMD:-}" ]; then
     # shellcheck disable=SC2086
     $CADS_ALERT_CMD || log "Warnung: Alarmkommando fehlgeschlagen"
@@ -110,6 +119,7 @@ trap 'on_exit' EXIT
 # Ausfallrichtung: Fehlt ein Werkzeug, ist die Prüfung NICHT gelaufen -- und das
 # ist ein Befund, kein Freispruch. Sonst läse sich ein fehlendes gpg wie eine
 # bestandene Prüfung.
+[ -n "$REPO" ] || fail "CADS_BACKUP_REPO ist nicht gesetzt (Umgebung oder $ENVFILE) -- die Wiederherstellbarkeit ist damit UNGEPRUEFT."
 for tool in gpg docker git; do
   command -v "$tool" >/dev/null || fail "$tool fehlt -- die Wiederherstellbarkeit ist damit UNGEPRUEFT."
 done
@@ -141,7 +151,9 @@ if [ -z "${ALARM:-}" ]; then
     fail "Der entschluesselte Snapshot ($STAMP) ist kein lesbares Archiv: $(tr -d '\n' < "$WORK/tar.err" | head -c 200)."
   else
     MISSING=""
-    for f in "${CADS_BACKUP_REQUIRED_MEMBERS[@]}"; do
+    # The profile the snapshot says it is (lib-backup.sh): without Keycloak there is no dump to demand.
+    KEYCLOAK=$(tar xzOf "$WORK/snap.tar.gz" ./MANIFEST.json 2>/dev/null | backup_manifest_keycloak)
+    for f in $(backup_required_members "$KEYCLOAK"); do
       grep -qx -- "./$f" "$WORK/list.txt" || MISSING="$MISSING $f"
     done
     [ -z "$MISSING" ] || fail "Im Snapshot ($STAMP) fehlen Pflichtdateien:$MISSING. Ohne sie ist keine vollstaendige Wiederherstellung moeglich."
@@ -149,7 +161,8 @@ if [ -z "${ALARM:-}" ]; then
 fi
 
 if [ -z "${ALARM:-}" ]; then
-  if ! tar xzf "$WORK/snap.tar.gz" -C "$WORK" ./keycloak.pgdump ./control-plane.db ./certs.tar.gz ./volumes/ct-selfhost_shared.tar.gz 2>"$WORK/xtar.err"; then
+  KC_MEMBER=""; [ "${KEYCLOAK:-1}" = "0" ] || KC_MEMBER="./keycloak.pgdump"
+  if ! tar xzf "$WORK/snap.tar.gz" -C "$WORK" $KC_MEMBER ./control-plane.db ./certs.tar.gz ./volumes/ct-selfhost_shared.tar.gz 2>"$WORK/xtar.err"; then
     fail "Pflichtdateien des Snapshots ($STAMP) lassen sich nicht entpacken: $(tr -d '\n' < "$WORK/xtar.err" | head -c 200)."
   fi
 
@@ -173,7 +186,9 @@ if [ -z "${ALARM:-}" ]; then
   fi
 fi
 
-if [ -z "${ALARM:-}" ]; then
+if [ -z "${ALARM:-}" ] && [ "${KEYCLOAK:-1}" = "0" ]; then
+  log "Profil ohne Keycloak: kein Keycloak-Dump zu pruefen"
+elif [ -z "${ALARM:-}" ]; then
   # 4. Den Keycloak-Dump wirklich parsen lassen. `pg_restore --list` liest das
   #    Inhaltsverzeichnis des custom-format-Archivs -- ein abgeschnittener oder
   #    beschaedigter Dump scheitert hier, und es wird nichts eingespielt.
@@ -219,7 +234,9 @@ if [ -z "${ALARM:-}" ]; then
     [ -n "$TABLES" ] || fail "Die Tabellenliste der Control-Plane-Datenbank im Snapshot ($STAMP) liess sich nicht auslesen -- die Pruefung konnte nicht stattfinden."
     [ -z "$CORE_MISSING" ] || fail "Der Control-Plane-Datenbank im Snapshot ($STAMP) fehlen Kerntabellen:$CORE_MISSING -- die Datei ist lesbar, aber kein vollstaendiger Stand."
     COUNTS=$(printf '%s' "$OUT" | tail -3 | tr '\n' '/')
-    log "Keycloak-Dump: $(grep -c 'TABLE DATA' "$WORK/toc.txt") Tabellen mit Daten; Control-Plane: integrity ok, mesh_ownership/channels/accounts = ${COUNTS%/}"
+    KCLOG="kein Keycloak-Dump (Profil ohne Keycloak)"
+    [ "${KEYCLOAK:-1}" = "0" ] || KCLOG="Keycloak-Dump: $(grep -c 'TABLE DATA' "$WORK/toc.txt") Tabellen mit Daten"
+    log "$KCLOG; Control-Plane: integrity ok, mesh_ownership/channels/accounts = ${COUNTS%/}"
   fi
 fi
 
