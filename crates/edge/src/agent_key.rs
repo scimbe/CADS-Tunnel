@@ -224,7 +224,10 @@ pub fn agent_key_config_with(
     }
 
     let enforce_applies = matches!(mode, AgentKeyMode::Enforce) || !enforce_set.is_empty();
-    if enforce_applies && (issuers.is_empty() || enforce_file_unreadable) {
+    // scimbe/ct-agent#524: with a control plane configured the issuer keys come from it (and are
+    // read before the listeners open), so the env list may be empty.
+    let issuers_from_cp = get("CT_EDGE_CP_URL").is_some_and(|u| !u.trim().is_empty());
+    if enforce_applies && ((issuers.is_empty() && !issuers_from_cp) || enforce_file_unreadable) {
         return Err(
             "agent_key: Enforce verlangt mindestens einen gueltigen Aussteller und eine lesbare Enforce-Datei"
                 .to_string(),

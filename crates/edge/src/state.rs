@@ -1210,6 +1210,15 @@ pub struct EdgeState<H> {
     /// `agents`. Never taken while a guard on `agents` is held, anywhere --
     /// one lock order, not two.
     agent_pins: Mutex<HashMap<RoutingToken, AgentKeyPin>>,
+    /// scimbe/ct-agent#524: binding issuers the control plane told this Edge about
+    /// (`edge_mesh_client::spawn_agent_key_sync`), next to the env list in the policy. Its own
+    /// mutex, so `set_agent_key_policy` (which replaces the env list) never drops them.
+    agent_key_cp_issuers: Mutex<Vec<[u8; 32]>>,
+    /// scimbe/ct-agent#524: per tunnel, the oldest `issued_at` a binding may still carry. The
+    /// control plane raises it when the owner resets the agent key, so a binding for the old
+    /// key stays refused -- also after an Edge restart, which forgets the pin. Replaced as a
+    /// whole by every sync; taken alone, never together with another agent-key lock.
+    agent_key_floors: Mutex<HashMap<RoutingToken, u64>>,
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N15): the
     /// agent-key policy -- default mode, the tunnels on `Enforce`, the file
     /// that set is reloaded from and the accepted issuers. Its own mutex, so a
@@ -1290,6 +1299,8 @@ impl<H: Clone> EdgeState<H> {
             agent_key_log_lines: Counter::default(),
             agent_key_untracked: Counter::default(),
             agent_pins: Mutex::new(HashMap::new()),
+            agent_key_cp_issuers: Mutex::new(Vec::new()),
+            agent_key_floors: Mutex::new(HashMap::new()),
             agent_key_policy: Mutex::new(AgentKeyPolicy::default()),
             agent_key_enforce_proven: AtomicBool::new(false),
             active_tunnels_gauge: AtomicU64::new(0),
@@ -3015,6 +3026,10 @@ impl<H: Clone> EdgeState<H> {
     /// what a proven binding does to `token`'s pin. Only HashMap work;
     /// `registration_lock` is assumed held by the caller.
     fn pin_proven_locked(&self, token: &RoutingToken, proof: &ProvenKey) -> PinOutcome {
+        // scimbe/ct-agent#524: a binding older than the owner's reset never pins anything.
+        if proof.issued_at < self.agent_key_floor_for(token) {
+            return PinOutcome::Rejected(AgentKeyReason::StaleBinding);
+        }
         let mut pins = self.agent_pins.lock_safe();
         let entry = pins.entry(token.clone()).or_default();
         let Some(current) = entry.pin.clone() else {
@@ -3218,7 +3233,65 @@ impl<H: Clone> EdgeState<H> {
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N8) --
     /// the binding issuers the Edge accepts, for the verifying call site.
     pub fn agent_key_issuers(&self) -> Vec<[u8; 32]> {
-        self.agent_key_policy.lock_safe().issuers.clone()
+        let mut all = self.agent_key_policy.lock_safe().issuers.clone();
+        for key in self.agent_key_cp_issuers.lock_safe().iter() {
+            if !all.contains(key) {
+                all.push(*key);
+            }
+        }
+        all
+    }
+
+    /// scimbe/ct-agent#524: the issuers the control plane announced (the current key and the
+    /// previous one while an issuer rotation is rolling out). Replaces the last announcement.
+    pub fn set_agent_key_cp_issuers(&self, issuers: Vec<[u8; 32]>) {
+        *self.agent_key_cp_issuers.lock_safe() = issuers;
+    }
+
+    /// scimbe/ct-agent#524: put the control plane's per-tunnel binding floors in force. A binding
+    /// issued before its tunnel's floor is refused as `stale_binding`; a registration that is
+    /// proven by a pin older than the floor is dropped (returned for the caller to close), so a
+    /// leaked key stops serving as soon as the owner's reset reaches this Edge.
+    pub fn set_agent_key_floors(&self, floors: HashMap<RoutingToken, u64>) -> Vec<H> {
+        let _guard = self.registration_lock.lock_safe();
+        *self.agent_key_floors.lock_safe() = floors.clone();
+        let mut removed: Vec<H> = Vec::new();
+        for (token, floor) in floors {
+            let stale_ids: HashSet<u64> = {
+                let mut pins = self.agent_pins.lock_safe();
+                match pins.get_mut(&token) {
+                    Some(entry) if entry.pin.as_ref().is_some_and(|p| p.issued_at < floor) => {
+                        entry.pin = None;
+                        std::mem::take(&mut entry.proven_ids)
+                    }
+                    _ => continue,
+                }
+            };
+            let mut agents = self.agents.write_safe();
+            let Some(v) = agents.get_mut(&token) else { continue };
+            let before = v.len();
+            for (id, handle) in std::mem::take(v) {
+                if stale_ids.contains(&id) {
+                    removed.push(handle);
+                } else {
+                    v.push((id, handle));
+                }
+            }
+            let evicted = before - v.len();
+            self.total_registrations_gauge.fetch_sub(evicted as u64, Ordering::Relaxed);
+            if v.is_empty() {
+                if evicted > 0 {
+                    self.active_tunnels_gauge.fetch_sub(1, Ordering::Relaxed);
+                }
+                agents.remove(&token);
+            }
+        }
+        removed
+    }
+
+    /// The floor of `token`'s tunnel, `0` when the control plane set none.
+    pub fn agent_key_floor_for(&self, token: &RoutingToken) -> u64 {
+        self.agent_key_floors.lock_safe().get(token).copied().unwrap_or(0)
     }
 
     /// trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N4) --
@@ -4275,6 +4348,75 @@ mod tests {
             Some(10),
             "the pinned Agent keeps the route"
         );
+    }
+
+    #[test]
+    fn a_floor_refuses_older_bindings_also_for_a_fresh_pin_and_drops_the_old_pin_524() {
+        let state = EdgeState::<u32>::new();
+        let t = token(61);
+        state
+            .register_with_candidate_checked(t.clone(), 10, cand(1), AgentKeyMode::Enforce, Some(proof(1, 100)), None)
+            .expect("pinned");
+        // The owner resets the agent key at 150: the live registration under the old pin goes.
+        let removed = state.set_agent_key_floors(HashMap::from([(t.clone(), 150)]));
+        assert_eq!(removed, vec![10], "the registration proven by the old pin is handed back to close");
+        assert_eq!(state.route(&t), None);
+        // The old key's binding is refused -- the pin is gone, so only the floor says no.
+        assert_eq!(
+            state.register_with_candidate_checked(t.clone(), 11, cand(1), AgentKeyMode::Enforce, Some(proof(1, 100)), None),
+            Err(AgentKeyReason::StaleBinding)
+        );
+        // The new key's binding, issued after the reset, is admitted.
+        state
+            .register_with_candidate_checked(t.clone(), 12, cand(2), AgentKeyMode::Enforce, Some(proof(2, 160)), None)
+            .expect("a binding issued after the reset pins");
+        // Another tunnel is not affected, and an empty list lifts the floor.
+        let other = token(62);
+        state
+            .register_with_candidate_checked(other.clone(), 20, cand(3), AgentKeyMode::Enforce, Some(proof(3, 100)), None)
+            .expect("other tunnel");
+        assert!(state.set_agent_key_floors(HashMap::new()).is_empty());
+        assert_eq!(state.agent_key_floor_for(&t), 0);
+    }
+
+    #[test]
+    fn control_plane_issuers_join_the_env_issuers_and_survive_a_policy_set_524() {
+        let state = EdgeState::<u32>::new();
+        state.set_agent_key_policy(AgentKeyMode::Log, HashSet::new(), None, vec![[1u8; 32]]);
+        state.set_agent_key_cp_issuers(vec![[2u8; 32], [1u8; 32]]);
+        assert_eq!(state.agent_key_issuers(), vec![[1u8; 32], [2u8; 32]], "merged, without duplicates");
+        state.set_agent_key_policy(AgentKeyMode::Log, HashSet::new(), None, vec![[3u8; 32]]);
+        assert_eq!(state.agent_key_issuers(), vec![[3u8; 32], [2u8; 32], [1u8; 32]], "a policy reload keeps the announced keys");
+        state.set_agent_key_cp_issuers(Vec::new());
+        assert_eq!(state.agent_key_issuers(), vec![[3u8; 32]]);
+    }
+
+    #[test]
+    fn a_flood_of_made_up_tokens_cannot_keep_a_real_tunnel_from_showing_a_proof_finding_20() {
+        let state = EdgeState::<u32>::new();
+        for i in 0..(AGENT_KEY_MAX_TRACKED as u32 + 50) {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_be_bytes());
+            state.note_agent_key_violation(
+                &RoutingToken(raw),
+                AgentKeyReason::Unproven,
+                AgentKeyAction::Admitted,
+                AgentKeyMode::Log,
+                None,
+            );
+        }
+        assert!(state.agent_key_untracked_total() > 0, "the map really was full");
+        let real = RoutingToken([0xee; 32]);
+        state.note_agent_key_proven(&real);
+        assert_eq!(state.agent_key_proofs_admitted_for(&agent_key_token_hash(&real)), 1, "the proof is counted");
+        assert!(state.agent_key_ready_for_enforce(&agent_key_token_hash(&real)));
+        // A tunnel that has proven something is never the one dropped to make room.
+        for i in 0..(AGENT_KEY_MAX_TRACKED as u32 + 50) {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&(i + 10_000).to_be_bytes());
+            state.note_agent_key_proven(&RoutingToken(raw));
+        }
+        assert_eq!(state.agent_key_proofs_admitted_for(&agent_key_token_hash(&real)), 1);
     }
 
     #[test]

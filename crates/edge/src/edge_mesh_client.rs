@@ -330,6 +330,113 @@ pub async fn fetch_revoked_tokens(cp_url: &str, admin_token: &[u8; 32]) -> Revoc
     RevocationFetch::Answered(body.tokens.into_iter().filter_map(|t| hex_decode_32(&t)).collect())
 }
 
+/// scimbe/ct-agent#524: what the control plane tells an Edge about agent-key bindings --
+/// the issuer keys it signs with (the current one and, while a rotation rolls out, the
+/// previous one) and, per tunnel, the floor below which no binding is accepted any more
+/// (raised when the owner resets the tunnel's agent key).
+#[derive(Deserialize)]
+struct AgentKeyStateResp {
+    issuers: Vec<String>,
+    floors: Vec<AgentKeyFloorEntry>,
+}
+
+#[derive(Deserialize)]
+struct AgentKeyFloorEntry {
+    token: String,
+    floor: u64,
+}
+
+/// What one [`sync_agent_key_state`] attempt did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentKeySync {
+    /// Applied: this many issuer keys and floors are now in force; `closed` registrations of a
+    /// reset key were dropped.
+    Applied { issuers: usize, floors: usize, closed: usize },
+    /// The control plane does not offer the endpoint (an older one). Nothing changed.
+    NotOffered,
+    /// Could not be fetched or read. Nothing changed: the state in force stays.
+    Unavailable(String),
+}
+
+/// Fetch the agent-key state once and put it in force on `state`.
+pub async fn sync_agent_key_state(
+    cp_url: &str,
+    admin_token: &[u8; 32],
+    state: &crate::state::EdgeState<quinn::Connection>,
+) -> AgentKeySync {
+    let url = format!("{}/internal/agent-key/state", cp_url.trim_end_matches('/'));
+    let resp = match SHARED_CLIENT.get(&url).header("x-ct-admin-token", hex(admin_token)).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => return AgentKeySync::NotOffered,
+        Ok(r) => return AgentKeySync::Unavailable(format!("control plane answered {}", r.status())),
+        Err(e) => return AgentKeySync::Unavailable(format!("control plane unreachable: {e}")),
+    };
+    let body: AgentKeyStateResp = match resp.json().await {
+        Ok(b) => b,
+        Err(e) => return AgentKeySync::Unavailable(format!("answer unreadable: {e}")),
+    };
+    let issuers: Vec<[u8; 32]> = body.issuers.iter().filter_map(|k| hex_decode_32(k)).collect();
+    let floors: std::collections::HashMap<ct_common::RoutingToken, u64> = body
+        .floors
+        .iter()
+        .filter_map(|f| hex_decode_32(&f.token).map(|t| (ct_common::RoutingToken(t), f.floor)))
+        .collect();
+    let (n_issuers, n_floors) = (issuers.len(), floors.len());
+    state.set_agent_key_cp_issuers(issuers);
+    let removed = state.set_agent_key_floors(floors);
+    let closed = removed.len();
+    for conn in removed {
+        conn.close(0u32.into(), b"agent key reset");
+    }
+    AgentKeySync::Applied { issuers: n_issuers, floors: n_floors, closed }
+}
+
+/// How often the Edge asks the control plane again. A reset reaches a running Edge within
+/// this; an Edge restart reads it at boot ([`sync_agent_key_state`] awaited there).
+pub const AGENT_KEY_SYNC_EVERY: Duration = Duration::from_secs(30);
+
+/// Keep the agent-key state fresh. Fail-soft like every call in this module: an unreachable
+/// control plane leaves the state in force as it was (bindings keep verifying locally, which is
+/// the point of a multi-day lifetime), and an older one that has no endpoint is asked rarely.
+pub fn spawn_agent_key_sync(
+    cp_url: String,
+    admin_token: [u8; 32],
+    state: std::sync::Arc<crate::state::EdgeState<quinn::Connection>>,
+) {
+    tokio::spawn(async move {
+        let mut last_failure: Option<String> = None;
+        let mut announced_not_offered = false;
+        loop {
+            let wait = match sync_agent_key_state(&cp_url, &admin_token, &state).await {
+                AgentKeySync::Applied { closed, .. } => {
+                    if last_failure.take().is_some() {
+                        eprintln!("ct-edge: agent-key state from the control plane is available again");
+                    }
+                    if closed > 0 {
+                        eprintln!("ct-edge: agent-key reset: closed {closed} registration(s) of a replaced key");
+                    }
+                    AGENT_KEY_SYNC_EVERY
+                }
+                AgentKeySync::NotOffered => {
+                    if !announced_not_offered {
+                        announced_not_offered = true;
+                        eprintln!("ct-edge: the control plane offers no agent-key state (older version); only CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS applies");
+                    }
+                    Duration::from_secs(600)
+                }
+                AgentKeySync::Unavailable(why) => {
+                    if last_failure.as_deref() != Some(why.as_str()) {
+                        eprintln!("ct-edge: agent-key state not fetched ({why}); keeping what is in force");
+                        last_failure = Some(why);
+                    }
+                    AGENT_KEY_SYNC_EVERY
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+}
+
 /// Announce this edge (`id`, reachable at `peer_addr`) to the control plane's
 /// mesh registry. Fail-soft: a failure is silent (no panic, no log spam on a
 /// tight retry loop) — the next heartbeat tick tries again.
