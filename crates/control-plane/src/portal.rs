@@ -1222,6 +1222,15 @@ pub(crate) fn valid_email(s: &str) -> bool {
     }
 }
 
+/// Serialise `v` as JSON for embedding inside a `<script>` element: `<` (which
+/// could close the element or open a comment) and the line separators U+2028 /
+/// U+2029 (a syntax error in older script engines) are written as `\uXXXX`
+/// escapes, which any JSON/JS parser reads back as the same characters.
+pub(crate) fn json_for_script<T: serde::Serialize + ?Sized>(v: &T) -> String {
+    let json = serde_json::to_string(v).unwrap_or_else(|_| "null".to_string());
+    json.replace('<', "\\u003c").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+}
+
 /// The customer portal shell (logged-out state): a self-contained, CSP-safe HTML
 /// page offering real "Continue with Google/GitHub" buttons (via Keycloak's
 /// `kc_idp_hint`, #portal-idp-hint), each shown only when actually enabled+configured

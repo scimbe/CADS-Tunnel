@@ -2636,7 +2636,7 @@ fn admin_domains_page_html(
     if let Some(z) = platform_zone {
         known_zones.push(z);
     }
-    let known_zones_json = serde_json::to_string(&known_zones).unwrap_or_else(|_| "[]".to_string());
+    let known_zones_json = crate::portal::json_for_script(&known_zones);
 
     let body = format!(
         r#"<h1>Domains</h1>
@@ -3885,17 +3885,19 @@ git-ignored file, created directly on the server from your own local copy of the
     let fmt_cents = |c: u32| crate::pricing::gross_price_label(c, cfg.vat_mode);
     let cell = |v: Option<String>| v.unwrap_or_else(|| r#"<span class="help">-</span>"#.to_string());
 
-    let mut plans_js = String::from("[");
+    let mut plans: Vec<serde_json::Value> = Vec::new();
     let mut cols = String::new();
     // Free is always the first column -- it's not an Option<PaidTier>, it always exists.
     cols.push_str(&format!(
         r#"<th>Free</th>"#
     ));
-    plans_js.push_str(&format!(
-        r#"{{"name":"Free","price":"0 €/month","credits":"-","tunnels":{tunnels},"relay":"{relay} GB/month"}},"#,
-        tunnels = cfg.free.tunnels.map(|t| t.to_string()).unwrap_or_else(|| "-".to_string()),
-        relay = cfg.free.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string()),
-    ));
+    plans.push(serde_json::json!({
+        "name": "Free",
+        "price": "0 €/month",
+        "credits": "-",
+        "tunnels": cfg.free.tunnels.map(|t| t.to_string()).unwrap_or_else(|| "-".to_string()),
+        "relay": format!("{} GB/month", cfg.free.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string())),
+    }));
     let tiers: [(&str, &Option<crate::pricing::PaidTier>); 4] =
         [("Starter", &cfg.starter), ("Medium", &cfg.medium), ("Pro", &cfg.pro), ("Business", &cfg.business)];
     for (name, tier) in tiers {
@@ -3906,16 +3908,17 @@ git-ignored file, created directly on the server from your own local copy of the
             (None, Some(note)) => escape(note),
             (None, None) => "-".to_string(),
         };
-        plans_js.push_str(&format!(
-            r#"{{"name":"{name}","price":"{price}","credits":"{credits}","tunnels":"{tunnels}","relay":"{relay} GB/month"}},"#,
-            name = escape(name),
-            price = price.replace('"', "&quot;"),
-            credits = t.credits.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string()),
-            tunnels = t.tunnels.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string()),
-            relay = t.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string()),
-        ));
+        // `name`/`price` reach the page through `innerHTML`, so they stay HTML-escaped (the
+        // note already is); the JSON encoding itself is done by serde_json.
+        plans.push(serde_json::json!({
+            "name": escape(name),
+            "price": price.replace('"', "&quot;"),
+            "credits": t.credits.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string()),
+            "tunnels": t.tunnels.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string()),
+            "relay": format!("{} GB/month", t.relay_free_gb.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string())),
+        }));
     }
-    plans_js.push(']');
+    let plans_js = crate::portal::json_for_script(&plans);
 
     let mut rows = String::new();
     rows.push_str(&format!(
@@ -17232,5 +17235,61 @@ mod tests {
         assert_eq!(channels.allowlist_list(&ch, "alice").unwrap().unwrap(), vec!["..".to_string()], "only the unaddressable row remains, still listed");
         let (_s, html) = get(&app, &format!("/portal/channels/{ch_hex}/manage"), Some("alice")).await;
         assert!(html.contains("<span class=\"v\">..</span>"));
+    }
+
+    // ---- Inline JSON inside <script>, and the admin dashboard's innerHTML.
+
+    fn admin_session() -> crate::admin_identity::AdminSession {
+        crate::admin_identity::AdminSession { email: "admin@example.test".to_string(), is_super_admin: false }
+    }
+
+    /// The `{prefix}...;` JSON literal assigned in an inline script, parsed back.
+    fn script_json(html: &str, prefix: &str) -> (String, serde_json::Value) {
+        let start = html.find(prefix).unwrap_or_else(|| panic!("{prefix} missing")) + prefix.len();
+        let raw = html[start..].split(";\n").next().unwrap().to_string();
+        let v = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("not valid JSON ({e}): {raw}"));
+        (raw, v)
+    }
+
+    #[test]
+    fn known_zones_json_cannot_close_the_script_element() {
+        let zones = vec![
+            crate::storage::ManagedDomainRow { zone: "</script><img src=x onerror=alert(1)>".to_string(), added_by: None, added_at: 1, status: "active".to_string() },
+            crate::storage::ManagedDomainRow { zone: "a\u{2028}b\u{2029}c.example".to_string(), added_by: None, added_at: 1, status: "active".to_string() },
+        ];
+        let html = admin_domains_page_html(&admin_session(), &zones, &[], &[], Some("<!--platform"));
+        let (raw, v) = script_json(&html, "var CT_KNOWN_ZONES = ");
+        assert!(!raw.contains('<') && !raw.contains('\u{2028}') && !raw.contains('\u{2029}'), "{raw}");
+        assert_eq!(
+            v,
+            serde_json::json!(["</script><img src=x onerror=alert(1)>", "a\u{2028}b\u{2029}c.example", "<!--platform"]),
+            "the escapes read back as the original characters"
+        );
+    }
+
+    #[test]
+    fn pricing_plans_literal_is_valid_json_for_awkward_values() {
+        let cfg = crate::pricing::PricingConfig {
+            // No free-tier tunnel limit configured: used to render a bare `-` (a script syntax error).
+            business: Some(crate::pricing::PaidTier {
+                name: "Business",
+                price_cents: None,
+                credits: None,
+                tunnels: None,
+                relay_free_gb: None,
+                note: Some("back\\slash \"quoted\" </script> \u{2028} end".to_string()),
+                paddle_price_id: None,
+            }),
+            ..Default::default()
+        };
+        let html = admin_pricing_preview_page_html(&admin_session(), &cfg);
+        let (raw, v) = script_json(&html, "var PLANS = ");
+        assert!(!raw.contains('<') && !raw.contains('\u{2028}'), "{raw}");
+        let plans = v.as_array().unwrap();
+        assert_eq!(plans.len(), 2, "Free and Business: {raw}");
+        assert_eq!(plans[0]["tunnels"], "-");
+        // Rendered through innerHTML, so the note stays HTML-escaped exactly as before.
+        let price = plans[1]["price"].as_str().unwrap();
+        assert!(price.contains("back\\slash") && price.contains("&lt;/script&gt;"), "{price}");
     }
 }
