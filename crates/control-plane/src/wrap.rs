@@ -3702,9 +3702,10 @@ mod tests {
         // The same read-then-write transaction every owner route runs, 2000 times.
         let mut failed = Vec::new();
         for i in 0..2_000u64 {
+            let t0 = std::time::Instant::now();
             let outcome = fx.channels.wrap_withdraw_invitation(&fx.channel(), "alice", &commit, 3_000 + i);
             if !matches!(outcome, Ok(Some(true))) {
-                failed.push(format!("write {i}: {outcome:?}"));
+                failed.push(format!("write {i} after {:?}: {outcome:?}", t0.elapsed()));
             }
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

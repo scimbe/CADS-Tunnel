@@ -1594,8 +1594,14 @@ fn the_sweep_creates_nothing_and_needs_no_mailbox_file() {
 /// previous version can be run against it (`rollback_probe`, outside this commit).
 #[tokio::test]
 async fn a_database_used_with_the_switch_on_still_works_without_the_module() {
-    let dir = std::env::temp_dir();
-    let path = dir.join("ct-topo-v2-rollback.db").to_string_lossy().into_owned();
+    // A fixed name only where a rollback probe asked for the file (it names the directory);
+    // otherwise the file is this process's own, so that two runs on one host never share it.
+    let (dir, keep) = match std::env::var("PROBE_DIR") {
+        Ok(d) => (std::path::PathBuf::from(d), true),
+        Err(_) => (std::env::temp_dir(), false),
+    };
+    let name = if keep { "ct-topo-v2-rollback.db".to_string() } else { format!("ct-topo-v2-rollback-{}.db", std::process::id()) };
+    let path = dir.join(name).to_string_lossy().into_owned();
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{path}{suffix}"));
     }
@@ -1633,7 +1639,13 @@ async fn a_database_used_with_the_switch_on_still_works_without_the_module() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
     assert_eq!(ok, "ok");
-    std::fs::write(format!("{path}.ids"), format!("{} {}\n", hx(&channel), hx(&holder))).unwrap();
+    if keep {
+        std::fs::write(format!("{path}.ids"), format!("{} {}\n", hx(&channel), hx(&holder))).unwrap();
+    } else {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
 }
 
 // ------------------------------------------------------------------------ the review's attacks

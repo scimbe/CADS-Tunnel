@@ -11568,15 +11568,16 @@ mod tests {
         // #1180: the deterministic lock behind the two tests above. Every transaction in
         // this file is opened IMMEDIATE (through `write_tx`, or explicitly); a plain
         // deferred `transaction()` call -- the shape that raced -- must not come back.
-        let source = include_str!("storage.rs");
         let needle = [".transaction", "()"].concat();
-        let offending: Vec<(usize, &str)> = source
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| l.contains(&needle))
-            .map(|(i, l)| (i + 1, l.trim()))
+        // The stores that share the main database file (`edge_mesh.rs` too: #1180 missed it).
+        let offending: Vec<(String, usize, &str)> = [("storage.rs", include_str!("storage.rs")), ("edge_mesh.rs", include_str!("edge_mesh.rs"))]
+            .into_iter()
+            .flat_map(|(name, source)| {
+                let needle = needle.clone();
+                source.lines().enumerate().filter(move |(_, l)| l.contains(&needle)).map(move |(i, l)| (name.to_string(), i + 1, l.trim()))
+            })
             .collect();
-        assert!(offending.is_empty(), "deferred transactions in storage.rs, use write_tx: {offending:?}");
+        assert!(offending.is_empty(), "deferred transactions, use write_tx: {offending:?}");
     }
 
     /// A unique temp DB path (no wall-clock / process helpers needed).
