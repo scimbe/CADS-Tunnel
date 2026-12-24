@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# run-all.sh: one command for the whole topology end-to-end check: setup, scenarios, table, clean-up.
+#   run-all.sh [--build] [--only "s01 s02"] [--keep]
+# Environment: E2E (work dir, default ~/scratch/topo/e2e) holding bin/ with ct-control-plane, ct-edge, ct-client, ct-agent;
+#              --build builds them first (CT_SRC / AGENT_SRC = source trees, copied by the caller into $E2E/ct-src and $E2E/ag-src).
+# Exit status: 0 when every scenario that decides PASS/FAIL says PASS, 1 otherwise. Only containers and networks named topo-e2e-* are touched.
+set -u
+E2E=${E2E:-$HOME/scratch/topo/e2e}; HERE=$(cd "$(dirname "$0")" && pwd)
+ONLY="s01 s02 s03:normal s03:withheld s04:expired s05:short s05:long s06 s07 s08 s09 s10"; BUILD=0; KEEP=0
+while [ $# -gt 0 ]; do case $1 in --build) BUILD=1;; --keep) KEEP=1;; --only) ONLY=$2; shift;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
+export BIN_DIR=$E2E/bin RUN_DIR=$E2E/run RUN=$E2E/run
+# the scripts and the lab are mounted from a copy so a running lab never sees a half-edited file
+rm -rf "$E2E/repo/scripts/topology-lab"; mkdir -p "$E2E/repo/scripts/topology-lab"; cp -R "$HERE" "$E2E/repo/scripts/topology-lab/e2e"
+# the lab mounts the CP-side test helpers too, when the repo has them
+[ -d "$HERE/../../ct-wrap-e2e" ] && { mkdir -p "$E2E/repo/scripts"; cp -R "$HERE/../../ct-wrap-e2e" "$E2E/repo/scripts/" 2>/dev/null; }
+export REPO_DIR=$E2E/repo
+S=$E2E/repo/scripts/topology-lab/e2e; OUT=$E2E/results; rm -rf "$OUT"; mkdir -p "$OUT"
+if [ $BUILD = 1 ]; then
+  bash "$S/build.sh" ct-src ct build --release -p ct-control-plane -p ct-edge --features ct-wrap || exit 3
+  bash "$S/build.sh" ag-src ag build --release -p ct-agent || exit 3
+  for b in ct-control-plane ct-edge; do cp "$E2E/target/ct/release/$b" "$BIN_DIR/$b"; done; cp "$E2E/target/ag/release/ct-agent" "$BIN_DIR/ct-agent"
+fi
+for b in ct-control-plane ct-edge ct-agent ct-client; do [ -x "$BIN_DIR/$b" ] || { echo "missing $BIN_DIR/$b (use --build)" >&2; exit 3; }; done
+for item in $ONLY; do
+  n=${item%%:*}; arg=""; [ "$n" != "$item" ] && arg=${item#*:}
+  # s05 and s04 take a mode as first argument; the name of the result file carries it
+  bash "$S/reset.sh" >/dev/null 2>&1 || { echo "$item: lab did not come up" >&2; continue; }
+  timeout 1800 python3 "$S/$n.py" $arg > "$OUT/$n${arg:+-$arg}.out" 2>&1
+  cp "$RUN/results.json" "$OUT/$n${arg:+-$arg}.json" 2>/dev/null
+done
+python3 "$S/table.py" "$OUT"; RC=$?
+[ $KEEP = 1 ] || bash "$S/lab.sh" down >/dev/null 2>&1
+exit $RC
