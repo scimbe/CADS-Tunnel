@@ -17,6 +17,8 @@ pub mod acme_ca;
 /// Signed agent-binding v1: ties a join/routing token to both a tunnel and an agent
 /// public key, closing the gap where `credential::Credential` binds only a tenant.
 pub mod agent_binding;
+/// The client's source address on the edge-to-control-plane hop (PROXY v2 + MAC).
+pub mod client_addr;
 pub mod channel;
 /// Native-only (see this module's own doc comment for why): needs `quinn`/`rustls`, which
 /// this crate does not pull in for the wasm32 build (the browser channel-claim page).

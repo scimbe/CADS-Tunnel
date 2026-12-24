@@ -2403,6 +2403,18 @@ fn an_ipv6_host_is_one_client_and_a_mapped_address_is_its_ipv4() {
     assert_eq!(a("::ffff:192.0.2.7"), a("192.0.2.7"));
 }
 
+#[test]
+fn a_request_without_a_verified_frame_never_shares_a_framed_clients_budget() {
+    let framed = std::net::SocketAddr::new("203.0.113.9".parse().unwrap(), 0);
+    let socket = std::net::SocketAddr::new("203.0.113.9".parse().unwrap(), 41000);
+    // Feature on: the frame's address and a socket's own peer are different buckets.
+    assert_eq!(bucket_key(Some(framed), true), "203.0.113.9");
+    assert_eq!(bucket_key(Some(socket), true), "unframed:203.0.113.9");
+    assert_eq!(bucket_key(None, true), "unframed:unknown");
+    // Feature off (test setups with the peer variable): as before.
+    assert_eq!(bucket_key(Some(socket), false), "203.0.113.9");
+}
+
 #[tokio::test]
 async fn only_the_current_issuer_stages_and_a_slice_belongs_to_the_key_that_staged_it() {
     let mut fx = Fx::new();
@@ -2436,9 +2448,10 @@ async fn only_the_current_issuer_stages_and_a_slice_belongs_to_the_key_that_stag
 
 #[test]
 fn the_module_does_not_start_on_without_a_client_address_it_can_trust() {
-    assert!(client_address_configured(true, false).is_err());
-    assert!(client_address_configured(true, true).is_ok(), "the explicit test variable");
-    assert!(client_address_configured(false, false).is_ok(), "switched off, nothing to refuse");
+    assert!(client_address_configured(true, false, false).is_err());
+    assert!(client_address_configured(true, true, false).is_ok(), "the explicit test variable");
+    assert!(client_address_configured(true, false, true).is_ok(), "a configured CT_CP_CLIENT_ADDR");
+    assert!(client_address_configured(false, false, false).is_ok(), "switched off, nothing to refuse");
 }
 
 // ------------------------------------------------------------------------ reads of members

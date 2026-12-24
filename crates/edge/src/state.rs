@@ -975,6 +975,10 @@ pub struct EdgeState<H> {
     /// `CT_EDGE_AUDIT_LOG_PATH`), the default until step 6 wires the compose/env
     /// plumbing -- see `audit_log.rs`'s module doc for scope/rationale.
     audit_log: Mutex<Option<std::sync::Arc<crate::audit_log::SqliteAuditLog>>>,
+    /// The client's source address toward the control plane's front-door upstreams
+    /// (`CT_EDGE_CLIENT_ADDR_TO_CP`, off by default). Set once at start; empty means the edge
+    /// connects to every upstream exactly as before.
+    client_addr_emit: std::sync::OnceLock<std::sync::Arc<crate::client_addr::ClientAddrEmit>>,
     /// Hostname-ownership authorization (#23 BP4b). `None` = not required (legacy
     /// binds allowed, subject to BP4a takeover-safety). `Some(map)` = required:
     /// a hostname may only be bound by the token the control plane authorized for
@@ -1294,6 +1298,7 @@ impl<H: Clone> EdgeState<H> {
             admin_token: Mutex::new(None),
             admin_token_previous: Mutex::new(None),
             audit_log: Mutex::new(None),
+            client_addr_emit: std::sync::OnceLock::new(),
             host_auth: RwLock::new(None),
             gelb_hosts: RwLock::new(HashSet::new()),
             access_policies: RwLock::new(HashMap::new()),
@@ -2904,6 +2909,16 @@ impl<H: Clone> EdgeState<H> {
     /// `CT_EDGE_AUDIT_LOG_PATH` at startup once step 6 wires it.
     pub fn set_audit_log(&self, log: std::sync::Arc<crate::audit_log::SqliteAuditLog>) {
         *self.audit_log.lock_safe() = Some(log);
+    }
+
+    /// Arm the client-address frame toward the control plane's upstreams (once, at start).
+    pub fn set_client_addr_emit(&self, emit: std::sync::Arc<crate::client_addr::ClientAddrEmit>) {
+        let _ = self.client_addr_emit.set(emit);
+    }
+
+    /// The client-address frame writer, when the operator turned the feature on.
+    pub fn client_addr_emit(&self) -> Option<&std::sync::Arc<crate::client_addr::ClientAddrEmit>> {
+        self.client_addr_emit.get()
     }
 
     /// The configured audit log, if any (#603).

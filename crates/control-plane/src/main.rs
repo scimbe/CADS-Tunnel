@@ -454,6 +454,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("ct-control-plane: listening on {listen}, db={db}");
+    let client_addr = ct_control_plane::client_addr::setup(
+        std::env::var("CT_CP_CLIENT_ADDR").ok().as_deref(),
+        ct_control_plane::service::edge_admin_token_from_env().ok().flatten(),
+        ct_control_plane::key_rotation::previous_admin_token_copy(),
+    );
+    eprintln!("{}", client_addr.startup_line());
     // Serve with connection info so the per-IP unauthenticated-writer rate limit
     // (#87 SEC87b-rl) can key on the client address.
     //
@@ -493,20 +499,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ct_control_plane::retention::RetentionLoopConfig { db_path: db.clone() },
         shutdown_fired.clone(),
     ));
-    let with_shutdown = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    });
-    // axum 0.7's `Serve`/`WithGracefulShutdown` only implement `IntoFuture`, not `Future`
-    // directly (their `IntoFuture::IntoFuture` associated type is a crate-private,
-    // unnameable wrapper) -- so a raw value can't be passed generically as `impl Future`
-    // without first driving it through a real `.await` point. Wrapping it in this async
-    // block does exactly that: the block itself is a genuine, nameable-as-`impl Future` type.
-    let serve_fut = async move { with_shutdown.await };
+    // The client's address from the edge's front door (`CT_CP_CLIENT_ADDR`, off by default):
+    // when on, the accept loop reads the PROXY v2 frame the edge writes first; when off, the
+    // serve below is the one this process always had.
+    let serve_fut: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>> = match client_addr {
+        ct_control_plane::client_addr::Setup::On { .. } => Box::pin(ct_control_plane::client_addr::serve(
+            listener,
+            app,
+            // `Setup::On` exists only with a valid current token; the previous one is looked up at
+            // every connection, as the other places that verify the admin token do.
+            ct_control_plane::client_addr::KeySource::following_rotation(
+                ct_control_plane::service::edge_admin_token_from_env().ok().flatten().unwrap_or([0u8; 32]),
+            ),
+            async move {
+                shutdown_signal().await;
+                let _ = shutdown_tx.send(true);
+            },
+        )),
+        ct_control_plane::client_addr::Setup::Off { .. } => {
+            let with_shutdown = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                let _ = shutdown_tx.send(true);
+            });
+            // axum 0.7's `Serve`/`WithGracefulShutdown` only implement `IntoFuture`, not `Future`
+            // directly (their `IntoFuture::IntoFuture` associated type is a crate-private,
+            // unnameable wrapper) -- so a raw value can't be passed generically as `impl Future`
+            // without first driving it through a real `.await` point. Wrapping it in this async
+            // block does exactly that: the block itself is a genuine, nameable-as-`impl Future` type.
+            Box::pin(async move { with_shutdown.await })
+        }
+    };
     serve_with_bounded_grace(serve_fut, shutdown_fired, shutdown_grace()).await?;
     Ok(())
 }

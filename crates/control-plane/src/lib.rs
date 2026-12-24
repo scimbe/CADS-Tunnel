@@ -19,6 +19,7 @@ pub mod admin_identity;
 pub mod audit_log;
 pub mod billing;
 pub mod cert_issuer;
+pub mod client_addr;
 pub mod cert_status;
 pub mod client;
 pub mod agent_challenges;

@@ -235,7 +235,8 @@ browser login. A follow-up should add a Keycloak k8s Deployment (mirroring
 | `CT_PORTAL_SESSION_KEY_PREVIOUS` | control plane | #862: the OLD session key during a rotation, accepted for verifying existing cookies only, never used to sign. Unset/empty/equal to the current key = no rotation; set without `CT_PORTAL_SESSION_KEY` refuses startup. See "Rotating the shared secrets without downtime" |
 | `CT_CP_EDGE_ADMIN_TOKEN_PREVIOUS` / `CT_EDGE_ADMIN_TOKEN_PREVIOUS` | control plane / edge | #862: the OLD 64-hex admin token during a rotation, accepted for verification only, never sent. Unset/empty/equal to the current token = no rotation; malformed, or set without a valid current token, refuses startup. Compose maps `CT_EDGE_ADMIN_TOKEN_PREVIOUS` onto both |
 | `CT_ADMIN_SUPER_EMAIL` | control plane | ADR-0025 — the one Google account allowed to reach the admin console and manage other admins. **Required, fail-closed**: the process refuses to start without it, same posture as `CT_EDGE_ADMIN_TOKEN` — unlike most vars in this table, there is no "unset ⇒ feature off" option here |
-| `CT_CP_UNAUTH_WRITE_PER_MIN` | control plane | **opt-in** per-IP rate cap on the unauthenticated DB-writer endpoints, bounding disk-DoS from a single address (#87); positive integer ⇒ on, unset ⇒ off |
+| `CT_CP_UNAUTH_WRITE_PER_MIN` | control plane | **opt-in** per-IP rate cap on the unauthenticated DB-writer endpoints, bounding disk-DoS from a single address (#87); positive integer ⇒ on, unset ⇒ off. The address is the client's when [the edge hands it over](#the-client-address-toward-the-control-plane), else the edge's (then it is one bucket for everybody); IPv6 counts per /64. Size it for the largest network behind one address, not for one user: `600` fits a university network of a few hundred users |
+| `CT_CP_CLIENT_ADDR` / `CT_EDGE_CLIENT_ADDR_TO_CP` | control plane / edge | the client's source address on the edge → control-plane hop, **off by default** (`proxy-v2`, also `1`/`on`/`true` ⇒ on; `0`/`off`/`false`/unset ⇒ off; anything else is treated as off and logged). See [the client address toward the control plane](#the-client-address-toward-the-control-plane) |
 | `CT_CP_EDGE_ADMIN_TOKEN` | control plane | **required for multi-edge** 64-hex shared admin token. **Unset ⇒ the edge-mesh routes `/internal/edges/*` are not mounted at all (404) and the control plane logs `ERROR #934` at startup (#934)**; it gates the machine/operator writer endpoints (`/enroll/issue`, `/registry/register`, `POST /registry/agents`, `/accounts/open`, `/payment/intent`, `/billing/issue`, `/bootstrap/mint`) (#87/#90/#161); unset ⇒ those routes stay open (dev/back-compat). Reads, customer `/me/*`, and the portal are unaffected. The front-door overlay sets it from `CT_EDGE_ADMIN_TOKEN`, so the edge and control plane share one value |
 | `CT_BRIDGE_HOLDER_KEY` / `CT_BRIDGE_NOISE_KEY` | control plane | Agent-bridges-v2 — this deployment's own shared identity for dialing a tunnel owner's agent (over the platform's own channel broker) on their behalf, from the portal's "Agent bridges" page. 64 hex chars each (`openssl rand -hex 32` twice). **Optional, graceful** — unlike `CT_ADMIN_SUPER_EMAIL` above, unset or malformed just disables the dialer (the two Agent-bridges portal routes 503 clearly); it does **not** stop the process from booting |
 | `CT_CP_AGENT_BINDING_ISSUER_KEY` / `CT_CP_AGENT_BINDING_ISSUER_PUBKEY_PREVIOUS` | control plane | scimbe/ct-agent#524 — the key that signs agent-key bindings (64 hex, `openssl rand -hex 32`; lives in `.env` and so in the backup snapshot with every other key). **Optional, graceful**: unset ⇒ the enrolment endpoints (`/agent-key/*`) are not mounted and agents keep registering as before. Edges with `CT_EDGE_CP_URL` fetch the public key and the per-tunnel reset floors from `/internal/agent-key/state` (every 30 s and at boot), so no edge restart is needed; `CT_EDGE_AGENT_BINDING_ISSUER_PUBKEYS` still works and is merged. To rotate the issuer key: set `…_PUBKEY_PREVIOUS` to the old public key, replace `…_KEY`, restart the control plane, remove the previous key after 14 days (the binding lifetime). Nothing is enforced until a tunnel is on the edge's enforce list (`CT_EDGE_AGENT_KEY_ENFORCE_FILE`); the default stays `log`. The owner's reset is on the tunnel's "Agent key" page and is audited as `agent_key_reset` `CT_CP_AGENT_BINDING_LIFETIME_SECS` (optional, 60 s to 30 days, default 14 days; agents renew at five sevenths of it) sets how long a binding lives. Edge side: `CT_EDGE_AGENT_KEY_STATE_FILE` (optional, a path on the edge's persistent volume) keeps the last issuer keys and floors the edge fetched, so an edge restart while the control plane is down does not lose them; the note key is pinned on first contact in `<file>.pin`, and `CT_EDGE_AGENT_KEY_ACCEPT_DB` (`<database id>:<note key>`, hex) is how an operator accepts a control plane rebuilt on purpose (see "After a restore: agent keys"). |
@@ -480,6 +481,108 @@ edge (it uses the URL forms). A new control plane against an older edge falls ba
 `revoke` and `tunnel-status` (logged once: `falling back to the token-in-URL form`); the history and
 receipts cards stay empty (fail open) until the edge is updated, because those routes answer 404 for
 "store disabled" too and a 404 cannot be taken for "old edge".
+
+### The client address toward the control plane
+
+Behind the edge's `:443` front door the control plane sees the edge as the peer of every
+request, so every per-address limit in it (`CT_CP_UNAUTH_WRITE_PER_MIN`, the agent-key
+enrolment limit) is one bucket for the whole internet and one client
+can lock out all others. With the two switches below the edge writes the client's source address
+as one PROXY protocol v2 frame at the start of its connection to the control plane, authenticated
+with a key derived from the admin token the two already share (`CT_EDGE_ADMIN_TOKEN` =
+`CT_CP_EDGE_ADMIN_TOKEN`; the MAC key is the HMAC of a label of its own under that token, never the
+token itself). The control plane follows a token rotation as its other verifiers do: the current
+token and the previous one it holds are both accepted, looked up at every connection, so a
+rotation needs no restart of the frame reader. The edge, like all its settings, reads its token at start.
+Nothing else changes on the hop: keep-alive, WebSocket upgrades, long polls and the idle timeout
+are untouched. A client cannot write the frame (the edge writes it first) and a header it sends
+(`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) is not read as an address anywhere.
+
+**What the frame protects against, and what it does not.** The MAC keeps out everything that cannot
+read the edge → control-plane hop: a client, a sibling container that merely reaches the port,
+loopback. The hop is plain HTTP and the edge's other calls on it carry the admin token as a bearer, so
+whoever *can* read it (root on that host or node, a workload with raw-socket rights in that network
+namespace, whoever runs the network in between) reads the token, derives the key and can write frames
+for any address, not just replay one it saw. Time or connection binding would not change that. The
+damage is bounded because the address is only a rate-limit key: such a party can spend another
+address's budget or hide among many; it reaches no account and no tunnel. If that party is in your
+threat model, carry the hop over TLS or an overlay -- that protects the token too.
+
+**Off means off in the control plane too.** Without `CT_CP_CLIENT_ADDR`, `GET /client-addr/probe` is a
+404, and every per-address limit counts the connection's address, at the limit it always had (300 a
+minute for `/agent-key/*`). The larger limits apply only to client addresses that arrived in a verified
+frame: 1500 a minute per IPv4 address or IPv6 /64, and 16 times that per IPv6 /48 (a /48 holds
+65,536 /64s), in bounded tables; when a table is full of sources over their limit, new sources share
+one counted bucket rather than pass uncounted.
+
+**Only** the Portal host and the admin console host get it. Never the Keycloak host, the MASQUE
+proxy, a tunnel origin, a mesh-relay peer or the relay gate.
+
+**Switch on** (both off by default; order matters only for the first step):
+
+1. Control plane: `CT_CP_CLIENT_ADDR=proxy-v2`, restart. Log: `client address from the edge: ON`.
+   It now accepts frames and still serves everything without one exactly as before.
+2. Edge: `CT_EDGE_CLIENT_ADDR_TO_CP=proxy-v2`, restart. Log: `client address toward the control
+   plane: ON for N control-plane host(s)`, then `confirmed, the upstream reads the frame`.
+3. Check: `GET /status` on the control plane shows `client_addr_enabled: true` and
+   `client_addr_framed` rising with traffic. `client_addr_ignored` rising while `client_addr_framed`
+   stays at zero means the two admin tokens differ.
+
+**Switch off / roll back**: unset the variable and restart, either side, in either order. The
+edge does not send blind: every 10 s (and once before it opens `:443`) it sends the control plane
+a probe frame for the unspecified address and asks `GET /client-addr/probe` what address it saw.
+It writes frames only while the last answer was the one in the frame: not before the first answer,
+not while the control plane is unreachable at start. An older control plane, a
+rolled-back one, one with the feature off and one with another secret all fail the probe; the edge
+then logs `SUSPENDED` and connects exactly as before, and logs `RESUMED` when the probe passes
+again. Only an *answer* counts: `400`/`404`, or a `200` that does not carry the address, means "answers
+but does not understand". No answer at all (refused, reset, silent close, a `5xx`/`429`) is not
+evidence about the frame -- a control plane restarting under load looks exactly like that -- so the
+edge keeps the last known state and says so once a minute (`no answer to the probe ... keeping the
+last known state`); a restart never switches the feature off. When a control plane is replaced by one
+that cannot read the frame, the first connection that gets a `400` makes the edge probe at once (at
+most once a second), so only the requests already in flight fail with `400`, not ten seconds of them.
+
+**Who sends through the front door.** Agents reach the control plane at its public name
+(`CT_AGENT_CP_URL=https://<zone>`), so their `/agent-key/*` and `/topology/v2/*` requests come
+through the front door and carry the frame like a browser's. Only a call that bypasses the front door
+(loopback `:8090`, the edge's own calls) arrives without one.
+
+**Signed-topology module** (`CT_CP_TOPOLOGY_V2=1`): `CT_CP_CLIENT_ADDR` counts as the client address it
+needs at start. Configured is not working: a request that reaches its per-address budget without a
+verified frame is counted in a bucket of its own (`unframed:` plus its connection's address), never
+in a framed client's, and shows as `client_addr_unframed` in `/status` and as one log line a minute
+(`... WITHOUT a verified client address`). Behind the edge that bucket is shared by everything that
+arrives that way, as before the feature; a rising `client_addr_unframed` with `client_addr_framed`
+at zero means the edge does not send frames.
+
+**What goes wrong, and how it looks**
+
+| situation | result |
+|---|---|
+| frame, but the control plane is older / off | probe is answered with 400/404, edge `SUSPENDED`, plain, one bucket as before |
+| different admin tokens | probe sees the edge's address, edge `SUSPENDED`; on the control plane `client_addr_ignored` counts and one line a minute says so |
+| control plane on, edge off or suspended | connections without a frame are served with the connection's address, as before |
+| direct port on loopback, the edge's own calls | no frame, served as before |
+| a frame from anything that does not hold the secret | read off the stream and ignored; never refused |
+
+**Preconditions the edge cannot check.** The edge must itself see the real client: behind a
+Kubernetes `LoadBalancer` Service use `externalTrafficPolicy: Local`; behind an `ssl-passthrough`
+ingress controller (`docker/deploy/k8s-icc`) the edge sees the controller's address, so the
+control plane learns that one and nothing is gained. The alternate `control-plane-ingress.yaml`
+path reaches the control plane without the edge and is not covered. Keycloak sits behind
+`keycloak-proxy` (Caddy), which sets `X-Forwarded-For` from its peer, the edge: Keycloak therefore
+sees the edge as the address of every login. Giving it
+the real address needs Caddy's `proxy_protocol` listener wrapper restricted to the edge's address
+and `trusted_proxies` for it; the edge does not send the frame to that host (Caddy cannot
+check the MAC, so any peer that can reach it could claim an address).
+
+**Privacy.** The address is held in memory for the life of the connection and as a key of the
+limiters' in-memory tables (IPv6 truncated to its /64, which is also all that is kept). It is
+not logged by the control plane (the one place that logs a caller, the deprecation notice for
+routing tokens in URLs, still names the transport peer, i.e. the edge), not written to the
+database, and not sent to a tunnel origin. Operators should treat it as they treat the edge's own
+connection-source audit log: it is personal data.
 
 ### Rotate the edge certificate
 Restart the edge. It mints a fresh CA leaf under its internal CA on startup;
