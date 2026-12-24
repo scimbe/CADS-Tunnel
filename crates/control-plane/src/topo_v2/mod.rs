@@ -96,6 +96,12 @@
 //!
 //! The limiter is a fixed table indexed by a keyed hash: it never grows, never turns a new key
 //! away and never gives a used-up key a fresh budget (colliding keys only share a count).
+//! The address budget has a table of its own, so a flood of addresses cannot raise the count of a
+//! key's budget; an IPv6 address counts as its /64. A body that does not arrive within
+//! `body_read_secs` is dropped (408) and its bytes go back. A checkpoint that names the owner's
+//! key has two places of its own (jobs and bytes), so the shared pools do not close it. The chain
+//! cache of an erased topology is dropped when the topology is next looked up or at the sweep
+//! (every 15 minutes); the erasure itself works on the database only.
 
 pub(crate) mod purge;
 #[cfg(feature = "ct-wrap")]
@@ -198,6 +204,11 @@ mod common {
         pub channels_per_topology: usize,
         pub entries_per_enrol: usize,
         pub revision_body_bytes: usize,
+        /// A body that has not arrived in this many seconds is dropped (408), so slow connections
+        /// cannot hold the module's bytes in flight.
+        pub body_read_secs: u64,
+        /// Owner-side reads per key and minute, charged after the key's signature verified.
+        pub owner_reads_per_minute: u32,
         /// Slices staged ahead of a revision, per topology: how many, and their bytes.
         pub staged_per_topology: i64,
         pub staged_bytes_per_topology: i64,
@@ -247,6 +258,8 @@ mod common {
                 channels_per_topology: 1000,
                 entries_per_enrol: 64,
                 revision_body_bytes: 512 * 1024,
+                body_read_secs: 10,
+                owner_reads_per_minute: 120,
                 staged_per_topology: 400,
                 staged_bytes_per_topology: 48 * 1024 * 1024,
                 bytes_per_account: 256 * 1024 * 1024,
@@ -457,10 +470,17 @@ mod common {
         pub store: TopoStore,
         pub mailbox: Mailbox,
         pub limiter: Limiter,
+        /// The address budget has a table of its own: a flood of addresses cannot raise the count
+        /// of a budget that is a key's.
+        pub client_limiter: Limiter,
         /// Permits: any store call, calls that verify signatures, bytes of bodies in memory.
         pub work: Arc<tokio::sync::Semaphore>,
         pub heavy: Arc<tokio::sync::Semaphore>,
         pub body_budget: Arc<tokio::sync::Semaphore>,
+        /// A small lane for the owner's checkpoint (the way out of a stolen issuer key): its own
+        /// jobs and bytes, so a full shared pool does not close it.
+        pub lane: Arc<tokio::sync::Semaphore>,
+        pub lane_bytes: Arc<tokio::sync::Semaphore>,
         pub pollers: AtomicUsize,
         pub verifier: OidcVerifierHandle,
         pub session_key: Arc<[u8]>,
@@ -506,6 +526,7 @@ mod common {
             limits: Limits,
         ) -> Result<Arc<Config>, String> {
             let (limits_work, limits_heavy, limits_body) = (limits.work_jobs, limits.heavy_jobs, limits.body_bytes_in_flight.min(u32::MAX as usize));
+            let lane_bytes = 2 * limits.revision_body_bytes.min(u32::MAX as usize / 4);
             let store = TopoStore::open(channels.clone())?;
             // Reports of topologies that were erased while this module was off.
             for id in store.deleted_ids().map_err(|e| e.to_string())? {
@@ -518,7 +539,10 @@ mod common {
                 work: Arc::new(tokio::sync::Semaphore::new(limits_work)),
                 heavy: Arc::new(tokio::sync::Semaphore::new(limits_heavy)),
                 body_budget: Arc::new(tokio::sync::Semaphore::new(limits_body)),
+                lane: Arc::new(tokio::sync::Semaphore::new(2)),
+                lane_bytes: Arc::new(tokio::sync::Semaphore::new(lane_bytes)),
                 limiter: Limiter::new(),
+                client_limiter: Limiter::new(),
                 pollers: AtomicUsize::new(0),
                 verifier: oidc.clone(),
                 session_key: Arc::from(session_key),
@@ -542,7 +566,11 @@ mod common {
         /// control plane has no trusted-proxy handling, so behind a proxy the address is the
         /// proxy's and the net is shared. That is why it is wide and why nothing else relies on it.
         pub fn client(&self, peer: Option<std::net::SocketAddr>) -> TopoResult<()> {
-            self.rate("client", &client_key(peer), self.limits.client_per_minute, 60)
+            if self.client_limiter.allow(&client_key(peer), self.limits.client_per_minute, 60, unix_now()) {
+                Ok(())
+            } else {
+                Err(TopoError::limit("rate_limited", "too many requests from this address; try again later").action("wait and retry"))
+            }
         }
     }
 
@@ -572,11 +600,21 @@ mod common {
     /// taken from one budget for the whole module first (the declared length, or the route's
     /// limit when none is declared); a request that does not fit gets 503 at once.
     pub async fn read_body(cfg: &Arc<Config>, headers: &HeaderMap, body: axum::body::Body, limit: usize) -> TopoResult<Held> {
+        read_body_from(&cfg.body_budget, cfg.limits.body_read_secs, headers, body, limit).await
+    }
+
+    /// The same from a budget of bytes of the caller's choice (the owner's lane has its own).
+    pub async fn read_body_from(budget: &Arc<tokio::sync::Semaphore>, secs: u64, headers: &HeaderMap, body: axum::body::Body, limit: usize) -> TopoResult<Held> {
         declared_size(headers, limit)?;
         let declared = headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
         let reserve = declared.unwrap_or(limit).clamp(1, limit.max(1)) as u32;
-        let permit = cfg.body_budget.clone().try_acquire_many_owned(reserve).map_err(|_| TopoError::busy())?;
-        let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| TopoError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body of this route is at most {limit} bytes")))?;
+        let permit = budget.clone().try_acquire_many_owned(reserve).map_err(|_| TopoError::busy())?;
+        let secs = secs.max(1);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(secs), axum::body::to_bytes(body, limit)).await;
+        let bytes = match read {
+            Err(_) => return Err(TopoError::new(StatusCode::REQUEST_TIMEOUT, "body_too_slow", format!("the body did not arrive within {secs} seconds"))),
+            Ok(r) => r.map_err(|_| TopoError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body of this route is at most {limit} bytes")))?,
+        };
         Ok(Held { bytes, _permit: permit })
     }
 
@@ -663,6 +701,17 @@ mod common {
     }
 
     pub fn client_key(peer: Option<std::net::SocketAddr>) -> String {
-        peer.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
+        match peer.map(|a| a.ip()) {
+            Some(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                // One host holds a whole /64: it is one client.
+                None => {
+                    let o = v6.octets();
+                    format!("{:x}:{:x}:{:x}:{:x}::/64", u16::from_be_bytes([o[0], o[1]]), u16::from_be_bytes([o[2], o[3]]), u16::from_be_bytes([o[4], o[5]]), u16::from_be_bytes([o[6], o[7]]))
+                }
+            },
+            Some(ip) => ip.to_string(),
+            None => "unknown".to_string(),
+        }
     }
 }

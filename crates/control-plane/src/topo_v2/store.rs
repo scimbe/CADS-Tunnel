@@ -130,7 +130,7 @@ pub(super) fn account_bytes(conn: &Connection, owner: &str) -> rusqlite::Result<
 }
 
 pub(super) fn account_full() -> TopoError {
-    TopoError::new(StatusCode::INSUFFICIENT_STORAGE, "account_storage_full", "this account's topologies hold as much as an account may at this provider").action("delete a topology or drafts you no longer need")
+    TopoError::new(StatusCode::TOO_MANY_REQUESTS, "account_storage_full", "this account's topologies hold as much as an account may at this provider").action("delete a topology or drafts you no longer need")
 }
 
 fn col32(tx: &Connection, sql: &str, key: &[u8; 32]) -> rusqlite::Result<Vec<[u8; 32]>> {
@@ -157,6 +157,11 @@ impl TopoStore {
             ensure_schema(&conn)?;
         }
         Ok(TopoStore { ch, cache: Mutex::new(HashMap::new()) })
+    }
+
+    #[cfg(test)]
+    pub fn clear_cache(&self) {
+        self.cache().clear();
     }
 
     #[cfg(test)]
@@ -494,9 +499,11 @@ impl TopoStore {
             return Err(TopoError::unauthorized("replay", "this signed request was already accepted once"));
         }
         let removed = reconcile(&tx, &id.0, &Wanted::new(), None, i(now))?;
-        for t in ["topo2_admissions", "topo2_slices", "topo2_slots", "topo2_authors"] {
+        for t in ["topo2_admissions", "topo2_slices", "topo2_slots", "topo2_authors", "topo2_staged"] {
             tx.execute(&format!("DELETE FROM {t} WHERE topology = ?1"), params![&id.0[..]])?;
         }
+        // What was staged under the old line is gone; a staging in flight must not be taken for current.
+        tx.execute("INSERT INTO topo2_staged_gen (topology, gen) VALUES (?1, 1) ON CONFLICT(topology) DO UPDATE SET gen = gen + 1", params![&id.0[..]])?;
         for k in new.revoked() {
             tx.execute("INSERT OR IGNORE INTO topo2_revoked (topology, key) VALUES (?1, ?2)", params![&id.0[..], &k[..]])?;
         }
@@ -614,6 +621,18 @@ impl TopoStore {
     // ---------------------------------------------------------------- staged slices
 
     /// Everything staged for the topology, with the generation it was read at.
+    /// Take everything staged away (an issuer's slice that no admission line names would stop
+    /// every later revision). The generation moves, so a revision being checked is sent back.
+    pub fn clear_staged(&self, id: &TopologyId) -> TopoResult<usize> {
+        let mut conn = self.ch.wrap_writer();
+        let tx = crate::storage::write_tx(&mut conn)?;
+        read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        let n = tx.execute("DELETE FROM topo2_staged WHERE topology = ?1", params![&id.0[..]])?;
+        tx.execute("INSERT INTO topo2_staged_gen (topology, gen) VALUES (?1, 1) ON CONFLICT(topology) DO UPDATE SET gen = gen + 1", params![&id.0[..]])?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn staged_all(&self, id: &TopologyId) -> TopoResult<(Vec<([u8; 32], Vec<u8>)>, i64)> {
         let conn = self.ch.wrap_reader_strict()?;
         let generation = staged_generation(&conn, &id.0)?;

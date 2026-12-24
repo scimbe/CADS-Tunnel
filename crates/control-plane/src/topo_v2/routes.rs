@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::enroll::{blocking, enroll_route, heavy, id_of, report_post, slice_route, target_of, withdraw_route};
 use super::store::{RevisionIn, TopoRow};
-use super::{auth_error, check_sealed, declared_size, hybrid_auth, read_body, unix_now, Config, Expect, Req, SealedKind, TopoError, TopoResult, SCHEMA_VERSION};
+use super::{auth_error, check_sealed, declared_size, hybrid_auth, read_body, read_body_from, unix_now, Config, Expect, Req, SealedKind, TopoError, TopoResult, SCHEMA_VERSION};
 
 pub(super) fn router(cfg: Arc<Config>) -> Router {
     Router::new()
@@ -36,6 +36,7 @@ pub(super) fn router(cfg: Arc<Config>) -> Router {
         .route("/topology/v2/:id/head", get(head))
         .route("/topology/v2/:id/revisions", put(put_revision))
         .route("/topology/v2/:id/staged/:slot", put(put_staged))
+        .route("/topology/v2/:id/staged", axum::routing::delete(clear_staged))
         .route("/topology/v2/:id/checkpoint", put(put_checkpoint))
         .route("/topology/v2/:id/lease", put(put_lease))
         .route("/topology/v2/:id/keep", post(keep_by_owner))
@@ -355,6 +356,10 @@ async fn put_staged(State(cfg): State<Arc<Config>>, Path((id, slot)): Path<(Stri
         let delegation = SignedDelegation::decode(&ct_common::hex::decode(&input.delegation).ok_or_else(|| bad("the delegation is not hex"))?).map_err(|e| TopoError::bad("bad_slice", e.to_string()))?;
         let genesis = Genesis::decode(&row.genesis).map_err(TopoError::internal)?;
         delegation.verify(&genesis, KeyRole::Issuer, now).map_err(|e| TopoError::forbidden("delegation_refused", e.to_string()))?;
+        // Only a key of the line in force: after the owner's checkpoint the old epoch stages nothing.
+        if delegation.body.epoch < row.epoch {
+            return Err(TopoError::forbidden("delegation_refused", "this delegation is of an epoch before the owner's last checkpoint"));
+        }
         let req = signed.req();
         let auth = hybrid_auth(&req)?;
         auth.verify(&delegation.body.key, Purpose::Request, "PUT", &req.target, &signed.body, now).map_err(auth_error)?;
@@ -368,6 +373,15 @@ async fn put_staged(State(cfg): State<Arc<Config>>, Path((id, slot)): Path<(Stri
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The owner (or the current issuer) takes everything staged away.
+async fn clear_staged(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<StatusCode> {
+    let id = id_of(&id)?;
+    cfg.client(peer.map(|c| c.0))?;
+    owner_side_checked(&cfg, id, Signed::new("DELETE", &uri, &headers, Default::default())).await?;
+    blocking(&cfg, move |c| c.store.clear_staged(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 struct CheckpointIn {
     checkpoint: String,
@@ -376,11 +390,48 @@ struct CheckpointIn {
 async fn put_checkpoint(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<Json<Accepted>> {
     let id = id_of(&id)?;
     let limit = cfg.limits.revision_body_bytes;
-    admit(&cfg, id, peer, &headers, limit).await?;
-    let held = read_body(&cfg, &headers, body, limit).await?;
-    let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
-    let per_min = cfg.limits.checkpoints_per_topology_per_minute;
-    let acc = heavy(&cfg, move |c| {
+    // The owner's way out of a stolen issuer key must not wait for the shared pools, which any
+    // anonymous client can fill: a request that names the owner's key takes one of two reserved
+    // places (own jobs, own bytes, no address budget). Whoever merely names the key can fill
+    // the lane too; then the request goes the ordinary way, so the lane only ever adds a way.
+    declared_size(&headers, limit)?;
+    let named = hybrid_auth(&Req { method: "PUT", target: String::new(), headers: &headers, body: &[] })?;
+    let lane = match cfg.lane.clone().try_acquire_owned() {
+        Ok(p) => {
+            let c2 = cfg.clone();
+            let owned = tokio::task::spawn_blocking(move || c2.store.live_row(&id).ok().and_then(|r| Genesis::decode(&r.genesis).ok()).map(|g| g.owner.fingerprint() == named.key_fingerprint).unwrap_or(false))
+                .await
+                .unwrap_or(false);
+            owned.then_some(p)
+        }
+        Err(_) => None,
+    };
+    let (held, acc) = if let Some(permit) = lane {
+        let held = read_body_from(&cfg.lane_bytes, 3, &headers, body, limit).await?;
+        let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
+        let per_min = cfg.limits.checkpoints_per_topology_per_minute;
+        let c2 = cfg.clone();
+        let acc = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            checkpoint_work(&c2, id, &signed, per_min)
+        })
+        .await
+        .map_err(|_| TopoError::internal("join"))??;
+        (held, acc)
+    } else {
+        admit(&cfg, id, peer, &headers, limit).await?;
+        let held = read_body(&cfg, &headers, body, limit).await?;
+        let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
+        let per_min = cfg.limits.checkpoints_per_topology_per_minute;
+        let acc = heavy(&cfg, move |c| checkpoint_work(c, id, &signed, per_min)).await?;
+        (held, acc)
+    };
+    drop(held);
+    Ok(Json(Accepted { number: acc.number, head: ct_common::hex::encode(&acc.head), removed: acc.removed }))
+}
+
+fn checkpoint_work(c: &Config, id: TopologyId, signed: &Signed, per_min: u32) -> TopoResult<super::store::Accepted> {
+    {
         let input: CheckpointIn = serde_json::from_slice(&signed.body).map_err(|_| TopoError::bad("bad_body", "the body is not {checkpoint}"))?;
         let cp = CheckpointBundle::decode(&ct_common::hex::decode(&input.checkpoint).ok_or_else(|| TopoError::bad("bad_checkpoint", "the checkpoint is not hex"))?)
             .map_err(|e| TopoError::bad("bad_checkpoint", e.to_string()))?;
@@ -390,9 +441,7 @@ async fn put_checkpoint(State(cfg): State<Arc<Config>>, Path(id): Path<String>, 
         // client nor the issuer (who has the revisions' budget) can use it up.
         let key = hex(&id.0);
         c.store.put_checkpoint(&id, &cp, &auth, "PUT", &req.target, &signed.body, unix_now(), &|| c.rate("checkpoint", &key, per_min, 60))
-    })
-    .await?;
-    Ok(Json(Accepted { number: acc.number, head: ct_common::hex::encode(&acc.head), removed: acc.removed }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -461,6 +510,8 @@ async fn owner_side_checked(cfg: &Arc<Config>, id: TopologyId, signed: Signed) -
     heavy(cfg, move |c| {
         let now = unix_now();
         let (auth, key) = owner_side(&row, &signed.req(), now)?;
+        // The key is verified: now its own budget for reading pays (each read also costs a nonce row).
+        c.rate("owner-read", &hex(&auth.key_fingerprint), c.limits.owner_reads_per_minute, 60)?;
         let by_owner = Genesis::decode(&row.genesis).map(|g| g.owner.fingerprint() == auth.key_fingerprint).unwrap_or(false);
         c.store.take_nonce_checked(&auth.key_fingerprint, &auth.nonce, now)?;
         Ok((row, key, by_owner, signed))
@@ -483,6 +534,11 @@ struct ClaimNo {
 const TICKET_DOMAIN: &[u8] = b"ct-topology/2 claim ticket";
 
 /// What the provider stores of a ticket, bound to the topology.
+///
+/// The provider learns the ticket when a claim arrives. The ticket must therefore be 32 bytes
+/// of randomness of its own, or be derived from a one-time code of at least 128 bits by a
+/// one-way function under another domain than the key that MACs the claim: a short code could be
+/// guessed offline from the ticket, and the MAC key with it. The code never reaches the provider.
 pub(super) fn ticket_tag(id: &TopologyId, ticket: &[u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     // Domain, then each part with its length in front: the tag cannot be read two ways.

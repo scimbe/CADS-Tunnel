@@ -95,6 +95,11 @@ impl Fx {
     }
 
     fn on(channels: Arc<SqliteChannelStore>, limits: Limits, owner_seed: u8) -> Fx {
+        // The budgets count in windows of a minute that start on the clock: a test that counts
+        // requests must not straddle the turn of a minute (it would get a fresh budget).
+        while now() % 60 > 40 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         let cfg = Config::new(&channels, &verifier(), KEY, Mailbox::open_in_memory().unwrap(), limits).unwrap();
         let app = routes::router(cfg.clone());
         let owner = hkey(owner_seed);
@@ -1739,6 +1744,14 @@ async fn a_body_for_an_unknown_id_or_without_a_signature_never_gets_read() {
     let (st, _) = send_body(&fx.app, "PUT", &unknown, sig, endless(polled.clone())).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert!(!polled.load(std::sync::atomic::Ordering::SeqCst), "the body of an unknown id was read");
+    // The same on every route that reads a body, whichever way the route looks the id up.
+    for (m, tail) in [("PUT", "checkpoint".to_string()), ("PUT", "lease".to_string()), ("PUT", "draft".to_string()), ("POST", "claims".to_string()), ("POST", "enroll".to_string()), ("POST", "withdraw".to_string()), ("POST", "reports".to_string()), ("POST", "invites".to_string()), ("PUT", format!("staged/{}", hx(&[0xA1; 32])))] {
+        let p = format!("/topology/v2/{}/{tail}", hx(&[9; 32]));
+        let sig = vec![signed_header(&fx.issuer, m, &p, b""), holder_header(&fx.holders[0], m, &p, b"")];
+        let (st, v) = send_body(&fx.app, m, &p, sig, endless(polled.clone())).await;
+        assert_eq!((st, code(&v)), (StatusCode::NOT_FOUND, "not_found"), "{m} {p}");
+    }
+    assert!(!polled.load(std::sync::atomic::Ordering::SeqCst), "the body of an unknown id was read by a route");
     // A known id, no signature header at all.
     let known = fx.path("revisions");
     let (st, v) = send_body(&fx.app, "PUT", &known, vec![], endless(polled.clone())).await;
@@ -1937,7 +1950,7 @@ async fn an_account_cannot_fill_the_disk_and_gets_told_why() {
     // Replacing a place's slice is not more; a second place is.
     assert_eq!(fx.stage([0xA1; 32], &fx.sl([0xA1; 32], b"slice")).await.0, StatusCode::NO_CONTENT);
     let (st, v) = fx.stage([0xB1; 32], &fx.sl([0xB1; 32], b"slice")).await;
-    assert_eq!((st, code(&v)), (StatusCode::INSUFFICIENT_STORAGE, "account_storage_full"));
+    assert_eq!((st, code(&v)), (StatusCode::TOO_MANY_REQUESTS, "account_storage_full"));
     assert!(v["message"].as_str().unwrap().contains("account"), "{v}");
     // The count and the bytes of one topology's staging are bounded as well.
     let fx = Fx::with(Limits { staged_per_topology: 1, ..open_limits() }, 2);
@@ -2010,25 +2023,37 @@ async fn an_erased_topology_leaves_nothing_in_memory_and_the_mailbox_stays_priva
 
 /// `cargo test -p ct-control-plane --features ct-wrap --release --lib load_comparison -- --ignored --nocapture`
 ///
-/// What the other routes of the control plane feel while the module is under attack: latency of a
-/// classic read and of a classic write on the same database file, with the module idle (what
-/// "the switch off" costs them: nothing) and with anonymous junk against every module route.
+/// What the other routes of the control plane feel while the module is busy: latency of a classic
+/// read and of a classic write on the same database file, with the module idle (what the switch
+/// off costs them: nothing, the module is not there) and with, at the same time, (a) junk against
+/// every module route, signed beforehand so the generator costs no CPU in the measured process,
+/// (b) a full-size revision accepted again and again (100 sealed slices staged, then the head
+/// moved with them), and (c) the chain cache emptied every 20 ms, so that the routes that look at
+/// the chain replay a chain of 40 revisions cold. Three rounds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn load_comparison_of_classic_operations_under_junk() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     let path = std::env::temp_dir().join(format!("ct-ap13-load-{}-{}.db", std::process::id(), now()));
     let p = path.to_string_lossy().to_string();
     let channels = Arc::new(SqliteChannelStore::open(&p).unwrap());
-    let fx = Arc::new(Fx::on(channels.clone(), Limits { client_per_minute: u32::MAX, ..open_limits() }, 1));
+    let mut fx = Fx::on(channels.clone(), Limits { client_per_minute: u32::MAX, revisions_per_topology_per_minute: u32::MAX, stage_per_topology_per_minute: u32::MAX, ..open_limits() }, 1);
     assert_eq!(fx.create().await.0, StatusCode::OK);
-    let mut fx2 = Fx::on(channels.clone(), open_limits(), 1);
-    fx2.number = 0;
-    let b = fx.next(fx.lines(now() + DAY));
-    assert_eq!(fx.put_rev_doc(fx.revision_doc(&b, &ALL_PROOFS, &[]), &fx.issuer).await.0, StatusCode::OK);
+    let cold_started = Instant::now();
+    for _ in 0..40 {
+        let b = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    }
+    println!("chain of 40 revisions built in {} ms", cold_started.elapsed().as_millis());
+    fx.cfg.store.clear_cache();
+    let t0 = Instant::now();
+    let row = fx.cfg.store.row(&fx.id).unwrap().unwrap();
+    fx.cfg.store.chain_state(&row).unwrap();
+    println!("one cold replay of that chain: {} ms", t0.elapsed().as_millis());
+    let fx = Arc::new(fx);
 
-    fn pct(v: &mut Vec<u128>, q: f64) -> u128 {
+    fn pct(v: &mut [u128], q: f64) -> u128 {
         v.sort_unstable();
         v[((v.len() as f64 * q) as usize).min(v.len() - 1)]
     }
@@ -2070,43 +2095,120 @@ async fn load_comparison_of_classic_operations_under_junk() {
         }
         (r, w)
     }
-    let (mut r0, mut w0) = measure(&channels, 3, 1).await;
 
-    // Junk: unsigned and badly signed requests against every route, as fast as the router takes them.
-    let stop = Arc::new(AtomicBool::new(false));
-    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut junk = Vec::new();
-    for k in 0..16u8 {
-        let (fx, stop, sent) = (fx.clone(), stop.clone(), sent.clone());
-        junk.push(tokio::spawn(async move {
-            let stranger = hkey(0x33);
-            let next = fx.next(fx.lines(now() + DAY));
-            let doc = fx.revision_doc(&next, &ALL_PROOFS, &[]);
-            let mut n = 0u32;
-            while !stop.load(Ordering::Relaxed) {
-                let (m, path, body, signer): (&str, String, Vec<u8>, Option<&HybridSigningKey>) = match (n + k as u32) % 6 {
-                    0 => ("PUT", fx.path("revisions"), doc.clone(), Some(&stranger)),
-                    1 => ("PUT", fx.path("revisions"), vec![0xAB; 20_000], Some(&stranger)),
-                    2 => ("PUT", fx.path("lease"), b"junk".to_vec(), None),
-                    3 => ("POST", fx.path("claims"), fx.claim_body_unregistered(), None),
-                    4 => ("PUT", fx.path("checkpoint"), vec![1; 5000], Some(&stranger)),
-                    _ => ("GET", fx.path("head"), vec![], None),
-                };
-                let h: Vec<_> = signer.map(|s| signed_header(s, m, &path, &body)).into_iter().collect();
-                let _ = send(&fx.app, m, &path, h, body).await;
-                sent.fetch_add(1, Ordering::Relaxed);
-                n += 1;
-            }
-        }));
+    // Junk, signed beforehand.
+    let stranger = hkey(0x33);
+    let next = fx.next(fx.lines(now() + DAY));
+    let genuine = fx.revision_doc(&next, &ALL_PROOFS, &[]);
+    let mut junk: Vec<(&str, String, Vec<u8>, Vec<(String, String)>)> = Vec::new();
+    for n in 0..64 {
+        let jobs: [(&str, String, Vec<u8>, bool); 6] = [
+            ("PUT", fx.path("revisions"), genuine.clone(), true),
+            ("PUT", fx.path("revisions"), vec![0xAB; 20_000 + n], true),
+            ("PUT", fx.path("lease"), b"junk".to_vec(), false),
+            ("POST", fx.path("claims"), fx.claim_body_unregistered(), false),
+            ("PUT", fx.path("checkpoint"), vec![1; 5000 + n], true),
+            ("GET", fx.path("head"), vec![], false),
+        ];
+        for (m, path, body, signed) in jobs {
+            let h = if signed { vec![signed_header(&stranger, m, &path, &body)] } else { vec![] };
+            junk.push((m, path, body, h));
+        }
     }
-    let (mut r1, mut w1) = measure(&channels, 3, 2).await;
-    stop.store(true, Ordering::Relaxed);
-    for j in junk {
-        let _ = j.await;
+    let junk = Arc::new(junk);
+
+    for round in 1..=3u8 {
+        let (mut r0, mut w0) = measure(&channels, 4, round * 2).await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sent, commits) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut load = Vec::new();
+        for k in 0..8usize {
+            let (fx, junk, stop, sent) = (fx.clone(), junk.clone(), stop.clone(), sent.clone());
+            load.push(tokio::spawn(async move {
+                let mut n = k;
+                while !stop.load(Ordering::Relaxed) {
+                    let (m, path, body, h) = &junk[n % junk.len()];
+                    let _ = send(&fx.app, m, path, h.clone(), body.clone()).await;
+                    sent.fetch_add(1, Ordering::Relaxed);
+                    n += 7;
+                }
+            }));
+        }
+        {
+            let (fx, stop) = (fx.clone(), stop.clone());
+            load.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    fx.cfg.store.clear_cache();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }));
+        }
+        {
+            // A full-size revision, again and again: 100 members, 100 sealed slices staged, then the head.
+            let (fx, stop, commits) = (fx.clone(), stop.clone(), commits.clone());
+            load.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let row = fx.cfg.store.row(&fx.id).unwrap().unwrap();
+                    let (number, head) = (row.head_rev as u64, row.head_hash);
+                    let mut lines: Vec<AdmissionRecord> = (0..100u8)
+                        .map(|i| AdmissionRecord { channel: channel_id(1), member: [i + 1; 32], role: if i % 2 == 0 { Role::Initiate } else { Role::Accept }, holder: fx.holder(usize::from(i) % 3), expires: now() + DAY })
+                        .collect();
+                    lines.sort_by_key(|r| (r.channel, r.member, matches!(r.role, Role::Accept) as u8));
+                    let slices: Vec<([u8; 32], Vec<u8>)> = (0..100u8).map(|i| ([i + 1; 32], seal_obj(&fx.issuer, Kind::Slice, &fx.id, [i + 1; 32], 1, number + 1, &[7u8; 2000]))).collect();
+                    for (slot, s) in &slices {
+                        loop {
+                            let (st, v) = fx.stage(*slot, s).await;
+                            if st == StatusCode::NO_CONTENT {
+                                break;
+                            }
+                            if st != StatusCode::SERVICE_UNAVAILABLE || stop.load(Ordering::Relaxed) {
+                                if st != StatusCode::SERVICE_UNAVAILABLE {
+                                    println!("stage refused: {st} {v}");
+                                }
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(3)).await;
+                        }
+                    }
+                    let root = ct_topology::revision::slices_root(&slices).unwrap();
+                    let b = fx.bundle_root(number + 1, head, lines, vec![], 1, &fx.issuer, root);
+                    let (st, v) = loop {
+                        let r = fx.put_rev_doc(fx.revision_doc(&b, &[(1, 1)], &[]), &fx.issuer).await;
+                        if r.0 != StatusCode::SERVICE_UNAVAILABLE || stop.load(Ordering::Relaxed) {
+                            break r;
+                        }
+                        tokio::time::sleep(Duration::from_millis(3)).await;
+                    };
+                    if st != StatusCode::OK {
+                        if st != StatusCode::SERVICE_UNAVAILABLE {
+                            println!("revision refused: {st} {v}");
+                        }
+                        return;
+                    }
+                    commits.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        let (mut r1, mut w1) = measure(&channels, 4, round * 2 + 1).await;
+        stop.store(true, Ordering::Relaxed);
+        for j in load {
+            let _ = j.await;
+        }
+        println!(
+            "round {round}: classic read µs  idle p50 {:>4} p99 {:>5} | module busy p50 {:>4} p99 {:>5}   classic write µs  idle p50 {:>5} p99 {:>6} | busy p50 {:>5} p99 {:>6}   (junk answered {}, full revisions accepted {})",
+            pct(&mut r0, 0.5),
+            pct(&mut r0, 0.99),
+            pct(&mut r1, 0.5),
+            pct(&mut r1, 0.99),
+            pct(&mut w0, 0.5),
+            pct(&mut w0, 0.99),
+            pct(&mut w1, 0.5),
+            pct(&mut w1, 0.99),
+            sent.load(Ordering::Relaxed),
+            commits.load(Ordering::Relaxed)
+        );
     }
-    println!("classic read  (µs)   idle p50 {:>6} p99 {:>7} | module under junk p50 {:>6} p99 {:>7}", pct(&mut r0, 0.5), pct(&mut r0, 0.99), pct(&mut r1, 0.5), pct(&mut r1, 0.99));
-    println!("classic write (µs)   idle p50 {:>6} p99 {:>7} | module under junk p50 {:>6} p99 {:>7}", pct(&mut w0, 0.5), pct(&mut w0, 0.99), pct(&mut w1, 0.5), pct(&mut w1, 0.99));
-    println!("junk requests answered while measuring: {}", sent.load(Ordering::Relaxed));
     drop(fx);
     drop(channels);
     for suffix in ["", "-wal", "-shm"] {
@@ -2122,4 +2224,121 @@ fn a_drafts_table_of_an_earlier_build_gains_its_column() {
     store::ensure_schema(&conn).unwrap();
     let by_owner: i64 = conn.query_row("SELECT by_owner FROM topo2_drafts", [], |r| r.get(0)).unwrap();
     assert_eq!(by_owner, 0, "an old draft counts as the issuer's");
+}
+
+#[tokio::test]
+async fn a_flood_of_addresses_leaves_a_low_limit_key_its_budget() {
+    // The address budget has a table of its own: a hundred thousand addresses cannot
+    // raise the count of the checkpoint budget of one topology.
+    let fx = Fx::with(Limits { client_per_minute: u32::MAX, ..open_limits() }, 1);
+    for n in 0..200_000u32 {
+        let ip = std::net::IpAddr::from(std::net::Ipv4Addr::from(n));
+        fx.cfg.client(Some(std::net::SocketAddr::new(ip, 1000))).unwrap();
+    }
+    for n in 0..5 {
+        for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            let _ = n;
+            fx.cfg.rate("checkpoint", key, 5, 60).unwrap_or_else(|_| panic!("a budget of {key} was used up by anonymous addresses"));
+        }
+    }
+    assert!(fx.cfg.rate("checkpoint", "a", 5, 60).is_err());
+}
+
+#[tokio::test]
+async fn staging_takes_only_the_current_issuer_and_the_owner_can_clear_it() {
+    let mut fx = Fx::ready().await;
+    let slot = [0xA1; 32];
+    let path = fx.path(&format!("staged/{}", hx(&slot)));
+    let doc_with = |d: &SignedDelegation, sealed: &[u8]| json!({ "delegation": hx(&d.encode()), "slice": hx(sealed) }).to_string().into_bytes();
+    let slice = seal_obj(&fx.issuer, Kind::Slice, &fx.id, slot, 1, fx.number + 1, b"s");
+    // A delegation the owner did not sign, one for another role, and a request signed by someone else.
+    let selfsigned = SignedDelegation::sign(&fx.issuer, Delegation { meta: Meta::default(), topology: fx.id, role: KeyRole::Issuer, key: fx.issuer.public().clone(), epoch: 1, not_after: now() + DAY }, [3; 32]);
+    let lease_role = fx.delegation(KeyRole::Lease, &fx.issuer, 1);
+    let good = fx.delegation(KeyRole::Issuer, &fx.issuer, 1);
+    for (what, d, signer) in [("self-signed delegation", &selfsigned, &fx.issuer), ("delegation of another role", &lease_role, &fx.issuer), ("request signed by a stranger", &good, &hkey(0x55))] {
+        let doc = doc_with(d, &slice);
+        let (st, v) = send(&fx.app, "PUT", &path, vec![signed_header(signer, "PUT", &path, &doc)], doc).await;
+        assert!(st.is_client_error(), "{what}: {st} {v}");
+    }
+    // After the owner's checkpoint the old epoch cannot stage any more, and staging is cleared.
+    assert_eq!(fx.stage(slot, &slice).await.0, StatusCode::NO_CONTENT);
+    let (cp_doc, cp_path) = checkpoint_doc(&fx, &fx.owner);
+    let (st, v) = send(&fx.app, "PUT", &cp_path, vec![signed_header(&fx.owner, "PUT", &cp_path, &cp_doc)], cp_doc).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let n: i64 = fx.channels.wrap_reader().query_row("SELECT COUNT(*) FROM topo2_staged", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "the checkpoint ends what was staged under the old line");
+    let (st, v) = fx.stage(slot, &slice).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "delegation_refused"), "the old epoch is out");
+    // A slice that no admission line names would wedge every later revision: the owner clears it.
+    let issuer2 = hkey(0x99);
+    let d2 = fx.delegation(KeyRole::Issuer, &issuer2, 2);
+    let stray = seal_obj(&issuer2, Kind::Slice, &fx.id, [0x77; 32], 2, fx.number + 1, b"s");
+    let p2 = fx.path(&format!("staged/{}", hx(&[0x77; 32])));
+    let doc = doc_with(&d2, &stray);
+    assert_eq!(send(&fx.app, "PUT", &p2, vec![signed_header(&issuer2, "PUT", &p2, &doc)], doc).await.0, StatusCode::NO_CONTENT);
+    let next = fx.bundle_with(fx.number + 1, fx.head, fx.lines(now() + DAY), vec![], 2, &issuer2);
+    let (st, v) = fx.put_rev_doc(fx.revision_doc(&next, &ALL_PROOFS, &[]), &issuer2).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "bad_slice"), "{v}");
+    let clear = fx.path("staged");
+    let (st, _) = send(&fx.app, "DELETE", &clear, vec![signed_header(&fx.owner, "DELETE", &clear, &[])], vec![]).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, v) = fx.put_rev_doc(fx.revision_doc(&next, &ALL_PROOFS, &[]), &issuer2).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    fx.number += 1;
+}
+
+#[tokio::test]
+async fn a_body_that_does_not_arrive_gets_dropped_and_gives_its_bytes_back() {
+    let fx = Fx::with(Limits { body_read_secs: 1, body_bytes_in_flight: 600 * 1024, ..open_limits() }, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let path = fx.path("revisions");
+    let never = Body::from_stream(futures::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+    // An outer limit, so that a missing timeout in the module fails this test instead of hanging it.
+    let (st, v) = tokio::time::timeout(std::time::Duration::from_secs(6), send_body(&fx.app, "PUT", &path, vec![signed_header(&fx.issuer, "PUT", &path, b"")], never))
+        .await
+        .expect("the module waited for a body that never came");
+    assert_eq!((st, code(&v)), (StatusCode::REQUEST_TIMEOUT, "body_too_slow"));
+    // Its reservation (the route's whole limit, 512 KiB of the 600) went back: the next request is read.
+    let (st, v) = fx.put_rev_doc(b"{}".to_vec(), &fx.issuer).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "bad_body"), "{v}");
+}
+
+#[tokio::test]
+async fn reading_as_owner_costs_a_budget_that_only_the_verified_key_can_use_up() {
+    let fx = Fx::with(Limits { owner_reads_per_minute: 3, ..open_limits() }, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let p = fx.path("claims");
+    for _ in 0..20 {
+        let (st, _) = send(&fx.app, "GET", &p, vec![signed_header(&hkey(0x55), "GET", &p, &[])], vec![]).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "a stranger's key is refused, and is not charged to anybody");
+    }
+    for expect in [StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        assert_eq!(send(&fx.app, "GET", &p, vec![signed_header(&fx.owner, "GET", &p, &[])], vec![]).await.0, expect);
+    }
+}
+
+#[tokio::test]
+async fn the_owners_checkpoint_has_a_lane_when_the_shared_pools_are_full() {
+    let normal = Fx::with(open_limits(), 3);
+    assert_eq!(normal.create().await.0, StatusCode::OK);
+    // No place in the shared pools at all, and the address budget used up.
+    let busy = Fx::on(normal.channels.clone(), Limits { heavy_jobs: 0, work_jobs: 0, body_bytes_in_flight: 1, client_per_minute: 0, ..open_limits() }, 3);
+    let (st, v) = busy.put_rev_doc(b"{}".to_vec(), &busy.issuer).await;
+    assert_ne!(st, StatusCode::OK, "{v}");
+    let (doc, path) = checkpoint_doc(&busy, &busy.owner);
+    let (st, v) = send(&busy.app, "PUT", &path, vec![signed_header(&busy.owner, "PUT", &path, &doc)], doc.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Naming the owner's key is all the lane asks before it takes the body: a stranger gets the
+    // ordinary way, which is closed here, and a claimed fingerprint with a bad signature gets 401.
+    let (doc, path) = checkpoint_doc(&busy, &hkey(0x66));
+    let (st, v) = send(&busy.app, "PUT", &path, vec![signed_header(&hkey(0x66), "PUT", &path, &doc)], doc).await;
+    assert!(matches!(st, StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS), "{st} {v}");
+}
+
+#[test]
+fn an_ipv6_host_is_one_client_and_a_mapped_address_is_its_ipv4() {
+    let a = |s: &str| client_key(Some(std::net::SocketAddr::new(s.parse().unwrap(), 4000)));
+    assert_eq!(a("2001:db8:1:2:aaaa::1"), a("2001:db8:1:2:bbbb::ffff"), "one /64 is one client");
+    assert_ne!(a("2001:db8:1:2::1"), a("2001:db8:1:3::1"));
+    assert_eq!(a("::ffff:192.0.2.7"), a("192.0.2.7"));
 }
