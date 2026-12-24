@@ -750,6 +750,8 @@ dependencies = [
  "futures",
  "hmac",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "icu_normalizer",
  "jsonwebtoken",
  "r2d2",

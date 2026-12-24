@@ -41,6 +41,12 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 # (noise.rs); pinned to the identical version rather than risking drift.
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 axum = "0.7"
+# The accept loop that reads the edge's client-address frame first (client_addr.rs): axum 0.7's
+# `axum::serve` takes only a concrete `TcpListener`, so this drives the connection at the hyper
+# level, as crates/edge/src/ws_channel.rs does. Both are already in the tree through axum; this
+# names them directly, with the feature sets the edge already asks for.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio", "service"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

@@ -4,10 +4,9 @@
 //! the URL form is deprecated -- naming the route *pattern* and the peer address only, never
 //! the path, the query, or any header value.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::Router;
@@ -37,10 +36,11 @@ async fn layer(State(st): State<LayerState>, req: Request, next: Next) -> Respon
             s.pattern == route && s.query_key.map_or(true, |k| query_has_key(req.uri().query(), k))
         });
         if hit {
-            let caller = req
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip().to_string())
+            // The transport's peer, never the client's address that `ConnectInfo` carries when
+            // the edge hands it over: this is written to the log, and a client's address must
+            // not enter a log that so far held the edge's.
+            let caller = crate::client_addr::transport_peer(req.extensions())
+                .map(|a| a.ip().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
             st.warn.note(&route, &caller);
         }
@@ -105,5 +105,26 @@ mod tests {
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(!lines[0].contains(&tok) && lines[0].contains("/internal/edges/lookup"), "{}", lines[0]);
+    }
+
+    /// The caller in this log is the transport's peer, never the client's address that
+    /// `ConnectInfo` carries when the edge handed it over.
+    #[tokio::test]
+    async fn the_log_names_the_transport_peer_not_the_client_address() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l2 = lines.clone();
+        let warn = Arc::new(LegacyTokenWarn::with_sink("ct-cp", move |s| l2.lock().unwrap().push(s.to_string())));
+        let app = warn_legacy_token_forms_with(
+            Router::new().route("/internal/edges/lookup", get(|| async { "ok" })),
+            MESH_LOOKUP_LEGACY,
+            warn,
+        );
+        let mut req = Request::get(format!("/internal/edges/lookup?token={}", "ab".repeat(32))).body(Body::empty()).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo("203.0.113.9:0".parse::<std::net::SocketAddr>().unwrap()));
+        req.extensions_mut().insert(crate::client_addr::TransportPeer("10.9.8.7:5555".parse().unwrap()));
+        app.oneshot(req).await.unwrap();
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("10.9.8.7") && !lines[0].contains("203.0.113.9"), "{}", lines[0]);
     }
 }

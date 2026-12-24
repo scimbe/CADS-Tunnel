@@ -86,10 +86,11 @@
 //! ## What an anonymous client can cost
 //!
 //! The order of work in every route is the same, cheapest first: the declared size against the
-//! route's limit; a coarse budget per client address (the peer address of the connection, as the
-//! control plane's other unauthenticated limiter takes it: there is **no trusted-proxy handling**
-//! anywhere in the control plane, so behind a proxy this is the proxy's address and the net is
-//! wide on purpose); whether the topology exists; the shape of the signature header; only then
+//! route's limit; a coarse budget per client address (the client's own address when the edge hands
+//! it over in an authenticated frame, `CT_CP_CLIENT_ADDR`, IPv6 per /64; a request that arrives
+//! without one is counted under its connection's address in a bucket of its own, `unframed:`, and
+//! counted and logged -- see [`crate::client_addr::note_unframed`] -- so it is never silently the
+//! shared budget of everybody again; the net is wide on purpose); whether the topology exists; the shape of the signature header; only then
 //! the body, from one budget of bytes for the whole module; parsing and signatures on a bounded
 //! pool that answers `503 busy` instead of queueing. The budgets of a topology and of a key
 //! (revisions, leases, checkpoints, staging, claims) are charged **after** the signature that
@@ -143,7 +144,7 @@ pub const SWITCH: &str = "CT_CP_TOPOLOGY_V2";
 #[cfg(feature = "ct-wrap")]
 pub fn router(channels: &Arc<SqliteChannelStore>, oidc: &OidcVerifierHandle, session_key: &[u8], db_path: &str) -> Router {
     let on = std::env::var(SWITCH).is_ok_and(|v| v == "1");
-    if let Err(why) = client_address_configured(on, std::env::var(PEER_ADDR).is_ok_and(|v| v == "1")) {
+    if let Err(why) = client_address_configured(on, std::env::var(PEER_ADDR).is_ok_and(|v| v == "1"), crate::client_addr::configured_from_env()) {
         panic!("{why}");
     }
     router_if(on, channels, oidc, session_key, db_path)
@@ -151,18 +152,24 @@ pub fn router(channels: &Arc<SqliteChannelStore>, oidc: &OidcVerifierHandle, ses
 
 /// For test setups only: the module's per-address budget may take the address of the
 /// connection's peer as the client's. Behind a proxy that is the proxy's address, one budget
-/// for everybody, so a deployment does not set it; it waits for a way to hand the real client
-/// address over (the one function [`client_key`] is where that goes).
+/// for everybody, so a deployment does not set it; it configures `CT_CP_CLIENT_ADDR` instead.
 #[cfg(feature = "ct-wrap")]
 pub const PEER_ADDR: &str = "CT_CP_TOPOLOGY_V2_PEER_ADDR";
 
-/// The module does not start switched on without a client address it can trust: the control
-/// plane has no way yet to be told one, so only the explicit test variable lets it through.
+/// The module does not start switched on without a client address it can trust: a configured
+/// `CT_CP_CLIENT_ADDR` (`framed_configured`, the edge hands the address over in an authenticated
+/// frame) or the explicit test variable lets it through.
+///
+/// Configured is not the same as working. The gate can only see the configuration; whether frames
+/// arrive is seen per request: a request without a verified frame is counted in the `unframed:`
+/// bucket of its connection's address (one budget for everything that arrives that way, behind the
+/// edge all of it), never in a framed client's, and is counted in `/status`
+/// (`client_addr_unframed`) and logged once a minute with the reason.
 #[cfg(feature = "ct-wrap")]
-pub(crate) fn client_address_configured(on: bool, peer_addr_for_tests: bool) -> Result<(), String> {
-    if on && !peer_addr_for_tests {
+pub(crate) fn client_address_configured(on: bool, peer_addr_for_tests: bool, framed_configured: bool) -> Result<(), String> {
+    if on && !peer_addr_for_tests && !framed_configured {
         return Err(format!(
-            "{SWITCH}=1 needs a configured client address, and none can be configured yet; refusing to start the signed-topology module (a test setup may set {PEER_ADDR}=1)"
+            "{SWITCH}=1 needs a client address it can trust: set CT_CP_CLIENT_ADDR=proxy-v2 here (and CT_EDGE_CLIENT_ADDR_TO_CP on the edge), or refuse to start the signed-topology module (a test setup may set {PEER_ADDR}=1)"
         ));
     }
     Ok(())
@@ -598,11 +605,13 @@ mod common {
     impl Config {
         /// The coarse net: one budget per client address, charged first, before anything else
         /// is looked at. The address is the peer address of the connection, as the control
-        /// plane's other unauthenticated limiter takes it (`with_unauth_write_limit`): the
-        /// control plane has no trusted-proxy handling, so behind a proxy the address is the
-        /// proxy's and the net is shared. That is why it is wide and why nothing else relies on it.
+        /// plane's other unauthenticated limiter takes it (`with_unauth_write_limit`): the client's
+        /// own address when the edge handed it over (`crate::client_addr`), else the connection's
+        /// -- then in a bucket of its own (`unframed:`), counted and logged, when the feature is on.
+        /// The net is wide, and nothing else relies on it.
         pub fn client(&self, peer: Option<std::net::SocketAddr>) -> TopoResult<()> {
-            if self.client_limiter.allow(&client_key(peer), self.limits.client_per_minute, 60, unix_now()) {
+            let key = bucket_key(peer, crate::client_addr::enabled());
+            if self.client_limiter.allow(&key, self.limits.client_per_minute, 60, unix_now()) {
                 Ok(())
             } else {
                 Err(TopoError::limit("rate_limited", "too many requests from this address; try again later").action("wait and retry"))
@@ -736,17 +745,22 @@ mod common {
         h.finalize().into()
     }
 
+    /// The budget a request is counted in: its client; or, with `CT_CP_CLIENT_ADDR` on and no
+    /// verified frame behind the address, the connection's own address in the `unframed:` bucket
+    /// (counted and logged, see [`crate::client_addr::note_unframed`]).
+    pub fn bucket_key(peer: Option<std::net::SocketAddr>, framed_mode: bool) -> String {
+        let key = client_key(peer);
+        if framed_mode && !peer.is_some_and(crate::client_addr::came_in_a_frame) {
+            crate::client_addr::note_unframed();
+            return format!("unframed:{key}");
+        }
+        key
+    }
+
     pub fn client_key(peer: Option<std::net::SocketAddr>) -> String {
-        match peer.map(|a| a.ip()) {
-            Some(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-                Some(v4) => v4.to_string(),
-                // One host holds a whole /64: it is one client.
-                None => {
-                    let o = v6.octets();
-                    format!("{:x}:{:x}:{:x}:{:x}::/64", u16::from_be_bytes([o[0], o[1]]), u16::from_be_bytes([o[2], o[3]]), u16::from_be_bytes([o[4], o[5]]), u16::from_be_bytes([o[6], o[7]]))
-                }
-            },
-            Some(ip) => ip.to_string(),
+        // The one rule for every per-address budget: IPv4-mapped counts as IPv4, IPv6 as its /64.
+        match peer {
+            Some(a) => ct_common::client_addr::limiter_key(a.ip()).to_string(),
             None => "unknown".to_string(),
         }
     }

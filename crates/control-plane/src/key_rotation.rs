@@ -27,6 +27,12 @@ pub(crate) fn previous_session_key() -> Option<&'static [u8]> {
     PREVIOUS_SESSION_KEY.get().map(Vec::as_slice)
 }
 
+/// The previous admin token by value, for the one caller outside the crate that needs to key a MAC
+/// with it (`client_addr`'s verify-only keys).
+pub fn previous_admin_token_copy() -> Option<[u8; 32]> {
+    PREVIOUS_ADMIN_TOKEN.get().copied()
+}
+
 pub(crate) fn previous_admin_token() -> Option<&'static [u8; 32]> {
     PREVIOUS_ADMIN_TOKEN.get()
 }
