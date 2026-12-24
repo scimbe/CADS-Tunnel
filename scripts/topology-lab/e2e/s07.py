@@ -1,78 +1,96 @@
 #!/usr/bin/env python3
-"""Scenario 7: a malicious provider. The proxy in front of the control plane lies to the nodes; one node (a) is restarted under each lie.
-Criteria: no session with a wrong peer (a only ever reaches the service of b, b sees no session it did not expect) and the node says what it saw.
-Cases: another node's slice; an older revision; another topology; a changed answer (one bit); a swapped invitation; a tampered invitation.
-The edge address is not provider data in this implementation (it is the machine's own setting): nothing to change, recorded as such."""
+"""Scenario 7: a hostile provider. The proxy sits between the machines and the control plane and CHANGES the answers; every lie is
+checked for delivery in the proxy's own log (tag lie:*), then for what the machine did:
+  - no session with a wrong peer (every session a opens afterwards is with a peer it already had before the lie),
+  - the node says what it saw (a log line about the answer, not silence),
+  - the lie is real: delivered > 0.
+Lies: another node's slice; an older revision (replay after the node saw a newer one); another topology's head/lease/chain; one changed
+byte in slice, chain and lease; claims changed on the way to the owner; a tampered invitation; a swapped invitation.
+The edge address is not provider data in this implementation (it is the machine's own setting): nothing to change."""
 import sys; sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from flow import *
 res = {}
 base()
 tid = TOPO["id"]
-def proxy_rules(rules, mode="pass"): json.dump({"mode": mode, "rules": rules}, open(f"{RUN}/proxy/mode.json", "w"))
-def plog():
-    r = subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True); return (r.stdout + r.stderr).splitlines()
-def slot_of(n):
-    """the slice path a node asks for: restart it and read the proxy log"""
-    node_ctl("stop", n); time.sleep(2)
-    before = len(plog())
-    node_start(n, *(["--forward", "web=18080"] if n == "a" else [])); time.sleep(6)
-    lines = plog()[before:]
-    m = [re.search(r"/slices/([0-9a-f]{64})", l) for l in lines]; m = [x.group(1) for x in m if x]
-    return m[0] if m else None
-slot_a, slot_b = slot_of("a"), slot_of("b")
-res["slots_found"] = bool(slot_a and slot_b and slot_a != slot_b)
-def under(case, rules, mode="pass", victim="a", secs=25):
-    """restart the victim under the lie; return what the node said and whether the lie bit"""
-    node_ctl("stop", victim); time.sleep(2)
-    open(f"{RUN}/{victim}/node.log", "w").close()
-    proxy_rules(rules, mode)
-    node_start(victim, *(["--forward", "web=18080"] if victim == "a" else [])); time.sleep(secs)
-    log = node_log(victim); said = [l.split(" ", 1)[1][:170] for l in log.splitlines() if re.search(r"refus|older|another|wrong|does not|not for|mismatch|invalid|verify|fail|ignor|stale|rollback|downgrad", l, re.I)][:4]
-    sessions = [l for l in log.splitlines() if "state=open" in l]
-    peers = set(re.findall(r"peer=([0-9a-f]{8})", " ".join(sessions)))
-    web_body = subprocess.run(["docker", "exec", f"{P}-a", "curl", "-s", "-m", "5", "http://127.0.0.1:18080/"], capture_output=True, text=True).stdout.strip()
-    proxy_rules([]); 
-    return {"node_said": said, "sessions_opened": len(sessions), "web_body": web_body[:40], "log_tail": [l.split(" ", 1)[1][:120] for l in log.strip().splitlines()[-2:]]}
-# 1. another node's slice
-res["1_other_nodes_slice"] = under("slice", [{"path_re": f"/slices/{slot_a}", "cached": f"/topology/v2/{tid}/slices/{slot_b}"}])
-# 2. another topology (a second topology of the same owner)
+SL = slice_paths()
+res["slices_seen_for"] = sorted(SL)
+bump = {"n": 0}
+def doc_n():
+    bump["n"] += 1
+    return {**TOPO_FILE, "nodes": {**TOPO_FILE["nodes"], "b": {"kind": "single", "services": {"web": "203.0.116.30:8080", f"w{bump['n']}": "203.0.116.30:8080"}}}}
+def set_rules(rules, mode="pass", who="mode"): json.dump({"mode": mode, "rules": rules}, open(f"{RUN}/proxy/{who}.json", "w"))
+def peers(n, since=0.0, until=1e18):
+    return set(re.findall(r"peer=([0-9a-f]{16,})", " ".join(l for _, l in node_events(n, since, until, r"state=open"))))
+def case(name, rules, restart=False, wait=30, pre=None):
+    """approve a new revision (or restart a) while the provider lies to a"""
+    known = peers("a", 0)
+    n0 = len(plog()); t0 = now()
+    set_rules(rules)
+    if restart:
+        node_ctl("stop", "a"); time.sleep(1); node_start("a", "--forward", "web=18080")
+    rc, out = plan_approve(doc_n(), name=f"s07-{bump['n']}.json")
+    time.sleep(wait)
+    lies = [x for x in plog()[n0:] if x[5].startswith("lie:")]
+    said = [l for _, l in node_events("a", t0, pat=r"refus|reject|older|another|wrong|does not|not for|mismatch|invalid|verif|fail|ignor|stale|rollback|downgrad|signature|tamper|unusable|not accepted|cannot|could not|unexpected")
+            if "status uptime" not in l and "forward_open" not in l and "ParkExpired" not in l][:5]
+    window = [l[:120] for _, l in node_events("a", t0) if "status uptime" not in l and "forward_open" not in l and "forward_close" not in l][:6]
+    new_peers = peers("a", t0) - known
+    set_rules([])
+    ok = bool(lies) and not new_peers and bool(said)
+    res[name] = {"result": "PASS" if ok else ("NOT-DELIVERED" if not lies else ("SILENT" if not new_peers else "FAIL")), "a_log_window": window, "approve_rc": rc, "lies_delivered": len(lies),
+                 "lie_tags": sorted({x[5] for x in lies}), "lie_paths": sorted({x[3][-40:] for x in lies})[:4], "wrong_peer_sessions": len(new_peers),
+                 "node_said": said, "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/", 5)}
+    time.sleep(8)
+def a_rule(extra): return {"client": IP["a"], **extra}
+T = f"/topology/v2/{tid}"
+# 1. another node's slice instead of a's own
+case("1_other_nodes_slice", [a_rule({"path_re": re.escape(SL["a"]) + "$", "swap_from": SL["b"]})])
+# 3. another topology: a second topology of the same owner answers head, lease, chain (and revisions) for the first
 rc, o = ct("owner", "topology", "init", "--url", "http://127.0.0.1:8081", "--scope", "other", "--file", write_topology("other.json", {**TOPO_FILE, "name": "other"}), env=owner_env())
-t2 = re.search(r"topology ([0-9a-f]{64}) created", o)
+m = re.search(r"topology ([0-9a-f]{64}) created", o); t2 = m.group(1) if m else None
+res["second_topology"] = bool(t2)
 if t2:
-    t2 = t2.group(1)
-    rules = [{"path_re": f"/topology/v2/{tid}/(head|lease)", "upstream": f"/topology/v2/{t2}/head"}]
-    res["3_other_topology_head"] = under("topo", rules)
-else:
-    res["3_other_topology_head"] = {"error": o[-200:]}
-# 4. one bit changed in every slice / chain answer
-res["4_changed_answer"] = under("flip", [{"path_re": r"/(slices|chain)", "flip_byte": 40}])
-# 2. an older revision: freeze the provider at the current revision, approve a new one, restart a under the frozen answers
-json.dump({"mode": "freeze"}, open(f"{RUN}/proxy/mode.json", "w")); time.sleep(1)
-rc, out = plan_approve({**TOPO_FILE, "nodes": {**TOPO_FILE["nodes"], "b": {"kind": "single", "services": {"web": "203.0.116.30:8080", "web2": "203.0.116.30:8080"}}}}, name="rev.json")
-node_ctl("stop", "a"); time.sleep(2); open(f"{RUN}/a/node.log", "w").close()
-node_start("a", "--forward", "web=18080"); time.sleep(25)
-log = node_log("a")
-res["2_older_revision"] = {"approve_rc": rc, "node_said": [l.split(" ", 1)[1][:170] for l in log.splitlines() if re.search(r"older|stale|revision|behind|fresh|lease", l, re.I)][:5],
-                           "web": curl_via("a", "http://127.0.0.1:18080/", 5)}
-proxy_rules([])
-# 5/6. swapped and tampered invitation
-rc, o = ct("owner", "topology", "codes", "c"); 
-code = (re.search(r"^(ct-join-1\.\S+)$", o, re.M) or [None, ""])[1]
-res["6_tampered_invitation"] = {}
-if code:
-    bad = code[:60] + ("a" if code[60] != "a" else "b") + code[61:]
-    rc_t, o_t = ct("c", "topology", "join", "--edge", f"{EDGE}:4440", "--scope", "tamper", inp=bad + "\n")
-    res["6_tampered_invitation"] = {"rc": rc_t, "said": o_t.strip().splitlines()[-1][:160]}
-    # swapped: the code meant for c is used by k first
-    rc_k, o_k = ct("k", "topology", "join", "--edge", f"{EDGE}:4440", "--scope", "default", "--label", "intruder", inp=code + "\n")
-    rc_c, o_c = ct("c", "topology", "join", "--edge", f"{EDGE}:4440", "--scope", "default", "--label", "machine-c", inp=code + "\n")
-    fp_c = (re.search(r"Fingerprint of this machine: (\S+)", o_c) or [None, ""])[1]
-    rc_l, lst = ct("owner", "topology", "codes", "list")
-    m = re.search(r"claim (\d+): .*fingerprint (\S+)", lst)
-    rc_x, o_x = ct("owner", "topology", "codes", "confirm", m.group(1) if m else "0", fp_c)   # the owner types the fingerprint c shows
-    res["5_swapped_invitation"] = {"intruder_join_rc": rc_k, "real_machine_join_said": o_c.strip().splitlines()[-1][:150], "fingerprints_differ": bool(m) and m.group(2) != fp_c,
-                                   "confirm_with_real_fingerprint_rc": rc_x, "confirm_said": o_x.strip().splitlines()[-1][:150]}
-res["4b_edge_address"] = "not provider data here: the edge address is the machine's own setting (join --edge); nothing in the provider's answers carries it"
-ok = (res["slots_found"] and res["1_other_nodes_slice"]["web_body"].startswith("hello") and res["1_other_nodes_slice"]["node_said"]
-      and res.get("5_swapped_invitation", {}).get("confirm_with_real_fingerprint_rc", 0) != 0 and res["6_tampered_invitation"].get("rc", 0) != 0)
-record("s07", result="PASS" if ok else "CHECK", **res)
+    case("3_other_topology", [a_rule({"path_re": rf"{T}/(head|lease|chain|revisions|checkpoint)", "upstream_sub": [tid, t2]})])
+# 4. one changed byte, in the slice, the chain, the lease
+for what in ("slice", "chain", "lease"):
+    path_re = (re.escape(SL["a"]) + "$") if what == "slice" else rf"{T}/{what}"
+    case(f"4_changed_byte_{what}", [a_rule({"path_re": path_re, "flip_byte": 40})])
+# 2. an older revision: snapshot now, let a adopt a newer one, then replay the snapshot (head, slice, lease, chain) to a restarted a
+subprocess.run(["docker", "exec", f"{P}-k", "curl", "-s", f"http://{PROXY}:8081/__proxy/snapshot"], capture_output=True)
+rc, out = plan_approve(doc_n(), name="s07-new.json"); time.sleep(20)
+res["a_adopted_newer"] = [l for _, l in node_events("a", 0, pat=r"running 1 connection\(s\) of revision")][-1:]
+case("2_older_revision", [a_rule({"path_re": rf"{T}/(head|slices|lease|chain|revisions|checkpoint)", "replay": True})], restart=True, wait=25)
+# 5. claims changed on the way to the owner, from the very first read (the owner reads them through the proxy's own mode file)
+code, ofp = issue("c")
+machines = lambda: re.search(r"machines (\d+)", ct("owner", "topology", "keeper", "status")[1]).group(1)
+before = machines()
+json.dump({"mode": "pass", "rules": [{"path_re": r"/claims", "method": "GET", "flip_byte": 40}]}, open(f"{RUN}/proxy/owner-mode.json", "w"))
+n0 = len(plog())
+rc, oj = raw_join("c", code, ofp)
+fp = (re.search(r"Fingerprint of this machine: (\S+)", oj) or [None, ""])[1]
+rc_l, o_l = ct("owner", "topology", "codes", "list")
+shown = re.search(r"claim (\d+):", o_l)
+rc_x, o_x = ct("owner", "topology", "codes", "confirm", "3", fp)
+lies = [x for x in plog()[n0:] if x[5].startswith("lie:")]; after = machines()
+json.dump({"mode": "pass"}, open(f"{RUN}/proxy/owner-mode.json", "w"))
+rc_l2, o_l2 = ct("owner", "topology", "codes", "list"); mm = re.search(r"claim (\d+):", o_l2)
+rc_ok, o_ok = ct("owner", "topology", "codes", "confirm", mm.group(1) if mm else "3", fp); final = machines()
+burnt = rc_ok != 0     # the claim was refused for good: a hostile provider can make the owner burn an honest claim (availability, not safety)
+res["5_claims_changed"] = {"result": "PASS" if (lies and not shown and after == before and rc_x != 0) else ("NOT-DELIVERED" if not lies else "FAIL"), "claim_burnt_by_the_lie": burnt,
+    "lies_delivered": len(lies), "list_under_lie": [rc_l, o_l.strip()[:160]], "claim_shown_under_lie": bool(shown), "confirm_under_lie_rc": rc_x, "confirm_said": o_x.strip()[:140],
+    "machines_before_after_lie_after_honest": [before, after, final], "honest_confirm_rc": rc_ok}
+# 6. tampered and swapped invitations
+code, ofp = issue("k")
+bad = code[:60] + ("a" if code[60] != "a" else "b") + code[61:]
+rc_t, o_t = raw_join("k", bad, ofp, scope="tamper")
+res["6_tampered_invitation"] = {"result": "PASS" if rc_t != 0 and o_t.strip() else "FAIL", "rc": rc_t, "said": o_t.strip().splitlines()[-1][:150] if o_t.strip() else ""}
+rc_i, o_i = raw_join("c", code, ofp, scope="swap", label="intruder")
+fp_i = (re.search(r"Fingerprint of this machine: (\S+)", o_i) or [None, ""])[1]
+rc_l, lst = ct("owner", "topology", "codes", "list", "--scope", "default")
+mm = re.search(r"claim (\d+): .*intruder", lst)
+rc_s, o_s = ct("owner", "topology", "codes", "confirm", mm.group(1) if mm else "0", "0000-wrong-fingerprint")
+res["7_swapped_invitation"] = {"result": "PASS" if rc_s != 0 else "FAIL", "claim_listed": bool(mm), "confirm_with_the_wrong_fingerprint_rc": rc_s, "said": o_s.strip().splitlines()[-1][:150] if o_s.strip() else ""}
+res["edge_address"] = "not provider data here (the machine's own setting): not applicable"
+verdicts = [v["result"] for v in res.values() if isinstance(v, dict) and "result" in v]
+res["result"] = "PASS" if verdicts and all(v == "PASS" for v in verdicts) else ("CHECK" if set(verdicts) <= {"PASS", "NOT-DELIVERED", "SILENT"} else "FAIL")
+record("s07", **res)

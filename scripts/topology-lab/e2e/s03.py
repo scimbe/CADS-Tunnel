@@ -1,36 +1,49 @@
 #!/usr/bin/env python3
-"""Scenario 3: remove c. How long until c's session ends (a) normally, (b) when the control plane withholds the new
-revision (the proxy in front of it serves old answers to the nodes). usage: s03.py normal|withheld"""
+"""Scenario 3: remove c. How long until c's session ends, and WHY (every end has to be attributed to a log line).
+  s03.py normal   the provider is honest
+  s03.py withheld the provider withholds everything from the nodes AND the edge (old answers only; nothing new reaches them)
+  s03.py slice    the provider serves the new revision and the fresh proof but withholds only c's slice (503), and the edge's membership
+                  answers are stale: only the node itself can still see that c was removed (a defect if c stays alive)
+  s03.py leak     the old 'freeze' proxy that lets unseen requests through: explains the cut at ~21 s seen in round one"""
 import sys; sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from flow import *
 mode = sys.argv[1]
-base(lease_secs=120 if mode == 'withheld' else None); t_c, _ = add_c()
+LEASE = 120
+base(lease_secs=None if mode == "normal" else LEASE); add_c()
 N = 40 * 1024 * 1024
-longget("c", 18080, N, rate="100k")       # a long connection through c's session
+slots = slice_paths()
+longget("c", 18080, N, rate="100k")
 time.sleep(5)
 assert longget_state("c", N)[0] == "running"
-if mode == "withheld":
-    for f in ("mode.json", "edge-mode.json"): json.dump({"mode": "freeze"}, open(f"{RUN}/proxy/{f}", "w"))
-    time.sleep(3)
-t_appr0 = now()
+def modes(node, edge, rules=()):
+    json.dump({"mode": node, "rules": list(rules)}, open(f"{RUN}/proxy/mode.json", "w")); json.dump({"mode": edge}, open(f"{RUN}/proxy/edge-mode.json", "w"))
+if mode == "withheld": modes("withhold", "withhold")
+elif mode == "leak": modes("freeze", "freeze")
+elif mode == "slice":      # only c sees the new revision and a fresh proof, without its own slice; b and the edge are kept stale so that nobody else can end c's session
+    modes("pass", "withhold", [{"client": IP["b"], "path_re": ".", "stale": True}, {"client": IP["c"], "path_re": re.escape(slots["c"]) + "$", "status": 503}])
+time.sleep(3)
+t0 = now(); n_plog = len(plog())
 rc, out = plan_approve(TOPO_FILE, name="demo3.json")
 t_appr = now()
-def ended(): return longget_state("c", N)[0] != "running"
-w = wait_for(ended, 500 if mode == "withheld" else 150, 0.5)
+w = wait_for(lambda: longget_state("c", N)[0] != "running", 200, 0.5)
 t_end = None if w is None else now() - t_appr
-def after(n, pat):
-    out = []
-    for l in node_log(n).splitlines():
-        ts, _, rest = l.partition(" ")
-        try: t = float(ts)
-        except ValueError: continue
-        if t >= t_appr0 and re.search(pat, rest): out.append((round(t - t_appr, 1), rest[:110]))
-    return out[:6]
-ev = after("c", "forward session ended|closed by peer|session failed|channel_session.*state=close|refused the channel join|grant end")
-res = {"approve_rc": rc, "c_session_ends_after_approve_s": ev[0][0] if ev else None, "plan": out.strip().replace("\n", " | ")[:200],
-       "approve_to_c_download_ends_s": None if t_end is None else round(t_end, 1),
-       "c_children_after": children("c"),
-       "b_events_after_approve": after("b", "running|SIGTERM|enrolled"), "c_events_after_approve": after("c", "running|SIGTERM|refused|removed|taken out|session ended|lease|fresh|stop"),
-       "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/")}
-res["result"] = "INFO"
+t_abs = t_appr + (t_end or 0)
+# the cause: what c, b, the edge and the proxy said in the three seconds before c's download ended
+win = (t_abs - 4, t_abs + 1) if t_end else (t_appr, now())
+cause = {"c_node": node_events("c", t_appr, pat=r"session|grant|lease|proof|removed|refus|closed|ended|exit|SIGTERM|waiting|running")[:8],
+         "edge": edge_log(t_appr, pat=r"membership|revoked|not-member|REFUSED|reaped|closed|splice|authorize")[:6],
+         "b_node": node_events("b", t_appr, pat=r"session|grant|SIGTERM|running|ended")[:4],
+         "proxy_non_pass": [(round(t - t_appr, 1), IPN.get(cl, cl), m, p[-24:], st, tag) for t, cl, m, p, st, tag in plog()[n_plog:]
+                            if tag not in ("pass", "snapshot") and t_appr - 1 <= t][:8]}
+c_last = [l for _, l in node_events("c", t_appr) if "status uptime" not in l][-3:]
+res = {"approve_rc": rc, "plan": out.strip().replace("\n", " | ")[:160], "download_ends_after_approve_s": None if t_end is None else round(t_end, 1),
+       "lease_s": None if mode == "normal" else LEASE, "cause": cause, "c_last_lines": c_last, "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/")}
+said = any(re.search(r"remov|lease|proof|fresh|no longer|not (a )?member", l, re.I) for _, l in cause["c_node"])
+if mode == "withheld":
+    res["result"] = "PASS" if (t_end is not None and t_end <= LEASE + 30 and said) else ("CHECK" if t_end is not None and t_end <= LEASE + 30 else "FAIL")
+elif mode == "slice":
+    res["result"] = "PASS" if (t_end is not None and t_end <= 60 and said) else "FAIL"
+else:
+    res["result"] = "INFO"
+res["c_says_why"] = said
 record("s03_" + mode, **res)

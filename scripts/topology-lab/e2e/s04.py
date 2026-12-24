@@ -44,7 +44,8 @@ if mode == "expired":
 else:
     base(lease_secs=3600, grant_secs=G, keeper=True)
     t0 = now(); ok_t = []; fail_runs = []; cur = None
-    while now() - t0 < 400:
+    DUR = int(sys.argv[3]) if len(sys.argv) > 3 else 400
+    while now() - t0 < DUR:
         t = now(); r = subprocess.run(["docker", "exec", f"{P}-a", "curl", "-s", "-m", "2", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:18080/"], capture_output=True, text=True).stdout
         good = r.strip() == "200"
         if not good and cur is None: cur = t
@@ -54,5 +55,5 @@ else:
     for n in ("a", "b"):
         open(f"/tmp/topo-e2e-s04-{n}.log", "w").write("\n".join(f"{t} {x}" for t, x in stamped(n, t0)))
     open("/tmp/topo-e2e-s04-edge.log", "w").write("\n".join(open(f"{RUN}/logs/edge.log", errors="replace").read().splitlines()[-400:]))
-    record("s04_renewal", result="INFO", grant_secs=G, cuts_start_s_and_duration_s=fail_runs, longest_cut_s=max([d for _, d in fail_runs], default=0),
+    record(f"s04_renewal_{G}", result="INFO", grant_secs=G, run_s=DUR, interruptions=len(fail_runs), total_down_s=round(sum(d for _, d in fail_runs), 1), cuts_start_s_and_duration_s=fail_runs, longest_cut_s=max([d for _, d in fail_runs], default=0),
            a_events=[x for x in stamped("a", t0) if re.search(r"grant|exit|SIGTERM|running|ended|77", x[1])][:14])

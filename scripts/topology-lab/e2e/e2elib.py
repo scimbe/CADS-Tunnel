@@ -5,9 +5,11 @@ import json, os, re, subprocess, time
 
 P = "topo-e2e"
 RUN = os.environ.get("RUN", os.path.expanduser("~/scratch/topo/e2e/run"))
+IPN = {}
 EDGE, CP, PROXY = "203.0.115.11", "203.0.115.10", "203.0.115.12"
 IP = {"owner": "203.0.115.20", "a": "203.0.115.21", "b": "203.0.115.22", "c": "203.0.115.23", "k": "203.0.115.24"}
 AGENT = "/bin-topo/ct-agent"
+IPN.update({v: k for k, v in IP.items()})
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOPO = {"id": None}
 COUNT = {"n": 0}
@@ -145,3 +147,43 @@ def keeper_start(machine="owner", scope="default", who="owner"):
 def keeper_stop(machine="owner", kill="TERM"):
     R = f"/run/lab/{machine}"
     return subprocess.run(["docker", "exec", f"{P}-{machine}", "sh", "-c", f"kill -{kill} $(cat {R}/keeper.pid)"], capture_output=True, text=True)
+
+
+def plog():
+    """the proxy's log as tuples (time, client, method, path, status, tag)"""
+    r = subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True)
+    out = []
+    for l in (r.stdout + r.stderr).splitlines():
+        p = l.split(" ", 5)
+        if len(p) >= 6:
+            try: out.append((float(p[0]), p[1], p[2], p[3], p[4], p[5]))
+            except ValueError: pass
+    return out
+
+
+def slice_paths():
+    """{machine: slice path} read from what each machine asked the proxy for"""
+    got = {}
+    for t, cl, m, path, st, tag in plog():
+        if m == "GET" and "/slices/" in path and st == "200":
+            for n, ip in IP.items():
+                if cl == ip: got.setdefault(n, path)
+    return got
+
+
+def stamped_log(path, since=0.0, until=1e18, pat=None):
+    """lines of a stamped log file (unix time first) between two times, optionally filtered by regex"""
+    out = []
+    if not os.path.exists(path): return out
+    for l in open(path, errors="replace"):
+        ts, _, rest = l.partition(" ")
+        try: t = float(ts)
+        except ValueError: continue
+        if since <= t <= until and (pat is None or re.search(pat, rest)): out.append((round(t - since, 1), rest.rstrip()[:200]))
+    return out
+
+
+def edge_log(since=0.0, until=1e18, pat=None): return stamped_log(f"{RUN}/logs/edge.log", since, until, pat)
+
+
+def node_events(n, since=0.0, until=1e18, pat=None): return stamped_log(f"{RUN}/{n}/node.log", since, until, pat)

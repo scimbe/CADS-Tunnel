@@ -32,12 +32,14 @@ case "$cmd" in
     run cp $IP_CP --sysctl net.ipv4.ip_unprivileged_port_start=0 "$IMAGE" bash /repo/scripts/topology-lab/e2e/cp.sh /run/lab $IP_CP
     for _ in $(seq 100); do [ -s "$RUN_DIR/cp/owner.jwt" ] && break; sleep 0.2; done
     # two instances: :8081 serves the nodes (mode.json), :8082 serves the edge (edge-mode.json); the provider is control plane and edge together
-    run proxy $IP_PROXY "$IMAGE" bash -c "python3 /repo/scripts/topology-lab/e2e/proxy.py --listen 0.0.0.0:8081 --upstream $IP_CP:8081 --control /run/lab/proxy/mode.json & exec python3 /repo/scripts/topology-lab/e2e/proxy.py --listen 0.0.0.0:8082 --upstream $IP_CP:8081 --control /run/lab/proxy/edge-mode.json"
+    PX=/repo/scripts/topology-lab/e2e/proxy.py
+    run proxy $IP_PROXY "$IMAGE" bash -c "python3 $PX --listen 0.0.0.0:8081 --upstream $IP_CP:8081 --control /run/lab/proxy/mode.json & python3 $PX --listen 0.0.0.0:8083 --upstream $IP_CP:8081 --control /run/lab/proxy/owner-mode.json & exec python3 $PX --listen 0.0.0.0:8082 --upstream $IP_CP:8081 --control /run/lab/proxy/edge-mode.json"
     run edge $IP_EDGE --sysctl net.ipv4.ip_unprivileged_port_start=0 "$IMAGE" bash /repo/scripts/topology-lab/e2e/edge.sh /run/lab $IP_EDGE $IP_PROXY:8082
     for n in owner a b c k; do eval "ip=\$IP_$(echo $n | tr a-z A-Z)"; run $n $ip "$IMAGE" sleep infinity; done
     # each machine reaches the control plane on its own 127.0.0.1:8081 (the agent takes plain http only there);
-    # the owner goes straight to the control plane, the nodes through the proxy
-    docker exec -d $P-owner python3 /repo/scripts/topology-lab/e2e/relay.py 8081 $IP_CP:8081
+    # owner and nodes both go through the proxy (pass mode unless a test says otherwise)
+    OWNER_UP=$IP_PROXY:8083   # the owner goes through the proxy too (own mode file), so claims can be changed and a step can be held
+    docker exec -d $P-owner python3 /repo/scripts/topology-lab/e2e/relay.py 8081 $OWNER_UP
     docker exec -d $P-k python3 /repo/scripts/topology-lab/e2e/relay.py 8081 $IP_CP:8081
     for n in a b c; do docker exec -d $P-$n python3 /repo/scripts/topology-lab/e2e/relay.py 8081 $IP_PROXY:8081; done
     docker network connect --ip $IP_B_WEB $WEB $P-b

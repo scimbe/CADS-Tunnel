@@ -4,6 +4,6 @@
 set -euo pipefail
 run=$1; addr=$2; cp=$3; umask 077
 mkdir -p "$run/edge"; cd "$run/edge"
-exec env CT_EDGE_ADMIN_TOKEN="$(cat $run/cp/admin)" CT_EDGE_LISTEN="$addr:4433" CT_EDGE_CHANNEL_LISTEN="$addr:4440" \
+env CT_EDGE_ADMIN_TOKEN="$(cat $run/cp/admin)" CT_EDGE_LISTEN="$addr:4433" CT_EDGE_CHANNEL_LISTEN="$addr:4440" \
   CT_FRONT_DOOR="$addr:443" CT_EDGE_CERT_OUT="$run/edge/edge-cert.der" CT_EDGE_CP_URL="http://$cp" \
-  CT_CONTROL_PLANE_URL="http://$cp" /bin-topo/ct-edge >> "$run/logs/edge.log" 2>&1
+  CT_CONTROL_PLANE_URL="http://$cp" /bin-topo/ct-edge 2>&1 | python3 /repo/scripts/topology-lab/e2e/stamp.py >> "$run/logs/edge.log"

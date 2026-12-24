@@ -28,15 +28,39 @@ def create(doc=TOPO_FILE, machine="owner", who="owner", scope="default", lease_s
     return tid, code
 
 
-def invite_join(node, machine=None, scope="default", label=None, owner="owner"):
-    """codes -> join on the machine -> keeper run -> confirm. Returns the seconds from `codes` to `confirm`."""
+V2 = os.environ.get("E2E_JOIN", "v2") == "v2"      # v2: the invitation carries edge, relay and certificate; the machine only types the owner fingerprint
+
+
+def issue(node, scope=None, owner="owner"):
+    """an invitation for a place: returns (code, owner fingerprint as told)"""
+    route = ["--edge", f"{EDGE}:4440", "--relay", f"{EDGE}:4441", "--edge-cert", "/run/lab/edge/edge-cert.der"] if V2 else []
+    rc, out = ct(owner, "topology", "codes", node, *(["--scope", scope] if scope else []), *route)
+    m = re.search(r"^(ct-join-\d\.\S+)$", out, re.M); fp = re.search(r"this fingerprint[^:]*: (\S+)", out)
+    return (m.group(1) if m else ""), (fp.group(1) if fp else None)
+
+
+def raw_join(machine, code, fp=None, scope=None, label=None, run_kw=None):
+    args = ["topology", "join"] + (["--scope", scope] if scope else [])
+    if V2:
+        if fp: args += ["--expect", fp]
+    else: args += ["--edge", f"{EDGE}:4440", "--edge-cert-file", "/run/lab/edge/edge-cert.hex"]
+    if label: args += ["--label", label]
+    return ct(machine, *args, inp=code + "\n", **(run_kw or {}))
+
+
+def invite_join(node, machine=None, scope="default", label=None, owner="owner", extra_node_args=()):
+    """codes -> join on the machine -> (keeper run) -> confirm. Returns the seconds from `codes` to `confirm`."""
     machine = machine or node
     t0 = now()
-    rc, out = ct(owner, "topology", "codes", node, "--scope", scope, check=True)
-    code = re.search(r"^(ct-join-1\.\S+)$", out, re.M).group(1)
-    args = ["topology", "join", "--scope", scope, "--edge", f"{EDGE}:4440", "--edge-cert-file", "/run/lab/edge/edge-cert.hex"]
+    route = ["--edge", f"{EDGE}:4440", "--relay", f"{EDGE}:4441", "--edge-cert", "/run/lab/edge/edge-cert.der"] if V2 else []
+    rc, out = ct(owner, "topology", "codes", node, "--scope", scope, *route, check=True)
+    code = re.search(r"^(ct-join-\d\.\S+)$", out, re.M).group(1)
+    ofp = re.search(r"this fingerprint[^:]*: (\S+)", out)
+    args = ["topology", "join", "--scope", scope]
+    if V2: args += ["--expect", ofp.group(1)] if ofp else []
+    else: args += ["--edge", f"{EDGE}:4440", "--edge-cert-file", "/run/lab/edge/edge-cert.hex"]
     if label: args += ["--label", label]
-    rc, out = ct(machine, *args, inp=code + "\n", check=True)
+    rc, out = ct(machine, *args, *extra_node_args, inp=code + "\n", check=True)
     fp = re.search(r"Fingerprint of this machine: (\S+)", out).group(1)
     rc, lst = ct(owner, "topology", "codes", "list", "--scope", scope)
     m = re.search(rf"claim (\d+): .* for {node}#0 .* fingerprint {re.escape(fp)}", lst)
@@ -68,7 +92,7 @@ def base(lease_secs=None, grant_secs=None, keeper=True):
     open(f"{RUN}/edge/edge-cert.hex", "w").write(open(f"{RUN}/edge/edge-cert.der", "rb").read().hex())
     create(lease_secs=lease_secs, grant_secs=grant_secs)
     invite_join("a"); invite_join("b")
-    fix_relay("a"); fix_relay("b")
+    if not V2: fix_relay("a"); fix_relay("b")
     if keeper: keeper_start()
     node_start("b"); node_start("a", "--forward", "web=18080")
     t = wait_for(lambda: curl_via("a", "http://127.0.0.1:18080/").startswith("200"), 90, 1)
@@ -81,7 +105,8 @@ def add_c(doc=DOC_WITH_C, port=18080):
     t0 = now()
     rc, out = plan_approve(doc)
     if rc: raise RuntimeError("approve failed: " + out[-300:])
-    invite_join("c"); fix_relay("c")
+    invite_join("c")
+    if not V2: fix_relay("c")
     node_start("c", "--forward", f"web={port}")
     t = wait_for(lambda: curl_via("c", f"http://127.0.0.1:{port}/").startswith("200"), 90, 1)
     return (None if t is None else now() - t0), out
