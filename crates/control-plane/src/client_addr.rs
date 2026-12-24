@@ -821,7 +821,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_clients_behind_the_edge_have_a_budget_each() {
-        let app = crate::service::with_unauth_write_limit(app(), 2);
+        let app = crate::service::with_unauth_write_limit_clock(app(), 2, ct_common::ratelimit::Clock::fixed(1_000_020_000));
         let srv = start(app).await;
         let post = "POST /accounts/open HTTP/1.1\r\nHost: cp.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let a = encode_v2("203.0.113.5".parse().unwrap(), &KEY);

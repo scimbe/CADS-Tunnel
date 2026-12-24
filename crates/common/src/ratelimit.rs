@@ -7,6 +7,55 @@
 use crate::RoutingToken;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// The clock a router buckets its limiters' windows from: the wall clock by default, or (in
+/// tests) one that stands still until it is moved. One value is cloned into every limiter of a
+/// router, so a test that fixes it fixes all of them together, and a loop that crosses a minute
+/// boundary on the wall clock can no longer start a new window in the middle of an assertion.
+#[derive(Clone, Debug, Default)]
+pub struct Clock(Option<Arc<AtomicU64>>);
+
+impl Clock {
+    /// The wall clock.
+    pub fn real() -> Self {
+        Self(None)
+    }
+
+    /// A clock that stays at `secs` (Unix seconds) until [`Clock::set`] or [`Clock::advance`].
+    pub fn fixed(secs: u64) -> Self {
+        Self(Some(Arc::new(AtomicU64::new(secs))))
+    }
+
+    pub fn set(&self, secs: u64) {
+        if let Some(c) = &self.0 {
+            c.store(secs, Ordering::SeqCst);
+        }
+    }
+
+    pub fn advance(&self, secs: u64) {
+        if let Some(c) = &self.0 {
+            c.fetch_add(secs, Ordering::SeqCst);
+        }
+    }
+
+    /// Unix seconds (0 if the wall clock is before the epoch).
+    pub fn now_secs(&self) -> u64 {
+        match &self.0 {
+            Some(c) => c.load(Ordering::SeqCst),
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        }
+    }
+
+    /// The fixed-window index of "now" for windows of `window_secs`.
+    pub fn window(&self, window_secs: u64) -> u64 {
+        self.now_secs() / window_secs.max(1)
+    }
+}
 
 /// Fixed-window rate limiter keyed by an arbitrary key `K` (a Routing Token, an
 /// account subject, …). Time is caller-supplied (a window index) so this stays
@@ -211,6 +260,34 @@ pub type RateLimiter = KeyedRateLimiter<RoutingToken>;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_fixed_clock_stands_still_and_a_real_one_moves_forward() {
+        let c = Clock::fixed(1_000_020_000);
+        assert_eq!(c.window(60), 16_667_000);
+        assert_eq!(c.clone().window(60), 16_667_000, "a clone is the same clock");
+        c.advance(59);
+        assert_eq!(c.window(60), 16_667_000);
+        c.advance(1);
+        assert_eq!(c.window(60), 16_667_001);
+        assert!(Clock::real().now_secs() > 1_700_000_000);
+    }
+
+    /// What a fixed window really does at its edge, stated rather than hoped away: a client
+    /// can spend a whole budget at the end of one window and a whole budget at the start of the
+    /// next, so across the boundary it gets up to twice the limit in a few seconds, never more
+    /// than two budgets. (A sliding window would not allow this; see the report.)
+    #[test]
+    fn across_a_window_boundary_a_client_can_use_at_most_two_budgets() {
+        let clock = Clock::fixed(1_000_020_000 + 59); // the last second of a window
+        let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::new(5);
+        let spend = |rl: &mut KeyedRateLimiter<u32>, clock: &Clock| (0..50).filter(|_| rl.allow(&1, clock.window(60))).count();
+        assert_eq!(spend(&mut rl, &clock), 5, "a whole budget in the last second");
+        clock.advance(1);
+        assert_eq!(spend(&mut rl, &clock), 5, "and a whole budget again one second later");
+        assert_eq!(spend(&mut rl, &clock), 0, "but no third one in that window");
+        clock.advance(60);
+        assert_eq!(spend(&mut rl, &clock), 5, "the budget is back a window later");
+    }
     use super::*;
 
     impl<K> KeyedRateLimiter<K> {

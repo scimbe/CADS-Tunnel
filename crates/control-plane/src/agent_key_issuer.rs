@@ -267,6 +267,8 @@ struct IssuerState {
     per_token: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
     per_key: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
     wrong_code: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
+    /// The clock the limiters' windows come from: the wall clock, fixed in tests.
+    clock: ct_common::ratelimit::Clock,
 }
 
 #[derive(Serialize)]
@@ -298,14 +300,25 @@ fn refused() -> Response {
     (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "refused" }))).into_response()
 }
 
-fn minute_window() -> u64 {
-    now_secs() / 60
+fn minute_window(st: &IssuerState) -> u64 {
+    st.clock.window(60)
 }
 
 /// `GET /agent-key/challenge`, `POST /agent-key/bind`, `GET /agent-key/issuer`: the agent-facing
 /// endpoints. Mount only with an issuer (without one they are simply absent: `404`, which
 /// agents read as "not offered").
 pub fn agent_key_router(issuer: Arc<AgentKeyIssuer>, tunnels: Arc<SqliteTunnelStore>, audit: Option<Arc<SqliteAuditLog>>) -> Router {
+    agent_key_router_with_clock(issuer, tunnels, audit, ct_common::ratelimit::Clock::real())
+}
+
+/// [`agent_key_router`] with the clock its limiters' windows come from (one clock for all five;
+/// tests fix it so a loop cannot cross a minute boundary).
+pub fn agent_key_router_with_clock(
+    issuer: Arc<AgentKeyIssuer>,
+    tunnels: Arc<SqliteTunnelStore>,
+    audit: Option<Arc<SqliteAuditLog>>,
+    clock: ct_common::ratelimit::Clock,
+) -> Router {
     Router::new()
         .route("/agent-key/challenge", get(challenge))
         .route("/agent-key/bind", post(bind))
@@ -319,6 +332,7 @@ pub fn agent_key_router(issuer: Arc<AgentKeyIssuer>, tunnels: Arc<SqliteTunnelSt
             per_token: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_TOKEN_PER_MIN, LIMITER_KEYS))),
             per_key: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_KEY_PER_MIN, LIMITER_KEYS))),
             wrong_code: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(WRONG_CODE_PER_MIN, LIMITER_KEYS))),
+            clock,
         })
 }
 
@@ -331,10 +345,10 @@ pub fn agent_key_router(issuer: Arc<AgentKeyIssuer>, tunnels: Arc<SqliteTunnelSt
 fn ip_allowed(st: &IssuerState, peer: Option<ConnectInfo<SocketAddr>>) -> bool {
     match peer {
         Some(ConnectInfo(addr)) if crate::client_addr::came_in_a_frame(addr) => {
-            st.per_client.lock_safe().allow(ct_common::client_addr::limiter_key(addr.ip()), minute_window())
+            st.per_client.lock_safe().allow(ct_common::client_addr::limiter_key(addr.ip()), minute_window(st))
         }
-        Some(ConnectInfo(addr)) => st.per_ip.lock_safe().allow(&addr.ip(), minute_window()),
-        None => st.per_ip.lock_safe().allow(&IpAddr::from([0u8; 4]), minute_window()),
+        Some(ConnectInfo(addr)) => st.per_ip.lock_safe().allow(&addr.ip(), minute_window(st)),
+        None => st.per_ip.lock_safe().allow(&IpAddr::from([0u8; 4]), minute_window(&st)),
     }
 }
 
@@ -420,7 +434,7 @@ async fn bind(
     };
     let Some((tunnel_id, _subject)) = live else {
         // Counted like any other key that is not the owner's: an unknown token is not told apart.
-        return if st.per_token.lock_safe().allow(&th, minute_window()) { refused() } else { StatusCode::TOO_MANY_REQUESTS.into_response() };
+        return if st.per_token.lock_safe().allow(&th, minute_window(&st)) { refused() } else { StatusCode::TOO_MANY_REQUESTS.into_response() };
     };
     let row = match st.tunnels.agent_key_row(&tunnel_id) {
         Ok(r) => r,
@@ -442,14 +456,14 @@ async fn bind(
         };
     // Every request with a valid signature counts for its own (token, key); only one that does not
     // authenticate as the owner also counts against the token -- and a wrong code counts per tunnel.
-    if !st.per_key.lock_safe().allow(&key_bucket(&th, &pubkey), minute_window()) {
+    if !st.per_key.lock_safe().allow(&key_bucket(&th, &pubkey), minute_window(&st)) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     if !owner_like {
-        if code.is_some() && !code_ok && !st.wrong_code.lock_safe().allow(&th, minute_window()) {
+        if code.is_some() && !code_ok && !st.wrong_code.lock_safe().allow(&th, minute_window(&st)) {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
-        if !st.per_token.lock_safe().allow(&th, minute_window()) {
+        if !st.per_token.lock_safe().allow(&th, minute_window(&st)) {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
         eprintln!("ct-cp: agent-key bind refused for tunnel {tunnel_id}: key {} is not the bound key", fingerprint(&pubkey));
@@ -900,7 +914,12 @@ mod tests {
         tunnels: Arc<SqliteTunnelStore>,
         issuer: Arc<AgentKeyIssuer>,
         audit: Arc<SqliteAuditLog>,
+        /// Fixed: the limiters' windows never roll over inside a test.
+        clock: ct_common::ratelimit::Clock,
     }
+
+    /// A minute boundary (divisible by 60), long after the epoch.
+    const TEST_CLOCK_START: u64 = 1_000_020_000;
 
     fn rig() -> Rig {
         rig_on(Arc::new(SqliteTunnelStore::open_in_memory().unwrap()), 5, false)
@@ -911,10 +930,11 @@ mod tests {
     fn rig_on(tunnels: Arc<SqliteTunnelStore>, seed: u8, wait: bool) -> Rig {
         let audit = Arc::new(SqliteAuditLog::open_in_memory().unwrap());
         let issuer = Arc::new(AgentKeyIssuer::from_seed([seed; 32], Some([6; 32])).with_wait_for_edge(wait));
-        let app = agent_key_router(issuer.clone(), tunnels.clone(), Some(audit.clone()))
+        let clock = ct_common::ratelimit::Clock::fixed(TEST_CLOCK_START);
+        let app = agent_key_router_with_clock(issuer.clone(), tunnels.clone(), Some(audit.clone()), clock.clone())
             .merge(agent_key_portal_router(SESSION, tunnels.clone(), Some(audit.clone())))
             .merge(internal_agent_key_router(issuer.clone(), tunnels.clone(), Some(audit.clone()), ADMIN));
-        Rig { app, tunnels, issuer, audit }
+        Rig { app, tunnels, issuer, audit, clock }
     }
 
     fn new_tunnel(r: &Rig, subject: &str) -> (String, [u8; 32]) {
@@ -1658,6 +1678,34 @@ mod tests {
         }
         assert_eq!(statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 4, "{statuses:?}");
         assert_eq!(statuses[0], StatusCode::OK, "the first key still won");
+    }
+
+    /// The limits are fixed windows, and what that means at the edge of one is stated here, not
+    /// hoped away: guesses against one token are counted per minute, so a guesser can spend a
+    /// whole budget in the last second of a minute and another in the first second of the next
+    /// -- two budgets within a few seconds, never a third inside one window.
+    #[tokio::test]
+    async fn across_a_minute_boundary_guesses_against_a_token_get_at_most_two_budgets() {
+        let r = rig();
+        let (_id, token) = new_tunnel(&r, "alice");
+        r.clock.set(TEST_CLOCK_START + 59);
+        // Attempts with distinct keys; counts the ones that were not turned away with a 429.
+        async fn spend(r: &Rig, token: &[u8; 32], first_key: u8, n: u32) -> u32 {
+            let mut counted = 0;
+            for k in 0..n {
+                if bind_req(&r.app, token, &key(first_key + k as u8), None).await.0 != StatusCode::TOO_MANY_REQUESTS {
+                    counted += 1;
+                }
+            }
+            counted
+        }
+        // The first key of a fresh tunnel is the owner's and is not counted against the token, so
+        // the first window serves PER_TOKEN_PER_MIN + 1 attempts (as `guessing_against_one_token...`
+        // counts) and every later one PER_TOKEN_PER_MIN.
+        assert_eq!(spend(&r, &token, 1, PER_TOKEN_PER_MIN + 10).await, PER_TOKEN_PER_MIN + 1, "a whole budget in the last second");
+        r.clock.advance(1);
+        assert_eq!(spend(&r, &token, 40, PER_TOKEN_PER_MIN + 10).await, PER_TOKEN_PER_MIN, "and a whole budget again one second later");
+        assert_eq!(spend(&r, &token, 100, 10).await, 0, "but no third one inside that window");
     }
 
     #[tokio::test]
