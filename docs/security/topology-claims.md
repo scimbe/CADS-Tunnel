@@ -27,6 +27,24 @@ keys share a channel, IP addresses, times, volumes, and whether an agent
 reports. It can store this. Direct paths and an own edge reduce it, never to
 zero.
 
+Sealed objects (ADR-0029 D20) hide their content from whoever stores them, not their
+existence: the provider still sees how big each object is (to a bucket of 16, 64, 256
+or 1 024 KiB), how many recipients it has and which pseudonymous keys they are, which
+key wrote it, which topology, kind, epoch and serial it belongs to, and when it is
+stored and fetched. There is **no forward secrecy**: an object is wrapped to the
+recipient's static keys, because a stored object has to open later for a recipient that
+was offline when it was written, so an object recorded today opens if both static secrets
+of a recipient (X25519 and ML-KEM) leak later. Removing a recipient does not take back
+what it read. The commitment to the content key in the signed header gives exactly this:
+every recipient that opens an object reads the same plaintext, and an author who wrapped
+another key for one recipient is caught by that recipient with a named error. It does
+not make the author honest (wrong content, garbage entries for others, a recipient left
+out are possible) and does not tell a recipient that the others can open. Key material
+of a running process: we wipe our own copies, but the Noise library (`snow` 0.9.7) does
+not wipe its internal keys, so a memory dump can still contain them. The format
+`ct-seal/1` has had one independent review, which found no forgery, swap, replay or
+operator read and led to the fixes above; say nothing about it beyond this.
+
 A reader's time comes only from signed dates, never from its own clock; a clock held back inside the window of the last freshness proof keeps that proof alive, which only whoever controls the machine's clock can do, not a provider. A reader that has seen nothing starts from an owner's checkpoint no older than a limit
 its caller sets (default 30 days); a provider can hand it any checkpoint inside that
 age, so a new reader may start up to that far behind until a proof for the current
