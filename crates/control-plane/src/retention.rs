@@ -217,7 +217,8 @@ fn tick(s: &RetentionStores, now: u64) {
 /// and let SQLite refresh its planner statistics.
 fn maintain_db(path: &str) {
     let result = Connection::open(path).and_then(|conn| {
-        conn.busy_timeout(Duration::from_secs(5))?;
+        // The same tuning (WAL, timeout) as every other connection to this file.
+        crate::storage::tune_connection(&conn)?;
         // `optimize` runs first: it can itself write (refreshed planner stats), and that
         // write has to land in the WAL before the TRUNCATE checkpoint below, or the sidecar
         // is left non-empty even on a fully successful (non-busy) checkpoint.

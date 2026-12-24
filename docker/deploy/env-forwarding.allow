@@ -9,3 +9,4 @@
 * VERIFY_EMAIL  Keycloak required-action alias
 ct-control-plane CT_PRICING_*  tier prices come from the optional .env.pricing (still an env_file of the control plane)
 ct-control-plane CT_GATE_CLIENT_SECRET_*  family keyed by OIDC client id; one explicit line per client in compose.sso.yml
+ct-control-plane PROBE_DIR  read by one test only (the rollback probe names the directory its database file is left in); never set in a deployment

@@ -37,7 +37,7 @@ use axum::{Json, Router};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{ensure_column, open_tuned, sqlite_store_ctors};
+use crate::storage::{ensure_column, open_tuned, sqlite_store_ctors, write_tx};
 use ct_common::sync::MutexExt;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
@@ -498,7 +498,7 @@ impl SqliteEdgeMesh {
         // could still persist the delete without the insert, losing this token's
         // ownership row entirely. A transaction makes the pair atomic against that.
         let mut conn = self.conn.lock_safe();
-        let tx = conn.transaction()?;
+        let tx = write_tx(&mut conn)?;
         if let Some(h) = hostname {
             tx.execute("DELETE FROM mesh_ownership WHERE hostname = ?1 AND token != ?2", params![h, token])?;
         }
@@ -2233,5 +2233,33 @@ mod tests {
             "the attacker's key must still be refused after the token-only rebind attempt"
         );
         assert_eq!(peer_of(&st), "10.0.0.1:1", "peer_addr untouched");
+    }
+
+    /// `cargo test -p ct-control-plane --lib --release write_tx_costs_what_a_deferred_write_cost -- --ignored --nocapture`
+    /// The immediate transaction against the deferred one it replaced, same statements, same file.
+    #[test]
+    #[ignore]
+    fn write_tx_costs_what_a_deferred_write_cost() {
+        let path = std::env::temp_dir().join(format!("ct-wtx-{}-{}.db", std::process::id(), now_secs()));
+        let mut conn = open_tuned(path.to_str().unwrap()).unwrap();
+        conn.execute_batch("CREATE TABLE t (k TEXT PRIMARY KEY, v INTEGER)").unwrap();
+        let (mut deferred, mut immediate) = (Vec::new(), Vec::new());
+        for round in 0..5 {
+            for (name, out) in [("deferred", &mut deferred), ("immediate", &mut immediate)] {
+                let t0 = std::time::Instant::now();
+                for i in 0..2000 {
+                    let tx = if name == "deferred" { conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred).unwrap() } else { write_tx(&mut conn).unwrap() };
+                    tx.execute("DELETE FROM t WHERE k = ?1", params![format!("x{}", i % 7)]).unwrap();
+                    tx.execute("INSERT OR REPLACE INTO t (k, v) VALUES (?1, ?2)", params![format!("k{}", i % 50), round]).unwrap();
+                    tx.commit().unwrap();
+                }
+                out.push(t0.elapsed().as_micros() as f64 / 2000.0);
+            }
+        }
+        let med = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+        eprintln!("per write, median of 5 rounds: deferred {:.1} us, immediate {:.1} us", med(&mut deferred), med(&mut immediate));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
