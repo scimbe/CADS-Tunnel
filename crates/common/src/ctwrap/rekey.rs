@@ -290,6 +290,32 @@ impl SessionKeys {
         }
     }
 
+    /// The peer's sending direction ended: no switch record and no confirmation will come. A
+    /// renewal the responder had answered is dropped; a direction that waited for the peer's
+    /// switch stays on the keys it has, and the old keys are wiped once nothing uses them.
+    pub fn recv_closed(&mut self) {
+        if self.await_confirmation {
+            self.await_confirmation = false;
+            if let Some(pending) = self.pending.take() {
+                pending.wipe();
+            }
+        }
+        if self.recv_on_old {
+            self.recv_on_old = false;
+            self.settle();
+        }
+    }
+
+    /// This end's sending direction ended, after it wrote what was due. Nothing is switched or
+    /// confirmed from here on.
+    pub fn send_closed(&mut self) {
+        self.switch_due = None;
+        if self.send_on_old {
+            self.send_on_old = false;
+            self.settle();
+        }
+    }
+
     /// Encrypt `plaintext` (not empty) for the sending direction into `out`, framed:
     /// `out[..n]` is `len(u16) ‖ record`. `out` must hold `2 + plaintext.len() + 16` bytes.
     pub fn seal(&mut self, plaintext: &[u8], out: &mut [u8]) -> io::Result<usize> {

@@ -193,8 +193,11 @@ impl Pair<'_> {
                 .i
                 .offer(self.now, authz.clone(), &mut self.rng_i)
                 .unwrap(),
-            Some(Want::Answer) => unreachable!("an initiator is not asked"),
+            Some(_) => unreachable!("an initiator is only asked for offers"),
             None => {}
+        }
+        if self.r.wants(self.now) == Some(Want::Verify) {
+            self.r.verify(&mut self.rng_r).unwrap();
         }
         if self.r.wants(self.now) == Some(Want::Answer) {
             self.r
@@ -333,7 +336,8 @@ fn the_old_keys_are_overwritten_when_a_renewal_completes_and_when_one_is_dropped
         WIPES.load(Ordering::SeqCst) >= start + 2,
         "both ends wiped the generation they left"
     );
-    // A renewal that is answered and never confirmed: the unconfirmed keys are wiped on expiry.
+    // A renewal that is answered and never confirmed: the unconfirmed keys are wiped when the
+    // initiator's sending direction ends.
     let mut q = w.session(11, SMALL);
     q.traffic(100);
     while q.i.used_newest() < 192 * 1024 {
@@ -346,7 +350,7 @@ fn the_old_keys_are_overwritten_when_a_renewal_completes_and_when_one_is_dropped
     let answer = outbox(&mut q.r);
     assert!(!answer.is_empty());
     let before = WIPES.load(Ordering::SeqCst);
-    q.r.tick(STEP_TIMEOUT_MS + 1).unwrap();
+    q.r.peer_finished();
     assert_eq!(
         WIPES.load(Ordering::SeqCst),
         before + 1,
@@ -443,82 +447,6 @@ fn offer_out(p: &mut Pair<'_>) -> Vec<u8> {
     let offer = outbox(&mut p.i);
     assert!(!offer.is_empty());
     offer
-}
-
-#[test]
-fn an_offer_nobody_answers_is_a_failure_after_twenty_seconds_and_the_next_offer_succeeds() {
-    // The stream is ordered and reliable, so "lost" is "the peer does not answer": here its
-    // authorization hangs for longer than the step allows.
-    let w = World::new();
-    let mut p = w.session(10, SMALL);
-    let offer = offer_out(&mut p);
-    deliver(&mut p.r, &offer, 0).unwrap();
-    assert_eq!(p.r.wants(0), Some(Want::Answer));
-    assert!(p.i.in_flight());
-    p.i.tick(STEP_TIMEOUT_MS - 1).unwrap();
-    assert!(p.i.in_flight(), "not yet");
-    p.i.tick(STEP_TIMEOUT_MS).unwrap();
-    p.r.tick(STEP_TIMEOUT_MS).unwrap();
-    assert!(
-        !p.i.in_flight() && !p.r.in_flight(),
-        "both ends dropped the renewal"
-    );
-    assert_eq!(p.i.wants(STEP_TIMEOUT_MS), None, "the retry pause");
-    p.now = STEP_TIMEOUT_MS + RETRY_PAUSE_MS;
-    assert_eq!(p.i.wants(p.now), Some(Want::Offer));
-    p.settle();
-    assert_eq!((p.i.completed(), p.r.completed()), (1, 1));
-}
-
-#[test]
-fn an_answer_that_comes_too_late_is_ignored_and_the_responder_wipes_the_keys_it_installed() {
-    let w = World::new();
-    let mut p = w.session(10, SMALL);
-    let offer = offer_out(&mut p);
-    deliver(&mut p.r, &offer, 0).unwrap();
-    p.drive(&Authz::Proceed);
-    let late = outbox(&mut p.r);
-    assert!(p.r.in_flight());
-    p.i.tick(STEP_TIMEOUT_MS).unwrap();
-    let wiped = WIPES.load(Ordering::SeqCst);
-    p.r.tick(STEP_TIMEOUT_MS + 1).unwrap();
-    assert!(
-        WIPES.load(Ordering::SeqCst) > wiped,
-        "the unconfirmed keys were overwritten"
-    );
-    assert!(
-        !p.i.in_flight() && !p.r.in_flight(),
-        "both ends are back at the old keys"
-    );
-    deliver(&mut p.i, &late, STEP_TIMEOUT_MS + 2).unwrap();
-    assert!(!p.i.keys.moving(), "the late answer installed nothing");
-    p.traffic(5000);
-    p.now = STEP_TIMEOUT_MS + RETRY_PAUSE_MS + 2000;
-    p.settle();
-    assert_eq!(
-        (p.i.completed(), p.r.completed()),
-        (1, 1),
-        "and the next attempt works"
-    );
-}
-
-#[test]
-fn a_delayed_answer_after_the_timeout_is_ignored_and_a_stray_answer_too() {
-    let w = World::new();
-    let mut p = w.session(10, SMALL);
-    let offer = offer_out(&mut p);
-    deliver(&mut p.r, &offer, 0).unwrap();
-    p.drive(&Authz::Proceed);
-    let late_answer = outbox(&mut p.r);
-    p.i.tick(STEP_TIMEOUT_MS).unwrap();
-    assert!(!p.i.in_flight());
-    let events = deliver(&mut p.i, &late_answer, STEP_TIMEOUT_MS + 1)
-        .unwrap()
-        .1;
-    assert_eq!(events, vec![Inbound::Control]);
-    assert!(!p.i.in_flight(), "nothing was installed");
-    assert_eq!(p.i.completed(), 0);
-    p.traffic(2000);
 }
 
 #[test]
@@ -718,66 +646,6 @@ fn a_renewal_cannot_change_what_the_handshake_agreed() {
 // ------------------------------------------------------------------ stalls
 
 #[test]
-fn a_peer_that_never_switches_ends_the_session_after_twenty_seconds() {
-    let w = World::new();
-    let mut p = w.session(10, SMALL);
-    let offer = offer_out(&mut p);
-    deliver(&mut p.r, &offer, 0).unwrap();
-    p.drive(&Authz::Proceed);
-    let answer = outbox(&mut p.r);
-    deliver(&mut p.i, &answer, 0).unwrap();
-    assert!(p.i.keys.moving(), "the initiator has the new keys");
-    // The responder stalls: it never reads the initiator's switch.
-    p.i.tick(STEP_TIMEOUT_MS - 1).unwrap();
-    let end = p.i.tick(STEP_TIMEOUT_MS).unwrap_err();
-    assert!(
-        matches!(end, EndReason::Protocol(ref why) if why.contains("did not move")),
-        "{end:?}"
-    );
-}
-
-#[test]
-fn three_failures_in_a_row_stop_the_offers_and_the_session_ends_at_its_bound() {
-    let w = World::new();
-    let mut p = w.session(10, SMALL);
-    let mut now = 0;
-    while p.i.used_newest() < SMALL.max_bytes.unwrap() * 3 / 4 {
-        p.traffic(8 * 1024);
-    }
-    for attempt in 1..=3u32 {
-        p.drive(&Authz::Proceed);
-        let offer = outbox(&mut p.i);
-        assert!(!offer.is_empty(), "attempt {attempt}");
-        // The responder ignores everything: it never answers.
-        now += STEP_TIMEOUT_MS;
-        p.i.tick(now).unwrap();
-        now += RETRY_PAUSE_MS;
-        p.now = now;
-    }
-    assert_eq!(p.i.wants(now), None, "no fourth offer");
-    // The session ends at the bound, not before and not after: key use is bounded.
-    let bound = SMALL.max_bytes.unwrap();
-    while p.i.used_newest() + 8 * 1024 < bound {
-        let w_i = data(&mut p.i, &vec![1u8; 8 * 1024 - 17]);
-        let _ = w_i;
-        p.i.tick(now).unwrap();
-    }
-    let mut ended = None;
-    for _ in 0..4 {
-        let _ = data(&mut p.i, &vec![1u8; 4 * 1024]);
-        if let Err(e) = p.i.tick(now) {
-            ended = Some(e);
-            break;
-        }
-    }
-    assert_eq!(ended, Some(EndReason::Limit));
-    assert!(
-        p.i.used_newest() >= bound && p.i.used_newest() < bound + 16 * 1024,
-        "ended at the bound, not later"
-    );
-}
-
-#[test]
 fn a_session_with_a_renewal_in_flight_gets_a_grace_and_no_more() {
     let w = World::new();
     let mut p = w.session(10, SMALL);
@@ -862,11 +730,14 @@ fn an_answer_waits_for_the_authorization_and_a_refusing_one_sends_a_refusal() {
     let mut p = w.session(10, SMALL);
     let offer = offer_out(&mut p);
     deliver(&mut p.r, &offer, 0).unwrap();
+    assert_eq!(p.r.wants(0), Some(Want::Verify));
+    p.r.verify(&mut rng(5)).unwrap();
     assert_eq!(p.r.wants(0), Some(Want::Answer));
     assert!(
         outbox(&mut p.r).is_empty(),
         "nothing is answered before the authorization decided"
     );
+    p.r.verify(&mut rng(99)).unwrap();
     p.r.answer(0, Authz::Refuse, &mut rng(6)).unwrap();
     let out = outbox(&mut p.r);
     let mut buf = vec![0u8; 65535];
@@ -881,6 +752,7 @@ fn an_authorization_that_says_end_ends_the_session_at_the_responder_too() {
     let mut p = w.session(10, SMALL);
     let offer = offer_out(&mut p);
     deliver(&mut p.r, &offer, 0).unwrap();
+    p.r.verify(&mut rng(99)).unwrap();
     let ended = p
         .r
         .answer(0, Authz::End("revoked".to_string()), &mut rng(6))
@@ -947,6 +819,7 @@ fn each_generation_binds_the_next_and_an_offer_against_an_older_one_is_refused()
     p.now += 5_000;
     let wire = seal(&mut p.i, &[&[TAG_OFFER][..], &offer_against(h0, 80)].concat());
     deliver(&mut p.r, &wire, p.now).unwrap();
+    p.r.verify(&mut rng(99)).unwrap();
     p.r.answer(p.now, Authz::Proceed, &mut rng(7)).unwrap();
     let out = outbox(&mut p.r);
     p.i.open(take_frame(&out).unwrap().0, &mut buf, p.now).unwrap();
@@ -956,6 +829,7 @@ fn each_generation_binds_the_next_and_an_offer_against_an_older_one_is_refused()
     p.now += 5_000;
     let wire = seal(&mut p.i, &[&[TAG_OFFER][..], &offer_against(h1, 81)].concat());
     deliver(&mut p.r, &wire, p.now).unwrap();
+    p.r.verify(&mut rng(99)).unwrap();
     p.r.answer(p.now, Authz::Proceed, &mut rng(8)).unwrap();
     let out = outbox(&mut p.r);
     p.i.open(take_frame(&out).unwrap().0, &mut buf, p.now).unwrap();
@@ -983,6 +857,7 @@ fn offers_come_at_most_once_a_second_and_a_flood_ends_the_session() {
     // The first is taken (and refused by the authorization, to keep the state simple).
     let wire = offer(&mut p);
     deliver(&mut p.r, &wire, 0).unwrap();
+    p.r.verify(&mut rng(99)).unwrap();
     p.r.answer(0, Authz::Refuse, &mut rng(7)).unwrap();
     let first = outbox(&mut p.r);
     deliver(&mut p.i, &first, 0).unwrap();
@@ -1019,29 +894,228 @@ fn offers_come_at_most_once_a_second_and_a_flood_ends_the_session() {
     );
 }
 
+
+// ------------------------------------------------------------------ stalls, back-pressure, half-close
+
 #[test]
-fn a_newer_offer_replaces_an_unconfirmed_renewal_and_wipes_its_keys() {
+fn a_stalled_authorization_is_refused_after_twenty_seconds_and_the_retry_succeeds() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let offer = offer_out(&mut p);
+    deliver(&mut p.r, &offer, 0).unwrap();
+    p.r.verify(&mut rng(5)).unwrap();
+    assert_eq!(p.r.wants(0), Some(Want::Answer));
+    // The initiator has no deadline for its offer: it does not offer a second time.
+    p.i.tick(STEP_TIMEOUT_MS + 5_000).unwrap();
+    assert!(p.i.in_flight());
+    assert_eq!(p.i.wants(STEP_TIMEOUT_MS + 5_000), None);
+    // The responder's wait for the control plane is bounded, and the offer is answered all the same.
+    p.r.tick(STEP_TIMEOUT_MS).unwrap();
+    assert!(!p.r.in_flight());
+    let refusal = outbox(&mut p.r);
+    deliver(&mut p.i, &refusal, STEP_TIMEOUT_MS).unwrap();
+    assert_eq!(p.i.failures, 1);
+    p.now = STEP_TIMEOUT_MS + RETRY_PAUSE_MS;
+    assert_eq!(p.i.wants(p.now), Some(Want::Offer));
+    p.settle();
+    assert_eq!((p.i.completed(), p.r.completed()), (1, 1));
+}
+
+#[test]
+fn a_slow_consumer_delays_the_answer_and_the_renewal_still_completes() {
+    // A consumer at 2 KiB/s holds the answer back for minutes. There is no second offer, and the
+    // answer that finally comes is the one the initiator is waiting for.
     let w = World::new();
     let mut p = w.session(10, SMALL);
     let offer = offer_out(&mut p);
     deliver(&mut p.r, &offer, 0).unwrap();
     p.drive(&Authz::Proceed);
-    let slow_answer = outbox(&mut p.r);
-    // The initiator gives up, waits and offers again; the responder still holds the first keys.
-    p.i.tick(STEP_TIMEOUT_MS).unwrap();
-    deliver(&mut p.i, &slow_answer, STEP_TIMEOUT_MS).unwrap();
-    p.now = STEP_TIMEOUT_MS + RETRY_PAUSE_MS;
-    let before = WIPES.load(Ordering::SeqCst);
-    p.drive(&Authz::Proceed);
-    let second = outbox(&mut p.i);
-    deliver(&mut p.r, &second, p.now - 100).unwrap_or_else(|e| panic!("{e:?}"));
-    p.drive(&Authz::Proceed);
-    assert!(
-        WIPES.load(Ordering::SeqCst) > before,
-        "the replaced keys were wiped"
-    );
+    let slow = outbox(&mut p.r);
+    for at in [25_000u64, 100_000, 400_000] {
+        p.i.tick(at).unwrap();
+        assert!(p.i.in_flight(), "still waiting at {at}");
+        assert_eq!(p.i.wants(at), None, "and no second offer at {at}");
+    }
+    p.now = 400_000;
+    deliver(&mut p.i, &slow, p.now).unwrap();
     p.settle();
     assert_eq!((p.i.completed(), p.r.completed()), (1, 1));
+    p.traffic(5000);
+}
+
+#[test]
+fn an_answer_nobody_confirms_yet_keeps_the_responder_on_its_old_keys() {
+    // The initiator's consumer is slow, so it reads the answer late. Meanwhile the responder
+    // holds the unconfirmed keys without any timeout and the session carries data as before.
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let offer = offer_out(&mut p);
+    deliver(&mut p.r, &offer, 0).unwrap();
+    p.drive(&Authz::Proceed);
+    let slow = outbox(&mut p.r);
+    p.r.tick(10 * STEP_TIMEOUT_MS).unwrap();
+    assert!(p.r.in_flight(), "the responder still holds the unconfirmed keys");
+    // The initiator keeps sending (the answer is still on its way to it), and is understood.
+    let wire = data(&mut p.i, &[3u8; 3000]);
+    assert_eq!(deliver(&mut p.r, &wire, 10 * STEP_TIMEOUT_MS).unwrap().0, vec![3u8; 3000]);
+    p.now = 10 * STEP_TIMEOUT_MS;
+    deliver(&mut p.i, &slow, p.now).unwrap();
+    p.settle();
+    assert_eq!((p.i.completed(), p.r.completed()), (1, 1));
+}
+
+#[test]
+fn a_stray_answer_is_ignored() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let stray = seal(&mut p.r, &[&[TAG_ANSWER][..], &[7u8; 64]].concat());
+    let events = deliver(&mut p.i, &stray, 0).unwrap().1;
+    assert_eq!(events, vec![Inbound::Control]);
+    assert!(!p.i.in_flight());
+    assert_eq!(p.i.completed(), 0);
+    p.traffic(2000);
+}
+
+#[test]
+fn failures_back_off_and_never_stop_the_offers_until_the_bound_ends_the_session() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    while p.i.used_newest() < SMALL.max_bytes.unwrap() * 3 / 4 {
+        p.traffic(8 * 1024);
+    }
+    let mut now = 0u64;
+    let mut pauses = Vec::new();
+    for _ in 0..8 {
+        assert_eq!(p.i.wants(now), Some(Want::Offer), "an offer is always due again");
+        p.i.offer(now, Authz::Refuse, &mut rng(3)).unwrap();
+        let retry = p.i.retry_at;
+        pauses.push(retry - now);
+        assert_eq!(p.i.wants(retry - 1), None, "not before the pause is over");
+        now = retry;
+    }
+    assert_eq!(
+        pauses,
+        vec![2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]
+    );
+    // The session still ends at the bound, not before and not after: key use is bounded.
+    let bound = SMALL.max_bytes.unwrap();
+    while p.i.used_newest() + 8 * 1024 < bound {
+        let _ = data(&mut p.i, &vec![1u8; 8 * 1024 - 17]);
+        p.i.tick(now).unwrap();
+    }
+    let mut ended = None;
+    for _ in 0..4 {
+        let _ = data(&mut p.i, &vec![1u8; 4 * 1024]);
+        if let Err(e) = p.i.tick(now) {
+            ended = Some(e);
+            break;
+        }
+    }
+    assert_eq!(ended, Some(EndReason::Limit));
+}
+
+#[test]
+fn offers_that_cannot_be_right_cost_no_question_and_end_the_session_at_sixteen() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let mut result = Ok(());
+    let mut asked = 0;
+    for k in 0..40u64 {
+        let wire = seal(&mut p.i, &[&[TAG_OFFER][..], &[k as u8; 300]].concat());
+        // Each one passes the rate limit: more than a second after the one before.
+        let at = 1_100 * (k + 1);
+        result = deliver(&mut p.r, &wire, at).map(|_| ());
+        if result.is_err() {
+            break;
+        }
+        if p.r.wants(at) == Some(Want::Verify) {
+            result = p.r.verify(&mut rng(k as u8));
+            if result.is_err() {
+                break;
+            }
+        }
+        if p.r.wants(at) == Some(Want::Answer) {
+            asked += 1;
+        }
+        let _ = outbox(&mut p.r);
+    }
+    assert_eq!(asked, 0, "the control plane was never asked");
+    assert!(
+        matches!(result, Err(EndReason::Protocol(ref why)) if why.contains("keeps sending")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_responder_that_got_the_switch_but_no_confirmation_ends_the_session_after_twenty_seconds() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let offer = offer_out(&mut p);
+    deliver(&mut p.r, &offer, 0).unwrap();
+    p.drive(&Authz::Proceed);
+    let answer = outbox(&mut p.r);
+    deliver(&mut p.i, &answer, 0).unwrap();
+    let wire = outbox(&mut p.i);
+    // Only the switch record arrives; the confirmation behind it never does.
+    let (switch, _confirmation) = take_frame(&wire).map(|(r, used)| (wire[..used].to_vec(), r)).unwrap();
+    deliver(&mut p.r, &switch, 1_000).unwrap();
+    p.r.tick(1_000 + STEP_TIMEOUT_MS - 1).unwrap();
+    let end = p.r.tick(1_000 + STEP_TIMEOUT_MS).unwrap_err();
+    assert!(matches!(end, EndReason::Protocol(ref why) if why.contains("did not move")), "{end:?}");
+}
+
+#[test]
+fn a_responder_that_closes_its_sending_direction_with_an_offer_outstanding_ends_nothing() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let offer = offer_out(&mut p);
+    deliver(&mut p.r, &offer, 0).unwrap();
+    assert!(p.i.in_flight());
+    // The initiator reads the end of the responder's stream: no answer will come.
+    p.i.peer_finished();
+    assert!(!p.i.in_flight());
+    assert_eq!(p.i.wants(0), None, "nothing is offered into a closed direction");
+    p.i.tick(10 * STEP_TIMEOUT_MS).unwrap();
+    // The other direction keeps working and is bounded as ever.
+    let wire = data(&mut p.i, &[9u8; 1000]);
+    assert_eq!(deliver(&mut p.r, &wire, 0).unwrap().0, vec![9u8; 1000]);
+}
+
+#[test]
+fn a_responder_that_closes_after_the_initiator_moved_completes_on_the_open_direction() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let offer = offer_out(&mut p);
+    deliver(&mut p.r, &offer, 0).unwrap();
+    p.drive(&Authz::Proceed);
+    let answer = outbox(&mut p.r);
+    deliver(&mut p.i, &answer, 0).unwrap();
+    let wire = outbox(&mut p.i);
+    deliver(&mut p.r, &wire, 0).unwrap();
+    // The responder's own switch is due; its sending direction closes instead.
+    p.r.local_finished();
+    p.i.peer_finished();
+    assert_eq!((p.i.completed(), p.r.completed()), (1, 1));
+    assert!(!p.i.keys.moving() && !p.r.keys.moving());
+    p.i.tick(10 * STEP_TIMEOUT_MS).unwrap();
+    p.r.tick(10 * STEP_TIMEOUT_MS).unwrap();
+    // The initiator still streams to the responder, under the new keys.
+    let wire = data(&mut p.i, &[4u8; 500]);
+    assert_eq!(deliver(&mut p.r, &wire, 0).unwrap().0, vec![4u8; 500]);
+}
+
+#[test]
+fn a_renewal_in_flight_when_the_initiator_closes_is_dropped_by_the_responder() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let offer = offer_out(&mut p);
+    deliver(&mut p.r, &offer, 0).unwrap();
+    p.drive(&Authz::Proceed);
+    let _answer = outbox(&mut p.r);
+    assert!(p.r.in_flight());
+    p.r.peer_finished();
+    assert!(!p.r.in_flight(), "the unconfirmed keys are dropped");
+    p.r.tick(10 * STEP_TIMEOUT_MS).unwrap();
 }
 
 // ------------------------------------------------------------------ the record layer

@@ -15,9 +15,15 @@
 //! * **who starts, when, and how often.** Only the initiator of the session offers, at three
 //!   quarters of a bound; the responder answers at most one offer per second and refuses the
 //!   rest without doing any KEM work.
-//! * **what a stall does.** Every step has 20 seconds. An offer that is refused or not answered
-//!   is a failure; after three in a row the initiator stops offering and the session ends at
-//!   its bound, as it always did.
+//! * **what a stall does.** Only a step that cannot be slow because of a consumer has a
+//!   deadline of 20 seconds: the question to the control plane, and the confirmation that
+//!   follows the initiator's switch record in the same write. An offer has none: the peer
+//!   answers or refuses each offer exactly once and in order, a slow consumer only delays its
+//!   answer, and the one offer outstanding is the one the answer belongs to. Nor does the wait
+//!   for the peer's own switch or for the confirmation of an answer: what a peer that stalls
+//!   there gains is bounded by the generation bounds, which end the session. A refused offer is
+//!   a failure; the initiator offers again after a pause that doubles up to a minute, until the
+//!   bound ends the session.
 //! * **the bound.** Plaintext bytes of both directions are counted per key generation. A
 //!   generation that reaches its bound ends the session, unless a renewal is in flight; then
 //!   it has [`grace_bytes`] or [`GRACE_TIME_MS`] more and no more.
@@ -71,9 +77,11 @@ pub const STEP_TIMEOUT_MS: u64 = 20_000;
 pub const MIN_OFFER_INTERVAL_MS: u64 = 1_000;
 /// After a failed offer the initiator waits this long before the next.
 pub const RETRY_PAUSE_MS: u64 = 2_000;
-/// Failures in a row after which the initiator stops offering.
-pub const MAX_FAILURES: u32 = 3;
-/// Refused offers in a row after which the responder ends the session.
+/// The pause after a failed offer doubles with every failure in a row, up to this.
+pub const MAX_RETRY_PAUSE_MS: u64 = 60_000;
+/// Offers that cannot be accepted, in a row without a renewal between, after which the
+/// responder ends the session. Refusals for want of an authorization do not count: those are
+/// the responder's own condition, not the peer's behaviour.
 pub const MAX_REFUSALS_IN_A_ROW: u32 = 16;
 /// How long past its time bound a generation may be used while a renewal is in flight.
 pub const GRACE_TIME_MS: u64 = 60_000;
@@ -114,7 +122,9 @@ pub enum Authz {
 pub enum Want {
     /// An offer is due: authorize, then [`Engine::offer`].
     Offer,
-    /// An offer arrived: authorize, then [`Engine::answer`].
+    /// An offer arrived: [`Engine::verify`] it before anyone is asked anything.
+    Verify,
+    /// A verified offer waits: authorize, then [`Engine::answer`].
     Answer,
 }
 
@@ -175,7 +185,6 @@ pub struct Config<'a> {
 
 struct Offering<'a> {
     initiator: Initiator<'a>,
-    deadline: u64,
 }
 
 /// One end of a session whose keys are renewed in-band.
@@ -203,10 +212,13 @@ pub struct Engine<'a> {
     offering: Option<Offering<'a>>,
     failures: u32,
     retry_at: u64,
-    /// Responder: message 1 waiting for its authorization.
+    /// Responder: message 1 waiting to be verified.
     inbox: Option<Vec<u8>>,
+    /// Responder: message 1 that verified, waiting for its authorization.
+    verified: Option<Responder>,
     inbox_deadline: u64,
-    pending_deadline: Option<u64>,
+    /// An end of the session is closed: no renewal can be made or completed any more.
+    finished: bool,
     last_offer_at: Option<u64>,
     refusals_in_a_row: u32,
     /// Initiator: the responder must have moved by then.
@@ -250,8 +262,9 @@ impl<'a> Engine<'a> {
             failures: 0,
             retry_at: 0,
             inbox: None,
+            verified: None,
             inbox_deadline: 0,
-            pending_deadline: None,
+            finished: false,
             last_offer_at: None,
             refusals_in_a_row: 0,
             moving_deadline: None,
@@ -278,7 +291,8 @@ impl<'a> Engine<'a> {
     pub fn in_flight(&self) -> bool {
         self.offering.is_some()
             || self.inbox.is_some()
-            || self.pending_deadline.is_some()
+            || self.verified.is_some()
+            || self.pending_hash.is_some()
             || self.keys.moving()
     }
 
@@ -314,7 +328,7 @@ impl<'a> Engine<'a> {
                     Inbound::Control
                 }
                 TAG_ANSWER => {
-                    self.on_answer(&out[1..n], now)?;
+                    self.on_answer(&out[1..n])?;
                     Inbound::Control
                 }
                 TAG_REFUSE => {
@@ -323,10 +337,20 @@ impl<'a> Engine<'a> {
                 }
                 _ => return Err(protocol("a record with a tag this session does not use")),
             },
-            Opened::Switch => Inbound::Moved,
+            Opened::Switch => {
+                // The other half of the move has this long: a responder that took the
+                // initiator's switch waits for its confirmation, an initiator for the
+                // responder's switch.
+                if self.role == Role::Responder
+                    && self.keys.moving()
+                    && self.moving_deadline.is_none()
+                {
+                    self.moving_deadline = Some(now.saturating_add(STEP_TIMEOUT_MS));
+                }
+                Inbound::Moved
+            }
             Opened::Confirmed => {
                 // The new keys are the responder's newest generation from here on.
-                self.pending_deadline = None;
                 self.next_hash = self.pending_hash.take();
                 Inbound::Moved
             }
@@ -351,6 +375,7 @@ impl<'a> Engine<'a> {
                 self.cur_hash = hash;
             }
             self.failures = 0;
+            self.refusals_in_a_row = 0;
             self.moving_deadline = None;
         }
     }
@@ -361,10 +386,14 @@ impl<'a> Engine<'a> {
 
     /// Responder: an offer arrived.
     fn on_offer(&mut self, message1: &[u8], now: u64) -> Result<(), EndReason> {
+        if self.finished {
+            // Our sending direction is closed: there is no way to answer.
+            return Ok(());
+        }
         if self.role == Role::Initiator {
             return self.decline(refusal::NOT_RESPONDER);
         }
-        if self.inbox.is_some() || self.keys.moving() {
+        if self.inbox.is_some() || self.verified.is_some() || self.keys.moving() {
             return self.decline(refusal::BUSY);
         }
         if self
@@ -374,7 +403,6 @@ impl<'a> Engine<'a> {
             return self.decline(refusal::RATE);
         }
         self.last_offer_at = Some(now);
-        self.refusals_in_a_row = 0;
         self.inbox = Some(message1.to_vec());
         self.inbox_deadline = now.saturating_add(STEP_TIMEOUT_MS);
         Ok(())
@@ -392,9 +420,10 @@ impl<'a> Engine<'a> {
     }
 
     /// Initiator: message 2 arrived.
-    fn on_answer(&mut self, message2: &[u8], now: u64) -> Result<(), EndReason> {
-        // No offer outstanding (a late answer after the timeout, or one nobody asked for):
-        // nothing to complete, nothing to learn from it.
+    fn on_answer(&mut self, message2: &[u8]) -> Result<(), EndReason> {
+        // No offer outstanding (an answer nobody asked for): nothing to complete. An offer has
+        // no deadline and the peer answers each offer once and in order, so the answer that
+        // arrives while an offer is outstanding is that offer's.
         let Some(offering) = self.offering.take() else {
             return Ok(());
         };
@@ -413,7 +442,6 @@ impl<'a> Engine<'a> {
         self.keys
             .install_initiator(established, &confirmation)
             .map_err(|e| EndReason::Protocol(e.to_string()))?;
-        self.moving_deadline = Some(now.saturating_add(STEP_TIMEOUT_MS));
         Ok(())
     }
 
@@ -425,17 +453,21 @@ impl<'a> Engine<'a> {
     }
 
     fn fail(&mut self, now: u64) {
-        self.failures += 1;
-        self.retry_at = now.saturating_add(RETRY_PAUSE_MS);
+        self.failures = self.failures.saturating_add(1);
+        let pause = RETRY_PAUSE_MS
+            .saturating_mul(1u64 << (self.failures - 1).min(10))
+            .min(MAX_RETRY_PAUSE_MS);
+        self.retry_at = now.saturating_add(pause);
     }
 
     /// Whether an offer or an answer is due.
     pub fn wants(&self, now: u64) -> Option<Want> {
         match self.role {
-            Role::Responder => self.inbox.is_some().then_some(Want::Answer),
+            Role::Responder if self.finished => None,
+            Role::Responder if self.inbox.is_some() => Some(Want::Verify),
+            Role::Responder => self.verified.is_some().then_some(Want::Answer),
             Role::Initiator => {
-                let idle =
-                    !self.in_flight() && self.failures < MAX_FAILURES && now >= self.retry_at;
+                let idle = !self.finished && !self.in_flight() && now >= self.retry_at;
                 (idle && self.trigger_reached(now)).then_some(Want::Offer)
             }
         }
@@ -484,29 +516,17 @@ impl<'a> Engine<'a> {
         )
         .map_err(|_| protocol("the renewal offer could not be made"))?;
         self.out.push_back(typed(TAG_OFFER, &message1));
-        self.offering = Some(Offering {
-            initiator,
-            deadline: now.saturating_add(STEP_TIMEOUT_MS),
-        });
+        self.offering = Some(Offering { initiator });
         Ok(())
     }
 
-    /// Responder: answer the offer [`Want::Answer`] asked for, after the authorization said
-    /// `authz`.
-    pub fn answer<R: RngCore + CryptoRng>(
-        &mut self,
-        now: u64,
-        authz: Authz,
-        rng: &mut R,
-    ) -> Result<(), EndReason> {
+    /// Responder: check the offer [`Want::Verify`] asked for. What can be verified without
+    /// the control plane is verified first, so an offer that cannot be right costs no
+    /// question to it; one that fails is declined (and counted).
+    pub fn verify<R: RngCore + CryptoRng>(&mut self, rng: &mut R) -> Result<(), EndReason> {
         let Some(message1) = self.inbox.take() else {
             return Ok(());
         };
-        match authz {
-            Authz::Proceed => {}
-            Authz::Refuse => return self.decline(refusal::AUTHORIZATION),
-            Authz::End(why) => return Err(EndReason::Denied(why)),
-        }
         let verified = Responder::read_message1_renewal(
             &self.context,
             &self.own_noise_private,
@@ -522,6 +542,30 @@ impl<'a> Engine<'a> {
         if *responder.peer_static() != self.peer_noise_public || payload != self.caps_payload {
             return self.decline(refusal::BAD_OFFER);
         }
+        self.verified = Some(responder);
+        Ok(())
+    }
+
+    /// Responder: answer the verified offer [`Want::Answer`] asked for, after the
+    /// authorization said `authz`.
+    pub fn answer<R: RngCore + CryptoRng>(
+        &mut self,
+        _now: u64,
+        authz: Authz,
+        rng: &mut R,
+    ) -> Result<(), EndReason> {
+        let Some(responder) = self.verified.take() else {
+            return Ok(());
+        };
+        match authz {
+            Authz::Proceed => {}
+            // Not counted as the peer's doing: the answer of the control plane could not be read.
+            Authz::Refuse => {
+                self.refuse(refusal::AUTHORIZATION);
+                return Ok(());
+            }
+            Authz::End(why) => return Err(EndReason::Denied(why)),
+        }
         let Ok((message2, pending)) =
             responder.write_message2(self.peer_mlkem, &self.caps_payload, rng)
         else {
@@ -533,10 +577,42 @@ impl<'a> Engine<'a> {
             return self.decline(refusal::BUSY);
         }
         self.pending_hash = Some(hash);
-        self.pending_deadline = Some(now.saturating_add(STEP_TIMEOUT_MS));
-        self.refusals_in_a_row = 0;
         self.out.push_back(typed(TAG_ANSWER, &message2));
         Ok(())
+    }
+
+    /// The peer's sending direction is closed (end of stream): no answer, no switch and no
+    /// confirmation will come. A renewal in flight is dropped or, where a direction already
+    /// moved, completed on the direction that is left; the session goes on to its bound.
+    pub fn peer_finished(&mut self) {
+        self.finished = true;
+        self.offering = None;
+        self.inbox = None;
+        self.verified = None;
+        self.keys.recv_closed();
+        self.after_close();
+    }
+
+    /// This end's sending direction is closed: nothing can be offered, answered or confirmed
+    /// from here on. (The caller sends what was due -- a switch record -- before it closes.)
+    pub fn local_finished(&mut self) {
+        self.finished = true;
+        self.offering = None;
+        self.inbox = None;
+        self.verified = None;
+        self.out.clear();
+        self.keys.send_closed();
+        self.after_close();
+    }
+
+    fn after_close(&mut self) {
+        if self.keys.abandon_pending() {
+            self.pending_hash = None;
+        }
+        self.sync_completion();
+        if !self.keys.moving() {
+            self.moving_deadline = None;
+        }
     }
 
     /// Timers and bounds. An error ends the session.
@@ -564,17 +640,12 @@ impl<'a> Engine<'a> {
         {
             return Err(EndReason::Limit);
         }
-        // An authorization that takes longer than the initiator waits is not waited for.
-        if self.inbox.is_some() && now >= self.inbox_deadline {
+        // An authorization that takes longer than the initiator waits is not waited for; the
+        // offer is still answered, with a refusal, so that the initiator hears of it.
+        if (self.inbox.is_some() || self.verified.is_some()) && now >= self.inbox_deadline {
             self.inbox = None;
-        }
-        if self.offering.as_ref().is_some_and(|o| now >= o.deadline) {
-            self.offering = None;
-            self.fail(now);
-        }
-        if self.pending_deadline.is_some_and(|d| now >= d) && self.keys.abandon_pending() {
-            self.pending_deadline = None;
-            self.pending_hash = None;
+            self.verified = None;
+            self.refuse(refusal::AUTHORIZATION);
         }
         if self.moving_deadline.is_some_and(|d| now >= d) && self.keys.moving() {
             return Err(protocol("the peer did not move to the new keys in time"));
@@ -587,11 +658,7 @@ impl<'a> Engine<'a> {
     pub fn next_deadline(&self, now: u64) -> Option<u64> {
         let in_flight = self.in_flight();
         let mut at: Vec<u64> = Vec::new();
-        if let Some(o) = &self.offering {
-            at.push(o.deadline);
-        }
-        at.extend(self.pending_deadline);
-        if self.inbox.is_some() {
+        if self.inbox.is_some() || self.verified.is_some() {
             at.push(self.inbox_deadline);
         }
         at.extend(self.moving_deadline);
@@ -601,14 +668,11 @@ impl<'a> Engine<'a> {
             if self.keys.used_previous().is_some() {
                 at.push(self.born_old.saturating_add(a).saturating_add(grace));
             }
-            if self.role == Role::Initiator && !in_flight && self.failures < MAX_FAILURES {
+            if self.role == Role::Initiator && !in_flight && !self.finished {
                 at.push(self.born_cur.saturating_add(a - a / 4).max(self.retry_at));
             }
         }
-        if self.role == Role::Initiator
-            && !in_flight
-            && self.failures < MAX_FAILURES
-            && self.retry_at > now
+        if self.role == Role::Initiator && !in_flight && !self.finished && self.retry_at > now
         {
             at.push(self.retry_at);
         }
