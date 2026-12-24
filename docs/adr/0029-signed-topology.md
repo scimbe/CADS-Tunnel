@@ -276,6 +276,35 @@ does not wipe its internal keys (handshake and cipher state hold copies of the P
 ephemeral and the content key), so a memory dump of a live process may still show key
 material.
 
+**D21. The root over the slices.** `slices_root` in a revision has one definition, in
+`crates/topology`: zeros without slices, otherwise a SHA-256 under its own label over the
+number of slices and, ordered by place, each place and the hash of the exact bytes of its
+sealed object. The control plane checks it in the same transaction as the head. It proves
+that the stored set is the one the issuer signed; it says nothing about content or age.
+
+**D22. Claims need a ticket.** The ticket in an invitation is 32 bytes from the system's
+random generator, never derived from a short code. The provider sees it when a machine
+claims its place, so anything guessable would let it test codes. A ticket is spent once.
+
+**D23. The owner key can live apart.** The keeper can export the owner key to a medium of
+the owner's choice, reads it back, and then removes the local copy. Daily work (admission,
+leases, grants, backups) runs without it; repair, recovery and delegation need it. A backup
+made without it says so. Whoever loses the medium cannot repair or recover the topology
+after a daily key was stolen; the tool says that at the export and in the status. Without an
+export the owner key stays on the keeper's machine: this is allowed, and shown.
+
+**D24. Epochs in a recovery.** The next epoch is never taken from an unsigned number of the
+provider. The keeper asks for the stored checkpoint, checks the owner's own signature on it
+and goes above it; in addition the epoch has a floor from the time, so that a provider that
+withholds the checkpoint does not lead the owner to sign the same epoch twice. Epochs
+therefore jump. A checkpoint the provider refused may still be in its hands; the next one
+has a higher epoch and supersedes it.
+
+**D25. What a member sees of the others.** The chain a member reads holds the whole list of
+admissions: opaque names of places and channels, holder keys, roles, expiry. A member learns
+how many others there are and how they are connected, not their names or services. Hiding
+that too needs per-member proofs and another format; it is not promised.
+
 ## Consequences
 
 - AP-11 and AP-12 (model, validation, diff, translator, sealing) can start;
