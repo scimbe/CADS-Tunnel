@@ -1385,6 +1385,24 @@ async fn front_door_upstream_connect(addr: std::net::SocketAddr) -> Result<tokio
         .map_err(Into::into)
 }
 
+/// Write the client's source address as the first bytes toward a control-plane upstream, when the
+/// operator turned that on (`CT_EDGE_CLIENT_ADDR_TO_CP`) and `host` is one of the control plane's
+/// own host names. A no-op for every other host and whenever the feature is off, so the bytes an
+/// upstream receives are exactly the ones it received before. The address is not logged.
+async fn write_client_addr_frame(
+    state: &EdgeState<Connection>,
+    host: &str,
+    upstream_addr: std::net::SocketAddr,
+    client: std::net::IpAddr,
+    upstream: &mut tokio::net::TcpStream,
+) -> Result<(), BoxError> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(frame) = state.client_addr_emit().and_then(|e| e.frame_for(host, upstream_addr, client)) {
+        upstream.write_all(&frame).await?;
+    }
+    Ok(())
+}
+
 /// #549: the mesh-relay leg's counterparts to [`FRONT_DOOR_TLS_ACCEPT_TIMEOUT`] -- same
 /// class as #422, one leg over. [`relay_via_peer_edge`] dials a peer edge and waits for
 /// its 2-byte `OK`; both waits were unbounded, so a peer edge that accepts the TCP
@@ -1998,6 +2016,7 @@ pub(crate) async fn serve_front_door_guarded(
                         .await
                         .map_err(|_| -> BoxError { "front door: TLS handshake not completed within the timeout (#422)".into() })??;
                     let mut upstream = front_door_upstream_connect(*addr).await?;
+                    write_client_addr_frame(state, &host, *addr, observed.ip(), &mut upstream).await?;
                     crate::relay_gate::copy_bidirectional_with_idle_timeout(&mut tls, &mut upstream, FRONT_DOOR_PROXY_IDLE_TIMEOUT)
                         .await?;
                     Ok(())
@@ -2007,6 +2026,7 @@ pub(crate) async fn serve_front_door_guarded(
                 None => {
                     let mut joined = joined;
                     let mut upstream = front_door_upstream_connect(*addr).await?;
+                    write_client_addr_frame(state, &host, *addr, observed.ip(), &mut upstream).await?;
                     crate::relay_gate::copy_bidirectional_with_idle_timeout(&mut joined, &mut upstream, FRONT_DOOR_PROXY_IDLE_TIMEOUT)
                         .await?;
                     Ok(())
@@ -5559,6 +5579,47 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                         None
                     };
                     let n_proxies = proxies.len();
+                    // The client's address toward the operator's own control plane (off by
+                    // default): the Portal host and the admin console host, never the IdP, the
+                    // MASQUE proxy or a tunnel origin. The state is always said in the log.
+                    match crate::client_addr::setup(
+                        std::env::var("CT_EDGE_CLIENT_ADDR_TO_CP").ok().as_deref(),
+                        std::env::var("CT_EDGE_ADMIN_TOKEN").ok().and_then(|s| parse_admin_token_hex(&s)),
+                    ) {
+                        crate::client_addr::Setup::Off { why } => {
+                            eprintln!("ct-edge: client address toward the control plane: OFF ({why})");
+                        }
+                        crate::client_addr::Setup::On { key } => {
+                            let targets: Vec<(String, std::net::SocketAddr)> =
+                                ["CT_EDGE_PORTAL_HOST", "CT_EDGE_ADMIN_UI_HOST"]
+                                    .iter()
+                                    .filter_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
+                                    .map(|h| h.to_ascii_lowercase())
+                                    .filter_map(|h| proxies.get(&h).map(|(a, _)| (h, *a)))
+                                    .collect();
+                            if targets.is_empty() {
+                                eprintln!(
+                                    "ct-edge: client address toward the control plane: OFF (CT_EDGE_CLIENT_ADDR_TO_CP is set \
+                                     but no control-plane host is served here: neither CT_EDGE_PORTAL_HOST with CT_CP_PROXY_ADDR \
+                                     nor CT_EDGE_ADMIN_UI_HOST with CT_EDGE_ADMIN_UI_ADDR)"
+                                );
+                            } else {
+                                eprintln!(
+                                    "ct-edge: client address toward the control plane: ON for {} control-plane host(s) \
+                                     (PROXY v2 frame authenticated under CT_EDGE_ADMIN_TOKEN; written only while the upstream \
+                                     passes a probe every {}s, never to the IdP, MASQUE or a tunnel origin)",
+                                    targets.len(),
+                                    crate::client_addr::PROBE_EVERY.as_secs()
+                                );
+                                let emit = std::sync::Arc::new(crate::client_addr::ClientAddrEmit::new(key, targets));
+                                // One bounded probe before the door opens, so a control plane that
+                                // cannot read the frame is known before the first request, not after.
+                                let _ = tokio::time::timeout(Duration::from_secs(5), emit.probe_all()).await;
+                                emit.spawn_probe_loop();
+                                state.set_client_addr_emit(emit);
+                            }
+                        }
+                    }
                     let proxies = std::sync::Arc::new(proxies);
                     let default_host = std::sync::Arc::new(default_host);
                     // #106 frontdoor-wire: when the CP URL + admin token are set, the front
@@ -11358,6 +11419,283 @@ mod tests {
         assert!(!text.contains("PORTAL"), "not the Portal upstream");
 
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), fd_task).await;
+    }
+
+    // ---- the client's address toward the control plane (CT_EDGE_CLIENT_ADDR_TO_CP) ----------
+
+    const CA_KEY: [u8; 32] = [0x5a; 32];
+
+    /// A terminating TLS acceptor and the matching client roots for `host`.
+    fn ca_cert_for(host: &str) -> (tokio_rustls::TlsAcceptor, rustls::RootCertStore) {
+        // The production builder (provider included), from PEM files as the operator supplies them.
+        let c = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("ca-front-door-{}-{}", std::process::id(), host));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.pem"), c.cert.pem()).unwrap();
+        std::fs::write(dir.join("k.pem"), c.key_pair.serialize_pem()).unwrap();
+        let acceptor = crate::transport::build_portal_acceptor(dir.join("c.pem"), dir.join("k.pem")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(c.cert.der().clone()).unwrap();
+        (acceptor, roots)
+    }
+
+    /// An upstream that keeps everything it is sent until the peer is done, then answers.
+    async fn ca_recording_upstream() -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 4096];
+            // Until the request's blank line (HTTP) or the first bytes of something else.
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await.unwrap_or(Ok(0)).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&b[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") || got.starts_with(&[0x16, 0x03]) {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            let _ = s.shutdown().await;
+            got
+        });
+        (a, h)
+    }
+
+    /// One browser request through a front door whose `portal.test` and `auth.test` hosts
+    /// terminate TLS; returns what each upstream was sent.
+    async fn ca_front_door_round(emit: Option<Arc<crate::client_addr::ClientAddrEmit>>, host: &str) -> (Vec<u8>, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (portal_tls, portal_roots) = ca_cert_for("portal.test");
+        let (auth_tls, auth_roots) = ca_cert_for("auth.test");
+        let (portal_up, portal_got) = ca_recording_upstream().await;
+        let (auth_up, auth_got) = ca_recording_upstream().await;
+        let mut proxies: std::collections::HashMap<String, ProxyTarget> = std::collections::HashMap::new();
+        proxies.insert("portal.test".into(), (portal_up, Some(portal_tls)));
+        proxies.insert("auth.test".into(), (auth_up, Some(auth_tls)));
+        let dummy = ca_cert_for("edge.test").0;
+        let state = Arc::new(EdgeState::<Connection>::new());
+        if let Some(e) = emit {
+            state.set_client_addr_emit(e);
+        }
+        let fd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fd_addr = fd.local_addr().unwrap();
+        let fd_task = tokio::spawn(async move {
+            let (tcp, _) = fd.accept().await.unwrap();
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            serve_front_door(tcp, &state, &dummy, &proxies, Some("portal.test"), &challenge, None, None, None, None, None, None, None)
+                .await
+        });
+        let roots = if host == "portal.test" { portal_roots } else { auth_roots };
+        let ccfg = ct_common::tls_provider::client_builder().with_root_certificates(roots).with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
+        let tcp = tokio::net::TcpStream::connect(fd_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+        let mut resp = Vec::new();
+        let mut tls = connector.connect(sni, tcp).await.expect("the browser's TLS ends at the edge");
+        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let _ = tls.read_to_end(&mut resp).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), fd_task).await;
+        let p = tokio::time::timeout(Duration::from_secs(2), portal_got).await.map(|r| r.unwrap()).unwrap_or_default();
+        let a = tokio::time::timeout(Duration::from_secs(2), auth_got).await.map(|r| r.unwrap()).unwrap_or_default();
+        (p, a)
+    }
+
+    fn ca_split(got: &[u8]) -> (std::net::IpAddr, &[u8]) {
+        let head: [u8; 16] = got[..16].try_into().expect("a frame came first");
+        let hdr = ct_common::client_addr::parse_header(&head).expect("a valid frame header");
+        let ip = ct_common::client_addr::verify_body(&hdr, &got[16..16 + hdr.body_len], &[CA_KEY]).expect("authenticated");
+        (ip, &got[16 + hdr.body_len..])
+    }
+
+    #[tokio::test]
+    async fn the_control_plane_host_gets_the_clients_address_first_and_then_the_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (portal_tls, portal_roots) = ca_cert_for("portal.test");
+        let (up, got) = ca_recording_upstream().await;
+        let emit = Arc::new(crate::client_addr::ClientAddrEmit::new(CA_KEY, [("portal.test".to_string(), up)]));
+        emit.record_for_test(up, crate::client_addr::Probe::Reads);
+        let mut proxies: std::collections::HashMap<String, ProxyTarget> = std::collections::HashMap::new();
+        proxies.insert("portal.test".into(), (up, Some(portal_tls)));
+        let dummy = ca_cert_for("edge.test").0;
+        let state = Arc::new(EdgeState::<Connection>::new());
+        state.set_client_addr_emit(emit);
+        let fd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fd_addr = fd.local_addr().unwrap();
+        let fd_task = tokio::spawn(async move {
+            let (tcp, _) = fd.accept().await.unwrap();
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            serve_front_door(tcp, &state, &dummy, &proxies, Some("portal.test"), &challenge, None, None, None, None, None, None, None)
+                .await
+        });
+        let ccfg = ct_common::tls_provider::client_builder().with_root_certificates(portal_roots).with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
+        let tcp = tokio::net::TcpStream::connect(fd_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("portal.test").unwrap();
+        let mut tls = connector.connect(sni, tcp).await.unwrap();
+        tls.write_all(b"GET /x HTTP/1.1\r\nHost: portal.test\r\nConnection: close\r\nX-Forwarded-For: 198.51.100.66\r\n\r\n").await.unwrap();
+        let mut resp = Vec::new();
+        let _ = tls.read_to_end(&mut resp).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), fd_task).await;
+        let got = got.await.unwrap();
+        let (ip, rest) = ca_split(&got);
+        assert_eq!(ip, "127.0.0.1".parse::<std::net::IpAddr>().unwrap(), "the address of the connection the edge accepted");
+        assert!(rest.starts_with(b"GET /x HTTP/1.1\r\n"), "the client's bytes follow the frame untouched: {:?}", String::from_utf8_lossy(rest));
+        assert!(String::from_utf8_lossy(rest).contains("X-Forwarded-For: 198.51.100.66"), "the client's own header is passed on verbatim, and means nothing");
+    }
+
+    #[tokio::test]
+    async fn the_idp_host_and_every_host_when_the_feature_is_off_get_no_frame() {
+        // Feature on for portal.test only: auth.test's upstream is sent the request and nothing else.
+        let probe_up: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let emit = Arc::new(crate::client_addr::ClientAddrEmit::new(CA_KEY, [("portal.test".to_string(), probe_up)]));
+        emit.record_for_test(probe_up, crate::client_addr::Probe::Reads);
+        let (_p, a) = ca_front_door_round(Some(emit), "auth.test").await;
+        assert!(a.starts_with(b"GET / HTTP/1.1\r\n"), "{:?}", String::from_utf8_lossy(&a));
+        // Feature off: the portal upstream gets exactly what it always did.
+        let (p, _a) = ca_front_door_round(None, "portal.test").await;
+        assert!(p.starts_with(b"GET / HTTP/1.1\r\n"), "{:?}", String::from_utf8_lossy(&p));
+    }
+
+    #[tokio::test]
+    async fn a_suspended_upstream_gets_no_frame_and_a_raw_proxy_upstream_gets_it_before_the_client_hello() {
+        // Raw proxy leg (upstream terminates TLS itself), feature armed for that upstream: the
+        // frame precedes the client's first byte, the ClientHello.
+        let (up, got) = ca_recording_upstream().await;
+        let emit = Arc::new(crate::client_addr::ClientAddrEmit::new(CA_KEY, [("portal.test".to_string(), up)]));
+        emit.record_for_test(up, crate::client_addr::Probe::Reads);
+        let c = ca_cert_for("portal.test");
+        let dummy = ca_cert_for("edge.test").0;
+        let mut proxies: std::collections::HashMap<String, ProxyTarget> = std::collections::HashMap::new();
+        proxies.insert("portal.test".into(), (up, None));
+        let state = Arc::new(EdgeState::<Connection>::new());
+        state.set_client_addr_emit(emit.clone());
+        let fd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fd_addr = fd.local_addr().unwrap();
+        let fd_task = tokio::spawn(async move {
+            let (tcp, _) = fd.accept().await.unwrap();
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            serve_front_door(tcp, &state, &dummy, &proxies, Some("portal.test"), &challenge, None, None, None, None, None, None, None)
+                .await
+        });
+        let ccfg = ct_common::tls_provider::client_builder().with_root_certificates(c.1).with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
+        let mut tcp = tokio::net::TcpStream::connect(fd_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("portal.test").unwrap();
+        let _ = connector.connect(sni, &mut tcp).await;
+        drop(tcp);
+        let _ = tokio::time::timeout(Duration::from_secs(5), fd_task).await;
+        let got = got.await.unwrap();
+        let (ip, rest) = ca_split(&got);
+        assert_eq!(ip, "127.0.0.1".parse::<std::net::IpAddr>().unwrap());
+        assert!(rest.starts_with(&[0x16, 0x03]), "the ClientHello follows the frame");
+
+        // Suspended (the probe said the upstream cannot read it): no frame at all.
+        let (up2, got2) = ca_recording_upstream().await;
+        let emit2 = Arc::new(crate::client_addr::ClientAddrEmit::new(CA_KEY, [("portal.test".to_string(), up2)]));
+        emit2.record_for_test(up2, crate::client_addr::Probe::NotUnderstood);
+        let (portal_up, portal_got) = (up2, got2);
+        let c = ca_cert_for("portal.test");
+        let dummy = ca_cert_for("edge.test").0;
+        let mut proxies: std::collections::HashMap<String, ProxyTarget> = std::collections::HashMap::new();
+        proxies.insert("portal.test".into(), (portal_up, None));
+        let state = Arc::new(EdgeState::<Connection>::new());
+        state.set_client_addr_emit(emit2);
+        let fd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fd_addr = fd.local_addr().unwrap();
+        let fd_task = tokio::spawn(async move {
+            let (tcp, _) = fd.accept().await.unwrap();
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            serve_front_door(tcp, &state, &dummy, &proxies, Some("portal.test"), &challenge, None, None, None, None, None, None, None)
+                .await
+        });
+        let ccfg = ct_common::tls_provider::client_builder().with_root_certificates(c.1).with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
+        let mut tcp = tokio::net::TcpStream::connect(fd_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("portal.test").unwrap();
+        let _ = connector.connect(sni, &mut tcp).await;
+        drop(tcp);
+        let _ = tokio::time::timeout(Duration::from_secs(5), fd_task).await;
+        let got = portal_got.await.unwrap();
+        assert!(got.starts_with(&[0x16, 0x03]), "nothing before the ClientHello: {:02x?}", &got[..got.len().min(8)]);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_origin_never_receives_the_address() {
+        // A Browser-Plane host (SNI passthrough to an Agent's origin) through the same front door
+        // with the feature on: the origin's first bytes are the browser's ClientHello.
+        use tokio::io::AsyncReadExt;
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let mut b = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await.unwrap().unwrap();
+            b[..n].to_vec()
+        });
+        let token = RoutingToken([0x78; 32]);
+        let state = Arc::new(EdgeState::<Connection>::new());
+        let _ = state.register_host("customer.test", token.clone());
+        // The feature is on, for the control plane's own host name only.
+        let armed = Arc::new(crate::client_addr::ClientAddrEmit::new(
+            CA_KEY,
+            [("portal.test".to_string(), "127.0.0.1:9".parse().unwrap())],
+        ));
+        armed.record_for_test("127.0.0.1:9".parse().unwrap(), crate::client_addr::Probe::Reads);
+        state.set_client_addr_emit(armed);
+        let (server, cert) = build_server_endpoint_with_cert().expect("edge");
+        let edge_addr = server.local_addr().unwrap();
+        let state_e = state.clone();
+        let edge_srv = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            let _ = serve_connection(&conn, &state_e, &challenge).await;
+            conn.closed().await;
+        });
+        let agent_ep = build_client_endpoint(cert).expect("agent ep");
+        let agent_conn = agent_ep.connect(edge_addr, "localhost").expect("cfg").await.expect("agent conn");
+        let (mut a_s, mut a_r) = agent_conn.open_bi().await.unwrap();
+        a_s.write_all(b"A").await.unwrap();
+        a_s.write_all(&token.0).await.unwrap();
+        a_s.finish().unwrap();
+        assert_eq!(a_r.read_to_end(8).await.unwrap(), b"OK");
+        let agent_task = tokio::spawn(async move {
+            let (e_send, e_recv) = agent_conn.accept_bi().await.unwrap();
+            let mut edge_side = tokio::io::join(e_recv, e_send);
+            let mut origin_tcp = tokio::net::TcpStream::connect(origin_addr).await.unwrap();
+            let _ = crate::relay::relay(&mut edge_side, &mut origin_tcp).await;
+        });
+        let (portal_tls, _) = ca_cert_for("portal.test");
+        let dummy = ca_cert_for("edge.test").0;
+        let mut proxies: std::collections::HashMap<String, ProxyTarget> = std::collections::HashMap::new();
+        proxies.insert("portal.test".into(), ("127.0.0.1:9".parse().unwrap(), Some(portal_tls)));
+        let fd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fd_addr = fd.local_addr().unwrap();
+        let state_f = state.clone();
+        let fd_task = tokio::spawn(async move {
+            let (tcp, _) = fd.accept().await.unwrap();
+            let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+            serve_front_door(tcp, &state_f, &dummy, &proxies, Some("portal.test"), &challenge, None, None, None, None, None, None, None)
+                .await
+        });
+        let (_, roots) = ca_cert_for("customer.test");
+        let ccfg = ct_common::tls_provider::client_builder().with_root_certificates(roots).with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
+        let mut tcp = tokio::net::TcpStream::connect(fd_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("customer.test").unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), connector.connect(sni, &mut tcp)).await;
+        let first = origin_task.await.unwrap();
+        assert!(first.starts_with(&[0x16, 0x03]), "the origin's first bytes are the browser's own: {first:02x?}");
+        assert!(!first.starts_with(&ct_common::client_addr::V2_SIGNATURE[..4]));
+        drop(tcp);
+        let _ = tokio::time::timeout(Duration::from_secs(5), fd_task).await;
+        agent_task.abort();
+        edge_srv.abort();
     }
 
     #[tokio::test]

@@ -5435,6 +5435,23 @@ pub struct StatusResp {
     /// no paid customers yet, same "0 vs not-yet-configured" honesty as
     /// `unauth_write_limit_per_min` above.
     pub has_paid_accounts: bool,
+    /// Whether this process reads the client's address from the edge's PROXY v2 frame
+    /// (`CT_CP_CLIENT_ADDR`, off by default). Next to the counts below, so "no frames seen"
+    /// can be told from "not listening for them".
+    #[serde(default)]
+    pub client_addr_enabled: bool,
+    /// Connections whose frame verified (the address was taken from it) since start.
+    #[serde(default)]
+    pub client_addr_framed: u64,
+    /// Connections whose frame was read and ignored (the edge's `CT_EDGE_ADMIN_TOKEN` differs
+    /// from this process's, or something that is not the edge sent one). Non-zero while
+    /// `client_addr_framed` stays zero is the mismatch to look for.
+    #[serde(default)]
+    pub client_addr_ignored: u64,
+    /// Connections that carried no frame (loopback, the edge's own calls, an edge with the
+    /// feature off).
+    #[serde(default)]
+    pub client_addr_plain: u64,
 }
 
 /// Build the status router (F4.1): `GET /status` returns aggregated counts as
@@ -5520,6 +5537,10 @@ async fn aggregate_status(s: &StatusState) -> StatusResp {
         ai_backend_failures,
         channel_authorize_refused_topology_unkeyed: channel_authorize_refused_topology_unkeyed(),
         has_paid_accounts,
+        client_addr_enabled: crate::client_addr::counters().0,
+        client_addr_framed: crate::client_addr::counters().1,
+        client_addr_ignored: crate::client_addr::counters().2,
+        client_addr_plain: crate::client_addr::counters().3,
     }
 }
 
@@ -5543,6 +5564,8 @@ fn refresh_refusal_counters(resp: &mut StatusResp) {
     resp.paddle_webhook_rejected = paddle_webhook_rejected;
     resp.ai_backend_failures = ai_backend_failures;
     resp.channel_authorize_refused_topology_unkeyed = channel_authorize_refused_topology_unkeyed();
+    (resp.client_addr_enabled, resp.client_addr_framed, resp.client_addr_ignored, resp.client_addr_plain) =
+        crate::client_addr::counters();
 }
 
 async fn status_handler(State(s): State<StatusState>) -> Json<StatusResp> {
@@ -7073,6 +7096,8 @@ fn wrap_owner_routes(
 
 /// Fixed window (seconds) for the unauthenticated-writer rate limit (#87 SEC87b-rl).
 const UNAUTH_WRITE_WINDOW_SECS: u64 = 60;
+/// Most distinct source keys the unauthenticated-writer limiter tracks at once.
+const UNAUTH_WRITE_MAX_KEYS: usize = 16384;
 
 /// The unauthenticated, DB-writing endpoints a flood could grow the durable SQLite
 /// store with (#87). They take no bearer token, so the only stable caller key is the
@@ -7109,6 +7134,12 @@ const UNAUTH_WRITE_PATHS: &[&str] = &[
     crate::wrap::PUBLIC_STATUS_PATH,
 ];
 
+/// The unauthenticated-writer table: bounded, and a source over its limit is never evicted for
+/// a fresh one.
+fn unauth_write_limiter(per_window: u32) -> KeyedRateLimiter<IpAddr> {
+    KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(per_window, UNAUTH_WRITE_MAX_KEYS)
+}
+
 /// Per-client-IP fixed-window limiter state for the unauthenticated DB-writers.
 #[derive(Clone)]
 struct UnauthWriteLimit {
@@ -7123,8 +7154,12 @@ struct UnauthWriteLimit {
 /// client IP comes from the connection (`ConnectInfo`); if it can't be determined
 /// the request fails **open** (passes through) rather than erroring.
 pub(crate) fn with_unauth_write_limit(app: Router, per_window: u32) -> Router {
+    // The key table is bounded: with the client's real address as the key (one /64 per IPv6
+    // subscriber) a flood can present as many keys as it has addresses, and an unbounded
+    // table is then a memory-exhaustion lever. Past the bound a source that is over its limit
+    // is never evicted for a fresh one, and a fresh one is let through rather than refused.
     let state = UnauthWriteLimit {
-        limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(per_window))),
+        limiter: Arc::new(Mutex::new(unauth_write_limiter(per_window))),
     };
     // #572: record that the limiter is armed, and at what, so `/status` can say so.
     // This is the ONLY place the layer is installed, so the published value cannot
@@ -7141,12 +7176,14 @@ async fn limit_unauth_writes(
 ) -> Response {
     let metered =
         req.method() == Method::POST && UNAUTH_WRITE_PATHS.contains(&req.uri().path());
-    if let (true, Some(ConnectInfo(addr))) = (metered, peer) {
+    // The real client when the edge handed it over (`crate::client_addr`), else the
+    // connection's peer; IPv6 counted per /64.
+    if let (true, Some(ip)) = (metered, crate::client_addr::limiter_ip(peer)) {
         let window = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() / UNAUTH_WRITE_WINDOW_SECS)
             .unwrap_or(0);
-        if !state.limiter.lock_safe().allow(&addr.ip(), window) {
+        if !state.limiter.lock_safe().allow(&ip, window) {
             note_unauth_write_rate_limited(); // #561
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -7809,7 +7846,7 @@ pub fn persistent_control_plane_router(
             // the admin-gated `/registry/pipelines`.
             .merge(authed_pipeline_router(pipeline_registry, oidc));
     }
-    let app = app.merge(health_router(ledger)).layer(axum::middleware::from_fn(reject_cross_site_cookie_writes));
+    let app = app.merge(health_router(ledger)).merge(crate::client_addr::probe_router()).layer(axum::middleware::from_fn(reject_cross_site_cookie_writes));
     // #87 SEC87b-rl: optional per-IP flood cap on the unauthenticated DB-writers.
     // Off by default (no behavior change — the auth model + a default-on policy are
     // the maintainer decision this doesn't presume); set CT_CP_UNAUTH_WRITE_PER_MIN
@@ -9517,6 +9554,45 @@ mod tests {
             StatusCode::OK,
             "reads are not metered"
         );
+    }
+
+    #[test]
+    fn the_unauthenticated_writer_table_is_bounded_and_keeps_an_exhausted_source() {
+        let mut rl = unauth_write_limiter(2);
+        let hog: IpAddr = "198.51.100.1".parse().unwrap();
+        for _ in 0..3 {
+            rl.allow(&hog, 7);
+        }
+        assert!(rl.over_limit(&hog, 7));
+        for i in 0..(UNAUTH_WRITE_MAX_KEYS as u32 + 500) {
+            rl.allow(&IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)), 7);
+        }
+        assert!(rl.tracked_keys() <= UNAUTH_WRITE_MAX_KEYS, "{}", rl.tracked_keys());
+        assert!(rl.over_limit(&hog, 7), "a flood of fresh sources does not release one that is over its limit");
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_writer_limit_counts_ipv6_per_64_and_survives_a_key_flood() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let app = with_unauth_write_limit(Router::new().route("/accounts/open", post(|| async { StatusCode::OK })), 2);
+        async fn call(app: &Router, peer: &str) -> StatusCode {
+            let mut req = Request::builder().method(Method::POST).uri("/accounts/open").body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            app.clone().oneshot(req).await.unwrap().status()
+        }
+        assert_eq!(call(&app, "[2001:db8:7:1::1]:0").await, StatusCode::OK);
+        assert_eq!(call(&app, "[2001:db8:7:1:aaaa::2]:9").await, StatusCode::OK);
+        assert_eq!(call(&app, "[2001:db8:7:1:bbbb::3]:0").await, StatusCode::TOO_MANY_REQUESTS, "one /64 is one source");
+        assert_eq!(call(&app, "[2001:db8:7:2::1]:0").await, StatusCode::OK, "the next /64 is another");
+        // A flood of distinct sources, more than the table holds, does not let the source that
+        // is over its limit back in, and does not refuse a source it has not seen.
+        for i in 0..(UNAUTH_WRITE_MAX_KEYS + 100) {
+            let a = format!("[2001:db8:{:x}:{:x}::1]:0", 0x1000 + (i >> 8), i & 0xff);
+            call(&app, &a).await;
+        }
+        assert_eq!(call(&app, "[2001:db8:7:1::9]:0").await, StatusCode::TOO_MANY_REQUESTS, "still limited");
+        assert_eq!(call(&app, "198.51.100.77:1").await, StatusCode::OK, "a fresh source is not refused");
     }
 
     fn temp_db_path() -> String {

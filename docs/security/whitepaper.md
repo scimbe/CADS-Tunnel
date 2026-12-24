@@ -84,6 +84,7 @@ _Detail: [dependency audit](dependency-audit.md), `scripts/check-no-secrets.sh`.
 ## What is out of scope
 
 Consistent with our [positioning](../product/positioning.md), we do not claim
-anonymity, metadata blindness (the operator sees routing and billing metadata),
+anonymity, metadata blindness (the operator sees routing and billing metadata, and
+where enabled the source address of portal requests, kept in memory only),
 or immunity from censorship or lawful process. See the
 [threat model](threat-model.md) for residual risks (e.g. funded sybil abuse).

@@ -77,6 +77,11 @@ silently forces this same rotation-and-re-pin path on every reschedule).
    raises the bar, but a paying adversary is still not deterred (SPEC §9.1).
 2. **Control-plane metadata** — the operator sees account id, routing and billing
    metadata (not payload). Minimize retention; document in the privacy policy.
+   Where the operator turns on the client address toward the control plane
+   (`CT_EDGE_CLIENT_ADDR_TO_CP`, off by default), the control plane also sees the source
+   address of each request that reaches it through the front door. It uses it as a
+   rate-limit key held in memory (IPv6 truncated to /64) and does not log or store it;
+   the edge's own connection-source audit log already holds such addresses.
 3. **Jurisdiction / lawful-floor process** — operational, not code (SPEC §9.2–9.3).
 4. **Trust-primitive clock skew (#88 SEC88d)** — `credential::verify_stateless`/`verify_fresh`
    and `channel::verify_stateless`/`verify_fresh` (`SignedCredential`, `ChannelGrant`) take a
@@ -359,6 +364,9 @@ The list is identical, byte for byte, to the one in ADR-0028
   security posture of the service.
 - **N9 Metadata.** Time, volume, channel id, membership and SNI are visible to
   the edge and the control plane.
+  The client's source address of a request to the portal is visible to the control
+  plane only where the operator enabled `CT_EDGE_CLIENT_ADDR_TO_CP`; it is never sent to
+  a tunnel origin.
 - **N10 Display of the PQ state.** The PQ state per session shown in the portal
   is what the endpoints report about themselves, not a proof.
 - **N11 Static ML-KEM keys.** Message 1 of the handshake has no forward

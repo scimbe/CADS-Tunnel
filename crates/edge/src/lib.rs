@@ -13,6 +13,8 @@ pub mod blocking_writer;
 #[cfg(test)]
 pub mod auth;
 pub mod channel_authorize;
+/// The client's source address toward the operator's own control plane (PROXY v2 + MAC).
+pub mod client_addr;
 pub mod grant_revocation;
 pub mod channel_broker;
 pub mod config;
