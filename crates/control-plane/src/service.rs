@@ -5452,6 +5452,10 @@ pub struct StatusResp {
     /// feature off).
     #[serde(default)]
     pub client_addr_plain: u64,
+    /// Requests that reached a per-address budget of the signed-topology module without a
+    /// verified client address while the feature is on (counted in their own bucket).
+    #[serde(default)]
+    pub client_addr_unframed: u64,
 }
 
 /// Build the status router (F4.1): `GET /status` returns aggregated counts as
@@ -5541,6 +5545,7 @@ async fn aggregate_status(s: &StatusState) -> StatusResp {
         client_addr_framed: crate::client_addr::counters().1,
         client_addr_ignored: crate::client_addr::counters().2,
         client_addr_plain: crate::client_addr::counters().3,
+        client_addr_unframed: crate::client_addr::unframed(),
     }
 }
 
@@ -5566,6 +5571,7 @@ fn refresh_refusal_counters(resp: &mut StatusResp) {
     resp.channel_authorize_refused_topology_unkeyed = channel_authorize_refused_topology_unkeyed();
     (resp.client_addr_enabled, resp.client_addr_framed, resp.client_addr_ignored, resp.client_addr_plain) =
         crate::client_addr::counters();
+    resp.client_addr_unframed = crate::client_addr::unframed();
 }
 
 async fn status_handler(State(s): State<StatusState>) -> Json<StatusResp> {

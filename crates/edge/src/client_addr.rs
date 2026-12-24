@@ -28,10 +28,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use ct_common::client_addr::encode_v2;
 
@@ -94,6 +96,8 @@ pub struct ClientAddrEmit {
     key: [u8; 32],
     hosts: HashSet<String>,
     state: HashMap<SocketAddr, AtomicU8>,
+    /// Millisecond clock of the last early probe (see [`Self::suspect`]).
+    last_suspect_ms: AtomicU64,
 }
 
 impl ClientAddrEmit {
@@ -106,7 +110,7 @@ impl ClientAddrEmit {
             hosts.insert(h.to_ascii_lowercase());
             state.entry(a).or_insert_with(|| AtomicU8::new(UNKNOWN));
         }
-        Self { key, hosts, state }
+        Self { key, hosts, state, last_suspect_ms: AtomicU64::new(0) }
     }
 
     /// The frame to write first on the connection to `upstream` for `host`, or `None` when this
@@ -167,6 +171,25 @@ impl ClientAddrEmit {
         }
     }
 
+    /// An upstream that was sent a frame answered the first request with a 400, or closed
+    /// without answering: that is what a control plane rolled back to a build that cannot read the
+    /// frame does. Probe it now instead of at the next [`PROBE_EVERY`], so the 400s end after the
+    /// first one (or the few in flight) rather than after up to ten seconds. At most one early
+    /// probe a second, so a client that earns its own 400s cannot turn this into load; a probe
+    /// that finds the upstream reading frames changes nothing.
+    pub fn suspect(self: &Arc<Self>, upstream: SocketAddr) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let last = self.last_suspect_ms.load(Ordering::Relaxed);
+        if now < last + 1000 || self.last_suspect_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let p = probe(upstream, &me.key).await;
+            me.record(upstream, p);
+        });
+    }
+
     /// Probe now, then every [`PROBE_EVERY`], for the life of the process.
     pub fn spawn_probe_loop(self: &Arc<Self>) {
         let me = self.clone();
@@ -176,6 +199,59 @@ impl ClientAddrEmit {
                 me.probe_all().await;
             }
         });
+    }
+}
+
+/// Wraps the stream to an upstream that was sent a frame and reports what its first answer was:
+/// the first bytes read, or an empty slice when it closed without one (via [`Watch::finish`]).
+/// Everything else passes through untouched.
+pub struct Watch<S> {
+    inner: S,
+    on_first: Option<(Arc<ClientAddrEmit>, SocketAddr)>,
+}
+
+impl<S> Watch<S> {
+    pub fn new(inner: S, emit: Option<(Arc<ClientAddrEmit>, SocketAddr)>) -> Self {
+        Self { inner, on_first: emit }
+    }
+
+    /// The relay is over: if no answer was ever seen, that is an answer too.
+    pub fn finish(&mut self) {
+        if let Some((e, a)) = self.on_first.take() {
+            e.suspect(a);
+        }
+    }
+}
+
+/// An HTTP answer that says 400: how a control plane that cannot read the frame replies.
+fn is_400(first: &[u8]) -> bool {
+    first.len() >= 12 && first.starts_with(b"HTTP/1.") && &first[8..12] == b" 400"
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watch<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            if let Some((e, a)) = self.on_first.take() {
+                if is_400(&buf.filled()[before..]) {
+                    e.suspect(a);
+                }
+            }
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watch<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -383,6 +459,67 @@ mod tests {
             }
         }
         a
+    }
+
+    /// A request over a framed connection to `up`, through a [`Watch`] armed on `e`.
+    async fn framed_request(e: &Arc<ClientAddrEmit>, up: SocketAddr) {
+        let mut s = Watch::new(tokio::net::TcpStream::connect(up).await.unwrap(), Some((e.clone(), up)));
+        let mut out = e.frame_for("portal.example", up, "203.0.113.9".parse().unwrap()).unwrap();
+        out.extend_from_slice(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        s.write_all(&out).await.unwrap();
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got).await;
+        s.finish();
+    }
+
+    async fn settle(e: &ClientAddrEmit, up: SocketAddr, sending: bool) -> bool {
+        for _ in 0..100 {
+            if e.is_sending(up) == sending {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn the_first_400_after_a_frame_withdraws_the_state_without_waiting_for_the_next_probe() {
+        // A control plane rolled back under a running edge: it answers the frame with a 400.
+        let up = real_cp(None).await;
+        let e = Arc::new(ClientAddrEmit::new(KEY, [("portal.example".to_string(), up)]));
+        e.record(up, Probe::Reads);
+        assert!(e.is_sending(up));
+        framed_request(&e, up).await;
+        assert!(settle(&e, up, false).await, "the edge stopped sending after the first 400");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_closes_without_answering_is_probed_at_once() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = l.accept().await else { return };
+                drop(s);
+            }
+        });
+        let e = Arc::new(ClientAddrEmit::new(KEY, [("portal.example".to_string(), up)]));
+        e.record(up, Probe::Reads);
+        framed_request(&e, up).await;
+        assert!(settle(&e, up, false).await);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_a_400_changes_nothing() {
+        let up = real_cp(Some(KEY)).await;
+        let e = Arc::new(ClientAddrEmit::new(KEY, [("portal.example".to_string(), up)]));
+        e.record(up, Probe::Reads);
+        framed_request(&e, up).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(e.is_sending(up), "a control plane that reads the frame keeps being sent it");
+        // And what looks like a 400 from a control plane that reads it is only a reason to ask.
+        assert!(is_400(b"HTTP/1.1 400 Bad Request\r\n"));
+        assert!(!is_400(b"HTTP/1.1 200 OK\r\n"));
     }
 
     #[tokio::test]

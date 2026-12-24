@@ -175,6 +175,52 @@ class Rig:
         status = int(data.split(b" ", 2)[1])
         return status, data.split(b"\r\n\r\n", 1)[-1]
 
+    def many(self, src, path, n):
+        """`n` GETs of `path` from `src` over one keep-alive TLS connection through the front door
+        (reconnecting if the server closes it). -> list of statuses."""
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        out, s = [], None
+        req = f"GET {path} HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode()
+        while len(out) < n:
+            try:
+                if s is None:
+                    raw = socket.socket()
+                    raw.bind((src, 0))
+                    raw.settimeout(20)
+                    raw.connect(("127.0.0.1", self.fd_port))
+                    s = ctx.wrap_socket(raw, server_hostname=HOST)
+                s.sendall(req)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    c = s.recv(65536)
+                    if not c:
+                        raise ConnectionError
+                    buf += c
+                head, _, rest = buf.partition(b"\r\n\r\n")
+                status = int(head.split(b" ", 2)[1])
+                clen = 0
+                for line in head.split(b"\r\n")[1:]:
+                    if line.lower().startswith(b"content-length:"):
+                        clen = int(line.split(b":")[1])
+                while len(rest) < clen:
+                    c = s.recv(65536)
+                    if not c:
+                        raise ConnectionError
+                    rest += c
+                out.append(status)
+            except (OSError, ConnectionError, ssl.SSLError):
+                try:
+                    s and s.close()
+                except OSError:
+                    pass
+                s = None
+                out.append(0)
+        if s:
+            s.close()
+        return out
+
     def flood(self, src, n, headers=None):
         return [self.request(src, "POST", "/accounts/open", headers=headers, body=b"{}")[0] for _ in range(n)]
 
@@ -261,10 +307,57 @@ def edge_first(label, work_root, edge_bin, cp_bin, edge_extra, cp_extra, expect_
         rig.stop()
 
 
+def agents_row(label, work_root, edge_bin, cp_bin, edge_extra, cp_extra, expect_isolated, path, n, expect_log=None):
+    """Two agents at different addresses use `path` through the front door; agent A uses up more than
+    the per-address budget, then agent B asks once. When the control plane knows the real address, B
+    is served; otherwise B shares A's bucket (and with the feature on, the control plane says so)."""
+    work = tempfile.mkdtemp(prefix="ca-e2e-", dir=work_root)
+    make_certs(work)
+    rig = Rig(work, edge_bin, cp_bin, edge_extra, cp_extra)
+    try:
+        rig.start_cp()
+        rig.start_edge()
+        time.sleep(1)
+        wait_for_window()
+        sa = rig.many("127.0.0.2", path, n)
+        sb = rig.many("127.0.0.3", path, 1)[0]
+        check(f"{label}: agent A is limited after its budget", 429 in sa and sa[0] == 200, f"first={sa[:1]} limited={sa.count(429)} of {len(sa)}")
+        if expect_isolated:
+            check(f"{label}: agent B at another address is served", sb == 200, f"B={sb}")
+        else:
+            check(f"{label}: agent B shares A's bucket (no address handed over)", sb == 429, f"B={sb}")
+        if expect_log:
+            log = rig.cp.log()
+            check(f"{label}: control plane says so: {expect_log!r}", expect_log in log, log[-500:])
+    finally:
+        rig.stop()
+
+
+def wrap_gate(work_root, cp_bin):
+    """The signed-topology module (ct-wrap build) refuses to start switched on with no client
+    address it can trust, and starts with CT_CP_CLIENT_ADDR configured."""
+    work = tempfile.mkdtemp(prefix="ca-e2e-", dir=work_root)
+    make_certs(work)
+    base = {"CT_CP_TOPOLOGY_V2": "1", "CT_CP_UNAUTH_WRITE_PER_MIN": str(LIMIT)}
+    rig = Rig(work, cp_bin, cp_bin, {}, dict(base))
+    rig.cp = Proc("cp", [cp_bin], {
+        "PATH": os.environ["PATH"], "CT_CONTROL_PLANE_LISTEN": f"127.0.0.1:{rig.cp_port}", "CT_CONTROL_PLANE_DB": os.path.join(work, "cp.db"),
+        "CT_ADMIN_SUPER_EMAIL": "admin@example.test", "CT_CP_EDGE_ADMIN_TOKEN": TOKEN, "CT_PORTAL_SESSION_KEY": "ab" * 32, **base,
+    }, os.path.join(work, "gate.log"))
+    try:
+        rig.cp.p.wait(30)
+        check("topology module on, no client address configured: the control plane refuses to start", rig.cp.p.returncode not in (0, None) and "client address" in rig.cp.log(), rig.cp.log()[-400:])
+    except subprocess.TimeoutExpired:
+        check("topology module on, no client address configured: the control plane refuses to start", False, "still running")
+    finally:
+        rig.stop()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--new", required=True)
     ap.add_argument("--base", required=True)
+    ap.add_argument("--wrap-new", help="dir with ct-wrap builds of the new ct-edge and ct-control-plane: also checks the signed-topology module")
     ap.add_argument("--work", default=tempfile.gettempdir())
     a = ap.parse_args()
     NE, NC = os.path.join(a.new, "ct-edge"), os.path.join(a.new, "ct-control-plane")
@@ -294,6 +387,20 @@ def main():
 
         edge_first("edge first, then a base cp", work_root, NE, BC, ON_E, {}, False)
         edge_first("edge first, then a new cp (on)", work_root, NE, NC, ON_E, ON_C, True)
+
+        # agents of the self-hosted deployment reach the control plane at its public name, i.e.
+        # through the front door (CT_AGENT_CP_URL=https://<zone>): the agent-key route is limited per
+        # address like everything else, so two agents behind different addresses must not share it.
+        issuer = {"CT_CP_AGENT_BINDING_ISSUER_KEY": "33" * 32}
+        agents_row("agent-key route, new edge + new cp", work_root, NE, NC, ON_E, {**ON_C, **issuer}, True, "/agent-key/challenge", 1505)
+        agents_row("agent-key route, base edge + new cp", work_root, BE, NC, {}, {**ON_C, **issuer}, False, "/agent-key/challenge", 1505)
+
+        if a.wrap_new:
+            WE, WC = os.path.join(a.wrap_new, "ct-edge"), os.path.join(a.wrap_new, "ct-control-plane")
+            topo = {"CT_CP_TOPOLOGY_V2": "1"}
+            wrap_gate(work_root, WC)
+            agents_row("topology route, new edge + new cp", work_root, WE, WC, ON_E, {**ON_C, **topo}, True, "/topology/v2/capabilities", 1205)
+            agents_row("topology route, edge sends nothing, cp on", work_root, WE, WC, {}, {**ON_C, **topo}, False, "/topology/v2/capabilities", 1205, expect_log="WITHOUT a verified client address")
 
         # a wrong secret on one side: served, not locked out, and said so
         r = row("new edge (on) + new cp (on), different secrets", work_root, NE, NC, ON_E, ON_C, False, cp_token=OTHER_TOKEN, expect_log="SUSPENDED")
@@ -381,7 +488,11 @@ def main():
         check("rollback: new+new isolates", a_lim and not b_lim, f"{sa} {sb}")
         rig.stop_cp()
         rig.start_cp(bin_=BC, extra={})  # the base build, same database
-        time.sleep(14)  # the edge probes every 10 s
+        # No wait for the edge's 10 s probe: the first 400 (or a close without an answer) makes it
+        # probe at once, so only the requests already in flight can fail.
+        codes = [rig.request("127.0.0.2", "GET", "/healthz")[0] for _ in range(30)]
+        bad = [c for c in codes if c != 200]
+        check("rollback: at most the first request of the old control plane fails, then it is served", len(bad) <= 2 and codes[-1] == 200, f"{codes}")
         check("rollback: base control plane under the running edge is served", serving(rig))
         a_lim, b_lim, sa, sb = isolated(rig)
         check("rollback: ...and nobody is locked out by a protocol error", sb != 0 and a_lim, f"{sa} {sb}")

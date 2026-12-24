@@ -23,13 +23,27 @@
 //! writes it before the client's first byte), and anything else that can reach the control
 //! plane's port (loopback, a sibling container) does not hold the secret.
 //!
-//! # What the MAC does not do
+//! # What the MAC does not do: freshness
 //!
-//! It does not bind the frame to one connection, so a party that can read the hop and holds
-//! no secret can replay a frame it saw, attributing its own connection to an address that
-//! was a client's before. That party is already inside the operator's network; the cost of
-//! binding to the connection (a source address that must survive every NAT and service mesh
-//! on the way) is a worse failure mode than the one it removes.
+//! The tag covers the address only: it is not bound to a connection or to a time, so a frame
+//! that was captured can be written again. Who can capture it: only a party that can read the
+//! hop between the edge and the control plane, i.e. the container or pod network the two share
+//! (root on that host or node, a workload with raw-socket rights in the same network
+//! namespace, whoever operates the network in between). That hop is plain HTTP by design (the
+//! control plane's own port carries bearer tokens and session cookies unencrypted, which is why
+//! it is bound to the private network and never published). Such a party already reads every
+//! request in the clear and can replay those, which is strictly more than a frame gives. What
+//! a replayed frame gains: it files a connection under an address that was a client's before,
+//! which can spend that address's per-address budget (a rate-limit key, nothing more: the
+//! address grants no access anywhere). It cannot name an address it has not seen, because the
+//! tag cannot be computed without the secret.
+//!
+//! Binding the tag to time was considered and not done: edge and control plane run on different
+//! hosts whose clocks are not guaranteed to agree (a clock offset of a minute already breaks
+//! the agent channel elsewhere in this system), and a freshness window narrow enough to matter
+//! would turn a clock offset into "every portal request is refused or unattributed", a worse
+//! failure than the one it removes. Binding to the connection (a source address that survives
+//! every NAT and service mesh on the way) has the same property.
 
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

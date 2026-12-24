@@ -59,6 +59,12 @@ pub fn transport_peer(ext: &axum::http::Extensions) -> Option<SocketAddr> {
         .or_else(|| ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0))
 }
 
+/// Whether `addr` is a client address the edge handed over (a verified frame) rather than a
+/// socket's own peer: a frame's address carries port 0, which no connected TCP peer has.
+pub fn came_in_a_frame(addr: SocketAddr) -> bool {
+    addr.port() == 0
+}
+
 /// The key a per-address limiter counts a request under: the real client when the frame was
 /// accepted, else the connection's peer; IPv4-mapped unmapped, IPv6 per /64.
 pub fn limiter_ip(peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
@@ -142,6 +148,55 @@ static FRAMED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static PLAIN: AtomicU64 = AtomicU64::new(0);
 static LAST_REFUSED_LOG: AtomicU64 = AtomicU64::new(0);
+static UNFRAMED: AtomicU64 = AtomicU64::new(0);
+static LAST_UNFRAMED_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this process serves with the feature on.
+pub fn enabled() -> bool {
+    MODE_ON.load(Ordering::Relaxed) == 1
+}
+
+/// Whether the environment asks for the feature and can honour it (the same decision `main`
+/// takes). For gates that must know before the server is built.
+pub fn configured_from_env() -> bool {
+    matches!(
+        setup(
+            std::env::var("CT_CP_CLIENT_ADDR").ok().as_deref(),
+            crate::service::edge_admin_token_from_env().ok().flatten(),
+            None,
+        ),
+        Setup::On { .. }
+    )
+}
+
+/// Requests a per-address budget could not attribute to a client (`/status`), with the feature on.
+pub fn unframed() -> u64 {
+    UNFRAMED.load(Ordering::Relaxed)
+}
+
+/// A request reached a per-address budget without a verified frame although the feature is on:
+/// the edge does not send it (feature off there, suspended, an older edge), or the request did
+/// not come through the front door (loopback, the edge's own calls). It is counted under its
+/// connection's address, in a bucket of its own so it cannot use up a framed client's budget, and
+/// said once a minute without the address -- it is never silently the shared budget again.
+pub fn note_unframed() {
+    let n = UNFRAMED.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = now_secs();
+    let last = LAST_UNFRAMED_LOG.load(Ordering::Relaxed);
+    if (last == 0 || now >= last + 60) && LAST_UNFRAMED_LOG.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let framed = FRAMED.load(Ordering::Relaxed);
+        eprintln!(
+            "ct-control-plane: {n} request(s) so far reached a per-address budget WITHOUT a verified client address \
+             ({framed} connection(s) carried one since start), logged at most once a minute. They are counted \
+             under the connection's own address, which behind the edge is one budget for all of them. {}",
+            if framed == 0 {
+                "No frame has arrived at all: check CT_EDGE_CLIENT_ADDR_TO_CP on the edge and that both admin tokens match."
+            } else {
+                "The edge sends frames, so these came another way (loopback, the edge's own calls) or the edge suspended them."
+            }
+        );
+    }
+}
 
 /// For `/status`: whether the feature is on, connections whose frame verified, connections
 /// whose frame was ignored, and connections that carried none.

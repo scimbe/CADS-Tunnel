@@ -1395,12 +1395,13 @@ async fn write_client_addr_frame(
     upstream_addr: std::net::SocketAddr,
     client: std::net::IpAddr,
     upstream: &mut tokio::net::TcpStream,
-) -> Result<(), BoxError> {
+) -> Result<bool, BoxError> {
     use tokio::io::AsyncWriteExt;
     if let Some(frame) = state.client_addr_emit().and_then(|e| e.frame_for(host, upstream_addr, client)) {
         upstream.write_all(&frame).await?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// #549: the mesh-relay leg's counterparts to [`FRONT_DOOR_TLS_ACCEPT_TIMEOUT`] -- same
@@ -2016,9 +2017,14 @@ pub(crate) async fn serve_front_door_guarded(
                         .await
                         .map_err(|_| -> BoxError { "front door: TLS handshake not completed within the timeout (#422)".into() })??;
                     let mut upstream = front_door_upstream_connect(*addr).await?;
-                    write_client_addr_frame(state, &host, *addr, observed.ip(), &mut upstream).await?;
-                    crate::relay_gate::copy_bidirectional_with_idle_timeout(&mut tls, &mut upstream, FRONT_DOOR_PROXY_IDLE_TIMEOUT)
-                        .await?;
+                    let framed = write_client_addr_frame(state, &host, *addr, observed.ip(), &mut upstream).await?;
+                    // A framed connection reports how the upstream first answered, so a control
+                    // plane rolled back under this edge is probed at once (see `suspect`).
+                    let watch = framed.then(|| state.client_addr_emit().cloned()).flatten().map(|e| (e, *addr));
+                    let mut upstream = crate::client_addr::Watch::new(upstream, watch);
+                    let relayed = crate::relay_gate::copy_bidirectional_with_idle_timeout(&mut tls, &mut upstream, FRONT_DOOR_PROXY_IDLE_TIMEOUT).await;
+                    upstream.finish();
+                    relayed?;
                     Ok(())
                 }
                 // Raw-proxy: only serves if the upstream itself terminates TLS (e.g.
@@ -2026,7 +2032,7 @@ pub(crate) async fn serve_front_door_guarded(
                 None => {
                     let mut joined = joined;
                     let mut upstream = front_door_upstream_connect(*addr).await?;
-                    write_client_addr_frame(state, &host, *addr, observed.ip(), &mut upstream).await?;
+                    let _ = write_client_addr_frame(state, &host, *addr, observed.ip(), &mut upstream).await?;
                     crate::relay_gate::copy_bidirectional_with_idle_timeout(&mut joined, &mut upstream, FRONT_DOOR_PROXY_IDLE_TIMEOUT)
                         .await?;
                     Ok(())

@@ -514,8 +514,22 @@ It writes frames only while the last answer was the one in the frame: not before
 not while the control plane is unreachable at start. An older control plane, a
 rolled-back one, one with the feature off and one with another secret all fail the probe; the edge
 then logs `SUSPENDED` and connects exactly as before, and logs `RESUMED` when the probe passes
-again. For up to one probe interval after a control plane is replaced by one that cannot read
-the frame, requests through the edge can fail with `400`.
+again. When a control plane is replaced by one that cannot read the frame, the first connection
+that gets a `400` (or is closed without an answer) makes the edge probe at once (at most once a
+second), so only the requests already in flight fail with `400`, not ten seconds of them.
+
+**Who sends through the front door.** Agents reach the control plane at its public name
+(`CT_AGENT_CP_URL=https://<zone>`), so their `/agent-key/*` and `/topology/v2/*` requests come
+through the front door and carry the frame like a browser's. Only a call that bypasses the front door
+(loopback `:8090`, the edge's own calls) arrives without one.
+
+**Signed-topology module** (`CT_CP_TOPOLOGY_V2=1`): `CT_CP_CLIENT_ADDR` counts as the client address it
+needs at start. Configured is not working: a request that reaches its per-address budget without a
+verified frame is counted in a bucket of its own (`unframed:` plus its connection's address), never
+in a framed client's, and shows as `client_addr_unframed` in `/status` and as one log line a minute
+(`... WITHOUT a verified client address`). Behind the edge that bucket is shared by everything that
+arrives that way, as before the feature; a rising `client_addr_unframed` with `client_addr_framed`
+at zero means the edge does not send frames.
 
 **What goes wrong, and how it looks**
 
