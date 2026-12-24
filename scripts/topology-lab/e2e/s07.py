@@ -50,6 +50,12 @@ def case(name, rules, restart=False, wait=30, pre=None, flip=False):
     time.sleep(8)
 def a_rule(extra): return {"client": IP["a"], **extra}
 T = f"/topology/v2/{tid}"
+# single case on a freshly started node: s07.py flip <slice|chain|lease> [position, default the last byte]; the node prints each unusable answer once
+# per five minutes, so a case that follows others can look silent for that reason alone
+if len(sys.argv) > 2 and sys.argv[1] == "flip":
+    what = sys.argv[2]; pos = int(sys.argv[3]) if len(sys.argv) > 3 else 10**6
+    case(f"flip_{what}_at{pos if pos < 10**6 else 'end'}", [a_rule({"path_re": (re.escape(SL["a"]) + "$") if what == "slice" else rf"{T}/{what}", "flip_byte": pos})], flip=True)
+    record("s07_flip_" + what, **res); sys.exit(0)
 # 1. another node's slice instead of a's own
 case("1_other_nodes_slice", [a_rule({"path_re": re.escape(SL["a"]) + "$", "swap_from": SL["b"]})])
 # 3. another topology: a second topology of the same owner answers head, lease, chain (and revisions) for the first
