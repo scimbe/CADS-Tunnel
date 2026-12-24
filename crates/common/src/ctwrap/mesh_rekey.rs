@@ -681,5 +681,4 @@ impl<'a> Engine<'a> {
 }
 
 #[cfg(test)]
-#[path = "mesh_rekey_tests.rs"]
 mod tests;

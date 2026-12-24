@@ -33,7 +33,7 @@
  * claimed. What the model does show is that the handshake hash enters the key schedule, and
  * that no value derived from a transport key enters any later handshake in the rules below:
  * the only link between generations is a public value. The chain and the effect of a
- * revealed generation are covered by tests (ctwrap/mesh_rekey_tests.rs, ctwrap_mesh.rs).
+ * revealed generation are covered by tests (ctwrap/mesh_rekey/tests.rs, ctwrap_mesh.rs).
  *
  * The classic suite of renewal_pq.spthy is not in this model: the lemmas that said no
  * downgrade to it held because no key of the two suites can be the same term, whatever the
