@@ -8,7 +8,8 @@ rc, out = ct("owner", "topology", "backup", "--file", "/run/lab/escrow/backup-2.
 code = re.search(r"^\s+([a-z0-9]{5}(?:-[a-z0-9]{5}){5})\s*$", out, re.M).group(1)
 env = {"CT_TOPOLOGY_BACKUP_PASSPHRASE": code}
 rc_chk, o_chk = ct("c", "topology", "backup", "check", "--file", "/run/lab/escrow/backup-2.bin", env=env)
-rc_bad, o_bad = ct("c", "topology", "backup", "check", "--file", "/run/lab/escrow/backup-2.bin", env={"CT_TOPOLOGY_BACKUP_PASSPHRASE": "aaaaa-bbbbb-ccccc-ddddd-eeeee-fffff"})
+# the same groups in the wrong order: a well-formed but wrong recovery code
+rc_bad, o_bad = ct("c", "topology", "backup", "check", "--file", "/run/lab/escrow/backup-2.bin", env={"CT_TOPOLOGY_BACKUP_PASSPHRASE": "-".join(reversed(code.split("-")))})
 t0 = now()
 rc_r, o_r = ct("c", "topology", "backup", "--restore", "--file", "/run/lab/escrow/backup-2.bin", "--url", "http://127.0.0.1:8081", env=env)   # c is the empty machine
 rc_rec, o_rec = ct("c", "topology", "keeper", "recover", env=owner_env())

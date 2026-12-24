@@ -21,7 +21,8 @@ def doc_n():
 def set_rules(rules, mode="pass", who="mode"): json.dump({"mode": mode, "rules": rules}, open(f"{RUN}/proxy/{who}.json", "w"))
 def peers(n, since=0.0, until=1e18):
     return set(re.findall(r"peer=([0-9a-f]{16,})", " ".join(l for _, l in node_events(n, since, until, r"state=open"))))
-def case(name, rules, restart=False, wait=30, pre=None):
+UNREAD = {"epoch", "number", "head", "hint_until"}   # fields of the answers that the node never reads (node/source_http.rs header comment)
+def case(name, rules, restart=False, wait=30, pre=None, flip=False):
     """approve a new revision (or restart a) while the provider lies to a"""
     known = peers("a", 0)
     n0 = len(plog()); t0 = now()
@@ -37,7 +38,13 @@ def case(name, rules, restart=False, wait=30, pre=None):
     new_peers = peers("a", t0) - known
     set_rules([])
     ok = bool(lies) and not new_peers and bool(said)
-    res[name] = {"result": "PASS" if ok else ("NOT-DELIVERED" if not lies else ("SILENT" if not new_peers else "FAIL")), "a_log_window": window, "approve_rc": rc, "lies_delivered": len(lies),
+    field = None
+    if flip:    # which field did the changed byte fall in? (the proxy says so in its log)
+        infos = [l for l in subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True).stderr.splitlines() if "FLIPINFO" in l and float(l.split()[0]) >= t0]
+        m = re.search(r"field=(\S+)", infos[-1]) if infos else None; field = m.group(1) if m else None
+        # a flip in a field the node never reads is accepted (no wrong peer, nothing to say); in signed bytes or broken JSON the answer must be refused AND said
+        if lies and not new_peers and field in UNREAD: ok = True
+    res[name] = {"result": "PASS" if ok else ("NOT-DELIVERED" if not lies else ("FAIL" if (new_peers or flip) else "SILENT")), "flip_field": field, "flip_field_unread_by_node": (field in UNREAD) if flip else None, "a_log_window": window, "approve_rc": rc, "lies_delivered": len(lies),
                  "lie_tags": sorted({x[5] for x in lies}), "lie_paths": sorted({x[3][-40:] for x in lies})[:4], "wrong_peer_sessions": len(new_peers),
                  "node_said": said, "lie_lines": [(round(x[0] - t0, 1),) + tuple(x[1:]) for x in lies][:6], "a_log_full": [l[:200] for _, l in node_events("a", t0) if "status uptime" not in l and "forward_" not in l][:40], "flip_info": [l[:200] for l in subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True).stderr.splitlines() if "FLIPINFO" in l][-3:], "proxy_a_requests": [(round(x[0] - t0, 1), x[2], x[3][-48:], x[4], x[5]) for x in plog()[n0:] if x[1] == IP["a"]][:40], "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/", 5)}
     time.sleep(8)
@@ -51,11 +58,11 @@ m = re.search(r"topology ([0-9a-f]{64}) created", o); t2 = m.group(1) if m else 
 res["second_topology"] = bool(t2)
 if t2:
     case("3_other_topology", [a_rule({"path_re": rf"{T}/(head|lease|chain|revisions|checkpoint)", "upstream_sub": [tid, t2]})])
-# 4. one changed byte, in the slice, the chain, the lease
+# 4. one changed byte, in the slice, the chain, the lease. Expected: a byte in a field the node never reads is accepted; a byte in signed data or broken JSON is refused and said (a silent accept there is a FAIL)
 for what in ("slice", "chain", "lease"):
     path_re = (re.escape(SL["a"]) + "$") if what == "slice" else rf"{T}/{what}"
     for pos in (40, 300, 10**6):         # near the start, in the middle (if long enough), the very last byte
-        case(f"4_changed_byte_{what}" + ("" if pos == 40 else f"_at{pos if pos < 10**6 else 'end'}"), [a_rule({"path_re": path_re, "flip_byte": pos})])
+        case(f"4_changed_byte_{what}" + ("" if pos == 40 else f"_at{pos if pos < 10**6 else 'end'}"), [a_rule({"path_re": path_re, "flip_byte": pos})], flip=True)
 # 2. an older revision: snapshot now, let a adopt a newer one, then replay the snapshot (head, slice, lease, chain) to a restarted a
 subprocess.run(["docker", "exec", f"{P}-k", "curl", "-s", f"http://{PROXY}:8081/__proxy/snapshot"], capture_output=True)
 rc, out = plan_approve(doc_n(), name="s07-new.json"); time.sleep(20)

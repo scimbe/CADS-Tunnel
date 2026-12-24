@@ -4,13 +4,13 @@
   s03.py withheld the provider withholds everything from the nodes AND the edge (old answers only; nothing new reaches them)
   s03.py slice    the provider serves the new revision and the fresh proof but withholds only c's slice (503), and the edge's membership
                   answers are stale: only the node itself can still see that c was removed (a defect if c stays alive)
-  s03.py lost     like normal, but the owner says `--lost c`: c's keys are revoked for good (keeper f8f5cc1 and later)
+  s03.py lost     like normal, but the owner says `--lost c`: c's keys are revoked for good (lease 120 s). PASS when c's own session has ended by the end of its old proof (+15 s); s11 checks that the others drop c
   s03.py leak     the old 'freeze' proxy that lets unseen requests through: explains the cut at ~21 s seen in round one"""
 import sys; sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from flow import *
 mode = sys.argv[1]
 LEASE = 120
-base(lease_secs=None if mode in ("normal", "lost") else LEASE); add_c()
+base(lease_secs=None if mode == "normal" else LEASE); add_c()
 N = 40 * 1024 * 1024
 slots = slice_paths()
 longget("c", 18080, N, rate="100k")
@@ -42,7 +42,7 @@ PC = [(round(t - t_appr, 1), m, p[-40:], st, tag) for t, cl, m, p, st, tag in pl
 res_c_all = [l[:160] for _, l in node_events("c", t_appr) if "status uptime" not in l and "forward_" not in l and "attempt" not in l and "direct rung" not in l and "dialing" not in l][:30]
 c_last = [l for _, l in node_events("c", t_appr) if "status uptime" not in l][-3:]
 res = {"approve_rc": rc, "plan": out.strip().replace("\n", " | ")[:160], "download_ends_after_approve_s": None if t_end is None else round(t_end, 1),
-       "lease_s": None if mode in ("normal", "lost") else LEASE, "cause": cause, "c_last_lines": c_last, "c_node_all": res_c_all, "proxy_c_requests_after_approve": PC[:30], "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/")}
+       "lease_s": None if mode == "normal" else LEASE, "cause": cause, "c_last_lines": c_last, "c_node_all": res_c_all, "proxy_c_requests_after_approve": PC[:30], "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/")}
 end_ev = [t for t, l in node_events("c", t_appr, pat=r"SIGTERM|nothing proves|removed|exiting with status")]
 res["c_session_end_s"] = end_ev[0] if end_ev else None            # when c's own node stopped serving (the download state lags behind it)
 res["plan_full"] = out.strip().replace("\n", " | ")[:700]; res["plan_mentions_keys"] = bool(re.search(r"keys?\b", out, re.I))
@@ -53,8 +53,9 @@ if mode == "withheld":
 elif mode == "slice":     # promise: the session ends no later than the OLD head's proof (+ one tick); RED if it runs on to the end of the grant
     e = res["c_session_end_s"]
     res["result"] = "PASS" if (e is not None and e <= LEASE + 15 and said) else "FAIL"
-elif mode == "lost":     # promise: c sees a verified revision that revokes its key, stops, and says it was removed
-    res["result"] = "PASS" if (res["c_session_end_s"] is not None and res["c_session_end_s"] <= 60 and any(re.search(r"remov", l, re.I) for l in res_c_all)) else "FAIL"
+elif mode == "lost":     # c gets the uniform 404 from the control plane, so its own process may run on until its last proof ends; the others drop it (see s11)
+    e = res["c_session_end_s"]
+    res["result"] = "PASS" if (e is not None and e <= LEASE + 15) else "FAIL"
 else:
     res["result"] = "INFO"
 res["c_says_why"] = said

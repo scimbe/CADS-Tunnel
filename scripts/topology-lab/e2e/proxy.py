@@ -26,6 +26,41 @@ def conf():
     try: return json.load(open(A.control))
     except Exception: return {"mode": "pass"}
 
+def field_at(data, j):
+    """name of the top-level JSON field whose key or value holds byte j; '<structure>' for braces, quotes, colons, commas; '<not json>' if it does not parse"""
+    try: obj = __import__("json").loads(data)
+    except Exception: return "<not json>"
+    if not isinstance(obj, dict): return "<not an object>"
+    depth, i, n, key, start = 0, 0, len(data), None, {}
+    instr = False; esc = False; cur = ""
+    # scan: record the byte span of every top-level key (key text through the end of its value)
+    spans = []; kstart = None
+    while i < n:
+        c = data[i:i + 1]
+        if instr:
+            if esc: esc = False
+            elif c == b"\\": esc = True
+            elif c == b'"':
+                instr = False
+                if depth == 1 and kstart is not None and cur_is_key[0]: spans.append([data[kstart + 1:i].decode("utf-8", "replace"), kstart, None]); cur_is_key[0] = False
+        else:
+            if c == b'"':
+                instr = True
+                nxt = data[:i].rstrip()[-1:]
+                cur_is_key[0] = depth == 1 and nxt in (b"{", b",")
+                if cur_is_key[0]: kstart = i
+            elif c in (b"{", b"["): depth += 1
+            elif c in (b"}", b"]"):
+                depth -= 1
+                if depth == 0 and spans: spans[-1][2] = i
+            elif c == b"," and depth == 1 and spans: spans[-1][2] = i
+        i += 1
+    for name, a, b in spans:
+        if b is not None and a <= j < b: return name
+    return "<structure>"
+cur_is_key = [False]
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -91,9 +126,9 @@ class H(BaseHTTPRequestHandler):
         tag = mode if mode != "freeze" else "freeze-MISS(forwarded)"
         for i in flips:
             if data:
-                j = min(i, len(data) - 1); old = data[max(0, j - 6): j + 7]
+                j = min(i, len(data) - 1); old = data[max(0, j - 6): j + 7]; fld = field_at(data, j)
                 data = data[:j] + bytes([data[j] ^ 1]) + data[j + 1:]; tag = "lie:flip"
-                sys.stderr.write(f"{time.time():.3f} {self.client_address[0]} FLIPINFO len={len(data)} at={j} was={old!r} now={data[max(0, j - 6): j + 7]!r}\n")
+                sys.stderr.write(f"{time.time():.3f} {self.client_address[0]} FLIPINFO len={len(data)} at={j} field={fld} was={old!r} now={data[max(0, j - 6): j + 7]!r}\n")
         if self.command in ("GET", "POST") and r.status == 200 and mode == "pass" and not flips:
             with LOCK: CACHE[key] = (r.status, hd, data); LATEST[me] = (r.status, hd, data)
         self.reply(r.status, data, hd, tag)
