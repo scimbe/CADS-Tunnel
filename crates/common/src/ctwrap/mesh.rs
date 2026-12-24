@@ -601,6 +601,9 @@ pub struct MeshSession {
     pub caps: SessionCaps,
     /// The suite the session runs.
     pub suite: MeshSuite,
+    /// The Noise handshake hash of a `ct-e2e/1` session: what an in-band renewal names as
+    /// the keys it replaces ([`super::mesh_rekey`]). All zero for a classic session.
+    pub handshake_hash: [u8; 32],
 }
 
 impl std::fmt::Debug for MeshSession {
@@ -633,6 +636,19 @@ pub fn channel_context(binding: &[u8; 32], initiator: &MeshPqPeer, responder: &M
     )
 }
 
+/// The context id of the `ct-e2e/1` channel session `pq` describes, seen from this end: what
+/// the handshake was bound to and what an in-band renewal of that session is bound to again
+/// ([`super::mesh_rekey`]). `initiator`: whether this end sent message 1.
+pub fn session_context(pq: &MeshPq<'_>, own_noise_private: &[u8; 32], peer_noise_public: &[u8; 32], initiator: bool) -> ChannelId {
+    let own = MeshPqPeer::of(own_noise_private, pq.own_mlkem);
+    let peer = MeshPqPeer { noise: *peer_noise_public, mlkem: pq.peer_mlkem.clone() };
+    if initiator {
+        channel_context(&pq.binding, &own, &peer)
+    } else {
+        channel_context(&pq.binding, &peer, &own)
+    }
+}
+
 /// The context id of a tunnel session (see the module documentation).
 pub fn tunnel_context(origin: &MeshPqPeer) -> ChannelId {
     context(PLANE_TUNNEL, &[&origin.noise, origin.mlkem.as_bytes()])
@@ -661,9 +677,16 @@ where
     R: AsyncRead + Unpin,
 {
     let Some(pq) = pq.filter(|p| p.mode.initiates_pq()) else {
-        let (transport, caps) =
-            crate::a2a::a2a_initiate_with_caps(send, recv, own_noise_private, peer_noise_public, offer).await?;
-        return Ok(MeshSession { transport, caps, suite: MeshSuite::Classic });
+        // The classic handshake never carries the in-band renewal bit: its bytes stay as they were.
+        let (transport, caps) = crate::a2a::a2a_initiate_with_caps(
+            send,
+            recv,
+            own_noise_private,
+            peer_noise_public,
+            offer.without_rekey_inband(),
+        )
+        .await?;
+        return Ok(MeshSession { transport, caps, suite: MeshSuite::Classic, handshake_hash: [0; 32] });
     };
     let own = MeshPqPeer::of(own_noise_private, pq.own_mlkem);
     let peer = MeshPqPeer { noise: *peer_noise_public, mlkem: pq.peer_mlkem.clone() };
@@ -682,7 +705,12 @@ where
     .await?;
     // Intersected again here: a responder cannot switch on anything this side did not offer.
     let caps = SessionCaps::from_payload(&established.payload).map_or(SessionCaps::NONE, |a| a.intersect(offer));
-    Ok(MeshSession { transport: established.transport, caps, suite: MeshSuite::CtE2e1 })
+    Ok(MeshSession {
+        transport: established.transport,
+        caps,
+        suite: MeshSuite::CtE2e1,
+        handshake_hash: established.handshake_hash,
+    })
 }
 
 /// Responder half of a mesh channel session; the peer must be `expected_peer_noise_public`.
@@ -713,10 +741,10 @@ where
             recv,
             own_noise_private,
             expected_peer_noise_public,
-            own_caps,
+            own_caps.without_rekey_inband(),
         )
         .await?;
-        return Ok(MeshSession { transport, caps, suite: MeshSuite::Classic });
+        return Ok(MeshSession { transport, caps, suite: MeshSuite::Classic, handshake_hash: [0; 32] });
     };
 
     let mut len = [0u8; 2];
@@ -733,10 +761,10 @@ where
             &mut replay,
             own_noise_private,
             expected_peer_noise_public,
-            own_caps,
+            own_caps.without_rekey_inband(),
         )
         .await?;
-        return Ok(MeshSession { transport, caps, suite: MeshSuite::Classic });
+        return Ok(MeshSession { transport, caps, suite: MeshSuite::Classic, handshake_hash: [0; 32] });
     }
 
     let own = MeshPqPeer::of(own_noise_private, pq.own_mlkem);
@@ -760,7 +788,12 @@ where
         },
     )
     .await?;
-    Ok(MeshSession { transport: established.0.transport, caps: agreed, suite: MeshSuite::CtE2e1 })
+    Ok(MeshSession {
+        transport: established.0.transport,
+        caps: agreed,
+        suite: MeshSuite::CtE2e1,
+        handshake_hash: established.0.handshake_hash,
+    })
 }
 
 /// [`crate::a2a::establish_direct_session`] under this profile: bring a freshly connected

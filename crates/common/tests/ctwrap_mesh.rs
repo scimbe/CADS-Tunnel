@@ -16,7 +16,7 @@ use ct_common::ctwrap::e2e::{
     MESSAGE2_MIN_LEN, PREAMBLE,
 };
 use ct_common::ctwrap::mesh::{
-    establish_direct_session, mesh_initiate, mesh_respond_verified, read_first_frame, tunnel_initiate,
+    channel_context, establish_direct_session, mesh_initiate, mesh_respond_verified, read_first_frame, tunnel_initiate,
     tunnel_refuse_classic, tunnel_respond, FirstFrame, MeshE2eMode, MeshPq, MeshPqPeer, MeshPqPeers, MeshSession,
     MeshSuite, TunnelAdmission, TunnelClients, TunnelSession,
 };
@@ -362,6 +362,102 @@ async fn capabilities_are_negotiated_inside_both_suites() {
         assert_eq!(i.unwrap().caps, SessionCaps::NONE, "{mode}");
         assert_eq!(r.unwrap().caps, SessionCaps::NONE, "{mode}");
     }
+}
+
+/// AP-17: the in-band renewal bit is agreed under `ct-e2e/1` only when both ends offer it, and
+/// never in the classic suite, whose bytes stay as they were.
+#[tokio::test]
+async fn in_band_renewal_is_agreed_only_by_a_pq_session_both_ends_offer() {
+    let k = keys();
+    let both = SessionCaps::REKEY_INBAND;
+    let (ipq, rpq) = (k.initiator(MeshE2eMode::PqRequired), k.responder(MeshE2eMode::PqRequired));
+    for (i_offer, r_offer, agreed) in [
+        (both, both, both),
+        (both, SessionCaps::NONE, SessionCaps::NONE),
+        (SessionCaps::NONE, both, SessionCaps::NONE),
+    ] {
+        let (mut ia, mut ra) = link();
+        let i = mesh_initiate(&mut ia.1, &mut ia.0, &I_STATIC, &k.r_pub, i_offer, Some(&ipq));
+        let r = mesh_respond_verified(&mut ra.1, &mut ra.0, &R_STATIC, &k.i_pub, r_offer, Some(&rpq));
+        let (i, r) = within("renewal caps", async { tokio::join!(i, r) }).await;
+        let (i, r) = (i.unwrap(), r.unwrap());
+        assert_eq!((i.caps, r.caps), (agreed, agreed));
+        // Both ends hold the same hash of the handshake, the one a renewal is bound to.
+        assert_eq!(i.handshake_hash, r.handshake_hash);
+        assert_ne!(i.handshake_hash, [0u8; 32]);
+    }
+    // The classic suite does not carry the bit, even where both ends ask for it.
+    let (mut ia, mut ra) = link();
+    let i = mesh_initiate(&mut ia.1, &mut ia.0, &I_STATIC, &k.r_pub, both, None);
+    let r = mesh_respond_verified(&mut ra.1, &mut ra.0, &R_STATIC, &k.i_pub, both, None);
+    let (i, r) = within("classic caps", async { tokio::join!(i, r) }).await;
+    let (i, r) = (i.unwrap(), r.unwrap());
+    assert_eq!((i.caps, r.caps), (SessionCaps::NONE, SessionCaps::NONE));
+    assert_eq!(i.handshake_hash, [0u8; 32]);
+}
+
+/// AP-17: the classic handshake never carries the in-band renewal bit, in either direction
+/// and on each of the three classic paths, so the bytes of every classic session are what they
+/// were. Each end is paired with a raw a2a end that does not strip anything.
+#[tokio::test]
+async fn the_classic_handshake_strips_the_in_band_renewal_bit_on_every_path() {
+    use ct_common::a2a::{a2a_initiate_with_caps, a2a_respond_verified_with_caps};
+    let k = keys();
+    let both = SessionCaps::REKEY_INBAND;
+    // A classic mesh initiator against a raw responder that would agree to anything.
+    let (mut ia, mut ra) = link();
+    let i = mesh_initiate(&mut ia.1, &mut ia.0, &I_STATIC, &k.r_pub, both, None);
+    let r = a2a_respond_verified_with_caps(&mut ra.1, &mut ra.0, &R_STATIC, &k.i_pub, both);
+    let (i, r) = within("classic initiator", async { tokio::join!(i, r) }).await;
+    assert_eq!((i.unwrap().caps, r.unwrap().1), (SessionCaps::NONE, SessionCaps::NONE));
+    // A classic mesh responder (no profile) against a raw initiator that offers it.
+    let (mut ia, mut ra) = link();
+    let i = a2a_initiate_with_caps(&mut ia.1, &mut ia.0, &I_STATIC, &k.r_pub, both);
+    let r = mesh_respond_verified(&mut ra.1, &mut ra.0, &R_STATIC, &k.i_pub, both, None);
+    let (i, r) = within("classic responder", async { tokio::join!(i, r) }).await;
+    assert_eq!((i.unwrap().1, r.unwrap().caps), (SessionCaps::NONE, SessionCaps::NONE));
+    // A responder that accepts both suites, given a classic message 1.
+    let rpq = k.responder(MeshE2eMode::PqAccept);
+    let (mut ia, mut ra) = link();
+    let i = a2a_initiate_with_caps(&mut ia.1, &mut ia.0, &I_STATIC, &k.r_pub, both);
+    let r = mesh_respond_verified(&mut ra.1, &mut ra.0, &R_STATIC, &k.i_pub, both, Some(&rpq));
+    let (i, r) = within("accepting responder", async { tokio::join!(i, r) }).await;
+    assert_eq!((i.unwrap().1, r.unwrap().caps), (SessionCaps::NONE, SessionCaps::NONE));
+}
+
+/// AP-17: a responder cannot switch on a capability the initiator did not offer. The answer of
+/// a responder that adds the bit anyway is cut down to the offer.
+#[tokio::test]
+async fn a_responder_that_answers_with_a_capability_nobody_offered_does_not_get_it() {
+    let k = keys();
+    let ipq = k.initiator(MeshE2eMode::PqRequired);
+    let ctx = channel_context(
+        &BINDING,
+        &MeshPqPeer::of(&I_STATIC, &k.i_mlkem),
+        &MeshPqPeer::of(&R_STATIC, &k.r_mlkem),
+    );
+    let (mut ia, mut ra) = link();
+    let i = mesh_initiate(&mut ia.1, &mut ia.0, &I_STATIC, &k.r_pub, SessionCaps::DELIVERY_ACK, Some(&ipq));
+    let gate = UnlimitedKemGate;
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([9; 32]);
+    let r = e2e::e2e_respond(
+        &mut ra.1,
+        &mut ra.0,
+        &ctx,
+        &R_STATIC,
+        &k.r_mlkem,
+        e2e::Admission::new(&gate, GateKey::source(b"raw")),
+        |_peer, _offer| {
+            Some(e2e::Authorized {
+                peer_mlkem: k.i_mlkem.public().clone(),
+                answer: SessionCaps::from_flags(0x0003).to_payload(),
+            })
+        },
+        &mut rng,
+    );
+    let (i, r) = within("raw responder", async { tokio::join!(i, r) }).await;
+    r.unwrap();
+    assert_eq!(i.unwrap().caps, SessionCaps::DELIVERY_ACK, "only what was offered");
 }
 
 // ---------------------------------------------------------------------------------------
