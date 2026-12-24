@@ -109,8 +109,8 @@ fn col32_arg(tx: &Connection, sql: &str, v: i64) -> rusqlite::Result<Vec<[u8; 32
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter_map(arr32).collect())
 }
 
-pub(super) fn staged_generation(conn: &Connection, id: &[u8; 32]) -> rusqlite::Result<i64> {
-    Ok(conn.query_row("SELECT gen FROM topo2_staged_gen WHERE topology = ?1", params![&id[..]], |r| r.get(0)).optional()?.unwrap_or(0))
+pub(super) fn staged_generation(conn: &Connection, id: &[u8; 32], author: &[u8; 32]) -> rusqlite::Result<i64> {
+    Ok(conn.query_row("SELECT gen FROM topo2_staged_gen WHERE topology = ?1 AND author = ?2", params![&id[..], &author[..]], |r| r.get(0)).optional()?.unwrap_or(0))
 }
 
 /// What the account's topologies hold in the database: the chain, the slices (head and staged),
@@ -392,7 +392,8 @@ impl TopoStore {
         // header and author, then moved in the same transaction that moves the head. The
         // transaction re-reads the staging generation, so a slice staged in between sends the
         // issuer back (409) instead of being missed.
-        let (staged, generation) = self.staged_all(id)?;
+        let author = inn.bundle.delegation.body.key.fingerprint();
+        let (staged, generation) = self.staged_all(id, &author)?;
         let mut seen = BTreeSet::new();
         for (slot, _) in &staged {
             if !members.contains(slot) || !seen.insert(*slot) {
@@ -419,7 +420,7 @@ impl TopoStore {
         if cur.head_rev != st.number() || cur.head_hash != *st.head() {
             return Err(TopoError::conflict("stale_head", "another revision was accepted first").action("fetch the head and build on it"));
         }
-        if staged_generation(&tx, &id.0)? != generation {
+        if staged_generation(&tx, &id.0, &author)? != generation {
             return Err(TopoError::conflict("staging_changed", "a slice was staged while the revision was checked").action("send the revision again"));
         }
         let (rows, bytes): (i64, i64) = tx.query_row("SELECT COUNT(*), COALESCE(SUM(LENGTH(bytes)), 0) FROM topo2_log WHERE topology = ?1", params![&id.0[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -451,7 +452,7 @@ impl TopoStore {
         // A holder the list no longer names keeps no key for sealed reports.
         tx.execute("DELETE FROM topo2_authors WHERE topology = ?1 AND holder NOT IN (SELECT holder FROM topo2_admissions WHERE topology = ?1)", params![&id.0[..]])?;
         tx.execute("DELETE FROM topo2_slices WHERE topology = ?1", params![&id.0[..]])?;
-        tx.execute("INSERT INTO topo2_slices (topology, slot, number, sealed) SELECT topology, slot, ?2, sealed FROM topo2_staged WHERE topology = ?1", params![&id.0[..], i(new.number())])?;
+        tx.execute("INSERT INTO topo2_slices (topology, slot, number, sealed) SELECT topology, slot, ?2, sealed FROM topo2_staged WHERE topology = ?1 AND author = ?3", params![&id.0[..], i(new.number()), &author[..]])?;
         tx.execute("DELETE FROM topo2_staged WHERE topology = ?1", params![&id.0[..]])?;
         let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM topo2_log WHERE topology = ?1", params![&id.0[..]], |r| r.get(0))?;
         tx.execute("INSERT INTO topo2_log (topology, seq, kind, number, bytes) VALUES (?1, ?2, 'r', ?3, ?4)", params![&id.0[..], seq, i(new.number()), bundle_bytes])?;
@@ -503,7 +504,7 @@ impl TopoStore {
             tx.execute(&format!("DELETE FROM {t} WHERE topology = ?1"), params![&id.0[..]])?;
         }
         // What was staged under the old line is gone; a staging in flight must not be taken for current.
-        tx.execute("INSERT INTO topo2_staged_gen (topology, gen) VALUES (?1, 1) ON CONFLICT(topology) DO UPDATE SET gen = gen + 1", params![&id.0[..]])?;
+        tx.execute("UPDATE topo2_staged_gen SET gen = gen + 1 WHERE topology = ?1", params![&id.0[..]])?;
         for k in new.revoked() {
             tx.execute("INSERT OR IGNORE INTO topo2_revoked (topology, key) VALUES (?1, ?2)", params![&id.0[..], &k[..]])?;
         }
@@ -628,16 +629,18 @@ impl TopoStore {
         let tx = crate::storage::write_tx(&mut conn)?;
         read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
         let n = tx.execute("DELETE FROM topo2_staged WHERE topology = ?1", params![&id.0[..]])?;
-        tx.execute("INSERT INTO topo2_staged_gen (topology, gen) VALUES (?1, 1) ON CONFLICT(topology) DO UPDATE SET gen = gen + 1", params![&id.0[..]])?;
+        tx.execute("UPDATE topo2_staged_gen SET gen = gen + 1 WHERE topology = ?1", params![&id.0[..]])?;
         tx.commit()?;
         Ok(n)
     }
 
-    pub fn staged_all(&self, id: &TopologyId) -> TopoResult<(Vec<([u8; 32], Vec<u8>)>, i64)> {
+    /// What one issuer key has staged (a slice belongs to the key that staged it: another
+    /// delegated key's staging neither enters nor spoils this key's revision).
+    pub fn staged_all(&self, id: &TopologyId, author: &[u8; 32]) -> TopoResult<(Vec<([u8; 32], Vec<u8>)>, i64)> {
         let conn = self.ch.wrap_reader_strict()?;
-        let generation = staged_generation(&conn, &id.0)?;
-        let mut q = conn.prepare("SELECT slot, sealed FROM topo2_staged WHERE topology = ?1")?;
-        let rows = q.query_map(params![&id.0[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let generation = staged_generation(&conn, &id.0, author)?;
+        let mut q = conn.prepare("SELECT slot, sealed FROM topo2_staged WHERE topology = ?1 AND author = ?2")?;
+        let rows = q.query_map(params![&id.0[..], &author[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
             let (slot, sealed) = r?;
@@ -651,7 +654,7 @@ impl TopoStore {
     /// Stage one sealed slice for the next revision (replacing the one staged for that place).
     /// The caller has verified the request's signature; `charge` is the budget it pays.
     #[allow(clippy::too_many_arguments)]
-    pub fn stage(&self, id: &TopologyId, slot: &[u8; 32], sealed: &[u8], nonce_key: &[u8; 32], nonce: &[u8], limits: &Limits, now: u64) -> TopoResult<()> {
+    pub fn stage(&self, id: &TopologyId, slot: &[u8; 32], author: &[u8; 32], sealed: &[u8], nonce_key: &[u8; 32], nonce: &[u8], limits: &Limits, now: u64) -> TopoResult<()> {
         let mut conn = self.ch.wrap_writer();
         let tx = crate::storage::write_tx(&mut conn)?;
         let row = read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
@@ -659,19 +662,19 @@ impl TopoStore {
             return Err(TopoError::unauthorized("replay", "this signed request was already accepted once"));
         }
         let (n, bytes, mine): (i64, i64, i64) = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(sealed)), 0), COALESCE(SUM(CASE WHEN slot = ?2 THEN LENGTH(sealed) ELSE 0 END), 0) FROM topo2_staged WHERE topology = ?1",
-            params![&id.0[..], &slot[..]],
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(sealed)), 0), COALESCE(SUM(CASE WHEN slot = ?2 THEN LENGTH(sealed) ELSE 0 END), 0) FROM topo2_staged WHERE topology = ?1 AND author = ?3",
+            params![&id.0[..], &slot[..], &author[..]],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let replacing = mine > 0 || tx.query_row("SELECT 1 FROM topo2_staged WHERE topology = ?1 AND slot = ?2", params![&id.0[..], &slot[..]], |_| Ok(())).optional()?.is_some();
+        let replacing = mine > 0 || tx.query_row("SELECT 1 FROM topo2_staged WHERE topology = ?1 AND slot = ?2 AND author = ?3", params![&id.0[..], &slot[..], &author[..]], |_| Ok(())).optional()?.is_some();
         if (!replacing && n >= limits.staged_per_topology) || bytes - mine + sealed.len() as i64 > limits.staged_bytes_per_topology {
             return Err(TopoError::limit("staging_full", "this topology has as many staged slices as it may").action("send the revision, or stage fewer"));
         }
         if account_bytes(&tx, &row.owner)? - mine + sealed.len() as i64 > limits.bytes_per_account {
             return Err(account_full());
         }
-        tx.execute("INSERT OR REPLACE INTO topo2_staged (topology, slot, sealed, at) VALUES (?1, ?2, ?3, ?4)", params![&id.0[..], &slot[..], sealed, i(now)])?;
-        tx.execute("INSERT INTO topo2_staged_gen (topology, gen) VALUES (?1, 1) ON CONFLICT(topology) DO UPDATE SET gen = gen + 1", params![&id.0[..]])?;
+        tx.execute("INSERT OR REPLACE INTO topo2_staged (topology, slot, author, sealed, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![&id.0[..], &slot[..], &author[..], sealed, i(now)])?;
+        tx.execute("INSERT INTO topo2_staged_gen (topology, author, gen) VALUES (?1, ?2, 1) ON CONFLICT(topology, author) DO UPDATE SET gen = gen + 1", params![&id.0[..], &author[..]])?;
         tx.commit()?;
         Ok(())
     }
@@ -943,6 +946,14 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
     if min_reader.is_some_and(|m| m > SCHEMA_VERSION) {
         return Err("the database was migrated past this build's reader".to_string());
     }
+    // Staging of an earlier build of this module had no author; it is only a waiting room.
+    for t in ["topo2_staged", "topo2_staged_gen"] {
+        let cols: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{t}')"), [], |r| r.get(0)).map_err(err)?;
+        let has: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{t}') WHERE name = 'author'"), [], |r| r.get(0)).map_err(err)?;
+        if cols > 0 && has == 0 {
+            conn.execute_batch(&format!("DROP TABLE {t};")).map_err(err)?;
+        }
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS topo2 (
              id          BLOB PRIMARY KEY,
@@ -1020,13 +1031,16 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS topo2_staged (
              topology BLOB NOT NULL,
              slot     BLOB NOT NULL,
+             author   BLOB NOT NULL,
              sealed   BLOB NOT NULL,
              at       INTEGER NOT NULL,
-             PRIMARY KEY (topology, slot)
+             PRIMARY KEY (topology, slot, author)
          );
          CREATE TABLE IF NOT EXISTS topo2_staged_gen (
-             topology BLOB PRIMARY KEY,
-             gen      INTEGER NOT NULL
+             topology BLOB NOT NULL,
+             author   BLOB NOT NULL,
+             gen      INTEGER NOT NULL,
+             PRIMARY KEY (topology, author)
          );
          -- One-time tickets of the claims door: the hash of what an invited agent presents.
          CREATE TABLE IF NOT EXISTS topo2_invites (

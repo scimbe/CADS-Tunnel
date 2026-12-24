@@ -7834,6 +7834,13 @@ impl SqliteChannelStore {
         crate::topo_v2::purge::purge_subject(&mut guard, subject)
     }
 
+    /// The signed topologies (format 2) this subject owns, for the page that asks before an
+    /// account is deleted. Empty when the module never made its tables.
+    pub fn signed_topologies_of(&self, subject: &str) -> rusqlite::Result<Vec<[u8; 32]>> {
+        let guard = self.writer.lock_safe();
+        crate::topo_v2::purge::topologies_of(&guard, subject)
+    }
+
     /// Finish what an erasure may have left: the sealed reports of every erased topology, in the
     /// file of the reports (`topo_v2::purge::sweep_reports`). Run when the control plane starts,
     /// whether or not the module is switched on. Idempotent.
@@ -11684,6 +11691,14 @@ mod tests {
         // all N reads should be able to check out their own connection and overlap.
         let path = temp_db_path();
         let pooled = Arc::new(SqliteTunnelStore::open(&path).unwrap());
+        // The pool is built with `build_unchecked`: its connections open on first use, on
+        // r2d2's few helper threads, and a checkout waits 50 ms for one. On a loaded machine
+        // (the whole suite runs in parallel) opening eight connections can take longer than
+        // that, `read()` then degrades to the writer, and the run measures the cost of opening
+        // connections, not the concurrency of reads. So the connections are opened first, with
+        // a patient timeout of the test's own; the measured run then needs no new connection.
+        let warm: Vec<_> = (0..N).map(|_| pooled.readers.as_ref().unwrap().get_timeout(Duration::from_secs(30)).unwrap()).collect();
+        drop(warm);
         let pooled_elapsed = run_n_concurrent_slow_reads(&pooled, N);
 
         // In-memory: no pool, so every `read()` falls back to locking `writer` directly --

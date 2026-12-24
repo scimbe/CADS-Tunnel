@@ -140,7 +140,30 @@ pub const SWITCH: &str = "CT_CP_TOPOLOGY_V2";
 /// stay as they are and an older image never writes to a schema it does not know.
 #[cfg(feature = "ct-wrap")]
 pub fn router(channels: &Arc<SqliteChannelStore>, oidc: &OidcVerifierHandle, session_key: &[u8], db_path: &str) -> Router {
-    router_if(std::env::var(SWITCH).is_ok_and(|v| v == "1"), channels, oidc, session_key, db_path)
+    let on = std::env::var(SWITCH).is_ok_and(|v| v == "1");
+    if let Err(why) = client_address_configured(on, std::env::var(PEER_ADDR).is_ok_and(|v| v == "1")) {
+        panic!("{why}");
+    }
+    router_if(on, channels, oidc, session_key, db_path)
+}
+
+/// For test setups only: the module's per-address budget may take the address of the
+/// connection's peer as the client's. Behind a proxy that is the proxy's address, one budget
+/// for everybody, so a deployment does not set it; it waits for a way to hand the real client
+/// address over (the one function [`client_key`] is where that goes).
+#[cfg(feature = "ct-wrap")]
+pub const PEER_ADDR: &str = "CT_CP_TOPOLOGY_V2_PEER_ADDR";
+
+/// The module does not start switched on without a client address it can trust: the control
+/// plane has no way yet to be told one, so only the explicit test variable lets it through.
+#[cfg(feature = "ct-wrap")]
+pub(crate) fn client_address_configured(on: bool, peer_addr_for_tests: bool) -> Result<(), String> {
+    if on && !peer_addr_for_tests {
+        return Err(format!(
+            "{SWITCH}=1 needs a configured client address, and none can be configured yet; refusing to start the signed-topology module (a test setup may set {PEER_ADDR}=1)"
+        ));
+    }
+    Ok(())
 }
 
 /// [`router`] with the switch given, so a test does not touch the process environment.
@@ -480,6 +503,8 @@ mod common {
         /// A small lane for the owner's checkpoint (the way out of a stolen issuer key): its own
         /// jobs and bytes, so a full shared pool does not close it.
         pub lane: Arc<tokio::sync::Semaphore>,
+        /// Who may check a signature for the lane (a few milliseconds each, no body held).
+        pub lane_verify: Arc<tokio::sync::Semaphore>,
         pub lane_bytes: Arc<tokio::sync::Semaphore>,
         pub pollers: AtomicUsize,
         pub verifier: OidcVerifierHandle,
@@ -540,6 +565,7 @@ mod common {
                 heavy: Arc::new(tokio::sync::Semaphore::new(limits_heavy)),
                 body_budget: Arc::new(tokio::sync::Semaphore::new(limits_body)),
                 lane: Arc::new(tokio::sync::Semaphore::new(2)),
+                lane_verify: Arc::new(tokio::sync::Semaphore::new(2)),
                 lane_bytes: Arc::new(tokio::sync::Semaphore::new(lane_bytes)),
                 limiter: Limiter::new(),
                 client_limiter: Limiter::new(),

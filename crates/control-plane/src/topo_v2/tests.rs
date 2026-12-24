@@ -1292,9 +1292,9 @@ async fn a_slice_staged_while_a_revision_gets_checked_sends_the_issuer_back() {
     assert_eq!(fx.create().await.0, StatusCode::OK);
     let s1 = fx.sl([0xA1; 32], b"one");
     assert_eq!(fx.stage([0xA1; 32], &s1).await.0, StatusCode::NO_CONTENT);
-    let (_, g1) = fx.cfg.store.staged_all(&fx.id).unwrap();
+    let (_, g1) = fx.cfg.store.staged_all(&fx.id, &fx.issuer.public().fingerprint()).unwrap();
     assert_eq!(fx.stage([0xA1; 32], &fx.sl([0xA1; 32], b"two")).await.0, StatusCode::NO_CONTENT);
-    let (rows, g2) = fx.cfg.store.staged_all(&fx.id).unwrap();
+    let (rows, g2) = fx.cfg.store.staged_all(&fx.id, &fx.issuer.public().fingerprint()).unwrap();
     assert_eq!(rows.len(), 1, "one slice per place");
     assert_ne!(g1, g2, "every staging moves the generation");
 }
@@ -2317,6 +2317,11 @@ async fn reading_as_owner_costs_a_budget_that_only_the_verified_key_can_use_up()
     }
 }
 
+fn digest_header(body: &[u8]) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    ("x-ct-body-sha256".to_string(), hx(&Sha256::digest(body)))
+}
+
 #[tokio::test]
 async fn the_owners_checkpoint_has_a_lane_when_the_shared_pools_are_full() {
     let normal = Fx::with(open_limits(), 3);
@@ -2326,13 +2331,66 @@ async fn the_owners_checkpoint_has_a_lane_when_the_shared_pools_are_full() {
     let (st, v) = busy.put_rev_doc(b"{}".to_vec(), &busy.issuer).await;
     assert_ne!(st, StatusCode::OK, "{v}");
     let (doc, path) = checkpoint_doc(&busy, &busy.owner);
-    let (st, v) = send(&busy.app, "PUT", &path, vec![signed_header(&busy.owner, "PUT", &path, &doc)], doc.clone()).await;
+    // Without the digest the request goes the ordinary way, which is closed here.
+    let (st, _) = send(&busy.app, "PUT", &path, vec![signed_header(&busy.owner, "PUT", &path, &doc)], doc.clone()).await;
+    assert!(matches!(st, StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS), "{st}");
+    // With it, the owner's signature is checked first and the lane takes the request.
+    let h = vec![signed_header(&busy.owner, "PUT", &path, &doc), digest_header(&doc)];
+    let (st, v) = send(&busy.app, "PUT", &path, h, doc.clone()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    // Naming the owner's key is all the lane asks before it takes the body: a stranger gets the
-    // ordinary way, which is closed here, and a claimed fingerprint with a bad signature gets 401.
+    // A stranger's key, with the digest, is not the owner's: the ordinary way, closed here.
     let (doc, path) = checkpoint_doc(&busy, &hkey(0x66));
-    let (st, v) = send(&busy.app, "PUT", &path, vec![signed_header(&hkey(0x66), "PUT", &path, &doc)], doc).await;
+    let h = vec![signed_header(&hkey(0x66), "PUT", &path, &doc), digest_header(&doc)];
+    let (st, v) = send(&busy.app, "PUT", &path, h, doc).await;
     assert!(matches!(st, StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS), "{st} {v}");
+}
+
+#[tokio::test]
+async fn nobody_without_the_owners_key_can_hold_a_place_in_the_lane() {
+    let normal = Fx::with(open_limits(), 3);
+    assert_eq!(normal.create().await.0, StatusCode::OK);
+    let busy = Fx::on(normal.channels.clone(), Limits { heavy_jobs: 0, work_jobs: 0, body_bytes_in_flight: 1, client_per_minute: 0, ..open_limits() }, 3);
+    let (doc, path) = checkpoint_doc(&busy, &busy.owner);
+    // The owner's real header for this body, sent with the digest of another body, and bodies
+    // that never arrive: they name the owner but hold nothing.
+    let other = digest_header(b"another body");
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let never = Body::from_stream(futures::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+        let h = vec![signed_header(&busy.owner, "PUT", &path, &doc), other.clone()];
+        let app = busy.app.clone();
+        let p = path.clone();
+        held.push(tokio::spawn(async move { send_body(&app, "PUT", &p, h, never).await }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(busy.cfg.lane.available_permits(), 2, "a request that is not the owner's holds a place of the lane");
+    assert_eq!(busy.cfg.lane_bytes.available_permits(), 2 * busy.cfg.limits.revision_body_bytes, "or its bytes");
+    let h = vec![signed_header(&busy.owner, "PUT", &path, &doc), digest_header(&doc)];
+    assert_eq!(send(&busy.app, "PUT", &path, h, doc.clone()).await.0, StatusCode::OK);
+    // The owner's signature over one body does not carry another one.
+    let (doc2, path2) = checkpoint_doc(&busy, &busy.owner);
+    let mut tampered = doc2.clone();
+    tampered.extend_from_slice(b" ");
+    let h = vec![signed_header(&busy.owner, "PUT", &path2, &doc2), digest_header(&doc2)];
+    let (st, v) = send(&busy.app, "PUT", &path2, h, tampered).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "body_digest"), "{v}");
+    for j in held {
+        j.abort();
+    }
+}
+
+#[tokio::test]
+async fn the_owner_calls_a_waiting_deletion_off_through_the_lane() {
+    let normal = Fx::with(open_limits(), 3);
+    assert_eq!(normal.create().await.0, StatusCode::OK);
+    let (st, v) = send(&normal.app, "DELETE", &format!("/me/topology/v2/{}", hx(&normal.id.0)), vec![cookie("alice")], vec![]).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    let busy = Fx::on(normal.channels.clone(), Limits { heavy_jobs: 0, work_jobs: 0, client_per_minute: 0, ..open_limits() }, 3);
+    let p = busy.path("keep");
+    let (st, v) = send(&busy.app, "POST", &p, vec![signed_header(&busy.owner, "POST", &p, &[])], vec![]).await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+    let (_, head) = send(&busy.app, "GET", &busy.path("head"), vec![], vec![]).await;
+    assert!(head["delete_after"].is_null() || head["delete_after"] == 0, "{head}");
 }
 
 #[test]
@@ -2341,4 +2399,42 @@ fn an_ipv6_host_is_one_client_and_a_mapped_address_is_its_ipv4() {
     assert_eq!(a("2001:db8:1:2:aaaa::1"), a("2001:db8:1:2:bbbb::ffff"), "one /64 is one client");
     assert_ne!(a("2001:db8:1:2::1"), a("2001:db8:1:3::1"));
     assert_eq!(a("::ffff:192.0.2.7"), a("192.0.2.7"));
+}
+
+#[tokio::test]
+async fn only_the_current_issuer_stages_and_a_slice_belongs_to_the_key_that_staged_it() {
+    let mut fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let other = hkey(0x77);
+    let od = fx.delegation(KeyRole::Issuer, &other, 1);
+    let stage_as = |fx: &Fx, key: &HybridSigningKey, d: &SignedDelegation, slot: [u8; 32], sealed: Vec<u8>| {
+        let path = fx.path(&format!("staged/{}", hx(&slot)));
+        let doc = json!({ "delegation": hx(&d.encode()), "slice": hx(&sealed) }).to_string().into_bytes();
+        let h = vec![signed_header(key, "PUT", &path, &doc)];
+        let app = fx.app.clone();
+        async move { send(&app, "PUT", &path, h, doc).await }
+    };
+    let slot = [0xA1; 32];
+    // No issuer holds the head yet: another delegated key may stage, even into the same place ...
+    let spoil = seal_obj(&other, Kind::Slice, &fx.id, slot, 1, fx.number + 1, b"spoil");
+    assert_eq!(stage_as(&fx, &other, &od, slot, spoil).await.0, StatusCode::NO_CONTENT);
+    // ... and it does not spoil the revision of the issuer who sends its own.
+    let sa = fx.sl(slot, b"slice-a");
+    assert_eq!(fx.stage(slot, &sa).await.0, StatusCode::NO_CONTENT);
+    let b = fx.next_sliced(fx.lines(now() + DAY), &[(slot, &sa)]);
+    let (st, v) = fx.put_rev_doc(fx.revision_doc(&b, &ALL_PROOFS, &[(slot, &sa)]), &fx.issuer).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    fx.number = 1;
+    fx.head = b.revision.head_hash();
+    // The head now has its issuer: a key the owner once delegated stages nothing more.
+    let again = seal_obj(&other, Kind::Slice, &fx.id, [0xB1; 32], 1, fx.number + 1, b"x");
+    let (st, v) = stage_as(&fx, &other, &od, [0xB1; 32], again).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "not_current_issuer"), "{v}");
+}
+
+#[test]
+fn the_module_does_not_start_on_without_a_client_address_it_can_trust() {
+    assert!(client_address_configured(true, false).is_err());
+    assert!(client_address_configured(true, true).is_ok(), "the explicit test variable");
+    assert!(client_address_configured(false, false).is_ok(), "switched off, nothing to refuse");
 }

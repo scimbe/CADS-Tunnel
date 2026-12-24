@@ -22,6 +22,7 @@ use ct_topology::genesis::{Genesis, KeyRole, SignedDelegation, TopologyId};
 use ct_topology::lease::SignedLease;
 use ct_topology::revision::{Bundle, CheckpointBundle};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::enroll::{blocking, enroll_route, heavy, id_of, report_post, slice_route, target_of, withdraw_route};
 use super::store::{RevisionIn, TopoRow};
@@ -195,8 +196,23 @@ async fn keep_by_login(State(cfg): State<Arc<Config>>, Path(id): Path<String>, p
 /// Call a waiting deletion off with the owner key.
 async fn keep_by_owner(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<StatusCode> {
     let id = id_of(&id)?;
-    cfg.client(peer.map(|c| c.0))?;
     let now = unix_now();
+    // The request has no body: its signature is checked in full before the lane is taken.
+    if let Some(permit) = owner_lane(&cfg, id, "POST", &uri, &headers, Sha256::digest([]).into()).await {
+        let signed = Signed::new("POST", &uri, &headers, Default::default());
+        let c2 = cfg.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let row = c2.store.live_row(&id)?;
+            let auth = owner_key_only(&row, &signed.req(), now)?;
+            c2.store.take_nonce_checked(&auth.key_fingerprint, &auth.nonce, now)?;
+            c2.store.cancel_delete(&id, None, now)
+        })
+        .await
+        .map_err(|_| TopoError::internal("join"))??;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    cfg.client(peer.map(|c| c.0))?;
     let row = blocking(&cfg, move |c| c.store.live_row(&id)).await?;
     hybrid_auth(&Req { method: "POST", target: String::new(), headers: &headers, body: &[] })?;
     let signed = Signed::new("POST", &uri, &headers, Default::default());
@@ -363,11 +379,19 @@ async fn put_staged(State(cfg): State<Arc<Config>>, Path((id, slot)): Path<(Stri
         let req = signed.req();
         let auth = hybrid_auth(&req)?;
         auth.verify(&delegation.body.key, Purpose::Request, "PUT", &req.target, &signed.body, now).map_err(auth_error)?;
+        // Only the issuer the chain has accepted last may stage (before a first revision, or
+        // after an owner checkpoint, no issuer holds the head and any delegated key of the
+        // line in force may). A slice also belongs to the key that staged it, so another key
+        // the owner once delegated cannot spoil this key's revision either way.
+        let head_issuer = *c.store.chain_state(&row)?.issuer();
+        if head_issuer != [0u8; 32] && head_issuer != delegation.body.key.fingerprint() {
+            return Err(TopoError::forbidden("not_current_issuer", "only the issuer of the current head stages slices; a new issuer starts after an owner checkpoint"));
+        }
         // The issuer is verified: now the topology's budget for staging pays.
         c.rate("stage", &hex(&id.0), limits.stage_per_topology_per_minute, 60)?;
         let e = Expect { kind: SealedKind::Slice, topology: &id, author: Some(&delegation.body.key), object: Some(slot), epoch: None, serial: None };
         check_sealed(&e, &sealed).map_err(|m| TopoError::forbidden("sealed_refused", m))?;
-        c.store.stage(&id, &slot, &sealed, &auth.key_fingerprint, &auth.nonce, &limits, now)
+        c.store.stage(&id, &slot, &delegation.body.key.fingerprint(), &sealed, &auth.key_fingerprint, &auth.nonce, &limits, now)
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -387,27 +411,56 @@ struct CheckpointIn {
     checkpoint: String,
 }
 
+/// The digest a request announces for its body, if it does (64 lower-case hex digits).
+fn body_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
+    ct_common::hex::decode_32(headers.get("x-ct-body-sha256")?.to_str().ok()?)
+}
+
+/// A place in the owner's lane, if the request is verifiably the owner's: the signature header
+/// (which covers method, target, nonce and the body's digest) is checked against the owner key
+/// of the topology before any lane place is taken. The check has two places of its own and
+/// holds no body; a failed take or check is `None`, and the caller goes the ordinary way.
+async fn owner_lane(cfg: &Arc<Config>, id: TopologyId, method: &'static str, uri: &Uri, headers: &HeaderMap, digest: [u8; 32]) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let target = target_of(uri);
+    let auth = hybrid_auth(&Req { method, target: String::new(), headers, body: &[] }).ok()?;
+    let verify = cfg.lane_verify.clone().try_acquire_owned().ok()?;
+    let c2 = cfg.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        let _verify = verify;
+        let row = c2.store.live_row(&id).ok()?;
+        let owner = Genesis::decode(&row.genesis).ok()?.owner;
+        auth.verify_with_digest(&owner, Purpose::Request, method, &target, &digest, unix_now()).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some();
+    if !ok {
+        return None;
+    }
+    cfg.lane.clone().try_acquire_owned().ok()
+}
+
 async fn put_checkpoint(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<Json<Accepted>> {
     let id = id_of(&id)?;
     let limit = cfg.limits.revision_body_bytes;
     // The owner's way out of a stolen issuer key must not wait for the shared pools, which any
-    // anonymous client can fill: a request that names the owner's key takes one of two reserved
-    // places (own jobs, own bytes, no address budget). Whoever merely names the key can fill
-    // the lane too; then the request goes the ordinary way, so the lane only ever adds a way.
+    // anonymous client can fill. A request that carries the SHA-256 of its body in
+    // `x-ct-body-sha256` and whose signature, checked on that digest, is the owner's takes one
+    // of two reserved places before its body is read (own jobs, own bytes, no address budget);
+    // nobody without the owner's key can hold one, and the body must then match the signed
+    // digest. Any other request, or one that finds the lane busy, goes the ordinary way.
     declared_size(&headers, limit)?;
-    let named = hybrid_auth(&Req { method: "PUT", target: String::new(), headers: &headers, body: &[] })?;
-    let lane = match cfg.lane.clone().try_acquire_owned() {
-        Ok(p) => {
-            let c2 = cfg.clone();
-            let owned = tokio::task::spawn_blocking(move || c2.store.live_row(&id).ok().and_then(|r| Genesis::decode(&r.genesis).ok()).map(|g| g.owner.fingerprint() == named.key_fingerprint).unwrap_or(false))
-                .await
-                .unwrap_or(false);
-            owned.then_some(p)
-        }
-        Err(_) => None,
+    let digest = body_digest(&headers);
+    let lane = match digest {
+        Some(d) => owner_lane(&cfg, id, "PUT", &uri, &headers, d).await,
+        None => None,
     };
     let (held, acc) = if let Some(permit) = lane {
         let held = read_body_from(&cfg.lane_bytes, 3, &headers, body, limit).await?;
+        if Some(Sha256::digest(&held.bytes).into()) != digest {
+            return Err(TopoError::bad("body_digest", "the body is not the one the signature covers"));
+        }
         let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
         let per_min = cfg.limits.checkpoints_per_topology_per_minute;
         let c2 = cfg.clone();

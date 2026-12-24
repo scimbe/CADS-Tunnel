@@ -124,6 +124,16 @@ pub(crate) fn sweep_reports(main: &Connection) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
+/// The live topologies of format 2 that `subject` owns (none when there is no such table).
+pub(crate) fn topologies_of(conn: &Connection, subject: &str) -> rusqlite::Result<Vec<[u8; 32]>> {
+    if !has_table(conn, "topo2")? {
+        return Ok(Vec::new());
+    }
+    let mut q = conn.prepare("SELECT id FROM topo2 WHERE owner = ?1 AND state = 'active' ORDER BY id")?;
+    let ids: Vec<Vec<u8>> = q.query_map(params![subject], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids.into_iter().filter_map(|i| <[u8; 32]>::try_from(i.as_slice()).ok()).collect())
+}
+
 /// The database part of an erasure: every topology of format 2 that `subject` owns, in one
 /// transaction. Returns how many. A database that has no such table has nothing to erase.
 pub(crate) fn erase_rows(conn: &mut Connection, subject: &str) -> rusqlite::Result<usize> {
