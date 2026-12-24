@@ -98,7 +98,8 @@ use crate::storage::SqliteChannelStore;
 
 /// Without the feature: no route.
 #[cfg(not(feature = "ct-wrap"))]
-pub fn router(_channels: &Arc<SqliteChannelStore>, _oidc: &OidcVerifierHandle, _session_key: &[u8], _db_path: &str) -> Router {
+pub fn router(channels: &Arc<SqliteChannelStore>, _oidc: &OidcVerifierHandle, _session_key: &[u8], _db_path: &str) -> Router {
+    let _ = channels.sweep_signed_topology_reports();
     Router::new()
 }
 
@@ -120,6 +121,8 @@ pub fn router(channels: &Arc<SqliteChannelStore>, oidc: &OidcVerifierHandle, ses
 /// [`router`] with the switch given, so a test does not touch the process environment.
 #[cfg(feature = "ct-wrap")]
 pub(crate) fn router_if(on: bool, channels: &Arc<SqliteChannelStore>, oidc: &OidcVerifierHandle, session_key: &[u8], db_path: &str) -> Router {
+    // Whatever an interrupted erasure left behind goes first, switch or not.
+    let _ = channels.sweep_signed_topology_reports();
     if !on {
         return Router::new();
     }

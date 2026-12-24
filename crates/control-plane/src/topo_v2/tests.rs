@@ -1445,6 +1445,74 @@ async fn reports_of_an_erased_topology_are_swept_when_the_module_starts() {
     assert!(cfg.mailbox.since(&alice.id.0, 0, 10).unwrap().is_empty());
 }
 
+// ------------------------------------------------------------------------ erasure of the reports
+
+/// A control plane database on disk with the file of the reports beside it, as production lays
+/// them out. Two owners, a report each.
+async fn files_with_reports(name: &str) -> (Arc<SqliteChannelStore>, String, Mailbox, Fx, Fx) {
+    let dir = std::env::temp_dir().join(format!("ct-topo-v2-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("control-plane.db").to_string_lossy().into_owned();
+    let channels = Arc::new(SqliteChannelStore::open(&main).unwrap());
+    let mb = Mailbox::open(&dir.join("mailbox.db").to_string_lossy()).unwrap();
+    let mut out = Vec::new();
+    for (seed, who) in [(1u8, "alice"), (2u8, "bob")] {
+        let fx = Fx::on(channels.clone(), open_limits(), seed);
+        assert_eq!(fx.create_as(who).await.0, StatusCode::OK);
+        mb.put(&fx.id.0, &[7; 32], b"report", 1, 8, 8).unwrap();
+        out.push(fx);
+    }
+    let bob = out.pop().unwrap();
+    let alice = out.pop().unwrap();
+    (channels, main, mb, alice, bob)
+}
+
+#[tokio::test]
+async fn the_erasure_of_an_account_takes_its_reports_from_the_mailbox_file_too() {
+    let (channels, _main, mb, alice, bob) = files_with_reports("erase").await;
+    assert_eq!(channels.purge_signed_topologies_of("alice").unwrap(), 1);
+    assert!(mb.since(&alice.id.0, 0, 10).unwrap().is_empty(), "alice's reports went with her topology");
+    assert_eq!(mb.since(&bob.id.0, 0, 10).unwrap().len(), 1, "bob's report stays");
+}
+
+#[tokio::test]
+async fn a_stop_between_the_two_transactions_gets_finished_when_the_control_plane_starts_even_with_the_switch_off() {
+    let (channels, main, mb, alice, bob) = files_with_reports("crash").await;
+    // The first half only: the rows are gone, the process "stops" before the reports go.
+    let mut c = rusqlite::Connection::open(&main).unwrap();
+    assert_eq!(super::purge::erase_rows(&mut c, "alice").unwrap(), 1);
+    assert_eq!(mb.since(&alice.id.0, 0, 10).unwrap().len(), 1, "the half-done state leaves the report");
+    // The start of the control plane with the module off: nothing is mounted, the leftover goes.
+    let app = router_if(false, &channels, &verifier(), KEY, &main);
+    assert_eq!(send(&app, "GET", "/topology/v2/capabilities", vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+    assert!(mb.since(&alice.id.0, 0, 10).unwrap().is_empty());
+    assert_eq!(mb.since(&bob.id.0, 0, 10).unwrap().len(), 1);
+    assert_eq!(channels.sweep_signed_topology_reports().unwrap(), 0, "a second run has nothing left to do");
+}
+
+#[tokio::test]
+async fn a_repeated_erasure_finishes_a_half_done_one() {
+    let (channels, main, mb, alice, _bob) = files_with_reports("repeat").await;
+    let mut c = rusqlite::Connection::open(&main).unwrap();
+    super::purge::erase_rows(&mut c, "alice").unwrap();
+    // The account's deletion is run again (the sweep of the portal does): nothing is owned any
+    // more, yet the reports of the tombstone go.
+    assert_eq!(channels.purge_signed_topologies_of("alice").unwrap(), 0);
+    assert!(mb.since(&alice.id.0, 0, 10).unwrap().is_empty());
+}
+
+#[test]
+fn the_sweep_creates_nothing_and_needs_no_mailbox_file() {
+    let dir = std::env::temp_dir().join(format!("ct-topo-v2-nofile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let channels = SqliteChannelStore::open(&dir.join("control-plane.db").to_string_lossy()).unwrap();
+    assert_eq!(channels.sweep_signed_topology_reports().unwrap(), 0);
+    assert!(!dir.join("mailbox.db").exists(), "looking does not create the file");
+    assert_eq!(SqliteChannelStore::open_in_memory().unwrap().sweep_signed_topology_reports().unwrap(), 0);
+}
+
 // ------------------------------------------------------------------------ rollback
 
 /// A database that has been used with the switch on stays usable by what is not the module:

@@ -87,9 +87,42 @@ pub(crate) fn purge_topology(tx: &Connection, id: &[u8; 32]) -> rusqlite::Result
     Ok(())
 }
 
-/// Erase every topology of format 2 that `subject` owns, in one transaction. Returns how many.
-/// A database that has no such table has nothing to erase.
-pub(crate) fn purge_subject(conn: &mut Connection, subject: &str) -> rusqlite::Result<usize> {
+/// The file of the sealed reports: next to the control plane's database, as
+/// `Config::production` opens it. `None` for an in-memory database.
+fn mailbox_file(conn: &Connection) -> Option<std::path::PathBuf> {
+    conn.path().filter(|p| !p.is_empty()).map(|p| std::path::Path::new(p).with_file_name("mailbox.db"))
+}
+
+/// Delete the sealed reports of every erased topology (a tombstone in `topo2`), from the file of
+/// the reports, if that file and its table exist; it creates nothing. Idempotent and independent
+/// of the operator switch: it is what makes the erasure of an account repeatable, since a
+/// crash between the two files leaves a tombstone whose reports a later run (the next erasure of
+/// any account, or the start of the control plane) removes. Returns the rows deleted.
+pub(crate) fn sweep_reports(main: &Connection) -> rusqlite::Result<usize> {
+    let Some(file) = mailbox_file(main) else { return Ok(0) };
+    if !file.exists() || !has_table(main, "topo2")? {
+        return Ok(0);
+    }
+    let mut q = main.prepare("SELECT id FROM topo2 WHERE state = 'deleted'")?;
+    let ids: Vec<Vec<u8>> = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    drop(q);
+    let mut mb = Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    mb.busy_timeout(std::time::Duration::from_secs(5))?;
+    if !has_table(&mb, "topo2_reports")? {
+        return Ok(0);
+    }
+    let tx = mb.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut n = 0;
+    for id in ids {
+        n += tx.execute("DELETE FROM topo2_reports WHERE topology = ?1", params![id])?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// The database part of an erasure: every topology of format 2 that `subject` owns, in one
+/// transaction. Returns how many. A database that has no such table has nothing to erase.
+pub(crate) fn erase_rows(conn: &mut Connection, subject: &str) -> rusqlite::Result<usize> {
     if !has_table(conn, "topo2")? {
         return Ok(0);
     }
@@ -105,6 +138,17 @@ pub(crate) fn purge_subject(conn: &mut Connection, subject: &str) -> rusqlite::R
         }
     }
     tx.commit()?;
+    Ok(n)
+}
+
+/// Erase every topology of format 2 that `subject` owns and the sealed reports of every erased
+/// topology: first the rows (one transaction), then the reports (another file, another
+/// transaction). The second step is [`sweep_reports`], which works from the tombstones, so if the
+/// process stops between the two, or the second fails and the caller retries, the next call (or
+/// the start of the control plane) finishes it. Returns the number of topologies erased now.
+pub(crate) fn purge_subject(conn: &mut Connection, subject: &str) -> rusqlite::Result<usize> {
+    let n = erase_rows(conn, subject)?;
+    sweep_reports(conn)?;
     Ok(n)
 }
 
