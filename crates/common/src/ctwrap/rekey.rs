@@ -131,6 +131,40 @@ pub struct SessionKeys {
     await_confirmation: bool,
     /// Renewals completed.
     completed: u64,
+    /// Plaintext bytes sealed and opened under the newest generation, and under the one before
+    /// it while a direction still uses it. The mesh engine bounds key use with these.
+    used_cur: u64,
+    used_old: u64,
+    /// How many key sets have become the newest one (the first counts as 0): a change means
+    /// the age of a generation starts over.
+    generation: u64,
+}
+
+/// Overwrite the keys of a transport state that is not used any more. `snow` does not wipe a
+/// `TransportState` when it is dropped; `rekey_manually` replaces the key in place, so the key
+/// that protected a retired generation does not stay in the memory of a live session.
+/// (Copies on the stack during a record's encryption are not reached by this.)
+pub fn wipe_transport(transport: &mut TransportState) {
+    let zero = [0u8; 32];
+    transport.rekey_manually(Some(&zero), Some(&zero));
+    #[cfg(test)]
+    WIPES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Test probe: how many transport states have been wiped by [`wipe_transport`].
+#[cfg(test)]
+pub(crate) static WIPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        wipe_transport(&mut self.cur);
+        if let Some(old) = self.old.as_mut() {
+            wipe_transport(old);
+        }
+        if let Some(pending) = self.pending.take() {
+            pending.wipe();
+        }
+    }
 }
 
 impl SessionKeys {
@@ -145,7 +179,34 @@ impl SessionKeys {
             pending: None,
             await_confirmation: false,
             completed: 0,
+            used_cur: 0,
+            used_old: 0,
+            generation: 0,
         }
+    }
+
+    /// Plaintext bytes carried under the newest generation.
+    pub fn used_newest(&self) -> u64 {
+        self.used_cur
+    }
+
+    /// Plaintext bytes carried under the generation before the newest, `None` when no
+    /// direction uses it any more.
+    pub fn used_previous(&self) -> Option<u64> {
+        self.old.as_ref().map(|_| self.used_old)
+    }
+
+    /// The number of key sets that have become the newest one since the session began.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The newest generation becomes the previous one; `next` takes its place.
+    fn advance(&mut self, next: TransportState) {
+        self.old = Some(std::mem::replace(&mut self.cur, next));
+        self.used_old = self.used_cur;
+        self.used_cur = 0;
+        self.generation += 1;
     }
 
     /// How many renewals this session has completed.
@@ -175,7 +236,10 @@ impl SessionKeys {
 
     fn settle(&mut self) {
         if self.old.is_some() && !self.send_on_old && !self.recv_on_old {
-            self.old = None;
+            if let Some(mut old) = self.old.take() {
+                wipe_transport(&mut old);
+            }
+            self.used_old = 0;
             self.completed += 1;
         }
     }
@@ -187,7 +251,7 @@ impl SessionKeys {
         if self.moving() || self.pending.is_some() || self.switch_due.is_some() {
             return Err(protocol("a renewal is already in flight"));
         }
-        self.old = Some(std::mem::replace(&mut self.cur, established.transport));
+        self.advance(established.transport);
         self.send_on_old = true;
         self.recv_on_old = true;
         self.switch_due = Some(frame(confirmation));
@@ -204,7 +268,10 @@ impl SessionKeys {
         if self.moving() || self.switch_due.is_some() {
             return Err(protocol("a renewal is already in flight"));
         }
-        self.pending = Some(pending);
+        // A renewal the initiator never confirmed is replaced, and its keys are overwritten.
+        if let Some(replaced) = self.pending.replace(pending) {
+            replaced.wipe();
+        }
         Ok(())
     }
 
@@ -214,7 +281,13 @@ impl SessionKeys {
         if self.await_confirmation {
             return false;
         }
-        self.pending.take().is_some()
+        match self.pending.take() {
+            Some(pending) => {
+                pending.wipe();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Encrypt `plaintext` (not empty) for the sending direction into `out`, framed:
@@ -225,6 +298,11 @@ impl SessionKeys {
         }
         let n = self.sender().write_message(plaintext, &mut out[2..]).map_err(noise_err)?;
         out[..2].copy_from_slice(&(n as u16).to_be_bytes());
+        if self.send_on_old && self.old.is_some() {
+            self.used_old = self.used_old.saturating_add(plaintext.len() as u64);
+        } else {
+            self.used_cur = self.used_cur.saturating_add(plaintext.len() as u64);
+        }
         Ok(2 + n)
     }
 
@@ -257,14 +335,20 @@ impl SessionKeys {
             let established =
                 pending.confirm(record).map_err(|_| protocol("the peer switched keys without confirming them"))?;
             self.await_confirmation = false;
-            self.old = Some(std::mem::replace(&mut self.cur, established.transport));
+            self.advance(established.transport);
             self.recv_on_old = false;
             self.send_on_old = true;
             self.switch_due = Some(Vec::new());
             return Ok(Opened::Confirmed);
         }
+        let on_old = self.recv_on_old && self.old.is_some();
         let n = self.receiver().read_message(record, out).map_err(noise_err)?;
         if n > 0 {
+            if on_old {
+                self.used_old = self.used_old.saturating_add(n as u64);
+            } else {
+                self.used_cur = self.used_cur.saturating_add(n as u64);
+            }
             return Ok(Opened::Data(n));
         }
         // An empty record: the peer's sending direction moves here.

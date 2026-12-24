@@ -749,13 +749,23 @@ impl PendingResponder {
     /// dropped.
     pub fn confirm(mut self, confirmation: &[u8]) -> Result<Established, E2eError> {
         if confirmation.len() != CONFIRMATION_LEN {
+            self.wipe();
             return Err(E2eError::NotConfirmed);
         }
         let mut plain = [0u8; CONFIRMATION_LEN];
         match self.established.transport.read_message(confirmation, &mut plain) {
             Ok(n) if &plain[..n] == CONFIRMATION_PLAINTEXT => Ok(self.established),
-            _ => Err(E2eError::NotConfirmed),
+            _ => {
+                self.wipe();
+                Err(E2eError::NotConfirmed)
+            }
         }
+    }
+
+    /// Discard the unconfirmed keys and overwrite them
+    /// ([`super::rekey::wipe_transport`]).
+    pub fn wipe(mut self) {
+        super::rekey::wipe_transport(&mut self.established.transport);
     }
 }
 

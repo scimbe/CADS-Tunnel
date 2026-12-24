@@ -16,6 +16,7 @@
 //! | [`request`] | hybrid signed requests to the control plane: Ed25519 and ML-DSA-65 over method, path, body hash, time and nonce |
 //! | [`revocation`] | the operator-signed list of a channel's revoked grants |
 //! | [`mesh`] | profile `mesh-pq`: `ct-e2e/1` for mesh channel sessions and `ct-client` tunnels, chosen per mesh or channel |
+//! | [`mesh_rekey`] | in-band key renewal of a `mesh-pq` channel session: typed records, who starts and when, bounds, stalls (no I/O, no clock) |
 //! | [`rekey`] | in-band key renewal: a session moves to the keys of a fresh handshake while its streams keep running |
 //! | [`drain`] | how long a session past its key bound may finish its streams: time and bytes, never unbounded, and where the two values come from |
 //!
@@ -45,6 +46,7 @@ pub mod hybrid_sig;
 pub mod invite;
 pub mod join;
 pub mod mesh;
+pub mod mesh_rekey;
 pub mod mlkem;
 pub mod rekey;
 pub mod report;
