@@ -6,7 +6,7 @@ the keeper is not running so nothing renews them).
 import sys; sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from flow import *
 mode = sys.argv[1]
-G = 120
+G = int(sys.argv[2]) if len(sys.argv) > 2 else 120
 def stamped(n, since):
     out = []
     for l in node_log(n).splitlines():
@@ -51,5 +51,8 @@ else:
         if good and cur is not None: fail_runs.append((round(cur - t0, 1), round(t - cur, 1))); cur = None
         time.sleep(0.3)
     if cur is not None: fail_runs.append((round(cur - t0, 1), round(now() - cur, 1)))
+    for n in ("a", "b"):
+        open(f"/tmp/topo-e2e-s04-{n}.log", "w").write("\n".join(f"{t} {x}" for t, x in stamped(n, t0)))
+    open("/tmp/topo-e2e-s04-edge.log", "w").write("\n".join(open(f"{RUN}/logs/edge.log", errors="replace").read().splitlines()[-400:]))
     record("s04_renewal", result="INFO", grant_secs=G, cuts_start_s_and_duration_s=fail_runs, longest_cut_s=max([d for _, d in fail_runs], default=0),
            a_events=[x for x in stamped("a", t0) if re.search(r"grant|exit|SIGTERM|running|ended|77", x[1])][:14])

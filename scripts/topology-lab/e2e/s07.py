@@ -9,12 +9,14 @@ res = {}
 base()
 tid = TOPO["id"]
 def proxy_rules(rules, mode="pass"): json.dump({"mode": mode, "rules": rules}, open(f"{RUN}/proxy/mode.json", "w"))
+def plog():
+    r = subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True); return (r.stdout + r.stderr).splitlines()
 def slot_of(n):
     """the slice path a node asks for: restart it and read the proxy log"""
     node_ctl("stop", n); time.sleep(2)
-    before = subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True).stderr.count("\n")
+    before = len(plog())
     node_start(n, *(["--forward", "web=18080"] if n == "a" else [])); time.sleep(6)
-    lines = subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True).stderr.splitlines()[before:]
+    lines = plog()[before:]
     m = [re.search(r"/slices/([0-9a-f]{64})", l) for l in lines]; m = [x.group(1) for x in m if x]
     return m[0] if m else None
 slot_a, slot_b = slot_of("a"), slot_of("b")
@@ -71,6 +73,6 @@ if code:
     res["5_swapped_invitation"] = {"intruder_join_rc": rc_k, "real_machine_join_said": o_c.strip().splitlines()[-1][:150], "fingerprints_differ": bool(m) and m.group(2) != fp_c,
                                    "confirm_with_real_fingerprint_rc": rc_x, "confirm_said": o_x.strip().splitlines()[-1][:150]}
 res["4b_edge_address"] = "not provider data here: the edge address is the machine's own setting (join --edge); nothing in the provider's answers carries it"
-ok = (res["1_other_nodes_slice"]["web_body"].startswith("hello") and res["1_other_nodes_slice"]["node_said"]
+ok = (res["slots_found"] and res["1_other_nodes_slice"]["web_body"].startswith("hello") and res["1_other_nodes_slice"]["node_said"]
       and res.get("5_swapped_invitation", {}).get("confirm_with_real_fingerprint_rc", 0) != 0 and res["6_tampered_invitation"].get("rc", 0) != 0)
 record("s07", result="PASS" if ok else "CHECK", **res)

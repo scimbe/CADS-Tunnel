@@ -5,7 +5,7 @@ from flow import *
 random.seed(6)
 out = {}
 def sh_in(c, cmd): return subprocess.run(["docker", "exec", f"{P}-{c}", "sh", "-c", cmd], capture_output=True, text=True).stdout.strip()
-def procs(c): return int(sh_in(c, "ps -eo args | grep -c '[c]t-agent node run'") or 0)
+def procs(c): return int(sh_in(c, "ps -eo args | grep '[c]t-agent node run' | grep -vc channel-child") or 0)
 def web(c="a", port=18080): return curl_via(c, f"http://127.0.0.1:{port}/", 5)
 
 # ---- A. owner: kill the commands in the middle of approve, three times at random moments, then finish
