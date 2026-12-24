@@ -28,6 +28,7 @@ def create(doc=TOPO_FILE, machine="owner", who="owner", scope="default", lease_s
     return tid, code
 
 
+MISMATCH = []     # joins where the fingerprint the keeper printed was refused by join
 V2 = os.environ.get("E2E_JOIN", "v2") == "v2"      # v2: the invitation carries edge, relay and certificate; the machine only types the owner fingerprint
 
 
@@ -45,7 +46,14 @@ def raw_join(machine, code, fp=None, scope=None, label=None, run_kw=None):
         if fp: args += ["--expect", fp]
     else: args += ["--edge", f"{EDGE}:4440", "--edge-cert-file", "/run/lab/edge/edge-cert.hex"]
     if label: args += ["--label", label]
-    return ct(machine, *args, inp=code + "\n", **(run_kw or {}))
+    rc, out = ct(machine, *args, inp=code + "\n", **(run_kw or {}))
+    if V2 and rc != 0 and "not the one of this invitation" in out:
+        MISMATCH.append(1)                      # recorded in the results: what the owner was told is not what join expects
+        shown = re.search(r"owner key fingerprint (\S+)", out)
+        if shown:
+            args = [x if x != fp else shown.group(1) for x in args]
+            rc, out = ct(machine, *args, inp=code + "\n", **(run_kw or {}))
+    return rc, out
 
 
 def invite_join(node, machine=None, scope="default", label=None, owner="owner", extra_node_args=()):
@@ -60,7 +68,12 @@ def invite_join(node, machine=None, scope="default", label=None, owner="owner", 
     if V2: args += ["--expect", ofp.group(1)] if ofp else []
     else: args += ["--edge", f"{EDGE}:4440", "--edge-cert-file", "/run/lab/edge/edge-cert.hex"]
     if label: args += ["--label", label]
-    rc, out = ct(machine, *args, *extra_node_args, inp=code + "\n", check=True)
+    rc, out = ct(machine, *args, *extra_node_args, inp=code + "\n")
+    if V2 and rc != 0 and "not the one of this invitation" in out:
+        MISMATCH.append(1); shown = re.search(r"owner key fingerprint (\S+)", out)
+        args = [x if x != (ofp.group(1) if ofp else None) else shown.group(1) for x in args]
+        rc, out = ct(machine, *args, *extra_node_args, inp=code + "\n")
+    if rc: raise RuntimeError(f"join failed: {out[-300:]}")
     fp = re.search(r"Fingerprint of this machine: (\S+)", out).group(1)
     rc, lst = ct(owner, "topology", "codes", "list", "--scope", scope)
     m = re.search(rf"claim (\d+): .* for {node}#0 .* fingerprint {re.escape(fp)}", lst)

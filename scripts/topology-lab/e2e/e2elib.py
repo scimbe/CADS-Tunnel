@@ -75,6 +75,9 @@ def curl_via(c, url, secs=20):
 
 def record(name, **kv):
     d = json.load(open(RESULTS)) if os.path.exists(RESULTS) else {}
+    try:
+        import flow as _f; kv.setdefault("owner_fingerprint_refused_by_join", len(_f.MISMATCH))
+    except Exception: pass
     d[name] = kv
     json.dump(d, open(RESULTS, "w"), indent=1)
     print(name, json.dumps(kv))

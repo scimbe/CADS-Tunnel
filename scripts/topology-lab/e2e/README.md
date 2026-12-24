@@ -8,10 +8,10 @@ a user would type the commands, and count those commands.
 
 `E2E` holds `bin/` (ct-control-plane, ct-edge, ct-client, ct-agent); `--build` builds them from `ct-src/` and `ag-src/` with the
 `agent-harden-rust:1` image. The run copies the scripts, brings a fresh lab up for every scenario, writes `results/*.json`, prints
-a table and removes the lab (`--keep` leaves it). Exit status 1 means a FAIL or CHECK. All names carry the prefix `topo-e2e-`;
+a table and removes the lab (`--keep` leaves it; `--long` adds two 30-minute grant runs). Exit status 1 means a FAIL or CHECK. All names carry the prefix `topo-e2e-`;
 nothing else is touched.
 
-Scenarios: s01 first connection, s02 add a machine, s03 remove one (`normal`, `withheld`), s04 grants (`expired`, `renewal [secs]`),
+Scenarios: s01 first connection, s02 add a machine, s03 remove one (`normal`; `withheld` = nothing new reaches nodes or edge; `slice` = only the slice is withheld; `leak` = the old leaky freeze), s04 grants (`expired`; `renewal <grant secs> <run secs>`),
 s05 control plane down (`short`, `long`), s06 kill and restart, s07 hostile provider, s08 stolen login, s09 backup and restore,
 s10 classic tunnel and channel in parallel. `proxy.py` sits in front of the control plane for the nodes (port 8081) and the edge
-(port 8082) and can freeze, drop or change answers (`mode.json`, `edge-mode.json`). `sampler.sh` records CPU and memory.
+(port 8082) and the owner (port 8083) and can withhold, replay, change or hold answers (`mode.json`, `edge-mode.json`, `owner-mode.json`; every lie is logged as `lie:*`). `sampler.sh` records CPU and memory.
