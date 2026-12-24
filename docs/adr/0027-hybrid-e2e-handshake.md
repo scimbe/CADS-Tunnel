@@ -485,7 +485,7 @@ public value. The chain and the behaviour after a reveal are covered by tests, n
 The earlier lemmas that claimed no downgrade to the classic suite, and `one_key_one_generation`,
 were true of any implementation (no key of the two suites can be the same term) and are gone;
 that a `pq-required` end never completes a classic handshake is enforced by the code and tested.
-Only tested (`mesh_rekey_tests.rs`, `mesh_pq_renew_tests.rs`, `ctwrap_mesh.rs`, with mutations of
+Only tested (`mesh_rekey/tests.rs`, `mesh_pq_renew_tests.rs`, `ctwrap_mesh.rs`, with mutations of
 every check): the move of the record stream and the order of the two directions, the typed
 records, the timers, the rate limit and the refusal counters, the authorization and its answer,
 the half-close cases, the bound and the clock. The agreement on the payload of message 2 is
