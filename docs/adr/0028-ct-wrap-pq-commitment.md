@@ -4,7 +4,8 @@ trace: ct-wrap build order 2026-12-05 (decisions 2-5, 8, 9, 11, 12, 16, 19, 20, 
 
 ## Status
 
-Proposed. Immutable zone: the decision is the CTO's, by merging this pull
+Accepted by the CTO on 2026-12-23 (decision E1 of the topology plan, ADR-0029).
+Original text: Proposed. Immutable zone: the decision is the CTO's, by merging this pull
 request. The list of non-commitments below is copied verbatim into
 `docs/security/threat-model.md`; `scripts/ct-wrap-e2e/docs-check.py` fails if
 the two copies differ.

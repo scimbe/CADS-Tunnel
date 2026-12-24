@@ -413,3 +413,10 @@ The list is identical, byte for byte, to the one in ADR-0028
   - ICMP, arbitrary IP routing, multicast, WebRTC media; UDP only through the
     UDP forward of a named service.
 <!-- ct-wrap-non-commitments:end -->
+
+## Signed topology (format 2)
+
+The provider is treated as an active attacker that can store, delay, withhold, replay and answer
+differently (ADR-0029). What may be said about its view and powers is the closed list in
+`docs/security/topology-claims.md`, including what the AP-09 measurement does not carry. Until the
+work packages named there are delivered, none of the "cannot" sentences is true of the product.
