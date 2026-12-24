@@ -57,6 +57,7 @@ pub mod retention;
 pub mod security_headers;
 pub mod service;
 pub mod storage;
+pub mod topo_v2;
 pub mod topology;
 pub mod webhook_guard;
 #[cfg(feature = "ct-wrap")]

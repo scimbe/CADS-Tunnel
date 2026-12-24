@@ -1369,9 +1369,9 @@ Because nothing restarts on an advisory failure, **nothing heals it either**: th
 `edge-watch.sh` mail is the only notice a dead `:80` redirect ever produces. It fires on
 "expected but never seen", which is precisely a failed bind.
 
-### The control plane's two background loops
+### The control plane's opt-in switches
 
-Both are **off unless switched on**, and both are switched on by the literal `1`:
+The loops below and the topology switch are **off unless switched on**, and they are switched on by the literal `1`:
 
 | variable | default | meaning |
 |---|---|---|
@@ -1379,6 +1379,7 @@ Both are **off unless switched on**, and both are switched on by the literal `1`
 | `CT_CP_ACME_BROKER_TICK_SECS` | `60` | how often that broker runs |
 | `CT_CP_DIRECT_PROBE` | off | the direct-serving reachability probe (#517 V3, slice 3). It **only probes and records** the hysteresis state — no DNS is touched, so enabling it changes no live routing; it makes the probe decisions observable before a later slice wires them to records |
 | `CT_CP_DIRECT_PROBE_TICK_SECS` | `30` | how often that probe runs |
+| `CT_CP_TOPOLOGY_V2` | off | the control plane's part of the signed topology (`ct-topology/2`, ADR-0029): routes under `/topology/v2` and `/me/topology/v2` and their `topo2*` tables. Only a build with the feature `ct-wrap` has it at all, and even that build mounts nothing and creates no table until this is the literal `1`. Switching it off again removes the routes but leaves every stored row in place; switching it on again picks them up. Sealed intakes stay refused until the sealing header is verified. Needs a restart |
 
 ### Per-CA ACME EAB credentials
 

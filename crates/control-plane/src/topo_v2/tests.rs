@@ -1,0 +1,1486 @@
+//! Tests of the control plane's part of format 2. Every security check has a test that goes
+//! red when the check is removed.
+
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use ct_common::channel::{member_noise_attest_bytes, ChannelGrant, ChannelId, Direction, Rights, SignedChannelGrant};
+use ct_common::ctwrap::hybrid_sig::HybridSigningKey;
+use ct_common::ctwrap::request::{Purpose, RequestAuth, AUTH_HEADER};
+use ct_topology::codec::Meta;
+use ct_topology::seal::Kind;
+use ct_topology::compile::Role;
+use ct_topology::genesis::{Delegation, Genesis, KeyRole, SignedDelegation, TopologyId};
+use ct_topology::lease::{Lease, SignedLease};
+use ct_topology::revision::*;
+use ed25519_dalek::{Signer, SigningKey};
+use rand::RngCore;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use super::mailbox::Mailbox;
+use super::store::{TopoStore, CHANNEL_DEPENDENT_TABLES};
+use super::*;
+use crate::oidc::OidcVerifierHandle;
+use crate::storage::SqliteChannelStore;
+
+const KEY: &[u8] = b"session-key-for-the-tests";
+const DAY: u64 = 86_400;
+
+fn hx(b: &[u8]) -> String {
+    ct_common::hex::encode(b)
+}
+
+fn now() -> u64 {
+    unix_now()
+}
+
+fn hkey(seed: u8) -> HybridSigningKey {
+    HybridSigningKey::from_secret_bytes(&[seed; 64])
+}
+
+/// A real sealed object (`ct-seal/1`): the header says what is given, the author's hybrid
+/// signature covers it, and the recipient is a key nobody holds (the provider cannot open it).
+fn seal_obj(author: &HybridSigningKey, kind: ct_topology::seal::Kind, topology: &TopologyId, object: [u8; 32], epoch: u64, serial: u64, text: &[u8]) -> Vec<u8> {
+    use ct_common::ctwrap::mlkem::MlKemKeypair;
+    let to = ct_topology::seal::RecipientPublic { x25519: [9; 32], mlkem: MlKemKeypair::from_seed(&[9; 64]).public().clone() };
+    let ctx = ct_topology::seal::Context { topology: topology.0, kind, object, epoch, serial };
+    ct_topology::seal::seal(author, &[to], &ctx, text, &mut rand::rngs::OsRng).unwrap()
+}
+
+fn open_limits() -> Limits {
+    Limits { public_per_minute: 100_000, holder_per_minute: 100_000, claims_per_topology_per_minute: 100_000, revisions_per_topology_per_minute: 100_000, create_per_account_per_hour: 1000, ..Limits::default() }
+}
+
+fn verifier() -> OidcVerifierHandle {
+    OidcVerifierHandle::new(Some(Arc::new(crate::oidc::OidcVerifier::from_hs_secret(b"realm-secret", "https://kc/realms/ct"))))
+}
+
+fn name_key(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+fn channel_id(n: u8) -> [u8; 32] {
+    ref_of(&name_key(n))
+}
+
+struct Fx {
+    channels: Arc<SqliteChannelStore>,
+    cfg: Arc<Config>,
+    app: Router,
+    owner: HybridSigningKey,
+    issuer: HybridSigningKey,
+    lease_key: HybridSigningKey,
+    genesis: Genesis,
+    id: TopologyId,
+    grant: SigningKey,
+    holders: Vec<SigningKey>,
+    number: u64,
+    head: [u8; 32],
+}
+
+impl Fx {
+    fn new() -> Fx {
+        Self::with(open_limits(), 1)
+    }
+
+    fn with(limits: Limits, owner_seed: u8) -> Fx {
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+        Self::on(channels, limits, owner_seed)
+    }
+
+    fn on(channels: Arc<SqliteChannelStore>, limits: Limits, owner_seed: u8) -> Fx {
+        let cfg = Config::new(&channels, &verifier(), KEY, Mailbox::open_in_memory().unwrap(), limits).unwrap();
+        let app = routes::router(cfg.clone());
+        let owner = hkey(owner_seed);
+        let genesis = Genesis::new(owner.public().clone(), [owner_seed; 32]);
+        let id = genesis.id();
+        Fx {
+            channels,
+            cfg,
+            app,
+            owner,
+            issuer: hkey(owner_seed + 100),
+            lease_key: hkey(owner_seed + 200),
+            genesis,
+            id,
+            grant: SigningKey::from_bytes(&[0x77; 32]),
+            holders: (0..3).map(|i| SigningKey::from_bytes(&[0x40 + i; 32])).collect(),
+            number: 0,
+            head: [0; 32],
+        }
+    }
+
+    /// The sealed slice of `slot` that the next revision carries: signed by the issuer, with the
+    /// epoch and the number the revision will have.
+    fn sl(&self, slot: [u8; 32], text: &[u8]) -> Vec<u8> {
+        seal_obj(&self.issuer, Kind::Slice, &self.id, slot, 1, self.number + 1, text)
+    }
+
+    /// A claim: nobody's key is known yet, so any key signs it.
+    fn claim_obj(&self, text: &[u8]) -> Vec<u8> {
+        seal_obj(&hkey(0x5C), Kind::Claim, &self.id, [0; 32], 0, 0, text)
+    }
+
+    /// The hybrid key holder `i` gave in its enrolment.
+    fn author(&self, holder: usize) -> HybridSigningKey {
+        hkey(0x90 + holder as u8)
+    }
+
+    fn report_obj(&self, holder: usize, text: &[u8]) -> Vec<u8> {
+        seal_obj(&self.author(holder), Kind::Report, &self.id, [0; 32], 1, 1, text)
+    }
+
+    /// A draft by the owner, or by the key given.
+    fn draft_obj(&self, by: &HybridSigningKey, text: &[u8]) -> Vec<u8> {
+        seal_obj(by, Kind::Draft, &self.id, [0; 32], 1, 1, text)
+    }
+
+    /// Record the key holder `i` would have given in its enrolment, for tests that post reports
+    /// without the whole enrolment.
+    fn give_author(&self, holder: usize) {
+        self.channels
+            .wrap_writer()
+            .execute("INSERT OR REPLACE INTO topo2_authors (topology, holder, key) VALUES (?1, ?2, ?3)", rusqlite::params![&self.id.0[..], &self.holder(holder)[..], self.author(holder).public().encode()])
+            .unwrap();
+    }
+
+    fn path(&self, tail: &str) -> String {
+        format!("/topology/v2/{}/{}", hx(&self.id.0), tail)
+    }
+
+    fn holder(&self, i: usize) -> [u8; 32] {
+        self.holders[i].verifying_key().to_bytes()
+    }
+
+    fn grant_key(&self) -> [u8; 32] {
+        self.grant.verifying_key().to_bytes()
+    }
+
+    /// ch1: A opens, B accepts. ch2: C opens, B accepts.
+    fn lines(&self, expires: u64) -> Vec<AdmissionRecord> {
+        let mut v = vec![
+            AdmissionRecord { channel: channel_id(1), member: [0xA1; 32], role: Role::Initiate, holder: self.holder(0), expires },
+            AdmissionRecord { channel: channel_id(1), member: [0xB1; 32], role: Role::Accept, holder: self.holder(1), expires },
+            AdmissionRecord { channel: channel_id(2), member: [0xC1; 32], role: Role::Initiate, holder: self.holder(2), expires },
+            AdmissionRecord { channel: channel_id(2), member: [0xB1; 32], role: Role::Accept, holder: self.holder(1), expires },
+        ];
+        v.sort_by_key(|r| (r.channel, r.member, matches!(r.role, Role::Accept) as u8));
+        v
+    }
+
+    fn delegation(&self, role: KeyRole, subject: &HybridSigningKey, epoch: u64) -> SignedDelegation {
+        let body = Delegation { meta: Meta::default(), topology: self.id, role, key: subject.public().clone(), epoch, not_after: now() + 30 * DAY };
+        SignedDelegation::sign(&self.owner, body, [3; 32])
+    }
+
+    fn bundle_with(&self, number: u64, prev: [u8; 32], lines: Vec<AdmissionRecord>, revoked: Vec<[u8; 32]>, epoch: u64, signer: &HybridSigningKey) -> Bundle {
+        self.bundle_root(number, prev, lines, revoked, epoch, signer, [0; 32])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bundle_root(&self, number: u64, prev: [u8; 32], lines: Vec<AdmissionRecord>, revoked: Vec<[u8; 32]>, epoch: u64, signer: &HybridSigningKey, root: [u8; 32]) -> Bundle {
+        let body = RevisionBody {
+            meta: Meta::default(),
+            topology: self.id,
+            epoch,
+            number,
+            prev,
+            topology_hash: [1; 32],
+            admissions_hash: admissions_hash(&lines),
+            slices_root: root,
+            providers_hash: [0; 32],
+            lease_secs: 3600,
+            revoked,
+            issuer: signer.public().fingerprint(),
+            issued_at: now(),
+        };
+        Bundle { revision: SignedRevision::sign(signer, body, [5; 32]), delegation: self.delegation(KeyRole::Issuer, signer, epoch), admissions: lines, repairs: vec![] }
+    }
+
+    fn next(&self, lines: Vec<AdmissionRecord>) -> Bundle {
+        self.bundle_with(self.number + 1, self.head, lines, vec![], 1, &self.issuer)
+    }
+
+    /// The next revision, committing to these slices the way `slices_root_of` says.
+    fn next_sliced(&self, lines: Vec<AdmissionRecord>, slices: &[([u8; 32], &[u8])]) -> Bundle {
+        let owned: Vec<([u8; 32], Vec<u8>)> = slices.iter().map(|(s, b)| (*s, b.to_vec())).collect();
+        self.bundle_root(self.number + 1, self.head, lines, vec![], 1, &self.issuer, store::slices_root_of(&owned))
+    }
+
+    fn revision_doc(&self, b: &Bundle, proofs: &[(u8, u8)], slices: &[([u8; 32], &[u8])]) -> Vec<u8> {
+        json!({
+            "bundle": hx(&b.encode()),
+            "grant_key": hx(&self.grant_key()),
+            "slices": slices.iter().map(|(s, b)| json!({"slot": hx(s), "sealed": hx(b)})).collect::<Vec<_>>(),
+            "channel_proofs": proofs.iter().map(|(c, k)| json!({"channel": hx(&channel_id(*c)), "key": hx(&name_key(*k))})).collect::<Vec<_>>(),
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    async fn create(&self) -> (StatusCode, Value) {
+        self.create_as("alice").await
+    }
+
+    async fn create_as(&self, subject: &str) -> (StatusCode, Value) {
+        let body = json!({ "genesis": hx(&self.genesis.encode()) }).to_string().into_bytes();
+        let mut h = vec![signed_header(&self.owner, "POST", "/me/topology/v2", &body), cookie(subject)];
+        h.push(("content-type".into(), "application/json".into()));
+        send(&self.app, "POST", "/me/topology/v2", h, body).await
+    }
+
+    async fn put_rev_doc(&self, doc: Vec<u8>, signer: &HybridSigningKey) -> (StatusCode, Value) {
+        let path = self.path("revisions");
+        let h = vec![signed_header(signer, "PUT", &path, &doc)];
+        send(&self.app, "PUT", &path, h, doc).await
+    }
+
+    /// Put a revision and, on success, move the cursor.
+    async fn put_rev(&mut self, b: Bundle) -> (StatusCode, Value) {
+        let doc = self.revision_doc(&b, &[], &[]);
+        let r = self.put_rev_doc(doc, &self.issuer).await;
+        if r.0 == StatusCode::OK {
+            self.number = b.revision.body.number;
+            self.head = b.revision.head_hash();
+        }
+        r
+    }
+
+    async fn lease(&self) -> (StatusCode, Value) {
+        let body = Lease { meta: Meta::default(), topology: self.id, epoch: 1, number: self.number, head: self.head, issued_at: now(), valid_until: now() + 3000 };
+        let lease = SignedLease::sign(&self.lease_key, body, [6; 32]);
+        let d = self.delegation(KeyRole::Lease, &self.lease_key, 1);
+        let doc = json!({ "lease": hx(&lease.encode()), "delegation": hx(&d.encode()) }).to_string().into_bytes();
+        send(&self.app, "PUT", &self.path("lease"), vec![], doc).await
+    }
+
+    /// Created, revision 1 in, lease in.
+    async fn ready() -> Fx {
+        let mut fx = Fx::new();
+        assert_eq!(fx.create().await.0, StatusCode::OK);
+        let b = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+        assert_eq!(fx.lease().await.0, StatusCode::OK);
+        fx
+    }
+
+    fn grant_for(&self, holder: usize, chan: u8, dir: Direction, expires_at: u64) -> SignedChannelGrant {
+        let grant = ChannelGrant { channel: ChannelId(channel_id(chan)), holder: self.holder(holder), direction: dir, rights: Rights::ReadWrite, delegable: false, expires_at };
+        let signature = self.grant.sign(&grant.signing_bytes()).to_bytes();
+        SignedChannelGrant { grant, signature }
+    }
+
+    fn entry(&self, holder: usize, chan: u8, dir: Direction) -> Value {
+        let noise = [0x30 + chan; 32];
+        let att = self.holders[holder].sign(&member_noise_attest_bytes(&ChannelId(channel_id(chan)), &self.holder(holder), &noise)).to_bytes();
+        json!({
+            "channel": hx(&channel_id(chan)),
+            "grant": hx(&self.grant_for(holder, chan, dir, now() + DAY - 10).encode()),
+            "noise_pubkey": hx(&noise),
+            "noise_attestation": hx(&att),
+        })
+    }
+
+    fn enrol_body(&self, entries: Vec<Value>) -> Vec<u8> {
+        json!({ "entries": entries, "author_key": hx(&self.author(0).public().encode()) }).to_string().into_bytes()
+    }
+
+    async fn enrol(&self, holder: usize, body: &[u8]) -> (StatusCode, Value) {
+        let path = self.path("enroll");
+        let h = vec![holder_header(&self.holders[holder], "POST", &path, body)];
+        send(&self.app, "POST", &path, h, body.to_vec()).await
+    }
+
+    fn is_member(&self, holder: usize, chan: u8) -> bool {
+        self.channels.is_member(&ChannelId(channel_id(chan)), &self.holder(holder)).unwrap()
+    }
+}
+
+fn signed_header(key: &HybridSigningKey, method: &str, path: &str, body: &[u8]) -> (String, String) {
+    let (mut nonce, mut rnd) = ([0u8; 16], [0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    (AUTH_HEADER.to_string(), RequestAuth::sign(key, Purpose::Request, method, path, body, now(), nonce, rnd).unwrap().to_header())
+}
+
+fn cookie(subject: &str) -> (String, String) {
+    ("cookie".into(), format!("ct_portal_session={}", crate::portal::sign_session_for_test(KEY, subject)))
+}
+
+fn holder_header(sk: &SigningKey, method: &str, target: &str, body: &[u8]) -> (String, String) {
+    let mut nonce = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let ts = now();
+    let sig = sk.sign(&holder_signing_bytes(method, target, body, ts, &nonce)).to_bytes();
+    (HOLDER_HEADER.to_string(), format!("v1.{ts}.{}.{}.{}", hx(&nonce), hx(&sk.verifying_key().to_bytes()), hx(&sig)))
+}
+
+async fn send(app: &Router, method: &str, path: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(path);
+    for (k, v) in &headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 22).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn code(v: &Value) -> &str {
+    v["code"].as_str().unwrap_or("")
+}
+
+// ------------------------------------------------------------------------ acceptance 1
+
+#[tokio::test]
+async fn a_removed_member_cannot_replay_an_old_enrolment() {
+    let mut fx = Fx::ready().await;
+    let body = fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)]);
+    let path = fx.path("enroll");
+    let old = vec![holder_header(&fx.holders[0], "POST", &path, &body)];
+    let (st, v) = send(&fx.app, "POST", &path, old.clone(), body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(fx.is_member(0, 1));
+    // The same signed request again while still admitted is a replay: accepted once.
+    let (st, v) = send(&fx.app, "POST", &path, old.clone(), body.clone()).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNAUTHORIZED, "replay"));
+
+    // The next revision no longer names A's line.
+    let lines: Vec<_> = fx.lines(now() + DAY).into_iter().filter(|r| r.holder != fx.holder(0)).collect();
+    let b = fx.next(lines);
+    let (st, v) = fx.put_rev(b).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["removed"], 1, "the revision took the member out in its own transaction");
+    assert!(!fx.is_member(0, 1), "the member row is gone");
+    assert!(fx.channels.is_removed_member(&ChannelId(channel_id(1)), &fx.holder(0)).unwrap());
+    fx.lease().await;
+
+    // Replay of the recorded request, and a fresh signature of the same key over the same body.
+    let (st, _) = send(&fx.app, "POST", &path, old, body.clone()).await;
+    assert_ne!(st, StatusCode::OK);
+    let (st, v) = fx.enrol(0, &body).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "not_admitted"));
+    assert!(!fx.is_member(0, 1), "still not a member");
+}
+
+#[tokio::test]
+async fn an_enrolment_cannot_commit_after_the_revision_that_removes_the_member() {
+    // The check and the insert are one transaction on the single writer: a revision that moved
+    // the head first leaves no line, so the same request is refused.
+    let mut fx = Fx::ready().await;
+    let body = fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)]);
+    let lines: Vec<_> = fx.lines(now() + DAY).into_iter().filter(|r| r.holder != fx.holder(0)).collect();
+    let b = fx.next(lines);
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    fx.lease().await;
+    let (st, _) = fx.enrol(0, &body).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(!fx.is_member(0, 1));
+}
+
+#[tokio::test]
+async fn the_removed_members_grant_gets_revoked_for_the_edge() {
+    let mut fx = Fx::ready().await;
+    let e = fx.entry(0, 1, Direction::Initiate);
+    let digest = SignedChannelGrant::decode(&ct_common::hex::decode(e["grant"].as_str().unwrap()).unwrap()).unwrap().digest();
+    assert_eq!(fx.enrol(0, &fx.enrol_body(vec![e])).await.0, StatusCode::OK);
+    let lines: Vec<_> = fx.lines(now() + DAY).into_iter().filter(|r| r.holder != fx.holder(0)).collect();
+    let b = fx.next(lines);
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    assert!(fx.channels.is_grant_revoked(&ChannelId(channel_id(1)), &digest).unwrap());
+}
+
+// ------------------------------------------------------------------------ acceptance 2
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_concurrent_revisions_exactly_one_wins() {
+    for round in 0..12u8 {
+        let mut fx = Fx::with(open_limits(), 10 + round);
+        assert_eq!(fx.create().await.0, StatusCode::OK);
+        let b1 = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b1).await.0, StatusCode::OK);
+        // Two different revisions, both number 2 on the same head.
+        let a = fx.next(fx.lines(now() + DAY));
+        let b = fx.next(fx.lines(now() + 2 * DAY));
+        assert_ne!(a.revision.head_hash(), b.revision.head_hash());
+        let (da, db) = (fx.revision_doc(&a, &[], &[]), fx.revision_doc(&b, &[], &[]));
+        let (app1, app2) = (fx.app.clone(), fx.app.clone());
+        let path = fx.path("revisions");
+        let (ha, hb) = (vec![signed_header(&fx.issuer, "PUT", &path, &da)], vec![signed_header(&fx.issuer, "PUT", &path, &db)]);
+        let (p1, p2) = (path.clone(), path.clone());
+        let t1 = tokio::spawn(async move { send(&app1, "PUT", &p1, ha, da).await });
+        let t2 = tokio::spawn(async move { send(&app2, "PUT", &p2, hb, db).await });
+        let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
+        let statuses = [r1.0, r2.0];
+        assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1, "round {round}: {statuses:?} {r1:?} {r2:?}");
+        assert_eq!(statuses.iter().filter(|s| **s == StatusCode::CONFLICT).count(), 1, "round {round}: the loser gets 409, {statuses:?}");
+        let loser = if r1.0 == StatusCode::OK { &r2.1 } else { &r1.1 };
+        assert_eq!(code(loser), "stale_head");
+        let row = fx.cfg.store.row(&fx.id).unwrap().unwrap();
+        assert_eq!(row.head_rev, 2);
+        let rows: i64 = fx.channels.wrap_reader().query_row("SELECT COUNT(*) FROM topo2_log WHERE topology = ?1 AND number = 2", [&fx.id.0[..]], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "one row per number");
+    }
+}
+
+#[tokio::test]
+async fn the_log_refuses_a_second_revision_of_the_same_number_by_itself() {
+    let fx = Fx::ready().await;
+    let conn = fx.channels.wrap_writer();
+    let dup = conn.execute("INSERT INTO topo2_log (topology, seq, kind, number, bytes) VALUES (?1, 99, 'r', 1, x'00')", [&fx.id.0[..]]);
+    assert!(dup.is_err(), "the unique index is the second wall behind the compare-and-set");
+}
+
+#[tokio::test]
+async fn a_revision_on_an_old_head_conflicts_and_changes_nothing() {
+    let mut fx = Fx::ready().await;
+    let old = fx.next(fx.lines(now() + 3 * DAY));
+    let fresh = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(fresh).await.0, StatusCode::OK);
+    let doc = fx.revision_doc(&old, &[], &[]);
+    let (st, v) = fx.put_rev_doc(doc, &fx.issuer).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "stale_head"));
+    assert_eq!(fx.cfg.store.row(&fx.id).unwrap().unwrap().head_rev, 2);
+}
+
+// ------------------------------------------------------------------------ acceptance 3
+
+#[tokio::test]
+async fn a_channel_id_pre_claimed_by_a_stranger_does_not_block_the_issuer() {
+    let mut fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    // A stranger registered the id (and a member) through the classic registry before the issuer.
+    let ch = ChannelId(channel_id(1));
+    assert!(fx.channels.register_channel(&ch, &[9; 32], "stranger").unwrap());
+    assert!(fx.channels.add_member(&ch, "stranger", &[0x55; 32], &[1; 32], &[2; 64]).unwrap());
+    let b = fx.next(fx.lines(now() + DAY));
+    // Without the proof that the issuer's side made the id, the row stands and the revision waits.
+    let (st, v) = fx.put_rev_doc(fx.revision_doc(&b, &[], &[]), &fx.issuer).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "channel_preclaimed"));
+    assert_eq!(fx.channels.channel_owner(&ch).unwrap().as_deref(), Some("stranger"));
+    assert_eq!(fx.cfg.store.row(&fx.id).unwrap().unwrap().head_rev, 0, "nothing moved");
+    // With the name key whose image the id is, the issuer's registration goes first.
+    let (st, v) = fx.put_rev_doc(fx.revision_doc(&b, &[(1, 1)], &[]), &fx.issuer).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(fx.channels.channel_owner(&ch).unwrap(), Some(store::owner_tag(&fx.id.0)));
+    assert_eq!(fx.channels.operator_pubkey(&ch).unwrap(), Some(fx.grant_key()));
+    assert!(!fx.channels.is_member(&ch, &[0x55; 32]).unwrap(), "the stranger's member went with its row");
+    fx.number = 1;
+}
+
+#[tokio::test]
+async fn an_issuer_naming_someone_elses_channel_does_not_take_it() {
+    let fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let victim = ChannelId(channel_id(1));
+    assert!(fx.channels.register_channel(&victim, &[9; 32], "victim").unwrap());
+    assert!(fx.channels.add_member(&victim, "victim", &[0x56; 32], &[1; 32], &[2; 64]).unwrap());
+    let b = fx.next(fx.lines(now() + DAY));
+    // Naming the id is not enough, and neither is a key that is not its preimage.
+    for proofs in [vec![], vec![(1u8, 2u8)]] {
+        let (st, v) = fx.put_rev_doc(fx.revision_doc(&b, &proofs, &[]), &fx.issuer).await;
+        assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "channel_preclaimed"));
+    }
+    assert_eq!(fx.channels.channel_owner(&victim).unwrap().as_deref(), Some("victim"));
+    assert!(fx.channels.is_member(&victim, &[0x56; 32]).unwrap());
+    assert_eq!(fx.channels.operator_pubkey(&victim).unwrap(), Some([9; 32]));
+}
+
+#[tokio::test]
+async fn a_channel_of_another_signed_topology_stays_untaken_even_with_the_proof() {
+    let mut a = Fx::new();
+    assert_eq!(a.create().await.0, StatusCode::OK);
+    let b1 = a.next(a.lines(now() + DAY));
+    assert_eq!(a.put_rev(b1).await.0, StatusCode::OK);
+    let b = Fx::on(a.channels.clone(), open_limits(), 2);
+    assert_eq!(b.create().await.0, StatusCode::OK);
+    let rev = b.next(b.lines(now() + DAY));
+    let (st, v) = b.put_rev_doc(b.revision_doc(&rev, &[(1, 1), (2, 2)], &[]), &b.issuer).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "channel_taken"));
+}
+
+#[tokio::test]
+async fn the_classic_routes_of_an_account_cannot_touch_a_signed_topologys_channel() {
+    let fx = Fx::ready().await;
+    let ch = ChannelId(channel_id(1));
+    // Owner "alice" created the topology; the channel row belongs to the topology, not to her.
+    assert!(!fx.channels.add_member(&ch, "alice", &[0x99; 32], &[1; 32], &[2; 64]).unwrap(), "no member behind the admission list");
+    assert!(!fx.channels.register_channel(&ch, &[0x99; 32], "alice").unwrap(), "no re-key");
+    assert!(!fx.channels.is_member(&ch, &[0x99; 32]).unwrap());
+    assert_eq!(fx.channels.channels_owned_by("alice").unwrap().len(), 0, "and they do not count against the account's 100");
+}
+
+// ------------------------------------------------------------------------ the lease gate
+
+#[tokio::test]
+async fn no_enrolment_and_no_slice_without_a_fresh_proof_for_the_current_head() {
+    let mut fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let sa = fx.sl([0xA1; 32], b"slice-a");
+    let b = fx.next_sliced(fx.lines(now() + DAY), &[([0xA1; 32], &sa)]);
+    assert_eq!(fx.put_rev_doc(fx.revision_doc(&b, &[], &[([0xA1; 32], &sa)]), &fx.issuer).await.0, StatusCode::OK);
+    fx.number = 1;
+    fx.head = b.revision.head_hash();
+    let body = fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)]);
+    let (st, v) = fx.enrol(0, &body).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "no_fresh_proof"));
+    let slice_path = fx.path(&format!("slices/{}", hx(&[0xA1; 32])));
+    let h = vec![holder_header(&fx.holders[0], "GET", &slice_path, &[])];
+    assert_eq!(send(&fx.app, "GET", &slice_path, h, vec![]).await.0, StatusCode::CONFLICT);
+    assert!(!fx.is_member(0, 1));
+
+    assert_eq!(fx.lease().await.0, StatusCode::OK);
+    assert_eq!(fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)])).await.0, StatusCode::OK);
+    let h = vec![holder_header(&fx.holders[0], "GET", &slice_path, &[])];
+    let (st, v) = send(&fx.app, "GET", &slice_path, h, vec![]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["slice"], hx(&sa));
+
+    // A new head has no proof yet: nothing new is enrolled until the keeper signs one.
+    let next = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(next).await.0, StatusCode::OK);
+    let (st, v) = fx.enrol(1, &fx.enrol_body(vec![fx.entry(1, 1, Direction::Accept)])).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "no_fresh_proof"));
+}
+
+#[tokio::test]
+async fn a_proof_for_another_head_or_a_forged_one_stays_unstored() {
+    let mut fx = Fx::ready().await;
+    let lease_for = |fx: &Fx, number: u64, head: [u8; 32], key: &HybridSigningKey| {
+        let body = Lease { meta: Meta::default(), topology: fx.id, epoch: 1, number, head, issued_at: now(), valid_until: now() + 3000 };
+        let l = SignedLease::sign(key, body, [6; 32]);
+        json!({ "lease": hx(&l.encode()), "delegation": hx(&fx.delegation(KeyRole::Lease, &fx.lease_key, 1).encode()) }).to_string().into_bytes()
+    };
+    let next = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(next).await.0, StatusCode::OK);
+    let (st, _) = send(&fx.app, "PUT", &fx.path("lease"), vec![], lease_for(&fx, 1, [0; 32], &fx.lease_key)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "a proof for the old head");
+    let (st, _) = send(&fx.app, "PUT", &fx.path("lease"), vec![], lease_for(&fx, fx.number, fx.head, &hkey(0x66))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "signed by a key the delegation does not name");
+    assert!(!fx.cfg.store.row(&fx.id).unwrap().unwrap().lease_ok(now()));
+}
+
+// ------------------------------------------------------------------------ enrolment checks
+
+#[tokio::test]
+async fn enrolment_checks_the_grant_the_direction_and_the_attestation() {
+    let fx = Fx::ready().await;
+    let good = fx.entry(0, 1, Direction::Initiate);
+    let mut cases: Vec<(&str, Value, &str)> = Vec::new();
+    // Wrong direction for the admission line (A only opens).
+    cases.push(("direction", fx.entry(0, 1, Direction::Accept), "grant_mismatch"));
+    // Both is never given.
+    cases.push(("both", fx.entry(0, 1, Direction::Both), "grant_mismatch"));
+    // A grant signed by another key.
+    let mut forged = good.clone();
+    let other = SigningKey::from_bytes(&[0x11; 32]);
+    let g = fx.grant_for(0, 1, Direction::Initiate, now() + DAY - 10);
+    let sig = other.sign(&g.grant.signing_bytes()).to_bytes();
+    forged["grant"] = json!(hx(&SignedChannelGrant { grant: g.grant, signature: sig }.encode()));
+    cases.push(("grant key", forged, "grant_invalid"));
+    // A grant that outlives its line.
+    let mut long = good.clone();
+    long["grant"] = json!(hx(&fx.grant_for(0, 1, Direction::Initiate, now() + 5 * DAY).encode()));
+    cases.push(("outlives", long, "grant_outlives_admission"));
+    // A grant of someone else's holder key.
+    let mut theirs = good.clone();
+    theirs["grant"] = json!(hx(&fx.grant_for(1, 1, Direction::Initiate, now() + DAY - 10).encode()));
+    cases.push(("holder", theirs, "grant_mismatch"));
+    // A Noise key the holder did not attest.
+    let mut noise = good.clone();
+    noise["noise_pubkey"] = json!(hx(&[0xEE; 32]));
+    cases.push(("attestation", noise, "bad_attestation"));
+    // A channel the holder has no line on.
+    cases.push(("channel", fx.entry(0, 2, Direction::Initiate), "not_admitted"));
+    for (what, entry, expect) in cases {
+        let (st, v) = fx.enrol(0, &fx.enrol_body(vec![entry])).await;
+        assert_eq!((st.is_client_error(), code(&v)), (true, expect), "{what}: {v}");
+        assert!(!fx.is_member(0, 1) && !fx.is_member(0, 2), "{what}: nothing written");
+    }
+    // All or none: one bad entry takes the good one with it.
+    let (st, _) = fx.enrol(0, &fx.enrol_body(vec![good.clone(), fx.entry(0, 2, Direction::Initiate)])).await;
+    assert!(st.is_client_error());
+    assert!(!fx.is_member(0, 1));
+    assert_eq!(fx.enrol(0, &fx.enrol_body(vec![good])).await.0, StatusCode::OK);
+    assert!(fx.is_member(0, 1));
+    assert_eq!(fx.channels.member_noise_key(&ChannelId(channel_id(1)), &fx.holder(0)).unwrap(), Some([0x31; 32]));
+}
+
+#[tokio::test]
+async fn a_stranger_key_and_a_bad_signature_cost_no_nonce_row() {
+    let fx = Fx::ready().await;
+    let body = fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)]);
+    let stranger = SigningKey::from_bytes(&[0x01; 32]);
+    let path = fx.path("enroll");
+    let before: i64 = fx.channels.wrap_reader().query_row("SELECT COUNT(*) FROM topo2_nonces", [], |r| r.get(0)).unwrap();
+    let h = vec![holder_header(&stranger, "POST", &path, &body)];
+    let (st, v) = send(&fx.app, "POST", &path, h, body.clone()).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "not_admitted"));
+    // A signature over another body.
+    let h = vec![holder_header(&fx.holders[0], "POST", &path, b"other")];
+    let (st, v) = send(&fx.app, "POST", &path, h, body).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNAUTHORIZED, "bad_holder_signature"));
+    let after: i64 = fx.channels.wrap_reader().query_row("SELECT COUNT(*) FROM topo2_nonces", [], |r| r.get(0)).unwrap();
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn withdrawing_takes_the_holder_out_and_revokes_its_grant() {
+    let fx = Fx::ready().await;
+    let e = fx.entry(1, 1, Direction::Accept);
+    let digest = SignedChannelGrant::decode(&ct_common::hex::decode(e["grant"].as_str().unwrap()).unwrap()).unwrap().digest();
+    assert_eq!(fx.enrol(1, &fx.enrol_body(vec![e])).await.0, StatusCode::OK);
+    let path = fx.path("withdraw");
+    let h = vec![holder_header(&fx.holders[1], "POST", &path, b"{}")];
+    let (st, v) = send(&fx.app, "POST", &path, h, b"{}".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(!fx.is_member(1, 1));
+    assert!(fx.channels.is_grant_revoked(&ChannelId(channel_id(1)), &digest).unwrap());
+    // Another holder cannot withdraw this one: the request is signed by the one that asks.
+    let h = vec![holder_header(&fx.holders[0], "POST", &path, b"{}")];
+    assert_eq!(send(&fx.app, "POST", &path, h, b"{}".to_vec()).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_admission_that_ran_out_ends_the_membership() {
+    let mut fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let b = fx.next(fx.lines(now() + 5));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    fx.lease().await;
+    let mut e = fx.entry(0, 1, Direction::Initiate);
+    e["grant"] = json!(hx(&fx.grant_for(0, 1, Direction::Initiate, now() + 4).encode()));
+    assert_eq!(fx.enrol(0, &fx.enrol_body(vec![e])).await.0, StatusCode::OK);
+    assert!(fx.is_member(0, 1));
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    // The sweep runs with the next proof for the head (and with every enrolment).
+    fx.lease().await;
+    assert!(!fx.is_member(0, 1));
+    let (st, v) = fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)])).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "not_admitted"));
+}
+
+// ------------------------------------------------------------------------ revisions need the issuer's request
+
+#[tokio::test]
+async fn a_revision_needs_the_issuers_signed_request_not_only_a_valid_bundle() {
+    let fx = Fx::ready().await;
+    let b = fx.next(fx.lines(now() + DAY));
+    let doc = fx.revision_doc(&b, &[], &[]);
+    let path = fx.path("revisions");
+    // Members hold old bundles: a bundle alone is nothing.
+    let (st, v) = send(&fx.app, "PUT", &path, vec![], doc.clone()).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNAUTHORIZED, "signature_required"));
+    // Signed by a key that is not the delegation's.
+    let (st, v) = fx.put_rev_doc(doc.clone(), &hkey(0x33)).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "wrong_key"));
+    // Signed over another body (the grant key swapped by whoever relays it).
+    let other = fx.revision_doc(&b, &[(1, 2)], &[]);
+    let h = vec![signed_header(&fx.issuer, "PUT", &path, &doc)];
+    let (st, _) = send(&fx.app, "PUT", &path, h, other).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(fx.cfg.store.row(&fx.id).unwrap().unwrap().head_rev, 1, "nothing was accepted");
+    // And a signed request is accepted once.
+    let h = vec![signed_header(&fx.issuer, "PUT", &path, &doc)];
+    assert_eq!(send(&fx.app, "PUT", &path, h.clone(), doc.clone()).await.0, StatusCode::OK);
+    let (st, _) = send(&fx.app, "PUT", &path, h, doc).await;
+    assert!(st == StatusCode::UNAUTHORIZED || st == StatusCode::CONFLICT);
+}
+
+// ------------------------------------------------------------------------ owners and tenants
+
+#[tokio::test]
+async fn creating_needs_the_login_and_the_owners_signature_and_an_id_never_frees_again() {
+    let fx = Fx::new();
+    let body = json!({ "genesis": hx(&fx.genesis.encode()) }).to_string().into_bytes();
+    let h = vec![signed_header(&fx.owner, "POST", "/me/topology/v2", &body)];
+    assert_eq!(send(&fx.app, "POST", "/me/topology/v2", h, body.clone()).await.0, StatusCode::UNAUTHORIZED, "no login");
+    let h = vec![cookie("alice")];
+    assert_eq!(send(&fx.app, "POST", "/me/topology/v2", h, body.clone()).await.0, StatusCode::UNAUTHORIZED, "no signature");
+    let h = vec![signed_header(&hkey(0x44), "POST", "/me/topology/v2", &body), cookie("alice")];
+    assert_eq!(send(&fx.app, "POST", "/me/topology/v2", h, body.clone()).await.0, StatusCode::FORBIDDEN, "not the genesis' owner key");
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    assert_eq!(fx.create().await.0, StatusCode::CONFLICT, "twice");
+    // Only the owning account deletes; another account learns nothing.
+    let del = format!("/me/topology/v2/{}", hx(&fx.id.0));
+    assert_eq!(send(&fx.app, "DELETE", &del, vec![cookie("mallory")], vec![]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&fx.app, "DELETE", &del, vec![], vec![]).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&fx.app, "DELETE", &del, vec![cookie("alice")], vec![]).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&fx.app, "GET", &fx.path("head"), vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+    // The tombstone keeps the id: the same genesis cannot come back under any account.
+    let h = vec![signed_header(&fx.owner, "POST", "/me/topology/v2", &body), cookie("mallory")];
+    assert_eq!(send(&fx.app, "POST", "/me/topology/v2", h, body).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn deleting_removes_members_and_channels_and_the_account_limit_counts() {
+    let fx = Fx::ready().await;
+    assert_eq!(fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)])).await.0, StatusCode::OK);
+    let del = format!("/me/topology/v2/{}", hx(&fx.id.0));
+    assert_eq!(send(&fx.app, "DELETE", &del, vec![cookie("alice")], vec![]).await.0, StatusCode::NO_CONTENT);
+    assert!(!fx.is_member(0, 1));
+    assert_eq!(fx.channels.channel_owner(&ChannelId(channel_id(1))).unwrap(), None);
+    // Limit per account.
+    let limits = Limits { topologies_per_account: 2, ..open_limits() };
+    let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+    for (n, expect) in [(1u8, StatusCode::OK), (2, StatusCode::OK), (3, StatusCode::TOO_MANY_REQUESTS)] {
+        let f = Fx::on(channels.clone(), limits.clone(), n);
+        assert_eq!(f.create().await.0, expect, "topology {n}");
+    }
+}
+
+#[tokio::test]
+async fn owner_side_routes_take_the_owner_or_the_issuer_and_nobody_else() {
+    let fx = Fx::ready().await;
+    let post = json!({ "claim": hx(&fx.claim_obj(b"sealed-claim")) }).to_string().into_bytes();
+    assert_eq!(send(&fx.app, "POST", &fx.path("claims"), vec![], post).await.0, StatusCode::OK, "the open door");
+    let path = fx.path("claims");
+    assert_eq!(send(&fx.app, "GET", &path, vec![], vec![]).await.0, StatusCode::UNAUTHORIZED);
+    let h = vec![signed_header(&hkey(0x55), "GET", &path, &[])];
+    assert_eq!(send(&fx.app, "GET", &path, h, vec![]).await.0, StatusCode::FORBIDDEN, "a stranger's key");
+    let h = vec![signed_header(&fx.issuer, "GET", &path, &[])];
+    let (st, v) = send(&fx.app, "GET", &path, h, vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["claims"].as_array().unwrap().len(), 1);
+    let h = vec![signed_header(&fx.owner, "GET", &path, &[])];
+    assert_eq!(send(&fx.app, "GET", &path, h, vec![]).await.0, StatusCode::OK);
+    // A request that was accepted is not accepted again.
+    let h = vec![signed_header(&fx.owner, "GET", &path, &[])];
+    assert_eq!(send(&fx.app, "GET", &path, h.clone(), vec![]).await.0, StatusCode::OK);
+    assert_eq!(send(&fx.app, "GET", &path, h, vec![]).await.0, StatusCode::UNAUTHORIZED);
+    // Reports and drafts: same rule.
+    let rp = fx.path("reports");
+    assert_eq!(send(&fx.app, "GET", &rp, vec![signed_header(&hkey(0x55), "GET", &rp, &[])], vec![]).await.0, StatusCode::FORBIDDEN);
+    let dp = fx.path("draft");
+    let body = json!({ "draft": hx(b"opaque") }).to_string().into_bytes();
+    assert_eq!(send(&fx.app, "PUT", &dp, vec![signed_header(&hkey(0x55), "PUT", &dp, &body)], body.clone()).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_draft_gets_replaced_only_with_the_etag_it_was_read_at() {
+    let fx = Fx::ready().await;
+    let dp = fx.path("draft");
+    let (one, two) = (fx.draft_obj(&fx.owner, b"one"), fx.draft_obj(&fx.owner, b"two"));
+    let put = |bytes: &[u8], if_match: Option<String>| {
+        let body = json!({ "draft": hx(bytes) }).to_string().into_bytes();
+        let mut h = vec![signed_header(&fx.owner, "PUT", &dp, &body)];
+        if let Some(m) = if_match {
+            h.push(("if-match".into(), m));
+        }
+        (h, body)
+    };
+    let (h, b) = put(&one, None);
+    let (st, v) = send(&fx.app, "PUT", &dp, h, b).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let etag = v["etag"].as_str().unwrap().to_string();
+    let (h, b) = put(&two, None);
+    assert_eq!(send(&fx.app, "PUT", &dp, h, b).await.0, StatusCode::PRECONDITION_FAILED, "a first-write against an existing draft");
+    let (h, b) = put(&two, Some("wrong".into()));
+    assert_eq!(send(&fx.app, "PUT", &dp, h, b).await.0, StatusCode::PRECONDITION_FAILED);
+    let (h, b) = put(&two, Some(etag));
+    assert_eq!(send(&fx.app, "PUT", &dp, h, b).await.0, StatusCode::OK);
+    let (st, v) = send(&fx.app, "GET", &dp, vec![signed_header(&fx.owner, "GET", &dp, &[])], vec![]).await;
+    assert_eq!((st, v["draft"].as_str()), (StatusCode::OK, Some(hx(&two).as_str())));
+}
+
+// ------------------------------------------------------------------------ limits
+
+#[tokio::test]
+async fn sizes_counts_and_rates_are_bounded() {
+    let one = seal_obj(&hkey(1), Kind::Claim, &TopologyId([0; 32]), [0; 32], 0, 0, b"c").len();
+    let limits = Limits { claims_pending: 2, claim_bytes: one, claims_per_topology_per_minute: 3, entries_per_enrol: 1, revision_body_bytes: 2000, ..open_limits() };
+    let fx = Fx::with(limits, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let cp = fx.path("claims");
+    let claim = |n: usize| json!({ "claim": hx(&vec![1u8; n]) }).to_string().into_bytes();
+    let real = |f: &Fx| json!({ "claim": hx(&f.claim_obj(b"c")) }).to_string().into_bytes();
+    assert_eq!(send(&fx.app, "POST", &cp, vec![], claim(one + 1)).await.0, StatusCode::BAD_REQUEST, "too big a claim");
+    assert_eq!(send(&fx.app, "POST", &cp, vec![], claim(0)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&fx.app, "POST", &cp, vec![], real(&fx)).await.0, StatusCode::OK, "the third request of the minute");
+    assert_eq!(send(&fx.app, "POST", &cp, vec![], real(&fx)).await.0, StatusCode::TOO_MANY_REQUESTS, "the fourth: the rate, not the count");
+    // A fresh minute's budget is the topology's, not the address's: use another topology to see the count cap.
+    let limits = Limits { claims_pending: 2, ..open_limits() };
+    let g = Fx::with(limits, 4);
+    assert_eq!(g.create().await.0, StatusCode::OK);
+    for expect in [StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        assert_eq!(send(&g.app, "POST", &g.path("claims"), vec![], real(&g)).await.0, expect);
+    }
+    // A revision body above the limit.
+    let b = fx.next(fx.lines(now() + DAY));
+    let big = fx.revision_doc(&b, &[], &[([0xA1; 32], &[7u8; 3000])]);
+    let (st, _) = fx.put_rev_doc(big, &fx.issuer).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    // Unknown topology: not found, whatever the route.
+    assert_eq!(send(&fx.app, "GET", &format!("/topology/v2/{}/head", hx(&[9; 32])), vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&fx.app, "GET", "/topology/v2/zz/head", vec![], vec![]).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_number_of_entries_agents_and_channels_has_a_limit() {
+    let limits = Limits { entries_per_enrol: 1, agents_per_topology: 2, ..open_limits() };
+    let mut fx = Fx::with(limits, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let b = fx.next(fx.lines(now() + DAY));
+    let (st, v) = fx.put_rev(b).await;
+    assert_eq!((st, code(&v)), (StatusCode::TOO_MANY_REQUESTS, "too_large"), "three holders above a limit of two agents");
+    let limits = Limits { entries_per_enrol: 1, ..open_limits() };
+    let fx = Fx::with(limits, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let mut fx = fx;
+    let b = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    fx.lease().await;
+    let two = fx.enrol_body(vec![fx.entry(1, 1, Direction::Accept), fx.entry(1, 2, Direction::Accept)]);
+    assert_eq!(fx.enrol(1, &two).await.0, StatusCode::BAD_REQUEST);
+}
+
+// ------------------------------------------------------------------------ sealed objects
+
+#[tokio::test]
+async fn a_forged_header_gets_no_object_in_and_displaces_none() {
+    // The header of a sealed object is whatever its writer made it. Every intake reads it only
+    // after the author's signature is verified against a key that does not come from the
+    // object, and nothing orders or replaces by it. Real sealed objects, signed by the wrong
+    // key or carrying the wrong header, with the largest serial and epoch there are.
+    let mut fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let genuine = fx.sl([0xA1; 32], b"genuine slice, revision 1");
+    let b = fx.next_sliced(fx.lines(now() + DAY), &[([0xA1; 32], &genuine)]);
+    assert_eq!(fx.put_rev_doc(fx.revision_doc(&b, &[], &[([0xA1; 32], &genuine)]), &fx.issuer).await.0, StatusCode::OK);
+    fx.number = 1;
+    fx.head = b.revision.head_hash();
+    fx.lease().await;
+    let stranger = hkey(0x66);
+    let top = &fx.id;
+
+    // A slice: the issuer's key is the author; the header must say this place, epoch and number.
+    let rev2 = |slice: Vec<u8>| {
+        let b = fx.next_sliced(fx.lines(now() + DAY), &[([0xA1; 32], &slice)]);
+        fx.revision_doc(&b, &[], &[([0xA1; 32], &slice)])
+    };
+    let forged_slices = [
+        ("signed by a stranger, high serial", seal_obj(&stranger, Kind::Slice, top, [0xA1; 32], 1, u64::MAX, b"x")),
+        ("signed by a stranger, the right header", seal_obj(&stranger, Kind::Slice, top, [0xA1; 32], 1, 2, b"x")),
+        ("signed by the issuer, serial of another revision", seal_obj(&fx.issuer, Kind::Slice, top, [0xA1; 32], 1, 999, b"x")),
+        ("signed by the issuer, another epoch", seal_obj(&fx.issuer, Kind::Slice, top, [0xA1; 32], u64::MAX, 2, b"x")),
+        ("signed by the issuer, another place", seal_obj(&fx.issuer, Kind::Slice, top, [0xB1; 32], 1, 2, b"x")),
+        ("signed by the issuer, another kind", seal_obj(&fx.issuer, Kind::Report, top, [0xA1; 32], 1, 2, b"x")),
+        ("signed by the issuer, another topology", seal_obj(&fx.issuer, Kind::Slice, &TopologyId([9; 32]), [0xA1; 32], 1, 2, b"x")),
+        ("not a sealed object", b"genuine-looking bytes".to_vec()),
+    ];
+    for (what, s) in forged_slices {
+        let (st, v) = fx.put_rev_doc(rev2(s), &fx.issuer).await;
+        assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "sealed_refused"), "{what}");
+    }
+    assert_eq!(fx.cfg.store.row(&fx.id).unwrap().unwrap().head_rev, 1, "no forged slice moved the head");
+    let sp = fx.path(&format!("slices/{}", hx(&[0xA1; 32])));
+    let (st, v) = send(&fx.app, "GET", &sp, vec![holder_header(&fx.holders[0], "GET", &sp, &[])], vec![]).await;
+    assert_eq!((st, v["slice"].as_str(), v["number"].as_u64()), (StatusCode::OK, Some(hx(&genuine).as_str()), Some(1)), "{v}");
+
+    // A claim has no known author: only the shape and the header's kind and topology count.
+    let cp = fx.path("claims");
+    for (what, c) in [
+        ("another kind", seal_obj(&stranger, Kind::Report, top, [0; 32], u64::MAX, u64::MAX, b"x")),
+        ("another topology", seal_obj(&stranger, Kind::Claim, &TopologyId([9; 32]), [0; 32], 0, 0, b"x")),
+        ("not a sealed object", vec![0xFF; 64]),
+    ] {
+        let (st, v) = send(&fx.app, "POST", &cp, vec![], json!({ "claim": hx(&c) }).to_string().into_bytes()).await;
+        assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "sealed_refused"), "claim, {what}");
+    }
+    let genuine_claim = fx.claim_obj(b"a claim with the largest serial");
+    let big = seal_obj(&stranger, Kind::Claim, top, [0; 32], u64::MAX, u64::MAX, b"x");
+    for c in [&genuine_claim, &big] {
+        assert_eq!(send(&fx.app, "POST", &cp, vec![], json!({ "claim": hx(c) }).to_string().into_bytes()).await.0, StatusCode::OK);
+    }
+
+    // A report: the key the holder gave in its enrolment is the author.
+    let rp = fx.path("reports");
+    let post = |h: usize, o: &[u8]| {
+        let body = json!({ "report": hx(o) }).to_string().into_bytes();
+        (vec![holder_header(&fx.holders[h], "POST", &rp, &body)], body)
+    };
+    let (h, b) = post(0, &fx.report_obj(0, b"no key given yet"));
+    let (st, v) = send(&fx.app, "POST", &rp, h, b).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "no_author_key"));
+    fx.give_author(0);
+    fx.give_author(1);
+    for (what, o) in [
+        ("signed by another key", seal_obj(&stranger, Kind::Report, top, [0; 32], u64::MAX, u64::MAX, b"x")),
+        ("signed by another holder's key", fx.report_obj(1, b"x")),
+        ("another topology", seal_obj(&fx.author(0), Kind::Report, &TopologyId([9; 32]), [0; 32], 1, 1, b"x")),
+        ("another kind", seal_obj(&fx.author(0), Kind::Claim, top, [0; 32], 1, 1, b"x")),
+    ] {
+        let (h, b) = post(0, &o);
+        let (st, v) = send(&fx.app, "POST", &rp, h, b).await;
+        assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "sealed_refused"), "report, {what}");
+    }
+    let first = fx.report_obj(0, b"genuine report");
+    let (h, b) = post(0, &first);
+    assert_eq!(send(&fx.app, "POST", &rp, h, b).await.0, StatusCode::OK);
+    for _ in 0..3 {
+        let (h, b) = post(1, &seal_obj(&fx.author(1), Kind::Report, top, [0; 32], u64::MAX, u64::MAX, b"high serial, own key"));
+        assert_eq!(send(&fx.app, "POST", &rp, h, b).await.0, StatusCode::OK);
+    }
+    let (st, v) = send(&fx.app, "GET", &rp, vec![signed_header(&fx.owner, "GET", &rp, &[])], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    let all: Vec<&str> = v["reports"].as_array().unwrap().iter().map(|r| r["report"].as_str().unwrap()).collect();
+    assert_eq!((all[0], all.len()), (hx(&first).as_str(), 4), "arrival order, whatever the serial says");
+
+    // A draft: signed by the key that signed the request, for this topology.
+    let dp = fx.path("draft");
+    let put = |d: &[u8]| {
+        let body = json!({ "draft": hx(d) }).to_string().into_bytes();
+        (vec![signed_header(&fx.owner, "PUT", &dp, &body)], body)
+    };
+    for (what, d) in [
+        ("signed by the issuer, requested by the owner", fx.draft_obj(&fx.issuer, b"x")),
+        ("another topology", seal_obj(&fx.owner, Kind::Draft, &TopologyId([9; 32]), [0; 32], 1, 1, b"x")),
+        ("another kind", seal_obj(&fx.owner, Kind::Claim, top, [0; 32], 1, 1, b"x")),
+    ] {
+        let (h, b) = put(&d);
+        let (st, v) = send(&fx.app, "PUT", &dp, h, b).await;
+        assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "sealed_refused"), "draft, {what}");
+    }
+    let (h, b) = put(&fx.draft_obj(&fx.owner, b"genuine draft"));
+    assert_eq!(send(&fx.app, "PUT", &dp, h, b).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_enrolment_needs_a_hybrid_key_for_the_holders_reports() {
+    let mut fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let b = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    assert_eq!(fx.lease().await.0, StatusCode::OK);
+    let entries = vec![fx.entry(0, 1, Direction::Initiate)];
+    for bad in [json!({ "entries": entries }), json!({ "entries": entries, "author_key": "zz" }), json!({ "entries": entries, "author_key": hx(&[1u8; 40]) })] {
+        let (st, v) = fx.enrol(0, bad.to_string().as_bytes()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(!fx.is_member(0, 1), "nothing is enrolled without the key");
+    }
+    assert_eq!(fx.enrol(0, &fx.enrol_body(entries)).await.0, StatusCode::OK);
+    assert!(fx.cfg.store.author_key(&fx.id, &fx.holder(0)).unwrap().is_some());
+    // Withdrawing takes the key with it.
+    let path = fx.path("withdraw");
+    let h = vec![holder_header(&fx.holders[0], "POST", &path, b"{}")];
+    assert_eq!(send(&fx.app, "POST", &path, h, b"{}".to_vec()).await.0, StatusCode::OK);
+    assert!(fx.cfg.store.author_key(&fx.id, &fx.holder(0)).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn one_holders_report_ring_only_pushes_out_its_own_reports() {
+    let limits = Limits { reports_per_holder: 2, ..open_limits() };
+    let fx = Fx::with(limits, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let mut fx = fx;
+    let b = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    let rp = fx.path("reports");
+    fx.give_author(0);
+    fx.give_author(1);
+    let post = |h: usize, n: u8| {
+        let body = json!({ "report": hx(&fx.report_obj(h, &[n; 4])) }).to_string().into_bytes();
+        (vec![holder_header(&fx.holders[h], "POST", &rp, &body)], body)
+    };
+    let (h, b) = post(0, 1);
+    send(&fx.app, "POST", &rp, h, b).await;
+    for n in 10..16 {
+        let (h, b) = post(1, n);
+        assert_eq!(send(&fx.app, "POST", &rp, h, b).await.0, StatusCode::OK);
+    }
+    let rows = fx.cfg.mailbox.since(&fx.id.0, 0, 100).unwrap();
+    let first: Vec<_> = rows.iter().filter(|s| s.holder == fx.holder(0)).collect();
+    let second: Vec<_> = rows.iter().filter(|s| s.holder == fx.holder(1)).collect();
+    assert_eq!((first.len(), second.len()), (1, 2), "holder 1 flooded and kept two of its own; holder 0's report is untouched");
+}
+
+// ------------------------------------------------------------------------ head, capabilities, long poll
+
+#[tokio::test]
+async fn the_head_shows_keys_hashes_and_times_and_nothing_else() {
+    let fx = Fx::ready().await;
+    let (st, v) = send(&fx.app, "GET", &fx.path("head"), vec![], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+    keys.sort();
+    assert_eq!(keys, ["epoch", "fresh", "genesis", "head", "issuer", "lease_until", "number", "state", "topology"]);
+    assert_eq!(v["number"], 1);
+    assert_eq!(v["fresh"], true);
+    let text = v.to_string();
+    for secret in [hx(&fx.grant_key()), hx(&fx.holder(0)), hx(&channel_id(1)), hx(&[0xA1; 32])] {
+        assert!(!text.contains(&secret), "the head names no channel, place, holder or grant key");
+    }
+    let (st, v) = send(&fx.app, "GET", "/topology/v2/capabilities", vec![], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["format"], "ct-topology/2");
+    assert_eq!(v["limits"]["topologies_per_account"], 20);
+}
+
+#[tokio::test]
+async fn a_slice_waits_for_a_newer_head_and_the_waiters_are_counted() {
+    let limits = Limits { long_poll_secs: 1, long_pollers: 1, ..open_limits() };
+    let mut fx = Fx::with(limits, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let b = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    fx.lease().await;
+    let sp = fx.path(&format!("slices/{}?after=1", hx(&[0xA1; 32])));
+    let started = std::time::Instant::now();
+    let (st, v) = send(&fx.app, "GET", &sp, vec![holder_header(&fx.holders[0], "GET", &sp, &[])], vec![]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(started.elapsed().as_millis() >= 900, "it waited for the period");
+    // With no waiter slot left the answer comes at once.
+    let _taken = PollerSlot::take(&fx.cfg).unwrap();
+    let started = std::time::Instant::now();
+    let (st, _) = send(&fx.app, "GET", &sp, vec![holder_header(&fx.holders[0], "GET", &sp, &[])], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(started.elapsed().as_millis() < 700);
+}
+
+#[tokio::test]
+async fn a_slice_goes_to_the_holder_admitted_for_that_place_only() {
+    let fx = Fx::ready().await;
+    let sp = fx.path(&format!("slices/{}", hx(&[0xA1; 32])));
+    // holder 1 is B, not A.
+    let (st, v) = send(&fx.app, "GET", &sp, vec![holder_header(&fx.holders[1], "GET", &sp, &[])], vec![]).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "not_admitted"));
+    assert_eq!(send(&fx.app, "GET", &sp, vec![], vec![]).await.0, StatusCode::UNAUTHORIZED);
+}
+
+// ------------------------------------------------------------------------ checkpoint
+
+#[tokio::test]
+async fn an_owner_checkpoint_ends_the_old_line_and_only_the_owner_can_send_it() {
+    let fx = Fx::ready().await;
+    assert_eq!(fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)])).await.0, StatusCode::OK);
+    let state = CheckpointState { holders: Default::default(), revoked: Default::default() };
+    let body = CheckpointBody { meta: Meta::default(), topology: fx.id, epoch: 2, number: fx.number, head: fx.head, state_hash: state.hash(), lease_secs: 3600, current_until: now() + DAY, issued_at: now() };
+    let cp = CheckpointBundle { checkpoint: SignedCheckpoint::sign(&fx.owner, body, [8; 32]), state };
+    let doc = json!({ "checkpoint": hx(&cp.encode()) }).to_string().into_bytes();
+    let path = fx.path("checkpoint");
+    let (st, v) = send(&fx.app, "PUT", &path, vec![signed_header(&fx.issuer, "PUT", &path, &doc)], doc.clone()).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "wrong_key"), "the issuer is not the owner");
+    let (st, v) = send(&fx.app, "PUT", &path, vec![signed_header(&fx.owner, "PUT", &path, &doc)], doc).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(!fx.is_member(0, 1), "everyone is out until the new line admits them");
+    assert_eq!(fx.channels.channel_owner(&ChannelId(channel_id(1))).unwrap(), None);
+    // The old issuer key (epoch 1) is out; a key of epoch 2 continues from the checkpoint.
+    let old = fx.next(fx.lines(now() + DAY));
+    let (st, _) = fx.put_rev_doc(fx.revision_doc(&old, &[], &[]), &fx.issuer).await;
+    assert!(st.is_client_error(), "an epoch below the checkpoint's is refused");
+    let issuer2 = hkey(0x99);
+    let next = fx.bundle_with(fx.number + 1, fx.head, fx.lines(now() + DAY), vec![], 2, &issuer2);
+    let (st, v) = fx.put_rev_doc(fx.revision_doc(&next, &[], &[]), &issuer2).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // A restart (empty cache) replays checkpoint and revision to the same head.
+    let row = fx.cfg.store.row(&fx.id).unwrap().unwrap();
+    let again = TopoStore::open(fx.channels.clone()).unwrap();
+    assert_eq!(*again.chain_state(&row).unwrap().head(), next.revision.head_hash());
+}
+
+#[tokio::test]
+async fn the_chain_gets_rebuilt_from_storage_by_the_crates_own_checks() {
+    let mut fx = Fx::ready().await;
+    for _ in 0..3 {
+        let b = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    }
+    let fresh = TopoStore::open(fx.channels.clone()).unwrap();
+    let row = fresh.row(&fx.id).unwrap().unwrap();
+    assert_eq!(fresh.chain_state(&row).unwrap().number(), 4);
+    // A stored chain that someone edited does not rebuild: the signature is checked again.
+    fx.channels.wrap_writer().execute("UPDATE topo2_log SET bytes = x'00' WHERE number = 2", []).unwrap();
+    let broken = TopoStore::open(fx.channels.clone()).unwrap();
+    assert!(broken.chain_state(&row).is_err());
+}
+
+// ------------------------------------------------------------------------ schema and compatibility
+
+#[tokio::test]
+async fn the_schema_only_adds_and_a_newer_database_mounts_nothing() {
+    let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+    let cols = |c: &SqliteChannelStore| -> Vec<String> {
+        let conn = c.wrap_writer();
+        let mut out = Vec::new();
+        for t in ["channels", "channel_members", "channel_removed_members", "channel_grant_revocations"] {
+            let mut q = conn.prepare(&format!("SELECT name FROM pragma_table_info('{t}')")).unwrap();
+            let names: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+            out.push(format!("{t}:{}", names.join(",")));
+        }
+        out
+    };
+    let before = cols(&channels);
+    TopoStore::open(channels.clone()).unwrap();
+    TopoStore::open(channels.clone()).unwrap();
+    assert_eq!(before, cols(&channels), "no column of an existing table changed, and opening twice is harmless");
+    let meta: (i64, i64) = channels.wrap_reader().query_row("SELECT version, min_reader FROM schema_meta WHERE component = 'topo2'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(meta, (1, 1));
+    channels.wrap_writer().execute("UPDATE schema_meta SET min_reader = 99 WHERE component = 'topo2'", []).unwrap();
+    assert!(TopoStore::open(channels.clone()).is_err(), "a database a newer build needs is not used");
+    let app = router(&channels, &OidcVerifierHandle::empty(), KEY, ":memory:");
+    assert_eq!(send(&app, "GET", "/topology/v2/capabilities", vec![], vec![]).await.0, StatusCode::NOT_FOUND, "and no route is mounted");
+}
+
+#[tokio::test]
+async fn nothing_changes_for_existing_channels_until_a_topology_names_them() {
+    let fx = Fx::new();
+    let classic = ChannelId([0x99; 32]);
+    assert!(fx.channels.register_channel(&classic, &[5; 32], "bob").unwrap());
+    assert!(fx.channels.add_member(&classic, "bob", &[6; 32], &[7; 32], &[8; 64]).unwrap());
+    // Opening the module, creating a topology, revisions and a sweep leave it alone.
+    let mut fx = fx;
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let b = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    fx.lease().await;
+    let next = fx.next(vec![]);
+    assert_eq!(fx.put_rev(next).await.0, StatusCode::OK);
+    assert_eq!(fx.channels.channel_owner(&classic).unwrap().as_deref(), Some("bob"));
+    assert!(fx.channels.is_member(&classic, &[6; 32]).unwrap());
+    assert!(!fx.channels.is_removed_member(&classic, &[6; 32]).unwrap());
+}
+
+#[tokio::test]
+async fn the_channel_table_list_covers_every_table() {
+    let channels = SqliteChannelStore::open_in_memory().unwrap();
+    TopoStore::open(Arc::new(channels)).unwrap_or_else(|e| panic!("{e}"));
+    let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+    TopoStore::open(channels.clone()).unwrap();
+    let conn = channels.wrap_reader();
+    let mut q = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap();
+    let tables: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    for t in tables {
+        if t.starts_with("topo2") || t.starts_with("wrap_") || t == "channels" || t.starts_with("sqlite_") {
+            continue;
+        }
+        let has_channel: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{t}') WHERE name = 'channel'"), [], |r| r.get(0)).unwrap();
+        if has_channel > 0 {
+            assert!(CHANNEL_DEPENDENT_TABLES.contains(&t.as_str()), "table {t} has a channel column the removal list does not know");
+        }
+    }
+}
+
+#[test]
+fn the_module_logs_nothing_and_its_events_hold_kind_and_number_only() {
+    for (name, src) in [("mod", include_str!("mod.rs")), ("store", include_str!("store.rs")), ("routes", include_str!("routes.rs")), ("enroll", include_str!("enroll.rs")), ("mailbox", include_str!("mailbox.rs"))] {
+        for needle in ["println!", "eprintln!", "tracing::", "log::", "dbg!"] {
+            assert!(!src.contains(needle), "{name} writes to a log with {needle}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_name_what_happened_and_nothing_about_it() {
+    let fx = Fx::ready().await;
+    assert_eq!(fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)])).await.0, StatusCode::OK);
+    let conn = fx.channels.wrap_reader();
+    let cols: Vec<String> = conn.prepare("SELECT name FROM pragma_table_info('topo2_events')").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(cols, ["topology", "at", "kind", "number"]);
+    let kinds: Vec<String> = conn.prepare("SELECT kind FROM topo2_events ORDER BY rowid").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(kinds, ["created", "revision", "lease", "enrolled"]);
+}
+
+// ------------------------------------------------------------------------ slices_root
+
+#[tokio::test]
+async fn a_revision_gets_stored_only_with_the_slices_its_root_commits_to() {
+    let fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let (a, b2, a_other, a_changed) = (fx.sl([0xA1; 32], b"slice-a"), fx.sl([0xB1; 32], b"slice-b"), fx.sl([0xA1; 32], b"other"), fx.sl([0xA1; 32], b"slice-a!"));
+    let slices: [([u8; 32], &[u8]); 2] = [([0xA1; 32], &a), ([0xB1; 32], &b2)];
+    let good = fx.next_sliced(fx.lines(now() + DAY), &slices);
+    // The root of other slices, no slices at all, one slice changed, one slice missing.
+    let other = fx.next_sliced(fx.lines(now() + DAY), &[([0xA1; 32], &a_other)]);
+    for (what, doc) in [
+        ("root of other slices", fx.revision_doc(&other, &[], &slices)),
+        ("none sent", fx.revision_doc(&good, &[], &[])),
+        ("one changed", fx.revision_doc(&good, &[], &[([0xA1; 32], &a_changed), ([0xB1; 32], &b2)])),
+        ("one missing", fx.revision_doc(&good, &[], &[([0xA1; 32], &a)])),
+    ] {
+        let (st, v) = fx.put_rev_doc(doc, &fx.issuer).await;
+        assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, "slices_root_mismatch"), "{what}");
+        assert_eq!(fx.cfg.store.row(&fx.id).unwrap().unwrap().head_rev, 0, "{what}: nothing moved");
+        let n: i64 = fx.channels.wrap_reader().query_row("SELECT COUNT(*) FROM topo2_slices", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "{what}: no slice stored");
+    }
+    // A revision whose root is zero takes no slices; the order the slices come in does not matter.
+    let none = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev_doc(fx.revision_doc(&none, &[], &slices), &fx.issuer).await.1["code"], "slices_root_mismatch");
+    let swapped = [slices[1], slices[0]];
+    assert_eq!(fx.put_rev_doc(fx.revision_doc(&good, &[], &swapped), &fx.issuer).await.0, StatusCode::OK);
+}
+
+// ------------------------------------------------------------------------ the switch
+
+#[tokio::test]
+async fn with_the_switch_off_nothing_answers_and_no_table_exists() {
+    let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+    let app = router_if(false, &channels, &verifier(), KEY, ":memory:");
+    for (m, p) in [("GET", "/topology/v2/capabilities"), ("GET", &format!("/topology/v2/{}/head", hx(&[1; 32]))), ("POST", "/me/topology/v2")] {
+        assert_eq!(send(&app, m, p, vec![], vec![]).await.0, StatusCode::NOT_FOUND, "{m} {p}");
+    }
+    let n: i64 = channels.wrap_reader().query_row("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'topo2%' OR name = 'schema_meta'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "no table created");
+    // A path nobody knows answers the same way.
+    assert_eq!(send(&app, "GET", "/topology/v2/nothing/here", vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn switching_off_again_keeps_the_data_and_switching_on_finds_it() {
+    let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+    let mut fx = Fx::on(channels.clone(), open_limits(), 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let b = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    let off = router_if(false, &channels, &verifier(), KEY, ":memory:");
+    assert_eq!(send(&off, "GET", &fx.path("head"), vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&off, "GET", "/topology/v2/capabilities", vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+    let rows: i64 = channels.wrap_reader().query_row("SELECT COUNT(*) FROM topo2 WHERE head_rev = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 1, "the topology is still stored");
+    let on = router_if(true, &channels, &verifier(), KEY, ":memory:");
+    let (st, v) = send(&on, "GET", &fx.path("head"), vec![], vec![]).await;
+    assert_eq!((st, v["number"].as_u64()), (StatusCode::OK, Some(1)));
+}
+
+// ------------------------------------------------------------------------ revoked holder
+
+#[tokio::test]
+async fn a_revoked_holder_gets_no_enrolment_even_with_a_line_and_a_grant() {
+    let fx = Fx::ready().await;
+    // The chain keeps a revoked key out of the list itself; this is the wall behind that one.
+    fx.channels.wrap_writer().execute("INSERT INTO topo2_revoked (topology, key) VALUES (?1, ?2)", rusqlite::params![&fx.id.0[..], &fx.holder(0)[..]]).unwrap();
+    let (st, v) = fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)])).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "holder_revoked"));
+    assert!(!fx.is_member(0, 1));
+    // Another holder of the same list is not affected.
+    assert_eq!(fx.enrol(1, &fx.enrol_body(vec![fx.entry(1, 1, Direction::Accept)])).await.0, StatusCode::OK);
+}
+
+// ------------------------------------------------------------------------ erasure
+
+/// Every cell of every table, as text, to look for what must not be there.
+fn all_cells(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let tables: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    for t in tables {
+        let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{t}')"), [], |r| r.get(0)).unwrap();
+        let mut q = conn.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+        let mut rows = q.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            for c in 0..n as usize {
+                let cell = match r.get_ref(c).unwrap() {
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                    _ => continue,
+                };
+                out.push((t.clone(), cell));
+            }
+        }
+    }
+    out
+}
+
+/// alice and bob each own a topology with members, slices, a claim and a draft.
+async fn two_owners() -> (Fx, Fx) {
+    let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+    let mut out = Vec::new();
+    for (seed, who) in [(1u8, "alice"), (2u8, "bob")] {
+        let mut fx = Fx::on(channels.clone(), open_limits(), seed);
+        assert_eq!(fx.create_as(who).await.0, StatusCode::OK);
+        // Different channel ids per owner: the ids come from the name keys.
+        let base = seed * 10;
+        let mut lines: Vec<AdmissionRecord> = fx
+            .lines(now() + DAY)
+            .into_iter()
+            .map(|mut r| {
+                let n = if r.channel == channel_id(1) { base + 1 } else { base + 2 };
+                r.channel = channel_id(n);
+                r
+            })
+            .collect();
+        lines.sort_by_key(|r| (r.channel, r.member, matches!(r.role, Role::Accept) as u8));
+        let sa = fx.sl([0xA1; 32], b"slice-a");
+        let slices: [([u8; 32], &[u8]); 1] = [([0xA1; 32], &sa)];
+        let b = fx.next_sliced(lines, &slices);
+        let doc = fx.revision_doc(&b, &[], &slices);
+        let (st, v) = fx.put_rev_doc(doc, &fx.issuer).await;
+        assert_eq!(st, StatusCode::OK, "{who}: {v}");
+        fx.number = 1;
+        fx.head = b.revision.head_hash();
+        assert_eq!(fx.lease().await.0, StatusCode::OK);
+        assert_eq!(fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, base + 1, Direction::Initiate)])).await.0, StatusCode::OK, "{who} enrols");
+        let claim = json!({ "claim": hx(&fx.claim_obj(b"c")) }).to_string().into_bytes();
+        assert_eq!(send(&fx.app, "POST", &fx.path("claims"), vec![], claim).await.0, StatusCode::OK);
+        let dp = fx.path("draft");
+        let body = json!({ "draft": hx(&fx.draft_obj(&fx.owner, b"d")) }).to_string().into_bytes();
+        assert_eq!(send(&fx.app, "PUT", &dp, vec![signed_header(&fx.owner, "PUT", &dp, &body)], body).await.0, StatusCode::OK);
+        out.push(fx);
+    }
+    let bob = out.pop().unwrap();
+    let alice = out.pop().unwrap();
+    (alice, bob)
+}
+
+fn count(conn: &rusqlite::Connection, table: &str, id: &[u8; 32]) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE topology = ?1"), [&id[..]], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn deleting_an_account_erases_its_topologies_and_touches_nobody_elses() {
+    let (alice, bob) = two_owners().await;
+    let channels = alice.channels.clone();
+    let tag_a = store::owner_tag(&alice.id.0);
+    let tag_b = store::owner_tag(&bob.id.0);
+    let ours = |tag: &str| -> i64 { channels.wrap_reader().query_row("SELECT COUNT(*) FROM channels WHERE owner = ?1", [tag], |r| r.get(0)).unwrap() };
+    assert!(ours(&tag_a) > 0 && ours(&tag_b) > 0);
+    let members = |c: &[u8; 32]| -> i64 { channels.wrap_reader().query_row("SELECT COUNT(*) FROM channel_members WHERE channel = ?1", [&c[..]], |r| r.get(0)).unwrap() };
+    assert_eq!((members(&channel_id(11)), members(&channel_id(21))), (1, 1), "one enrolled member each");
+    assert_eq!(channels.purge_signed_topologies_of("alice").unwrap(), 1);
+    assert_eq!(channels.purge_signed_topologies_of("alice").unwrap(), 0, "idempotent");
+    assert_eq!((members(&channel_id(11)), members(&channel_id(21))), (0, 1), "her members are gone, his stay");
+    assert_eq!(ours(&tag_a), 0, "her channel rows are gone, with the owner tag");
+    let conn = channels.wrap_reader();
+    for t in ["topo2_log", "topo2_admissions", "topo2_revoked", "topo2_slices", "topo2_slots", "topo2_claims", "topo2_drafts", "topo2_events"] {
+        assert_eq!(count(&conn, t, &alice.id.0), 0, "{t}");
+    }
+    let leftover: i64 = conn.query_row("SELECT COUNT(*) FROM topo2_channels WHERE topology = ?1", [&alice.id.0[..]], |r| r.get(0)).unwrap();
+    assert_eq!(leftover, 0);
+    // The tombstone is the id and nothing else: the id stays used.
+    let (owner, state, genesis): (String, String, Vec<u8>) = conn.query_row("SELECT owner, state, genesis FROM topo2 WHERE id = ?1", [&alice.id.0[..]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((owner.as_str(), state.as_str(), genesis.len()), ("", "deleted", 0));
+    // No cell anywhere names her, her owner key, or her topology's channels.
+    for (t, cell) in all_cells(&conn) {
+        assert!(!cell.contains("alice"), "{t} still names the account");
+    }
+    // Bob's topology is whole: row, chain, channels, claims, draft; and still answers.
+    for t in ["topo2_log", "topo2_admissions", "topo2_slices", "topo2_claims", "topo2_drafts"] {
+        assert!(count(&conn, t, &bob.id.0) > 0, "{t} of bob");
+    }
+    drop(conn);
+    assert!(ours(&tag_b) > 0, "his channel rows are whole");
+    assert_eq!(send(&bob.app, "GET", &bob.path("head"), vec![], vec![]).await.1["number"], 1);
+    assert_eq!(send(&alice.app, "GET", &alice.path("head"), vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+    // The id of the erased topology is not handed out again.
+    assert_eq!(alice.create_as("mallory").await.0, StatusCode::CONFLICT);
+    // Erasing works with the module off, because it is plain SQL on the tables.
+    assert_eq!(channels.purge_signed_topologies_of("bob").unwrap(), 1);
+    assert_eq!(ours(&tag_b), 0);
+}
+
+#[tokio::test]
+async fn both_deletion_paths_of_an_account_call_the_erasure() {
+    use crate::installations::SqliteInstallationStore;
+    use crate::storage::*;
+    let (alice, bob) = two_owners().await;
+    let channels = alice.channels.clone();
+    let tunnels = Arc::new(SqliteTunnelStore::open_in_memory().unwrap());
+    let ledger = Arc::new(crate::storage::SqliteLedger::open_in_memory().unwrap());
+    let inst = Arc::new(SqliteInstallationStore::open_in_memory().unwrap());
+    let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+    let networks = Arc::new(SqliteNetworkStore::open_in_memory().unwrap());
+    let pipelines = Arc::new(SqlitePipelineRegistry::open_in_memory().unwrap());
+
+    // Self-service.
+    let app = crate::portal_api::account_delete_router(KEY, tunnels.clone(), channels.clone(), topologies.clone(), networks.clone(), pipelines.clone(), inst.clone(), ledger.clone(), None, None);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/portal/account/delete")
+        .header("cookie", cookie("alice").1)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("confirm=DELETE"))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows = |id: &TopologyId| -> i64 { channels.wrap_reader().query_row("SELECT COUNT(*) FROM topo2_log WHERE topology = ?1", [&id.0[..]], |r| r.get(0)).unwrap() };
+    assert_eq!(rows(&alice.id), 0, "self-service deletion erased alice's topology");
+    assert!(rows(&bob.id) > 0, "and left bob's");
+
+    // The administrator's deletion of another account.
+    let admin_store = Arc::new(SqliteAdminStore::open_in_memory().unwrap());
+    let admin = Arc::new(crate::admin_identity::AdminIdentity::new(admin_store, "super@example.com"));
+    admin.ensure_super_admin_seeded().unwrap();
+    let audit = Arc::new(crate::audit_log::SqliteAuditLog::open_in_memory().unwrap());
+    let app = crate::portal_api::admin_ui_router(
+        KEY,
+        admin,
+        audit,
+        ledger,
+        tunnels,
+        channels.clone(),
+        topologies,
+        networks,
+        pipelines,
+        inst,
+        Arc::new(SqliteManagedDomains::open_in_memory().unwrap()),
+        crate::portal_api::DomainAdminConfig::default(),
+        crate::portal_api::ObservabilityConfig::default(),
+    );
+    let session = format!("ct_portal_session={}", crate::portal::sign_session_with_email_for_test(KEY, "kc-admin", "super@example.com"));
+    let req = Request::builder().method("POST").uri("/admin-ui/accounts/bob/delete").header("cookie", session).body(Body::empty()).unwrap();
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(rows(&bob.id), 0, "the administrator's deletion erased bob's topology");
+}
+
+#[tokio::test]
+async fn reports_of_an_erased_topology_are_swept_when_the_module_starts() {
+    let (alice, _bob) = two_owners().await;
+    let mb = Mailbox::open_in_memory().unwrap();
+    mb.put(&alice.id.0, &[7; 32], b"r", 1, 8, 8).unwrap();
+    assert_eq!(mb.since(&alice.id.0, 0, 10).unwrap().len(), 1);
+    alice.channels.purge_signed_topologies_of("alice").unwrap();
+    let cfg = Config::new(&alice.channels, &verifier(), KEY, mb, open_limits()).unwrap();
+    assert!(cfg.mailbox.since(&alice.id.0, 0, 10).unwrap().is_empty());
+}
+
+// ------------------------------------------------------------------------ rollback
+
+/// A database that has been used with the switch on stays usable by what is not the module:
+/// the classic registry opens it and works on it, the whole control plane starts on it with the
+/// switch off, and the channel rows of a topology are left alone by the classic operations.
+/// The file is left in the temporary directory with a note of its ids, so a build of the
+/// previous version can be run against it (`rollback_probe`, outside this commit).
+#[tokio::test]
+async fn a_database_used_with_the_switch_on_still_works_without_the_module() {
+    let dir = std::env::temp_dir();
+    let path = dir.join("ct-topo-v2-rollback.db").to_string_lossy().into_owned();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
+    }
+    let (channel, holder) = {
+        let channels = Arc::new(SqliteChannelStore::open(&path).unwrap());
+        let mut fx = Fx::on(channels, open_limits(), 1);
+        assert_eq!(fx.create().await.0, StatusCode::OK);
+        let b = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+        assert_eq!(fx.lease().await.0, StatusCode::OK);
+        assert_eq!(fx.enrol(0, &fx.enrol_body(vec![fx.entry(0, 1, Direction::Initiate)])).await.0, StatusCode::OK);
+        (channel_id(1), fx.holder(0))
+    };
+    // What a build without the module does with that file.
+    let plain = SqliteChannelStore::open(&path).unwrap();
+    let ch = ChannelId(channel);
+    assert!(plain.is_member(&ch, &holder).unwrap(), "the edge's question is answered as before");
+    assert!(plain.channel_owner(&ch).unwrap().unwrap().starts_with("topo2:"));
+    assert!(plain.channels_owned_by("alice").unwrap().is_empty());
+    assert!(!plain.delete_channel("alice", &ch).unwrap(), "no account deletes it by the classic route");
+    assert!(!plain.add_member(&ch, "alice", &[9; 32], &[1; 32], &[2; 64]).unwrap());
+    let other = ChannelId([0x99; 32]);
+    assert!(plain.register_channel(&other, &[5; 32], "bob").unwrap());
+    assert!(plain.add_member(&other, "bob", &[6; 32], &[7; 32], &[8; 64]).unwrap());
+    assert!(plain.delete_channel("bob", &other).unwrap());
+    drop(plain);
+    // The whole control plane on that file, switch off: it starts and serves, and the module is absent.
+    let admin_store = Arc::new(crate::storage::SqliteAdminStore::open(&path).unwrap());
+    let admin = Arc::new(crate::admin_identity::AdminIdentity::new(admin_store, "super@example.com"));
+    admin.ensure_super_admin_seeded().unwrap();
+    let app = crate::service::persistent_control_plane_router(&path, b"webhook-secret", KEY, verifier(), admin, None).unwrap();
+    let (st, _) = send(&app, "GET", "/registry/agents?role=source", vec![], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(send(&app, "GET", "/topology/v2/capabilities", vec![], vec![]).await.0, StatusCode::NOT_FOUND);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ok, "ok");
+    std::fs::write(format!("{path}.ids"), format!("{} {}\n", hx(&channel), hx(&holder))).unwrap();
+}

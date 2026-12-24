@@ -989,6 +989,16 @@ async fn delete_account(State(st): State<AccountDeleteState>, headers: HeaderMap
         return (StatusCode::INTERNAL_SERVER_ERROR, Html(page("account deletion failed", body, claims.email.as_deref()))).into_response();
     }
 
+    // The signed topologies (format 2) are personal data too (they name the account as owner):
+    // same rule as the installations, a failure stops the deletion before anything else changes.
+    if let Err(e) = st.channels.purge_signed_topologies_of(subject) {
+        eprintln!("ct-cp: account deletion for {subject}: deleting signed topologies failed: {e}");
+        let body = r#"<h1>Account deletion failed</h1>
+<p class="help">Your signed topologies could not be deleted, so your account data has <strong>not</strong> been deleted. Please try again; if it keeps failing, contact support.</p>
+<a class="btn sec" href="/portal/account">Back to account</a>"#;
+        return (StatusCode::INTERNAL_SERVER_ERROR, Html(page("account deletion failed", body, claims.email.as_deref()))).into_response();
+    }
+
     // Real gap found live 2026-08-24: every step below discarded its Result
     // with a bare `let _ =` and no log line, unlike this same file's own
     // established `eprintln!("ct-cp: {context}: {e}")` convention used for
@@ -1867,6 +1877,9 @@ async fn admin_ui_delete_account(
 async fn cascade_delete_account(st: &AdminUiState, subject: &str) -> Result<(), String> {
     crate::installations::purge_subject(&st.installations, &st.ledger, subject)
         .map_err(|e| format!("deleting installations of {subject} failed: {e}"))?;
+    st.channels
+        .purge_signed_topologies_of(subject)
+        .map_err(|e| format!("deleting signed topologies of {subject} failed: {e}"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

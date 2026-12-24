@@ -7812,6 +7812,14 @@ impl SqliteChannelStore {
         Ok(n > 0)
     }
 
+    /// Account deletion: erase every signed topology (format 2) that `subject` owns, with the
+    /// channel rows it wrote, in one transaction (`topo_v2::purge`). Works whether or not the
+    /// operator switch for the module is on, and on a database that never had its tables.
+    pub fn purge_signed_topologies_of(&self, subject: &str) -> rusqlite::Result<usize> {
+        let mut guard = self.writer.lock_safe();
+        crate::topo_v2::purge::purge_subject(&mut guard, subject)
+    }
+
     /// Strip `email` from every channel's allow-list, regardless of owner
     /// (account-deletion cascade: a deleted account's e-mail shouldn't keep sitting
     /// on other owners' pending-invite lists). Returns rows removed.

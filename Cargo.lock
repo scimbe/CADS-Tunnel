@@ -745,6 +745,7 @@ dependencies = [
  "base64 0.22.1",
  "ct-common",
  "ct-dns",
+ "ct-topology",
  "ed25519-dalek",
  "futures",
  "hmac",
