@@ -54,6 +54,13 @@ for old in [
     "if holders.len() > MAX_HOLDERS {",
 ]:
     m(rev, old, "if false {")
+m(rev, "order.sort_by_key(|s| s.0);", "let _ = 0;", "slices root depends on the order the slices come in")
+m(rev, "if let Some(w) = order.windows(2).find(|w| w[0].0 == w[1].0) {", "if let Some(w) = order.windows(2).find(|w| false && w[0].0 == w[1].0) {", "a place may hold two slices")
+m(rev, "let count = (order.len() as u64).to_le_bytes();", "let count = 0u64.to_le_bytes();", "slices root without the count")
+m(rev, "sha(SLICE_LEAF_DOMAIN, &[b.as_ref()])", "sha(SLICE_LEAF_DOMAIN, &[&b.as_ref()[..b.as_ref().len().min(8)]])", "slices root over a prefix of each object")
+m(rev, "parts.push(&s.0);", "let _ = &s.0;", "slices root without the places")
+m(rev, "    if slices.is_empty() {\n        return Ok([0; 32]);", "    if slices.is_empty() {\n        return Ok([1; 32]);", "empty case moved")
+m(rev, "Ok(sha(SLICES_ROOT_DOMAIN, &parts))", "Ok(sha(ADMISSIONS_DOMAIN, &parts))", "slices root without its own domain")
 m(rev, "let Some(next) = state.number.checked_add(1) else { return Err(ChainError::NumberOverflow) };", "let next = state.number.wrapping_add(1);")
 m(rev, "let now = state.clock(now).map_err(ChainError::ClockBehind)?;\n\n    // Who signed", "let now = now;\n\n    // Who signed", "accept forgets the highest time seen")
 m(rev, "if now.saturating_add(MAX_SKEW_SECS) < self.seen {", "if false {", "a clock set back past signed time is served")
@@ -183,6 +190,60 @@ m(cmp, "self.channels.iter().any(|c| &c.key.acceptor == acceptor && c.initiators
 m("canon.rs", "        d.finish()?;\n        Ok(Topology", "        Ok(Topology", "trailing bytes accepted")
 m("canon.rs", "if !strictly_after(&prev, &key) {\n                return Err(d.err(\"nodes are not", "if false {\n                return Err(d.err(\"nodes are not", "unsorted nodes accepted")
 
+# seal.rs (AP-12)
+sl = "seal.rs"
+for old in [
+    "if env[4] != SUITE_1 {",
+    "if &env[0..4] != MAGIC {",
+    "if bucket as usize >= BUCKETS.len() {",
+    "if n == 0 {",
+    "if n > MAX_RECIPIENTS {\n        return Err(SealError::TooManyRecipients);\n    }\n    let body_len",
+    "if env.len() != want {",
+    "if c.topology != ctx.topology {",
+    "if c.kind != ctx.kind {",
+    "if c.object != ctx.object {",
+    "if c.epoch != ctx.epoch {",
+    "if c.serial != ctx.serial {",
+    "if p.author != author.fingerprint() {",
+    "if q >= &e[..32] {",
+    "if len > size - 4 || padded[4 + len..size].iter().any(|b| *b != 0) {",
+    "if bucket_for(len)? != p.bucket {",
+    "if recipients.is_empty() {",
+    "if recipients.len() > MAX_RECIPIENTS {\n        return Err(SealError::TooManyRecipients);\n    }\n    if recipients.iter()",
+    "if sorted.windows(2).any(|w| w[0].0 == w[1].0) {",
+    "if len > MAX_PLAINTEXT {",
+]:
+    head, rest = old.split("{", 1)
+    new = head.replace("if len > size - 4 || ", "if false || ") + "{" + rest if "||" in head else "if false {" + rest
+    m(sl, old, new, "seal: " + old[:60].replace("\n", " "))
+m(sl, "if e[..32] == my_fp {", "if true {", "seal: every entry taken as mine")
+m(sl, "Kind::from_byte(env[5]).ok_or(SealError::UnknownKind(env[5]))?", "Kind::from_byte(env[5]).unwrap_or(Kind::Slice)", "seal: unknown kind taken as slice")
+m(sl, "author.verify(SIG_DOMAIN, p.signed, &sig).map_err(|_| SealError::BadSignature)", "{ let _ = author.verify(SIG_DOMAIN, p.signed, &sig); Ok(()) }", "seal: signature not checked")
+m(sl, "len > size - 4 || padded", "len > size - 4 || false && padded", "seal: padding not checked")
+m(sl, "sorted.sort_by_key(|a| a.0);", "sorted.reverse();", "seal: recipients not sorted")
+m(sl, "len + 4 <= *b", "len + 4 < *b", "seal: bucket boundary")
+m(sl, "len + 4 <= *b", "len <= *b", "seal: bucket ignores the prefix")
+m(sl, "h.update(header);\n    h.update(author);\n    h.finalize().into()\n}\n\nfn wrap_psk", "h.update(author);\n    h.finalize().into()\n}\n\nfn wrap_psk", "seal: wrap not bound to the header")
+m(sl, "h.update(header);\n    h.update(author);\n    h.finalize().into()\n}\n\nfn wrap_psk", "h.update(header);\n    h.finalize().into()\n}\n\nfn wrap_psk", "seal: wrap not bound to the author")
+m(sl, "h.update(ss);\n    h.update(ct);", "h.update(ct);", "seal: ML-KEM secret not in the psk")
+m(sl, "h.update(ct);\n    h.update(ek);", "h.update(ek);", "seal: ML-KEM ciphertext not in the psk")
+m(sl, "h.update(ek);\n    h.update(binding);", "h.update(binding);", "seal: ML-KEM key not in the psk")
+m(sl, "put_label(&mut h, b\"ct-seal/1 body\");\n    h.update(header);", "put_label(&mut h, b\"ct-seal/1 body\");", "seal: body not bound to the header")
+m(sl, "h.update(header);\n    h.update(author);\n    h.update(entries);", "h.update(header);\n    h.update(entries);", "seal: body not bound to the author")
+m(sl, "h.update(author);\n    h.update(entries);", "h.update(author);", "seal: body not bound to the entries")
+m(sl, ".prologue(&binding)\n            .build_initiator()", ".build_initiator()", "seal: wrap without prologue")
+
+
+
+m(sl, "if !same(&key_commitment(&content_key, &p.header[..BASE_LEN]), &committed) {", "if false {", "seal: key commitment not checked")
+m(sl, "acc | (x ^ y)", "acc", "seal: commitment compare ignores the bytes")
+m(sl, "h.update(key);\n    h.update(base);", "h.update(base);", "seal: commitment not over the key")
+m(sl, "h.update(key);\n    h.update(base);", "h.update(key);", "seal: commitment not over the context")
+m(sl, "header[BASE_LEN..].copy_from_slice(&commitment);", "header[BASE_LEN..].copy_from_slice(&[0u8; 32]);", "seal: commitment not written")
+m(sl, "if recipients.iter().any(|r| low_order(&r.x25519)) {", "if false {", "seal: low-order recipient key accepted")
+m(sl, "if low_order(&sender_e) {", "if false {", "seal: low-order sender key accepted")
+m(sl, "!sk.diffie_hellman(&x25519_dalek::PublicKey::from(*pk)).was_contributory()", "false", "seal: no key counts as low order")
+m(sl, "check_signature(&p, author)?;\n    Ok(VerifiedHeader", "Ok(VerifiedHeader", "seal: verified header not verified")
 
 def main():
     only = sys.argv[1] if len(sys.argv) > 1 else ""

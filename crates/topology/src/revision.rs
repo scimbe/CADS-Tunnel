@@ -23,6 +23,8 @@ const HEAD_DOMAIN: &[u8] = b"ct-topology/2 head";
 const ADMISSIONS_DOMAIN: &[u8] = b"ct-topology/2 admissions";
 const CHECKPOINT_DOMAIN: &[u8] = b"ct-topology/2 checkpoint";
 const STATE_DOMAIN: &[u8] = b"ct-topology/2 checkpoint state";
+const SLICES_ROOT_DOMAIN: &[u8] = b"ct-topology/2 slices root";
+const SLICE_LEAF_DOMAIN: &[u8] = b"ct-topology/2 slices root leaf";
 
 /// Lines of one admission list; the same number [`crate::validate`] allows a topology to compile to.
 pub const MAX_ADMISSIONS: usize = limits::MAX_ADMISSIONS;
@@ -186,6 +188,61 @@ pub fn admissions_hash(list: &[AdmissionRecord]) -> [u8; 32] {
     sha(ADMISSIONS_DOMAIN, &[&encode_admissions(list)])
 }
 
+/// Two sealed objects for one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplicateSlot(pub [u8; 32]);
+
+impl fmt::Display for DuplicateSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a place has more than one sealed slice")
+    }
+}
+
+impl std::error::Error for DuplicateSlot {}
+
+/// The one definition of [`RevisionBody::slices_root`]: the commitment of a revision to the sealed
+/// slices that go with it, as `(place, sealed object)` pairs in any order.
+///
+/// - No slices: 32 zero bytes. A hash cannot be all zeros in practice, so the empty case never
+///   collides with a root over slices.
+/// - Otherwise `SHA-256` of a frame under the domain `ct-topology/2 slices root`: the number of
+///   slices (`u64`, little endian), then, ordered by place (ascending, so the order the caller
+///   passes them in does not matter), each place (32 bytes) and the leaf of its object. The leaf is
+///   the hash of the object's exact bytes under its own domain `ct-topology/2 slices root leaf`.
+///   Every part of the frame carries its length (see [`crate::genesis`]'s framing), so no two
+///   different lists give the same bytes to hash.
+/// - A place listed twice is an error: one revision has one slice per place.
+///
+/// **What this proves.** Whoever holds the revision and these objects can check that the objects
+/// are exactly the set the issuer signed for this revision: none added, left out, swapped between
+/// places, or changed by one bit (the bytes include the sealed header, the signature and the
+/// padding). That is all a store needs to refuse a slice set that does not belong to the revision.
+///
+/// **What it does not prove.** That an object opens, that its content is right or honest, who
+/// can read it, that every admitted holder has an object, that the places are admitted ones, or
+/// that an object's header is true: for the last, `seal::verified_header` is the check, and it
+/// verifies the author's signature. The root also says nothing about age; freshness comes from
+/// the lease. It commits to bytes, not to meaning.
+pub fn slices_root<B: AsRef<[u8]>>(slices: &[([u8; 32], B)]) -> Result<[u8; 32], DuplicateSlot> {
+    if slices.is_empty() {
+        return Ok([0; 32]);
+    }
+    let mut order: Vec<&([u8; 32], B)> = slices.iter().collect();
+    order.sort_by_key(|s| s.0);
+    if let Some(w) = order.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(DuplicateSlot(w[0].0));
+    }
+    let count = (order.len() as u64).to_le_bytes();
+    let leaves: Vec<[u8; 32]> = order.iter().map(|(_, b)| sha(SLICE_LEAF_DOMAIN, &[b.as_ref()])).collect();
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + 2 * order.len());
+    parts.push(&count);
+    for (s, leaf) in order.iter().zip(&leaves) {
+        parts.push(&s.0);
+        parts.push(leaf);
+    }
+    Ok(sha(SLICES_ROOT_DOMAIN, &parts))
+}
+
 /// What the issuer signs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionBody {
@@ -198,7 +255,7 @@ pub struct RevisionBody {
     /// [`Topology::hash`] of the topology this revision puts in force.
     pub topology_hash: [u8; 32],
     pub admissions_hash: [u8; 32],
-    /// Root over the sealed parts (AP-12); opaque here.
+    /// Root over the sealed parts, defined by [`slices_root`].
     pub slices_root: [u8; 32],
     /// Commitment to the list of providers the machines may use (zeros: none stated). The list
     /// itself is part of the sealed slices, not of the revision: the provider has no use for it,

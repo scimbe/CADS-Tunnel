@@ -21,11 +21,16 @@ test-support = []
 # `/internal/channel/authorize` without a `profile`, byte for byte as before. A control
 # plane that serves the profile is built with `--features ct-wrap`. No test run switches it
 # on by itself; the ct-wrap tests run with `--features ct-wrap`.
-ct-wrap = ["ct-common/ct-wrap"]
+#
+# The signed topology (format `ct-topology/2`, ADR-0029) is stored, admitted and enrolled by
+# `src/topo_v2/`; it verifies hybrid signatures with the ct-topology crate and so sits behind
+# the same feature. Without it the crate is not a dependency and no `topo_v2` route exists.
+ct-wrap = ["ct-common/ct-wrap", "dep:ct-topology", "ct-topology/ct-wrap"]
 
 [dependencies]
 ct-common = { path = "../common" }
 ct-dns = { path = "../dns" }
+ct-topology = { path = "../topology", optional = true }
 rand = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 # Agent-bridges-v2: derive the bridge identity's own Noise PUBLIC key from
