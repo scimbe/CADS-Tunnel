@@ -48,7 +48,6 @@ pub struct EnrolEntry {
 pub struct SliceOut {
     pub number: u64,
     pub head: [u8; 32],
-    pub lease_until: u64,
     pub slice: Option<Vec<u8>>,
 }
 
@@ -56,7 +55,7 @@ impl TopoStore {
     /// Has this holder an unexpired line in the current admission list? (Checked before a
     /// nonce costs a row: anyone can sign with a key of their own.)
     pub fn holder_admitted(&self, id: &TopologyId, holder: &[u8; 32], now: u64) -> TopoResult<bool> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         let live = read_row(&conn, &id.0)?.is_some_and(|r| r.active);
         if !live {
             return Ok(false);
@@ -69,7 +68,7 @@ impl TopoStore {
 
     /// Is this holder admitted for this place?
     pub fn slot_admitted(&self, id: &TopologyId, slot: &[u8; 32], holder: &[u8; 32], now: u64) -> TopoResult<bool> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         let live = read_row(&conn, &id.0)?.is_some_and(|r| r.active);
         if !live {
             return Ok(false);
@@ -86,7 +85,7 @@ impl TopoStore {
 
     /// The sealed part of a place, if the head has a fresh proof and the holder is admitted for the place.
     pub fn slice(&self, id: &TopologyId, slot: &[u8; 32], holder: &[u8; 32], now: u64) -> TopoResult<SliceOut> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         let row = read_row(&conn, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
         let admitted = conn
             .query_row(
@@ -105,7 +104,7 @@ impl TopoStore {
         let slice: Option<Vec<u8>> = conn
             .query_row("SELECT sealed FROM topo2_slices WHERE topology = ?1 AND slot = ?2 AND number = ?3", params![&id.0[..], &slot[..], i(row.head_rev)], |r| r.get(0))
             .optional()?;
-        Ok(SliceOut { number: row.head_rev, head: row.head_hash, lease_until: row.lease_until, slice })
+        Ok(SliceOut { number: row.head_rev, head: row.head_hash, slice })
     }
 
     /// Enrol `holder` on the channels of `entries`, all or none.
@@ -355,7 +354,6 @@ pub(super) struct AfterQuery {
 pub(super) struct SliceResp {
     number: u64,
     head: String,
-    lease_until: u64,
     slice: Option<String>,
 }
 
@@ -388,7 +386,7 @@ pub(super) async fn slice_route(
         let waiting = _slot_guard.is_some() && started.elapsed().as_secs() < cfg.limits.long_poll_secs;
         if moved || !waiting {
             let out = blocking(&cfg, move |c| c.store.slice(&id, &slot, &holder, unix_now())).await?;
-            return Ok(Json(SliceResp { number: out.number, head: ct_common::hex::encode(&out.head), lease_until: out.lease_until, slice: out.slice.map(|s| ct_common::hex::encode(&s)) }));
+            return Ok(Json(SliceResp { number: out.number, head: ct_common::hex::encode(&out.head), slice: out.slice.map(|s| ct_common::hex::encode(&s)) }));
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }

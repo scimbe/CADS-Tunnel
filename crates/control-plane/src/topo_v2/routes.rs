@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use super::enroll::{blocking, enroll_route, heavy, id_of, report_post, slice_route, target_of, withdraw_route};
 use super::store::{RevisionIn, TopoRow};
+use super::{holder_auth, holder_nonce_key, HOLDER_HEADER};
 use super::{auth_error, check_sealed, declared_size, hybrid_auth, read_body, read_body_from, unix_now, Config, Expect, Req, SealedKind, TopoError, TopoResult, SCHEMA_VERSION};
 
 pub(super) fn router(cfg: Arc<Config>) -> Router {
@@ -39,7 +40,8 @@ pub(super) fn router(cfg: Arc<Config>) -> Router {
         .route("/topology/v2/:id/staged/:slot", put(put_staged))
         .route("/topology/v2/:id/staged", axum::routing::delete(clear_staged))
         .route("/topology/v2/:id/checkpoint", put(put_checkpoint))
-        .route("/topology/v2/:id/lease", put(put_lease))
+        .route("/topology/v2/:id/lease", put(put_lease).get(get_lease))
+        .route("/topology/v2/:id/chain", get(get_chain))
         .route("/topology/v2/:id/keep", post(keep_by_owner))
         .route("/topology/v2/:id/slices/:slot", get(slice_route))
         .route("/topology/v2/:id/claims", post(post_claim).get(get_claims).delete(ack_claims))
@@ -249,8 +251,6 @@ struct HeadResp {
     genesis: String,
     /// Fingerprint of the key that signed the head, if there is one.
     issuer: Option<String>,
-    fresh: bool,
-    lease_until: u64,
     /// Set while a deletion asked for with the login alone waits; the owner key or the login calls it off.
     #[serde(skip_serializing_if = "Option::is_none")]
     delete_after: Option<u64>,
@@ -259,10 +259,8 @@ struct HeadResp {
 async fn head(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>) -> TopoResult<Json<HeadResp>> {
     let id = id_of(&id)?;
     cfg.client(peer.map(|c| c.0))?;
-    let now = unix_now();
     let (row, pending) = blocking(&cfg, move |c| Ok((c.store.live_row(&id)?, c.store.pending_delete(&id)?))).await?;
     let issuer = SignedDelegation::decode(&row.issuer_deleg).ok().map(|d| ct_common::hex::encode(&d.body.key.fingerprint()));
-    let fresh = row.lease_ok(now);
     Ok(Json(HeadResp {
         topology: ct_common::hex::encode(&row.id),
         state: "active",
@@ -271,9 +269,125 @@ async fn head(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Opti
         head: ct_common::hex::encode(&row.head_hash),
         genesis: ct_common::hex::encode(&row.genesis),
         issuer,
-        fresh,
-        lease_until: if fresh { row.lease_until } else { 0 },
         delete_after: pending,
+    }))
+}
+
+// ------------------------------------------------------------------- reads of members
+
+/// What a reader may see of the chain and of the freshness proof: an enrolled holder (a key the
+/// current admission list names), the owner, or the issuer of the head. For anybody else every
+/// failure, from a missing header to a key nobody knows, is the answer for an unknown id, so
+/// the route says nothing of who is enrolled. A removed holder is not enrolled: the ADR lets a
+/// reader act only on a head with a proof, so it learns of its removal when its proof runs out,
+/// and needs no read for that. The cheap checks come first, the budget of a key is charged
+/// after its signature verified and the signature is checked off the async worker.
+async fn member_read(cfg: &Arc<Config>, id: TopologyId, peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap, uri: &Uri) -> TopoResult<TopoRow> {
+    cfg.client(peer.map(|c| c.0))?;
+    let row = blocking(cfg, move |c| c.store.live_row(&id)).await?;
+    let by_holder = headers.contains_key(HOLDER_HEADER);
+    if !by_holder && !headers.contains_key(AUTH_HEADER) {
+        return Err(TopoError::not_found());
+    }
+    let (headers, uri, row2) = (headers.clone(), uri.clone(), row.clone());
+    heavy(cfg, move |c| {
+        let now = unix_now();
+        let req = Req { method: "GET", target: target_of(&uri), headers: &headers, body: &[] };
+        // A refusal of the request is the answer for an unknown id; a failure of the service is not hidden.
+        let gone = |e: TopoError| if e.status.is_server_error() { e } else { TopoError::not_found() };
+        if by_holder {
+            let proof = holder_auth(&req, now).map_err(gone)?;
+            if !c.store.holder_admitted(&id, &proof.holder, now)? {
+                return Err(TopoError::not_found());
+            }
+            c.rate("member-read", &hex(&proof.holder), c.limits.member_reads_per_minute, 60)?;
+            c.store.take_nonce_checked(&holder_nonce_key(&proof.holder), &proof.nonce, now).map_err(gone)?;
+        } else {
+            let (auth, _key) = owner_side(&row2, &req, now).map_err(gone)?;
+            c.rate("owner-read", &hex(&auth.key_fingerprint), c.limits.owner_reads_per_minute, 60)?;
+            c.store.take_nonce_checked(&auth.key_fingerprint, &auth.nonce, now).map_err(gone)?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(row)
+}
+
+#[derive(Deserialize)]
+struct ChainQuery {
+    /// The number the reader holds (0: nothing but the genesis).
+    after: Option<u64>,
+    /// The epoch the reader holds; without it only the number decides whether the checkpoint comes.
+    epoch: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ChainItemOut {
+    kind: &'static str,
+    number: u64,
+    bytes: String,
+}
+
+#[derive(Serialize)]
+struct ChainOut {
+    epoch: u64,
+    number: u64,
+    head: String,
+    items: Vec<ChainItemOut>,
+    /// The page ended before the head: ask again with the number of the last item and the epoch you now hold.
+    more: bool,
+}
+
+/// `GET /topology/v2/:id/chain?after=N&epoch=E`: the stored bundles (and the owner's checkpoint,
+/// when the reader is behind it or on an older epoch) a reader needs to verify its way from its
+/// pinned state to the head. The provider's answer proves nothing: the reader checks every item.
+async fn get_chain(State(cfg): State<Arc<Config>>, Path(id): Path<String>, Query(q): Query<ChainQuery>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<ChainOut>> {
+    let id = id_of(&id)?;
+    member_read(&cfg, id, peer, &headers, &uri).await?;
+    let (items, bytes) = (cfg.limits.chain_page_items.max(1), cfg.limits.chain_page_bytes);
+    // The encoding of a page runs with the read, off the async worker.
+    blocking(&cfg, move |c| {
+        let page = c.store.chain_page(&id, q.after.unwrap_or(0), q.epoch, items, bytes)?;
+        Ok(Json(ChainOut {
+            epoch: page.epoch,
+            number: page.number,
+            head: ct_common::hex::encode(&page.head),
+            items: page.items.into_iter().map(|i| ChainItemOut { kind: i.kind, number: i.number, bytes: ct_common::hex::encode(&i.bytes) }).collect(),
+            more: page.more,
+        }))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct LeaseOut2 {
+    epoch: u64,
+    number: u64,
+    head: String,
+    /// Where the proof ends, as it was when it was stored: a hint. The reader works it out
+    /// from the signed proof (`verify_lease`) and its own state.
+    #[serde(rename = "hint_until")]
+    until: u64,
+    lease: String,
+    delegation: String,
+    issuer_renewal: Option<String>,
+}
+
+/// `GET /topology/v2/:id/lease`: the signed freshness proof for exactly the current head, with
+/// the delegation of its signer and the issuer's renewal if one came with it.
+async fn get_lease(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<LeaseOut2>> {
+    let id = id_of(&id)?;
+    member_read(&cfg, id, peer, &headers, &uri).await?;
+    let l = blocking(&cfg, move |c| c.store.lease_for_head(&id)).await?;
+    let l = l.ok_or_else(|| TopoError::conflict("no_proof", "no freshness proof is stored for the current head").action("the keeper has to sign one"))?;
+    Ok(Json(LeaseOut2 {
+        epoch: l.epoch,
+        number: l.number,
+        head: ct_common::hex::encode(&l.head),
+        until: l.until,
+        lease: ct_common::hex::encode(&l.lease),
+        delegation: ct_common::hex::encode(&l.delegation),
+        issuer_renewal: l.renewal.map(|r| ct_common::hex::encode(&r)),
     }))
 }
 
