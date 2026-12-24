@@ -23,27 +23,30 @@
 //! writes it before the client's first byte), and anything else that can reach the control
 //! plane's port (loopback, a sibling container) does not hold the secret.
 //!
-//! # What the MAC does not do: freshness
+//! # What the MAC does and does not protect against
 //!
-//! The tag covers the address only: it is not bound to a connection or to a time, so a frame
-//! that was captured can be written again. Who can capture it: only a party that can read the
-//! hop between the edge and the control plane, i.e. the container or pod network the two share
-//! (root on that host or node, a workload with raw-socket rights in the same network
-//! namespace, whoever operates the network in between). That hop is plain HTTP by design (the
-//! control plane's own port carries bearer tokens and session cookies unencrypted, which is why
-//! it is bound to the private network and never published). Such a party already reads every
-//! request in the clear and can replay those, which is strictly more than a frame gives. What
-//! a replayed frame gains: it files a connection under an address that was a client's before,
-//! which can spend that address's per-address budget (a rate-limit key, nothing more: the
-//! address grants no access anywhere). It cannot name an address it has not seen, because the
-//! tag cannot be computed without the secret.
+//! The key is derived from the admin token the edge and the control plane already share
+//! ([`frame_key`]). The tag covers the address only, not a connection or a time.
 //!
-//! Binding the tag to time was considered and not done: edge and control plane run on different
-//! hosts whose clocks are not guaranteed to agree (a clock offset of a minute already breaks
-//! the agent channel elsewhere in this system), and a freshness window narrow enough to matter
-//! would turn a clock offset into "every portal request is refused or unattributed", a worse
-//! failure than the one it removes. Binding to the connection (a source address that survives
-//! every NAT and service mesh on the way) has the same property.
+//! It protects against everything that **cannot read the hop** between the edge and the control
+//! plane: a client (the edge writes the frame before the client's first byte, and request headers
+//! are never an address), another process or container that merely reaches the control plane's
+//! port, loopback.
+//!
+//! It does **not** protect against a party that can read the hop: the container or pod network
+//! the two share (root on that host or node, a workload with raw-socket rights in that network
+//! namespace, whoever operates the network in between). That hop is plain HTTP by design, and the
+//! edge's other calls to the control plane carry the admin token itself in the clear on it. Such
+//! a party therefore does not merely replay a captured frame: it reads the token, derives the
+//! key and writes frames for any address it likes. Binding the tag to time or to the connection
+//! would not change that, so it is not done; it would add only the failure mode of clock skew
+//! between hosts (a freshness window narrow enough to matter turns an offset into "every request
+//! unattributed") or of a source address that does not survive a NAT or service mesh. The
+//! consequence of a forged address is bounded: the address is a rate-limit key (it grants no
+//! access anywhere), so a forger can spend another address's per-address budget or hide among
+//! many addresses; it cannot reach an account, a tunnel or a tunnel origin. An operator who does
+//! not accept a hostile hop reads the edge→control-plane link over TLS or an overlay, which is
+//! what protects the token as well.
 
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -57,6 +60,14 @@ pub const V2_MAX_BODY: usize = 512;
 /// Application TLV type carrying the MAC.
 pub const TLV_MAC: u8 = 0xE1;
 const MAC_LABEL: &[u8] = b"ct-client-addr/1\0";
+const KEY_LABEL: &[u8] = b"ct-client-addr/1 frame key";
+
+/// The key the frame's MAC uses, derived from the shared admin token with a label of its own:
+/// the token itself is never the key of anything but its own purpose, and a MAC seen on this hop
+/// is not a MAC under the credential the two sides use for their other calls.
+pub fn frame_key(admin_token: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(admin_token, KEY_LABEL)
+}
 
 /// Domain-separated MAC over the address (family tag, then the address bytes).
 pub fn mac(key: &[u8; 32], ip: IpAddr) -> [u8; 32] {
@@ -372,6 +383,23 @@ mod tests {
     fn a_local_frame_carries_no_address() {
         let h = V2Header { command: 0, family_protocol: 0, body_len: 0 };
         assert_eq!(verify_body(&h, &[], &[KEY]), Err(Reject::NoAddress));
+    }
+
+    #[test]
+    fn the_frame_key_is_derived_from_the_token_and_is_not_the_token() {
+        let t = [7u8; 32];
+        let k = frame_key(&t);
+        assert_ne!(k, t, "the token itself is not the MAC key");
+        assert_eq!(k, frame_key(&t));
+        assert_ne!(k, frame_key(&[8u8; 32]));
+        // A frame under the raw token does not verify under the derived key, and vice versa.
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let frame = encode_v2(ip, &t);
+        let h = parse_header(frame[..16].try_into().unwrap()).unwrap();
+        assert_eq!(verify_body(&h, &frame[16..], &[k]), Err(Reject::BadMac));
+        let frame = encode_v2(ip, &k);
+        let h = parse_header(frame[..16].try_into().unwrap()).unwrap();
+        assert_eq!(verify_body(&h, &frame[16..], &[k]), Ok(ip));
     }
 
     #[test]

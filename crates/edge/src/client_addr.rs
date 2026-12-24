@@ -59,7 +59,7 @@ pub fn setup(value: Option<&str>, token: Option<[u8; 32]>) -> Setup {
             Setup::Off { why: "default; set CT_EDGE_CLIENT_ADDR_TO_CP=proxy-v2 to enable".to_string() }
         }
         Some("1") | Some("on") | Some("true") | Some("proxy-v2") => match token {
-            Some(key) => Setup::On { key },
+            Some(token) => Setup::On { key: ct_common::client_addr::frame_key(&token) },
             None => Setup::Off {
                 why: "CT_EDGE_CLIENT_ADDR_TO_CP is set but CT_EDGE_ADMIN_TOKEN is not a valid token: the frame cannot be authenticated".to_string(),
             },
@@ -87,7 +87,7 @@ pub enum Probe {
     WrongSecret,
     /// The upstream does not read the frame (an older control plane, or the feature is off there).
     NotUnderstood,
-    /// Nothing could be learned (not reachable, or silent): the last answer stands.
+    /// Nothing could be learned (not reachable, reset, silent, a `5xx`): the last answer stands.
     Unknown,
 }
 
@@ -98,6 +98,7 @@ pub struct ClientAddrEmit {
     state: HashMap<SocketAddr, AtomicU8>,
     /// Millisecond clock of the last early probe (see [`Self::suspect`]).
     last_suspect_ms: AtomicU64,
+    last_unknown_log_s: AtomicU64,
 }
 
 impl ClientAddrEmit {
@@ -110,7 +111,7 @@ impl ClientAddrEmit {
             hosts.insert(h.to_ascii_lowercase());
             state.entry(a).or_insert_with(|| AtomicU8::new(UNKNOWN));
         }
-        Self { key, hosts, state, last_suspect_ms: AtomicU64::new(0) }
+        Self { key, hosts, state, last_suspect_ms: AtomicU64::new(0), last_unknown_log_s: AtomicU64::new(0) }
     }
 
     /// The frame to write first on the connection to `upstream` for `host`, or `None` when this
@@ -139,7 +140,10 @@ impl ClientAddrEmit {
     fn record(&self, upstream: SocketAddr, p: Probe) {
         let Some(slot) = self.state.get(&upstream) else { return };
         let (next, say): (u8, Option<&str>) = match p {
-            Probe::Unknown => return,
+            Probe::Unknown => {
+                self.note_no_answer(upstream, slot.load(Ordering::Relaxed));
+                return;
+            }
             Probe::Reads => (SENDING, None),
             Probe::WrongSecret => (
                 SUSPENDED,
@@ -159,6 +163,24 @@ impl ClientAddrEmit {
                 say.unwrap_or("")
             ),
             _ => {}
+        }
+    }
+
+    /// No answer to a probe: said at most once a minute, with what is being kept, and without
+    /// blaming the control plane's build.
+    fn note_no_answer(&self, _upstream: SocketAddr, state: u8) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let last = self.last_unknown_log_s.load(Ordering::Relaxed);
+        if (last == 0 || now >= last + 60) && self.last_unknown_log_s.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            eprintln!(
+                "ct-edge: client address toward the control plane: no answer to the probe (not reachable, reset, or a 5xx -- a restart looks like this); \
+                 keeping the last known state ({}). This says nothing about whether it can read the frame.",
+                match state {
+                    SENDING => "sending",
+                    SUSPENDED => "suspended",
+                    _ => "not yet confirmed, not sending",
+                }
+            );
         }
     }
 
@@ -268,7 +290,7 @@ async fn probe_inner(upstream: SocketAddr, key: &[u8; 32]) -> Probe {
     let mut out = encode_v2(IpAddr::V4(Ipv4Addr::UNSPECIFIED), key);
     out.extend_from_slice(format!("GET {PROBE_PATH} HTTP/1.1\r\nHost: probe.invalid\r\nConnection: close\r\n\r\n").as_bytes());
     if s.write_all(&out).await.is_err() {
-        return Probe::NotUnderstood;
+        return Probe::Unknown;
     }
     let mut resp = Vec::new();
     // Bounded: a probe answer is a status line, a few headers and `seen=<addr>`.
@@ -278,15 +300,21 @@ async fn probe_inner(upstream: SocketAddr, key: &[u8; 32]) -> Probe {
 }
 
 /// Read a probe answer. Public for the tests of the other side of the wire.
+///
+/// Only an answer counts as one. What does not answer (nothing at all, a reset, something that is
+/// not HTTP, a `5xx`/`429` from a process that is starting or overloaded) says nothing about
+/// whether the upstream can read the frame -- a control plane restarting under load looks exactly
+/// like that -- so it is [`Probe::Unknown`] and the last known state stands. An upstream that
+/// answers `400`/`404`, or `200` without the address, answers and does not understand.
 pub fn judge(resp: &[u8]) -> Probe {
     let text = String::from_utf8_lossy(resp);
     let Some(status) = text.strip_prefix("HTTP/1.").and_then(|r| r.get(2..5)) else {
-        // Nothing at all, or something that is not HTTP: how an upstream that cannot parse the
-        // frame behaves (a protocol error, or a closed connection).
-        return Probe::NotUnderstood;
+        return Probe::Unknown;
     };
-    if status != "200" {
-        return Probe::NotUnderstood;
+    match status {
+        "200" => {}
+        "400" | "404" | "405" => return Probe::NotUnderstood,
+        _ => return Probe::Unknown,
     }
     let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
     let seen = body.lines().find_map(|l| l.trim().strip_prefix("seen=")).map(str::trim);
@@ -311,8 +339,8 @@ mod tests {
     fn setup_states() {
         assert!(matches!(setup(None, Some(KEY)), Setup::Off { .. }));
         assert!(matches!(setup(Some("off"), Some(KEY)), Setup::Off { .. }));
-        assert_eq!(setup(Some("proxy-v2"), Some(KEY)), Setup::On { key: KEY });
-        assert_eq!(setup(Some(" 1 "), Some(KEY)), Setup::On { key: KEY });
+        assert_eq!(setup(Some("proxy-v2"), Some(KEY)), Setup::On { key: ct_common::client_addr::frame_key(&KEY) });
+        assert_eq!(setup(Some(" 1 "), Some(KEY)), Setup::On { key: ct_common::client_addr::frame_key(&KEY) });
         let Setup::Off { why } = setup(Some("proxy-v2"), None) else { panic!() };
         assert!(why.contains("CT_EDGE_ADMIN_TOKEN"), "{why}");
         let Setup::Off { why } = setup(Some("yes"), Some(KEY)) else { panic!() };
@@ -362,8 +390,11 @@ mod tests {
         assert_eq!(judge(b"HTTP/1.1 200 OK\r\n\r\nseen=198.51.100.1\n"), Probe::WrongSecret);
         assert_eq!(judge(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"), Probe::NotUnderstood);
         assert_eq!(judge(b"HTTP/1.1 404 Not Found\r\n\r\n"), Probe::NotUnderstood);
-        assert_eq!(judge(b""), Probe::NotUnderstood);
-        assert_eq!(judge(b"\x16\x03\x01garbage"), Probe::NotUnderstood);
+        // No answer is no information: a restart, a reset, a process that is overloaded.
+        assert_eq!(judge(b""), Probe::Unknown);
+        assert_eq!(judge(b"\x16\x03\x01garbage"), Probe::Unknown);
+        assert_eq!(judge(b"HTTP/1.1 503 Service Unavailable\r\n\r\n"), Probe::Unknown);
+        assert_eq!(judge(b"HTTP/1.1 429 Too Many Requests\r\n\r\n"), Probe::Unknown);
         assert_eq!(judge(b"HTTP/1.1 200 OK\r\n\r\nhello"), Probe::NotUnderstood);
     }
 
@@ -413,7 +444,7 @@ mod tests {
         // Does not read frames (the old control plane answers a protocol error).
         let a = fake_cp(None, false).await;
         assert_eq!(probe(a, &KEY).await, Probe::NotUnderstood);
-        // Closes without a word.
+        // Closes without a word (what a control plane restarting under load does): no information.
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a = l.local_addr().unwrap();
         tokio::spawn(async move {
@@ -421,7 +452,7 @@ mod tests {
                 drop(s);
             }
         });
-        assert_eq!(probe(a, &KEY).await, Probe::NotUnderstood);
+        assert_eq!(probe(a, &KEY).await, Probe::Unknown);
         // Nothing listening: no information.
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a = l.local_addr().unwrap();
@@ -494,7 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upstream_that_closes_without_answering_is_probed_at_once() {
+    async fn an_upstream_that_closes_without_answering_keeps_its_state() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up = l.local_addr().unwrap();
         tokio::spawn(async move {
@@ -506,7 +537,17 @@ mod tests {
         let e = Arc::new(ClientAddrEmit::new(KEY, [("portal.example".to_string(), up)]));
         e.record(up, Probe::Reads);
         framed_request(&e, up).await;
-        assert!(settle(&e, up, false).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(e.is_sending(up), "a restart under load (reset, close) is not a reason to stop sending");
+    }
+
+    #[tokio::test]
+    async fn a_suspended_upstream_that_then_goes_silent_stays_suspended() {
+        let up = real_cp(None).await;
+        let e = Arc::new(ClientAddrEmit::new(KEY, [("portal.example".to_string(), up)]));
+        e.record(up, Probe::NotUnderstood);
+        e.record(up, Probe::Unknown);
+        assert!(!e.is_sending(up));
     }
 
     #[tokio::test]

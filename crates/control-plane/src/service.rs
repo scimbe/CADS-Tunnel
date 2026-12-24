@@ -7140,16 +7140,26 @@ const UNAUTH_WRITE_PATHS: &[&str] = &[
     crate::wrap::PUBLIC_STATUS_PATH,
 ];
 
-/// The unauthenticated-writer table: bounded, and a source over its limit is never evicted for
-/// a fresh one.
-fn unauth_write_limiter(per_window: u32) -> KeyedRateLimiter<IpAddr> {
-    KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(per_window, UNAUTH_WRITE_MAX_KEYS)
+/// The edge's probe route (`GET /client-addr/probe`) exists only where the operator asked for
+/// the client address (`CT_CP_CLIENT_ADDR`): without it the path is a 404, exactly as before.
+fn client_addr_probe_if_configured() -> Router {
+    if crate::client_addr::configured_from_env() {
+        crate::client_addr::probe_router()
+    } else {
+        Router::new()
+    }
 }
 
 /// Per-client-IP fixed-window limiter state for the unauthenticated DB-writers.
+///
+/// `plain` is the limiter this route has always had, keyed by the connection's own address: it
+/// serves every request that did not come with a client address from the edge -- all of them
+/// unless `CT_CP_CLIENT_ADDR` is on. `framed` serves the client addresses the edge handed over:
+/// per IPv4 address and IPv6 /64 (and /48, at a higher limit), in a bounded table.
 #[derive(Clone)]
 struct UnauthWriteLimit {
-    limiter: Arc<Mutex<KeyedRateLimiter<IpAddr>>>,
+    plain: Arc<Mutex<KeyedRateLimiter<IpAddr>>>,
+    framed: Arc<Mutex<crate::client_addr::ClientBudget>>,
 }
 
 /// Wrap `app` so that each unauthenticated DB-writing `POST` (see
@@ -7160,12 +7170,9 @@ struct UnauthWriteLimit {
 /// client IP comes from the connection (`ConnectInfo`); if it can't be determined
 /// the request fails **open** (passes through) rather than erroring.
 pub(crate) fn with_unauth_write_limit(app: Router, per_window: u32) -> Router {
-    // The key table is bounded: with the client's real address as the key (one /64 per IPv6
-    // subscriber) a flood can present as many keys as it has addresses, and an unbounded
-    // table is then a memory-exhaustion lever. Past the bound a source that is over its limit
-    // is never evicted for a fresh one, and a fresh one is let through rather than refused.
     let state = UnauthWriteLimit {
-        limiter: Arc::new(Mutex::new(unauth_write_limiter(per_window))),
+        plain: Arc::new(Mutex::new(KeyedRateLimiter::new(per_window))),
+        framed: Arc::new(Mutex::new(crate::client_addr::ClientBudget::new(per_window, UNAUTH_WRITE_MAX_KEYS))),
     };
     // #572: record that the limiter is armed, and at what, so `/status` can say so.
     // This is the ONLY place the layer is installed, so the published value cannot
@@ -7182,14 +7189,19 @@ async fn limit_unauth_writes(
 ) -> Response {
     let metered =
         req.method() == Method::POST && UNAUTH_WRITE_PATHS.contains(&req.uri().path());
-    // The real client when the edge handed it over (`crate::client_addr`), else the
-    // connection's peer; IPv6 counted per /64.
-    if let (true, Some(ip)) = (metered, crate::client_addr::limiter_ip(peer)) {
+    if let (true, Some(ConnectInfo(addr))) = (metered, peer) {
         let window = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() / UNAUTH_WRITE_WINDOW_SECS)
             .unwrap_or(0);
-        if !state.limiter.lock_safe().allow(&ip, window) {
+        // A client address the edge handed over (`crate::client_addr`) has its own, bounded
+        // budget; anything else is counted by its connection's address as it always was.
+        let allowed = if crate::client_addr::came_in_a_frame(addr) {
+            state.framed.lock_safe().allow(ct_common::client_addr::limiter_key(addr.ip()), window)
+        } else {
+            state.plain.lock_safe().allow(&addr.ip(), window)
+        };
+        if !allowed {
             note_unauth_write_rate_limited(); // #561
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -7852,7 +7864,7 @@ pub fn persistent_control_plane_router(
             // the admin-gated `/registry/pipelines`.
             .merge(authed_pipeline_router(pipeline_registry, oidc));
     }
-    let app = app.merge(health_router(ledger)).merge(crate::client_addr::probe_router()).layer(axum::middleware::from_fn(reject_cross_site_cookie_writes));
+    let app = app.merge(health_router(ledger)).merge(client_addr_probe_if_configured()).layer(axum::middleware::from_fn(reject_cross_site_cookie_writes));
     // #87 SEC87b-rl: optional per-IP flood cap on the unauthenticated DB-writers.
     // Off by default (no behavior change — the auth model + a default-on policy are
     // the maintainer decision this doesn't presume); set CT_CP_UNAUTH_WRITE_PER_MIN
@@ -9562,21 +9574,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_unauthenticated_writer_table_is_bounded_and_keeps_an_exhausted_source() {
-        let mut rl = unauth_write_limiter(2);
-        let hog: IpAddr = "198.51.100.1".parse().unwrap();
-        for _ in 0..3 {
-            rl.allow(&hog, 7);
-        }
-        assert!(rl.over_limit(&hog, 7));
-        for i in 0..(UNAUTH_WRITE_MAX_KEYS as u32 + 500) {
-            rl.allow(&IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)), 7);
-        }
-        assert!(rl.tracked_keys() <= UNAUTH_WRITE_MAX_KEYS, "{}", rl.tracked_keys());
-        assert!(rl.over_limit(&hog, 7), "a flood of fresh sources does not release one that is over its limit");
-    }
-
     #[tokio::test]
     async fn unauthenticated_writer_limit_counts_ipv6_per_64_and_survives_a_key_flood() {
         use axum::body::Body;
@@ -9588,7 +9585,7 @@ mod tests {
             app.clone().oneshot(req).await.unwrap().status()
         }
         assert_eq!(call(&app, "[2001:db8:7:1::1]:0").await, StatusCode::OK);
-        assert_eq!(call(&app, "[2001:db8:7:1:aaaa::2]:9").await, StatusCode::OK);
+        assert_eq!(call(&app, "[2001:db8:7:1:aaaa::2]:0").await, StatusCode::OK);
         assert_eq!(call(&app, "[2001:db8:7:1:bbbb::3]:0").await, StatusCode::TOO_MANY_REQUESTS, "one /64 is one source");
         assert_eq!(call(&app, "[2001:db8:7:2::1]:0").await, StatusCode::OK, "the next /64 is another");
         // A flood of distinct sources, more than the table holds, does not let the source that
@@ -9598,7 +9595,13 @@ mod tests {
             call(&app, &a).await;
         }
         assert_eq!(call(&app, "[2001:db8:7:1::9]:0").await, StatusCode::TOO_MANY_REQUESTS, "still limited");
-        assert_eq!(call(&app, "198.51.100.77:1").await, StatusCode::OK, "a fresh source is not refused");
+        assert_eq!(call(&app, "198.51.100.77:0").await, StatusCode::OK, "a fresh source is not refused");
+        // A request without a client address from the edge is counted as it always was: by the
+        // connection's own address (port != 0), no /64 masking, today's table.
+        assert_eq!(call(&app, "[2001:db8:9:1::1]:5000").await, StatusCode::OK);
+        assert_eq!(call(&app, "[2001:db8:9:1::2]:5001").await, StatusCode::OK, "another address, another count");
+        assert_eq!(call(&app, "[2001:db8:9:1::1]:5002").await, StatusCode::OK);
+        assert_eq!(call(&app, "[2001:db8:9:1::1]:5003").await, StatusCode::TOO_MANY_REQUESTS);
     }
 
     fn temp_db_path() -> String {
@@ -14805,6 +14808,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "a session signed with the real session key is accepted");
+    }
+
+    #[tokio::test]
+    async fn the_client_address_probe_is_a_404_unless_the_operator_asked_for_the_client_address() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        // No CT_CP_CLIENT_ADDR in the test environment: the route does not exist, as before.
+        let app = persistent_control_plane_router(":memory:", b"whsec_prod", b"test-session-key", OidcVerifierHandle::empty(), test_admin_identity(), None).unwrap();
+        let resp = app.oneshot(Request::get("/client-addr/probe").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

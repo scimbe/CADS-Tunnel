@@ -11435,7 +11435,15 @@ mod tests {
     fn ca_cert_for(host: &str) -> (tokio_rustls::TlsAcceptor, rustls::RootCertStore) {
         // The production builder (provider included), from PEM files as the operator supplies them.
         let c = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
-        let dir = std::env::temp_dir().join(format!("ca-front-door-{}-{}", std::process::id(), host));
+        // One directory per call: tests run in parallel, and the same host name is asked for by
+        // several of them.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ca-front-door-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            host
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("c.pem"), c.cert.pem()).unwrap();
         std::fs::write(dir.join("k.pem"), c.key_pair.serialize_pem()).unwrap();
@@ -11444,6 +11452,22 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(c.cert.der().clone()).unwrap();
         (acceptor, roots)
+    }
+
+    #[test]
+    fn test_certificates_for_the_same_host_can_be_made_in_parallel() {
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..10 {
+                        let _ = ca_cert_for("portal.test");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("no call trips over another's directory");
+        }
     }
 
     /// An upstream that keeps everything it is sent until the peer is done, then answers.

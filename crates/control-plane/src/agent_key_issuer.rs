@@ -109,16 +109,18 @@ pub const WAIT_FOR_EDGE_ENV: &str = "CT_CP_AGENT_BINDING_WAIT_FOR_EDGE";
 pub const BINDING_LIFETIME_SECS: u64 = 14 * 24 * 3600;
 
 /// Enrolment requests per source address per minute (challenge + bind, so half as many
-/// enrolments). Sized for one university network behind one address: a few hundred agents that
-/// enrol in the same minute, two calls each, with retries -- 500 x 2 x 1.5. A source has to
-/// be a lot below this to be noise and a lot above it to be a flood; the per-token and
-/// per-key limits below are what protect a tunnel, this one bounds the work one source can
-/// make the control plane do. (Until the edge handed the client's address over, the whole
-/// internet shared one bucket of 300.)
-const PER_IP_PER_MIN: u32 = 1500;
-/// Distinct source keys the per-address limiter tracks (memory bound); a source over its limit is
-/// never evicted for a fresh one.
-const PER_IP_KEYS: usize = 16384;
+/// enrolments), for a request that did not come with a client address from the edge: counted by
+/// its connection's address, which behind the edge is the edge's -- the limit it always had.
+const PER_IP_PER_MIN: u32 = 300;
+/// The same limit for a client address the edge handed over (`CT_CP_CLIENT_ADDR`), per IPv4
+/// address and IPv6 /64 (a /48 gets 16 times as much). Sized for one university network behind
+/// one address: a few hundred agents that enrol in the same minute, two calls each, with retries
+/// -- 500 x 2 x 1.5. A source has to be a lot below this to be noise and a lot above it to be a
+/// flood; the per-token and per-key limits below are what protect a tunnel, this one bounds the
+/// work one source can make the control plane do.
+const PER_CLIENT_PER_MIN: u32 = 1500;
+/// Distinct client addresses the framed budget tracks (memory bound).
+const PER_CLIENT_KEYS: usize = 16384;
 /// Requests per token hash per minute that do not authenticate as the owner (see the module doc).
 const PER_TOKEN_PER_MIN: u32 = 20;
 /// Requests per `(token, key)` per minute: far above any agent's renewals.
@@ -261,6 +263,7 @@ struct IssuerState {
     tunnels: Arc<SqliteTunnelStore>,
     audit: Option<Arc<SqliteAuditLog>>,
     per_ip: Arc<Mutex<KeyedRateLimiter<IpAddr>>>,
+    per_client: Arc<Mutex<crate::client_addr::ClientBudget>>,
     per_token: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
     per_key: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
     wrong_code: Arc<Mutex<KeyedRateLimiter<[u8; 32]>>>,
@@ -311,27 +314,28 @@ pub fn agent_key_router(issuer: Arc<AgentKeyIssuer>, tunnels: Arc<SqliteTunnelSt
             issuer,
             tunnels,
             audit,
-            per_ip: Arc::new(Mutex::new(per_ip_limiter())),
+            per_ip: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_IP_PER_MIN, LIMITER_KEYS))),
+            per_client: Arc::new(Mutex::new(crate::client_addr::ClientBudget::new(PER_CLIENT_PER_MIN, PER_CLIENT_KEYS))),
             per_token: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_TOKEN_PER_MIN, LIMITER_KEYS))),
             per_key: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(PER_KEY_PER_MIN, LIMITER_KEYS))),
             wrong_code: Arc::new(Mutex::new(KeyedRateLimiter::with_max_tracked_keys(WRONG_CODE_PER_MIN, LIMITER_KEYS))),
         })
 }
 
-/// The per-source table: bounded, and a source that is over its budget is never evicted for a
-/// fresh one (a flood of fresh addresses cannot release it).
-fn per_ip_limiter() -> KeyedRateLimiter<IpAddr> {
-    KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(PER_IP_PER_MIN, PER_IP_KEYS)
-}
-
-/// The source address is the client's when the edge handed it over (a frame the control plane
-/// verified, `crate::client_addr`), else the connection's own peer: the edge in front of the
-/// control plane is a byte pipe, and a header would be the client's to write. IPv6 is counted
-/// per /64. When no address is known at all the request is counted in one shared bucket --
+/// A client address the edge handed over (a frame the control plane verified,
+/// `crate::client_addr`) is counted per client, IPv6 per /64, against [`PER_CLIENT_PER_MIN`]. Any
+/// other request is counted by its connection's address against [`PER_IP_PER_MIN`], as it always
+/// was: the edge in front of the control plane is a byte pipe, and a header would be the client's
+/// to write. When no address is known at all the request is counted in one shared bucket --
 /// never skipped.
 fn ip_allowed(st: &IssuerState, peer: Option<ConnectInfo<SocketAddr>>) -> bool {
-    let ip = crate::client_addr::limiter_ip(peer).unwrap_or(IpAddr::from([0u8; 4]));
-    st.per_ip.lock_safe().allow(&ip, minute_window())
+    match peer {
+        Some(ConnectInfo(addr)) if crate::client_addr::came_in_a_frame(addr) => {
+            st.per_client.lock_safe().allow(ct_common::client_addr::limiter_key(addr.ip()), minute_window())
+        }
+        Some(ConnectInfo(addr)) => st.per_ip.lock_safe().allow(&addr.ip(), minute_window()),
+        None => st.per_ip.lock_safe().allow(&IpAddr::from([0u8; 4]), minute_window()),
+    }
 }
 
 fn key_bucket(th: &[u8; 32], pubkey: &[u8; 32]) -> [u8; 32] {
@@ -1532,21 +1536,6 @@ mod tests {
         assert!(limited);
     }
 
-    #[test]
-    fn the_per_source_table_is_bounded_and_keeps_an_exhausted_source() {
-        let mut rl = per_ip_limiter();
-        let hog: IpAddr = "198.51.100.1".parse().unwrap();
-        for _ in 0..=PER_IP_PER_MIN {
-            rl.allow(&hog, 7);
-        }
-        assert!(rl.over_limit(&hog, 7));
-        for i in 0..(PER_IP_KEYS as u32 + 500) {
-            rl.allow(&IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)), 7);
-        }
-        assert!(rl.tracked_keys() <= PER_IP_KEYS, "{}", rl.tracked_keys());
-        assert!(rl.over_limit(&hog, 7), "a flood of fresh sources does not release one that is over budget");
-    }
-
     async fn challenge_from(app: &Router, from: &str) -> StatusCode {
         let mut req = Request::get("/agent-key/challenge").body(Body::empty()).unwrap();
         req.extensions_mut().insert(ConnectInfo(from.parse::<SocketAddr>().unwrap()));
@@ -1559,7 +1548,7 @@ mod tests {
         // the key, one address that floods is limited and its neighbour is not.
         let r = rig();
         let mut limited = false;
-        for _ in 0..(PER_IP_PER_MIN + 5) {
+        for _ in 0..(PER_CLIENT_PER_MIN + 5) {
             limited |= challenge_from(&r.app, "203.0.113.5:0").await == StatusCode::TOO_MANY_REQUESTS;
         }
         assert!(limited, "the flooding address is refused past its budget");
@@ -1567,13 +1556,34 @@ mod tests {
         assert_eq!(challenge_from(&r.app, "203.0.113.6:0").await, StatusCode::OK, "another address has its own");
         // IPv6 is counted per /64: every address of the flooding subscriber's block is that
         // subscriber; the next block is someone else.
-        for _ in 0..(PER_IP_PER_MIN + 5) {
+        for _ in 0..(PER_CLIENT_PER_MIN + 5) {
             challenge_from(&r.app, "[2001:db8:1:2::1]:0").await;
         }
         assert_eq!(challenge_from(&r.app, "[2001:db8:1:2:ffff::7]:0").await, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(challenge_from(&r.app, "[2001:db8:1:3::1]:0").await, StatusCode::OK);
         // An IPv4-mapped spelling is the same address.
         assert_eq!(challenge_from(&r.app, "[::ffff:203.0.113.5]:0").await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_client_address_keeps_the_limit_it_always_had() {
+        // Feature off, or a request that did not come with a frame: counted by the connection's
+        // address against 300 a minute, whatever the size of the budget for client addresses.
+        let r = rig();
+        let mut first_limited = None;
+        for i in 0..(PER_IP_PER_MIN + 5) {
+            if challenge_from(&r.app, "203.0.113.5:44000").await == StatusCode::TOO_MANY_REQUESTS && first_limited.is_none() {
+                first_limited = Some(i);
+            }
+        }
+        assert_eq!(first_limited, Some(PER_IP_PER_MIN), "the 301st request is the first refused");
+        // The edge's address is not a client's: a client behind it still has its own budget.
+        assert_eq!(challenge_from(&r.app, "203.0.113.5:0").await, StatusCode::OK);
+        // And IPv6 is not masked for it: another address in the same /64 has its own count.
+        for _ in 0..(PER_IP_PER_MIN + 5) {
+            challenge_from(&r.app, "[2001:db8:1:2::1]:44000").await;
+        }
+        assert_eq!(challenge_from(&r.app, "[2001:db8:1:2::2]:44000").await, StatusCode::OK, "counted as it always was");
     }
 
     #[tokio::test]

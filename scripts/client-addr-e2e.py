@@ -137,7 +137,7 @@ class Rig:
 
     # ---- clients -------------------------------------------------------------------------
 
-    def request(self, src, method, path, headers=None, body=b"", pre=b"", via_edge=True):
+    def request(self, src, method, path, headers=None, body=b"", pre=b"", via_edge=True, sni=HOST):
         """One HTTP/1.1 request, `Connection: close`, from source address `src`.
         Returns (status, body). Status 0 means the connection failed."""
         raw = socket.socket()
@@ -149,13 +149,13 @@ class Rig:
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-                s = ctx.wrap_socket(raw, server_hostname=HOST)
+                s = ctx.wrap_socket(raw, server_hostname=sni)
             else:
                 raw.connect(("127.0.0.1", self.cp_port))
                 s = raw
             hs = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
             req = (
-                f"{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nContent-Length: {len(body)}\r\n{hs}\r\n"
+                f"{method} {path} HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\nContent-Length: {len(body)}\r\n{hs}\r\n"
             ).encode() + body
             s.sendall(pre + req)
             data = b""
@@ -245,10 +245,10 @@ def serving(rig):
     return s == 200
 
 
-def make_certs(work):
+def make_certs(work, host=HOST, name="portal"):
     subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", os.path.join(work, "portal.key"),
-         "-out", os.path.join(work, "portal.pem"), "-days", "2", "-subj", f"/CN={HOST}", "-addext", f"subjectAltName=DNS:{HOST}"],
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", os.path.join(work, f"{name}.key"),
+         "-out", os.path.join(work, f"{name}.pem"), "-days", "2", "-subj", f"/CN={host}", "-addext", f"subjectAltName=DNS:{host}"],
         check=True, capture_output=True,
     )
 
@@ -353,6 +353,126 @@ def wrap_gate(work_root, cp_bin):
         rig.stop()
 
 
+class Recorder:
+    """A stand-in upstream (an identity provider, a MASQUE proxy) that keeps the first bytes it is sent."""
+
+    def __init__(self):
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(16)
+        self.port = self.srv.getsockname()[1]
+        self.first = []
+        import threading
+
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            c.settimeout(3)
+            data = b""
+            try:
+                while b"\r\n\r\n" not in data:
+                    d = c.recv(4096)
+                    if not d:
+                        break
+                    data += d
+                self.first.append(data[:32])
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            except OSError:
+                pass
+            c.close()
+
+    def close(self):
+        self.srv.close()
+
+
+def rss_kb(pid):
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    return 0
+
+
+SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
+
+
+def neighbours(work_root, edge_bin, cp_bin):
+    """The control plane's host is not the only one the front door serves: an identity provider and a
+    MASQUE proxy next to it must never be sent the client's address; HTTP/2 offered by a client must
+    not reach the control plane; and a long churn of client addresses must not grow either process."""
+    work = tempfile.mkdtemp(prefix="ca-e2e-", dir=work_root)
+    make_certs(work)
+    make_certs(work, "auth.test", "auth")
+    make_certs(work, "masque.test", "masque")
+    idp, masque = Recorder(), Recorder()
+    extra = {
+        "CT_EDGE_CLIENT_ADDR_TO_CP": "proxy-v2",
+        "CT_EDGE_AUTH_HOST": "auth.test", "CT_EDGE_AUTH_ADDR": f"127.0.0.1:{idp.port}",
+        "CT_EDGE_AUTH_CERT": os.path.join(work, "auth.pem"), "CT_EDGE_AUTH_KEY": os.path.join(work, "auth.key"),
+        "CT_EDGE_MASQUE_HOST": "masque.test", "CT_EDGE_MASQUE_ADDR": f"127.0.0.1:{masque.port}",
+        "CT_EDGE_MASQUE_CERT": os.path.join(work, "masque.pem"), "CT_EDGE_MASQUE_KEY": os.path.join(work, "masque.key"),
+    }
+    rig = Rig(work, edge_bin, cp_bin, extra, {"CT_CP_CLIENT_ADDR": "proxy-v2"})
+    try:
+        rig.start_cp()
+        rig.start_edge()
+        # the front door reaches all three hosts; only the control plane's gets the frame
+        s, body = rig.request("127.0.0.2", "GET", "/client-addr/probe")
+        check("next to an IdP and a MASQUE route: the control plane host still sees the client", s == 200 and b"seen=127.0.0.2" in body, f"{s} {body!r}")
+        for name, rec, sni in (("identity provider", idp, "auth.test"), ("MASQUE", masque, "masque.test")):
+            s, body = rig.request("127.0.0.2", "GET", "/realms/x", sni=sni)
+            first = rec.first[-1] if rec.first else b""
+            check(f"the {name} host is served", s == 200 and body == b"ok", f"{s} {body!r}")
+            check(f"the {name} upstream's first bytes are the request, never a frame", first.startswith(b"GET /") and SIGNATURE[:8] not in first, repr(first))
+            check(f"the {name} upstream is not sent the client's address", b"\x7f\x00\x00\x02" not in first and b"127.0.0.2" not in first, repr(first))
+        # HTTP/2: not offered by the edge's front door, so a client falls back to HTTP/1.1 and the
+        # control plane (HTTP/1 only) still serves it, with the client's address
+        if shutil.which("curl"):
+            out = subprocess.run(
+                ["curl", "-sk", "--http2", "--interface", "127.0.0.2", "--resolve", f"{HOST}:{rig.fd_port}:127.0.0.1",
+                 f"https://{HOST}:{rig.fd_port}/client-addr/probe", "-w", "\n%{http_version}"],
+                capture_output=True, timeout=30,
+            ).stdout.decode()
+            check("a client that offers HTTP/2 is served over HTTP/1.1 with its address", out.strip().endswith("1.1") and "seen=127.0.0.2" in out, out[-200:])
+        else:
+            print("SKIP http/2 check: no curl")
+        # sustained load from many addresses: memory stays flat, limits still right
+        import threading
+
+        cp_pid, edge_pid = rig.cp.p.pid, rig.edge.p.pid
+        before = (rss_kb(cp_pid), rss_kb(edge_pid))
+        N, THREADS = 24000, 12
+        done = [0] * THREADS
+
+        def churn(t):
+            for i in range(t, N, THREADS):
+                src = f"127.{1 + (i >> 16) % 250}.{(i >> 8) & 255}.{i & 255}"
+                rig.request(src, "POST", "/accounts/open", body=b"{}")
+                done[t] += 1
+
+        started = time.time()
+        ts = [threading.Thread(target=churn, args=(t,)) for t in range(THREADS)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        after = (rss_kb(cp_pid), rss_kb(edge_pid))
+        grew = (after[0] - before[0]) // 1024, (after[1] - before[1]) // 1024
+        print(f"     {sum(done)} requests from {N} addresses in {time.time() - started:.0f}s; RSS growth cp {grew[0]} MB, edge {grew[1]} MB")
+        check("memory under sustained load from many addresses: control plane grows by under 64 MB", grew[0] < 64, f"{grew}")
+        check("memory under sustained load from many addresses: edge grows by under 64 MB", grew[1] < 64, f"{grew}")
+        wait_for_window()
+        a_lim, b_lim, sa, sb = isolated(rig, "127.0.0.2", "127.0.0.3")
+        check("after the churn: an exhausted address is limited and another is served", a_lim and not b_lim, f"{sa} {sb}")
+    finally:
+        rig.stop()
+        idp.close()
+        masque.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--new", required=True)
@@ -385,6 +505,7 @@ def main():
             r = row(label, work_root, eb, cb, ee, ce, iso)
             r[0].stop()
 
+        neighbours(work_root, NE, NC)
         edge_first("edge first, then a base cp", work_root, NE, BC, ON_E, {}, False)
         edge_first("edge first, then a new cp (on)", work_root, NE, NC, ON_E, ON_C, True)
 
@@ -486,6 +607,15 @@ def main():
         rig.start_edge()
         a_lim, b_lim, sa, sb = isolated(rig)
         check("rollback: new+new isolates", a_lim and not b_lim, f"{sa} {sb}")
+        # a restart of the same control plane while requests keep coming (connections reset or
+        # refused for a moment) is not "cannot read the frame": the edge keeps sending
+        rig.stop_cp()
+        errs = [rig.request("127.0.0.2", "GET", "/healthz")[0] for _ in range(5)]
+        rig.start_cp()
+        time.sleep(12)  # past a probe interval, with the control plane back
+        a_lim, b_lim, sa, sb = isolated(rig)
+        el = rig.edge.log()
+        check("restart under load: the edge did not switch the feature off", "SUSPENDED" not in el and a_lim and not b_lim, f"{sa} {sb} {el[-400:]}")
         rig.stop_cp()
         rig.start_cp(bin_=BC, extra={})  # the base build, same database
         # No wait for the edge's 10 s probe: the first 400 (or a close without an answer) makes it
@@ -520,14 +650,15 @@ def main():
     return 0
 
 
-def frame_for(ip, key):
-    """A PROXY v2 frame for `ip` with a MAC under `key` -- written here independently of the Rust
-    code, so the two are compared rather than one trusted."""
+def frame_for(ip, token):
+    """A PROXY v2 frame for `ip`, its MAC under the key derived from the admin `token` -- written
+    here independently of the Rust code, so the two are compared rather than one trusted."""
     import hashlib
     import hmac
     import struct
 
     octets = bytes(int(x) for x in ip.split("."))
+    key = hmac.new(token, b"ct-client-addr/1 frame key", hashlib.sha256).digest()
     mac = hmac.new(key, b"ct-client-addr/1\x00" + b"\x04" + octets, hashlib.sha256).digest()
     body = octets + bytes(8) + b"\xe1" + struct.pack(">H", 32) + mac
     return b"\r\n\r\n\x00\r\nQUIT\n" + b"\x21\x11" + struct.pack(">H", len(body)) + body

@@ -503,10 +503,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // when on, the accept loop reads the PROXY v2 frame the edge writes first; when off, the
     // serve below is the one this process always had.
     let serve_fut: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>> = match client_addr {
-        ct_control_plane::client_addr::Setup::On { keys } => Box::pin(ct_control_plane::client_addr::serve(
+        ct_control_plane::client_addr::Setup::On { .. } => Box::pin(ct_control_plane::client_addr::serve(
             listener,
             app,
-            keys,
+            // `Setup::On` exists only with a valid current token; the previous one is looked up at
+            // every connection, as the other places that verify the admin token do.
+            ct_control_plane::client_addr::KeySource::following_rotation(
+                ct_control_plane::service::edge_admin_token_from_env().ok().flatten().unwrap_or([0u8; 32]),
+            ),
             async move {
                 shutdown_signal().await;
                 let _ = shutdown_tx.send(true);

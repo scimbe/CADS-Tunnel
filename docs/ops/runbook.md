@@ -489,10 +489,31 @@ request, so every per-address limit in it (`CT_CP_UNAUTH_WRITE_PER_MIN`, the age
 enrolment limit) is one bucket for the whole internet and one client
 can lock out all others. With the two switches below the edge writes the client's source address
 as one PROXY protocol v2 frame at the start of its connection to the control plane, authenticated
-with the admin token the two already share (`CT_EDGE_ADMIN_TOKEN` = `CT_CP_EDGE_ADMIN_TOKEN`).
+with a key derived from the admin token the two already share (`CT_EDGE_ADMIN_TOKEN` =
+`CT_CP_EDGE_ADMIN_TOKEN`; the MAC key is the HMAC of a label of its own under that token, never the
+token itself). The control plane follows a token rotation as its other verifiers do: the current
+token and the previous one it holds are both accepted, looked up at every connection, so a
+rotation needs no restart of the frame reader. The edge, like all its settings, reads its token at start.
 Nothing else changes on the hop: keep-alive, WebSocket upgrades, long polls and the idle timeout
 are untouched. A client cannot write the frame (the edge writes it first) and a header it sends
 (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) is not read as an address anywhere.
+
+**What the frame protects against, and what it does not.** The MAC keeps out everything that cannot
+read the edge → control-plane hop: a client, a sibling container that merely reaches the port,
+loopback. The hop is plain HTTP and the edge's other calls on it carry the admin token as a bearer, so
+whoever *can* read it (root on that host or node, a workload with raw-socket rights in that network
+namespace, whoever runs the network in between) reads the token, derives the key and can write frames
+for any address, not just replay one it saw. Time or connection binding would not change that. The
+damage is bounded because the address is only a rate-limit key: such a party can spend another
+address's budget or hide among many; it reaches no account and no tunnel. If that party is in your
+threat model, carry the hop over TLS or an overlay -- that protects the token too.
+
+**Off means off in the control plane too.** Without `CT_CP_CLIENT_ADDR`, `GET /client-addr/probe` is a
+404, and every per-address limit counts the connection's address, at the limit it always had (300 a
+minute for `/agent-key/*`). The larger limits apply only to client addresses that arrived in a verified
+frame: 1500 a minute per IPv4 address or IPv6 /64, and 16 times that per IPv6 /48 (a /48 holds
+65,536 /64s), in bounded tables; when a table is full of sources over their limit, new sources share
+one counted bucket rather than pass uncounted.
 
 **Only** the Portal host and the admin console host get it. Never the Keycloak host, the MASQUE
 proxy, a tunnel origin, a mesh-relay peer or the relay gate.
@@ -514,9 +535,13 @@ It writes frames only while the last answer was the one in the frame: not before
 not while the control plane is unreachable at start. An older control plane, a
 rolled-back one, one with the feature off and one with another secret all fail the probe; the edge
 then logs `SUSPENDED` and connects exactly as before, and logs `RESUMED` when the probe passes
-again. When a control plane is replaced by one that cannot read the frame, the first connection
-that gets a `400` (or is closed without an answer) makes the edge probe at once (at most once a
-second), so only the requests already in flight fail with `400`, not ten seconds of them.
+again. Only an *answer* counts: `400`/`404`, or a `200` that does not carry the address, means "answers
+but does not understand". No answer at all (refused, reset, silent close, a `5xx`/`429`) is not
+evidence about the frame -- a control plane restarting under load looks exactly like that -- so the
+edge keeps the last known state and says so once a minute (`no answer to the probe ... keeping the
+last known state`); a restart never switches the feature off. When a control plane is replaced by one
+that cannot read the frame, the first connection that gets a `400` makes the edge probe at once (at
+most once a second), so only the requests already in flight fail with `400`, not ten seconds of them.
 
 **Who sends through the front door.** Agents reach the control plane at its public name
 (`CT_AGENT_CP_URL=https://<zone>`), so their `/agent-key/*` and `/topology/v2/*` requests come
@@ -535,7 +560,7 @@ at zero means the edge does not send frames.
 
 | situation | result |
 |---|---|
-| frame, but the control plane is older / off | probe fails, edge `SUSPENDED`, plain, one bucket as before |
+| frame, but the control plane is older / off | probe is answered with 400/404, edge `SUSPENDED`, plain, one bucket as before |
 | different admin tokens | probe sees the edge's address, edge `SUSPENDED`; on the control plane `client_addr_ignored` counts and one line a minute says so |
 | control plane on, edge off or suspended | connections without a frame are served with the connection's address, as before |
 | direct port on loopback, the edge's own calls | no frame, served as before |

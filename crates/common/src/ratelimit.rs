@@ -32,7 +32,15 @@ pub struct KeyedRateLimiter<K> {
     /// Opt-in (see [`Self::with_max_tracked_keys_protecting_penalised`]): at capacity, never
     /// evict an entry that is over its limit in favour of a fresh key.
     protect_penalised: bool,
+    /// Protecting mode only: when the table is full of keys that are all over their limit, every
+    /// further new key shares this one counted bucket (window, count) instead of passing free.
+    overflow: (u64, u32),
 }
+
+/// Protecting mode: how many over-limit entries one admission looks past before it gives up
+/// looking for something to evict. A constant, so the cost of an admission does not depend on
+/// the size of the table (or on how many entries a flood has pushed over their limit).
+const EVICTION_PROBES: usize = 8;
 
 impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
     pub fn new(max_per_window: u32) -> Self {
@@ -43,6 +51,7 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
             max_tracked_keys: None,
             insertion_order: VecDeque::new(),
             protect_penalised: false,
+            overflow: (0, 0),
         }
     }
 
@@ -58,6 +67,7 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
             max_tracked_keys: Some(max_tracked_keys),
             insertion_order: VecDeque::new(),
             protect_penalised: false,
+            overflow: (0, 0),
         }
     }
 
@@ -66,9 +76,11 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
     /// an attacker push a penalised key out with `max_tracked_keys` fresh ones and start over.
     /// Here, at capacity, the oldest entry that is **not** over its limit is evicted; an
     /// over-limit entry is never evicted for a fresh key. If every tracked entry is over its
-    /// limit the fresh key is not tracked for the rest of the window and stays allowed:
-    /// refusing every unknown source at that point would let whoever holds enough addresses
-    /// (one IPv6 /48 has 65536 /64s) lock everybody else out. Only meaningful with a window
+    /// limit (or the oldest few are, see `EVICTION_PROBES`) the fresh key is not tracked, and
+    /// shares one counted overflow bucket with every other such key for the rest of the window.
+    /// Refusing every unknown source at that point would let whoever holds enough addresses (one
+    /// IPv6 /48 has 65536 /64s) lock everybody else out; letting them through uncounted would
+    /// make the table a way around the limit. Only meaningful with a window
     /// index that advances (a penalised entry then expires with its window).
     pub fn with_max_tracked_keys_protecting_penalised(max_per_window: u32, max_tracked_keys: usize) -> Self {
         let mut l = Self::with_max_tracked_keys(max_per_window, max_tracked_keys);
@@ -112,14 +124,20 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
         if !self.counters.contains_key(key) {
             if let Some(cap) = self.max_tracked_keys {
                 if self.counters.len() >= cap && self.protect_penalised {
-                    // Evict the oldest entry that is not over its limit; keep the others (and
-                    // their order). Scan is bounded by the table size.
-                    let mut kept: Vec<K> = Vec::new();
+                    // Evict the oldest entry that is not over its limit, looking past at most
+                    // EVICTION_PROBES over-limit ones (they are kept, moved to the back). Entries
+                    // already gone (window sweep) are dropped on the way; each is dropped once,
+                    // so that is amortised O(1).
+                    let mut probes = 0;
                     let mut evicted = false;
-                    while let Some(oldest) = self.insertion_order.pop_front() {
+                    while probes < EVICTION_PROBES {
+                        let Some(oldest) = self.insertion_order.pop_front() else { break };
                         match self.counters.get(&oldest) {
-                            None => continue, // already gone (window sweep)
-                            Some((w, c)) if *w == window && *c >= self.max_per_window => kept.push(oldest),
+                            None => continue,
+                            Some((w, c)) if *w == window && *c >= self.max_per_window => {
+                                self.insertion_order.push_back(oldest);
+                                probes += 1;
+                            }
                             Some(_) => {
                                 self.counters.remove(&oldest);
                                 evicted = true;
@@ -127,11 +145,19 @@ impl<K: Eq + Hash + Clone> KeyedRateLimiter<K> {
                             }
                         }
                     }
-                    for k in kept.into_iter().rev() {
-                        self.insertion_order.push_front(k);
-                    }
                     if !evicted {
-                        // Every tracked key is penalised: keep them all, do not track this one.
+                        // Nothing evictable within reach (typically: every tracked key is over its
+                        // limit). The new key is not tracked, but it is not free either: all such
+                        // keys share one bucket with the same limit, so a flood of addresses
+                        // cannot be a flood of free requests, and a full table cannot be used to
+                        // refuse more than that one bucket's worth.
+                        if self.overflow.0 != window {
+                            self.overflow = (window, 0);
+                        }
+                        if self.overflow.1 >= self.max_per_window {
+                            return false;
+                        }
+                        self.overflow.1 += 1;
                         return true;
                     }
                 } else if self.counters.len() >= cap {
@@ -211,6 +237,43 @@ mod tests {
     }
 
     #[test]
+    fn a_table_full_of_penalised_keys_counts_new_keys_in_one_shared_bucket() {
+        // Limit 3, room for 4 keys, all four over their limit: a flood of new keys used to pass
+        // free (300 of 300). They share one bucket with the same limit now.
+        let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(3, 4);
+        for k in 0..4u32 {
+            for _ in 0..4 {
+                let _ = rl.allow(&k, 9);
+            }
+            assert!(rl.over_limit(&k, 9));
+        }
+        let passed = (100..400u32).filter(|k| rl.allow(k, 9)).count();
+        assert_eq!(passed, 3, "300 new keys: only the overflow bucket's 3 pass");
+        assert!(rl.tracked_keys() <= 4);
+        for k in 0..4u32 {
+            assert!(rl.over_limit(&k, 9), "the penalised keys are still penalised");
+        }
+        // The next window starts clean for the bucket and the keys alike.
+        assert!(rl.allow(&1000, 10));
+    }
+
+    #[test]
+    fn the_cost_of_an_admission_does_not_grow_with_the_table() {
+        // 16384 keys, all over their limit, then a burst of new keys: each admission used to scan
+        // the whole table under the caller's mutex.
+        let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(1, 16384);
+        for k in 0..16384u32 {
+            let _ = rl.allow(&k, 9);
+            let _ = rl.allow(&k, 9);
+        }
+        let t = std::time::Instant::now();
+        for k in 20000..25000u32 {
+            let _ = rl.allow(&k, 9);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "5000 admissions took {:?}", t.elapsed());
+    }
+
+    #[test]
     fn plain_fifo_limiter_keeps_its_behaviour() {
         let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys(1, 4);
         assert!(rl.allow(&0, 5));
@@ -222,14 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn a_table_full_of_penalised_keys_keeps_them_and_does_not_lock_out_everybody_else() {
+    fn a_table_full_of_penalised_keys_keeps_them_and_refuses_no_more_than_the_overflow_bucket() {
         let mut rl: KeyedRateLimiter<u32> = KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(1, 3);
         for k in 0..3u32 {
             let _ = rl.allow(&k, 7); // each now at its limit
         }
-        for k in 50..90u32 {
-            assert!(rl.allow(&k, 7), "a fresh source is served");
-            assert!(!rl.over_limit(&k, 7) && !rl.over_limit(&1000, 7), "and nobody unknown is penalised");
+        // Fresh sources are not tracked and not penalised; together they have one bucket.
+        assert!(rl.allow(&50, 7), "the overflow bucket's one request");
+        for k in 51..90u32 {
+            assert!(!rl.allow(&k, 7), "the bucket is used up");
+            assert!(!rl.over_limit(&k, 7), "but nobody unknown is penalised by name");
         }
         for k in 0..3u32 {
             assert!(rl.over_limit(&k, 7), "the penalised keys stay penalised");

@@ -71,6 +71,89 @@ pub fn limiter_ip(peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
     peer.map(|ConnectInfo(a)| ct_common::client_addr::limiter_key(a.ip()))
 }
 
+/// Where the connection loop gets the frame keys it verifies against, asked for at every
+/// connection (not once at start), as the other verification sites ask for the previous admin
+/// token each time they use it.
+#[derive(Clone)]
+pub struct KeySource(Arc<dyn Fn() -> Vec<[u8; 32]> + Send + Sync>);
+
+impl KeySource {
+    pub fn new(f: impl Fn() -> Vec<[u8; 32]> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// The current admin token's frame key, plus the previous token's while a rotation has one
+    /// installed (`key_rotation`), looked up when a connection arrives.
+    pub fn following_rotation(current_token: [u8; 32]) -> Self {
+        let current = ct_common::client_addr::frame_key(&current_token);
+        Self::new(move || {
+            let mut keys = vec![current];
+            if let Some(prev) = crate::key_rotation::previous_admin_token_copy() {
+                keys.push(ct_common::client_addr::frame_key(&prev));
+            }
+            keys
+        })
+    }
+
+    fn keys(&self) -> Vec<[u8; 32]> {
+        (self.0)()
+    }
+}
+
+impl From<Vec<[u8; 32]>> for KeySource {
+    fn from(keys: Vec<[u8; 32]>) -> Self {
+        Self::new(move || keys.clone())
+    }
+}
+
+// ---- budgets for client addresses ----------------------------------------------------------
+
+/// A /48 holds 65,536 /64s: counted per /64 alone, one site would have 65,536 budgets. The /48
+/// gets this many times one address's limit.
+pub const SITE_FACTOR: u32 = 16;
+
+/// The per-address budget for **client addresses the edge handed over** (and only those: a
+/// request without a frame keeps the limiter it always had, at the limit it always had, keyed by
+/// the connection's address -- see the callers). Counted per IPv4 address and per IPv6 /64, and
+/// for IPv6 also per /48 at [`SITE_FACTOR`] times the limit. Bounded tables; a source over its
+/// limit is never evicted for a fresh one, and when no room can be made fresh sources share one
+/// counted overflow bucket (see `KeyedRateLimiter`), so neither memory nor the cost of a call
+/// grows with the number of addresses presented.
+pub struct ClientBudget {
+    per_addr: ct_common::ratelimit::KeyedRateLimiter<IpAddr>,
+    per_site: ct_common::ratelimit::KeyedRateLimiter<IpAddr>,
+}
+
+impl ClientBudget {
+    pub fn new(per_addr: u32, keys: usize) -> Self {
+        use ct_common::ratelimit::KeyedRateLimiter;
+        Self {
+            per_addr: KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(per_addr, keys),
+            per_site: KeyedRateLimiter::with_max_tracked_keys_protecting_penalised(per_addr.saturating_mul(SITE_FACTOR), keys),
+        }
+    }
+
+    /// `ip` as [`ct_common::client_addr::limiter_key`] gives it (IPv4-mapped unmapped, IPv6 /64).
+    pub fn allow(&mut self, ip: IpAddr, window: u64) -> bool {
+        if !self.per_addr.allow(&ip, window) {
+            return false;
+        }
+        match ip {
+            // Only requests the /64 was allowed count against its /48.
+            IpAddr::V6(a) => {
+                let mut o = a.octets();
+                o[6..].fill(0);
+                self.per_site.allow(&IpAddr::V6(o.into()), window)
+            }
+            IpAddr::V4(_) => true,
+        }
+    }
+
+    pub fn tracked_keys(&self) -> usize {
+        self.per_addr.tracked_keys() + self.per_site.tracked_keys()
+    }
+}
+
 // ---- configuration -------------------------------------------------------------------------
 
 /// What `CT_CP_CLIENT_ADDR` asks for, given the secrets the process holds.
@@ -78,7 +161,7 @@ pub fn limiter_ip(peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
 pub enum Setup {
     /// Serve as before.
     Off { why: String },
-    /// Accept frames authenticated under these keys (current first).
+    /// Accept frames authenticated under these frame keys (derived from the token, current first).
     On { keys: Vec<[u8; 32]> },
 }
 
@@ -106,7 +189,7 @@ pub fn setup(value: Option<&str>, token: Option<[u8; 32]>, previous: Option<[u8;
             Setup::Off { why: "default; set CT_CP_CLIENT_ADDR=proxy-v2 to enable".to_string() }
         }
         Some("1") | Some("on") | Some("true") | Some("proxy-v2") => match token {
-            Some(t) => Setup::On { keys: std::iter::once(t).chain(previous).collect() },
+            Some(t) => Setup::On { keys: std::iter::once(t).chain(previous).map(|k| ct_common::client_addr::frame_key(&k)).collect() },
             None => Setup::Off {
                 why: "CT_CP_CLIENT_ADDR is set but CT_CP_EDGE_ADMIN_TOKEN is not: frames cannot be authenticated, so none is accepted".to_string(),
             },
@@ -343,12 +426,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 /// Serve `app` on `listener` the way `axum::serve(..).with_graceful_shutdown(shutdown)` does
 /// (HTTP/1.1 with upgrades, a graceful drain when `shutdown` completes), with each
 /// connection's preamble read first. Returns once every connection has finished.
-pub async fn serve<F>(listener: tokio::net::TcpListener, app: Router, keys: Vec<[u8; 32]>, shutdown: F) -> std::io::Result<()>
+pub async fn serve<F>(listener: tokio::net::TcpListener, app: Router, keys: impl Into<KeySource>, shutdown: F) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     MODE_ON.store(1, Ordering::Relaxed);
-    let keys = Arc::new(keys);
+    let keys: KeySource = keys.into();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
@@ -372,8 +455,8 @@ where
     Ok(())
 }
 
-async fn serve_connection(mut stream: TcpStream, peer: SocketAddr, app: Router, keys: Arc<Vec<[u8; 32]>>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let (client, consumed) = match read_preamble(&mut stream, &keys).await {
+async fn serve_connection(mut stream: TcpStream, peer: SocketAddr, app: Router, keys: KeySource, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let (client, consumed) = match read_preamble(&mut stream, &keys.keys()).await {
         Preamble::Plain { consumed } => {
             PLAIN.fetch_add(1, Ordering::Relaxed);
             (peer, consumed)
@@ -528,6 +611,51 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_all(&V2_SIGNATURE[..5]).await.unwrap();
         assert_eq!(read_preamble_within(&mut b, &[KEY], Duration::from_millis(50)).await, Preamble::Close);
+    }
+
+    #[test]
+    fn the_client_budget_is_bounded_and_a_full_table_does_not_let_new_sources_through_free() {
+        let mut b = ClientBudget::new(3, 4);
+        // Four sources over their limit fill the table.
+        for i in 0..4u8 {
+            let ip: IpAddr = format!("198.51.100.{}", 10 + i).parse().unwrap();
+            for _ in 0..5 {
+                b.allow(ip, 9);
+            }
+        }
+        let passed = (0..300u32).filter(|i| b.allow(IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i)), 9)).count();
+        assert!(passed <= 3, "{passed} of 300 new sources passed a full table");
+        assert!(b.tracked_keys() <= 8, "{}", b.tracked_keys());
+    }
+
+    #[test]
+    fn an_ipv6_site_is_counted_per_48_at_a_higher_limit() {
+        let mut b = ClientBudget::new(2, 1024);
+        // 65,536 /64s of one /48, each asking once: each is under its own limit, the /48 as a
+        // whole is not.
+        let net = |i: u16| -> IpAddr { format!("2001:db8:5:{i:x}::").parse().unwrap() };
+        let passed = (0..200u16).filter(|i| b.allow(net(*i), 9)).count();
+        assert_eq!(passed as u32, 2 * SITE_FACTOR, "one /48 gets {SITE_FACTOR} addresses' worth, not 200 /64s' worth");
+        // Another /48 is untouched.
+        assert!(b.allow("2001:db8:6:1::".parse().unwrap(), 9));
+        // And an address of the same /64 as one already counted shares that count.
+        let mut b = ClientBudget::new(2, 1024);
+        assert!(b.allow(net(1), 9));
+        assert!(b.allow(net(1), 9));
+        assert!(!b.allow(net(1), 9));
+    }
+
+    #[test]
+    fn a_previous_admin_token_is_looked_up_at_every_connection() {
+        // The key source is asked per connection: a rotation installed after the server started
+        // is followed without a restart.
+        use std::sync::Mutex;
+        let current = Arc::new(Mutex::new(vec![[1u8; 32]]));
+        let c2 = current.clone();
+        let ks = KeySource::new(move || c2.lock().unwrap().clone());
+        assert_eq!(ks.keys(), vec![[1u8; 32]]);
+        current.lock().unwrap().push([2u8; 32]);
+        assert_eq!(ks.keys(), vec![[1u8; 32], [2u8; 32]]);
     }
 
     #[test]
