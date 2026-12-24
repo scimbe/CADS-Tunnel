@@ -1047,6 +1047,30 @@ fn offers_that_cannot_be_right_cost_no_question_and_end_the_session_at_sixteen()
 }
 
 #[test]
+fn an_offer_that_arrives_while_the_first_is_still_being_authorized_is_refused_as_busy() {
+    let w = World::new();
+    let mut p = w.session(10, SMALL);
+    let first = offer_out(&mut p);
+    deliver(&mut p.r, &first, 0).unwrap();
+    assert_eq!(p.r.wants(0), Some(Want::Verify));
+    // The initiator is told no (so that it offers again), the responder still holds the first
+    // offer for its authorization.
+    let no = seal(&mut p.r, &[TAG_REFUSE, refusal::AUTHORIZATION]);
+    deliver(&mut p.i, &no, 0).unwrap();
+    let at = RETRY_PAUSE_MS;
+    assert_eq!(p.i.wants(at), Some(Want::Offer));
+    p.i.offer(at, Authz::Proceed, &mut rng(4)).unwrap();
+    let second = outbox(&mut p.i);
+    deliver(&mut p.r, &second, at).unwrap();
+    // Busy: the second one is refused, the first one is still the one in hand.
+    let busy = outbox(&mut p.r);
+    assert!(!busy.is_empty(), "a refusal goes out");
+    deliver(&mut p.i, &busy, at).unwrap();
+    assert_eq!(p.i.failures, 2);
+    assert_eq!(p.r.wants(at), Some(Want::Verify), "the first offer is untouched");
+}
+
+#[test]
 fn a_responder_that_got_the_switch_but_no_confirmation_ends_the_session_after_twenty_seconds() {
     let w = World::new();
     let mut p = w.session(10, SMALL);
