@@ -926,7 +926,7 @@ pub fn account_delete_router(
     edge_mesh: Option<EdgeMeshHandle>,
 ) -> Router {
     Router::new()
-        .route("/portal/account/delete", post(delete_account))
+        .route("/portal/account/delete", post(delete_account).get(delete_account_confirm))
         .with_state(AccountDeleteState {
             session_key: Arc::from(session_key.to_vec()),
             tunnels,
@@ -945,6 +945,45 @@ pub fn account_delete_router(
 struct DeleteAccountForm {
     #[serde(default)]
     confirm: String,
+}
+
+/// `GET /portal/account/delete`: the confirmation page. It names what goes with the account,
+/// the signed topologies (format 2) among it: an account deletion with the login alone is
+/// immediate (it ends everything the account has; there is no waiting period as there is for
+/// the deletion of one topology), so the page says which topologies that is before it asks.
+async fn delete_account_confirm(State(st): State<AccountDeleteState>, headers: HeaderMap) -> Response {
+    let Some(claims) = crate::portal::session_claims_for(&st.session_key, &headers) else {
+        return Redirect::to("/portal").into_response();
+    };
+    let ids = st.channels.signed_topologies_of(&claims.subject).unwrap_or_default();
+    let list = if ids.is_empty() {
+        "<p class=\"help\">No signed topologies belong to this account.</p>".to_string()
+    } else {
+        let items: String = ids.iter().map(|id| format!("<li><code>{}</code></li>", hex(&id[..])[..16].to_string())).collect();
+        format!(
+            "<p class=\"help\"><strong>{} signed {}</strong> of this account go with it, <strong>at once</strong> (the waiting period of seven days applies to deleting one topology, not to deleting the account), with their stored history, slices and reports. The first 16 characters of each identifier:</p><ul>{items}</ul>",
+            ids.len(),
+            if ids.len() == 1 { "topology" } else { "topologies" }
+        )
+    };
+    let body = format!(
+        r#"<h1>Delete the account and all its data</h1>
+<p class="help">Permanently deletes every tunnel, channel, topology (including ones shared with you), declarative network and published pipeline this account owns -- credits are forfeited, and this cannot be undone.</p>
+{list}
+<form method="post" action="/portal/account/delete" id="deleteAccountForm">
+ <label>Type <code>DELETE</code> to confirm
+  <input type="text" name="confirm" id="confirmDelete" autocomplete="off" placeholder="DELETE" required pattern="DELETE" title="Type DELETE exactly, in capitals">
+ </label>
+ <button type="submit" class="danger">Delete account and all data</button>
+</form>
+<p><a class="btn sec" href="/portal/account">Back to account</a></p>
+<script>
+ document.getElementById('deleteAccountForm').addEventListener('submit', function(ev){{
+  if(!window.confirm('This permanently deletes all CADS-Tunnel data for this account. Continue?')){{ ev.preventDefault(); }}
+ }});
+</script>"#
+    );
+    Html(page("delete account", &body, claims.email.as_deref())).into_response()
 }
 
 /// `POST /portal/account/delete`: irreversibly delete every CADS-Tunnel resource the
@@ -985,6 +1024,16 @@ async fn delete_account(State(st): State<AccountDeleteState>, headers: HeaderMap
         eprintln!("ct-cp: account deletion for {subject}: deleting installations failed: {e}");
         let body = r#"<h1>Account deletion failed</h1>
 <p class="help">Your saved installations could not be deleted, so your account data has <strong>not</strong> been deleted. Nothing else was changed. Please try again; if it keeps failing, contact support.</p>
+<a class="btn sec" href="/portal/account">Back to account</a>"#;
+        return (StatusCode::INTERNAL_SERVER_ERROR, Html(page("account deletion failed", body, claims.email.as_deref()))).into_response();
+    }
+
+    // The signed topologies (format 2) are personal data too (they name the account as owner):
+    // same rule as the installations, a failure stops the deletion before anything else changes.
+    if let Err(e) = st.channels.purge_signed_topologies_of(subject) {
+        eprintln!("ct-cp: account deletion for {subject}: deleting signed topologies failed: {e}");
+        let body = r#"<h1>Account deletion failed</h1>
+<p class="help">Your signed topologies could not be deleted, so your account data has <strong>not</strong> been deleted. Please try again; if it keeps failing, contact support.</p>
 <a class="btn sec" href="/portal/account">Back to account</a>"#;
         return (StatusCode::INTERNAL_SERVER_ERROR, Html(page("account deletion failed", body, claims.email.as_deref()))).into_response();
     }
@@ -1867,6 +1916,9 @@ async fn admin_ui_delete_account(
 async fn cascade_delete_account(st: &AdminUiState, subject: &str) -> Result<(), String> {
     crate::installations::purge_subject(&st.installations, &st.ledger, subject)
         .map_err(|e| format!("deleting installations of {subject} failed: {e}"))?;
+    st.channels
+        .purge_signed_topologies_of(subject)
+        .map_err(|e| format!("deleting signed topologies of {subject} failed: {e}"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -7877,17 +7929,7 @@ sessions -- all handled by your identity provider, not by CADS-Tunnel itself.</p
 <p class="help">Permanently deletes every tunnel, channel, topology (including ones shared with
 you), declarative network and published pipeline this account owns -- credits are forfeited, and
 this cannot be undone.{danger_kc_note}</p>
-<form method="post" action="/portal/account/delete" id="deleteAccountForm">
- <label>Type <code>DELETE</code> to confirm
-  <input type="text" name="confirm" id="confirmDelete" autocomplete="off" placeholder="DELETE" required pattern="DELETE" title="Type DELETE exactly, in capitals">
- </label>
- <button type="submit" class="danger">Delete account and all data</button>
-</form>
-<script>
- document.getElementById('deleteAccountForm').addEventListener('submit', function(ev){{
-  if(!window.confirm('This permanently deletes all CADS-Tunnel data for this account. Continue?')){{ ev.preventDefault(); }}
- }});
-</script>"#,
+<p><a class="btn danger" href="/portal/account/delete">Review what goes and delete the account</a></p>"#,
         subject = escape(subject),
         account = escape(account_hex),
         balance = balance,
@@ -10828,6 +10870,52 @@ mod tests {
         assert_eq!(got, want, "both of alice's tokens revoked at the edge, bob's untouched");
         assert!(mesh_store.lookup_by_token(&a.routing_token).unwrap().is_none(), "mesh ownership forgotten");
         assert_eq!(tunnels.list_for_subject("kc-bob").unwrap().len(), 1);
+    }
+
+    /// Account deletion with the portal session alone is immediate, so the page that asks says
+    /// which signed topologies go with it, and only this account's.
+    #[cfg(feature = "ct-wrap")]
+    #[tokio::test]
+    async fn the_deletion_page_names_the_signed_topologies_that_go_with_the_account() {
+        let channels = Arc::new(crate::storage::SqliteChannelStore::open_in_memory().unwrap());
+        channels
+            .wrap_writer()
+            .execute_batch(
+                "CREATE TABLE topo2 (id BLOB PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL);
+                 INSERT INTO topo2 VALUES (x'ab00000000000000000000000000000000000000000000000000000000000001', 'kc-alice', 'active');
+                 INSERT INTO topo2 VALUES (x'cd00000000000000000000000000000000000000000000000000000000000002', 'kc-bob', 'active');
+                 INSERT INTO topo2 VALUES (x'ef00000000000000000000000000000000000000000000000000000000000003', 'kc-alice', 'deleted');",
+            )
+            .unwrap();
+        let app = account_delete_router(
+            KEY,
+            Arc::new(SqliteTunnelStore::open_in_memory().unwrap()),
+            channels,
+            Arc::new(crate::storage::SqliteTopologyStore::open_in_memory().unwrap()),
+            Arc::new(crate::storage::SqliteNetworkStore::open_in_memory().unwrap()),
+            Arc::new(crate::storage::SqlitePipelineRegistry::open_in_memory().unwrap()),
+            Arc::new(crate::installations::SqliteInstallationStore::open_in_memory().unwrap()),
+            Arc::new(SqliteLedger::open_in_memory().unwrap()),
+            None,
+            None,
+        );
+        let get = |who: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(Request::get("/portal/account/delete").header("cookie", session_header(who)).body(Body::empty()).unwrap()).await.unwrap();
+                let status = resp.status();
+                (status, String::from_utf8(axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+            }
+        };
+        let (st, html) = get("kc-alice").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(html.contains("1 signed topology") && html.contains("ab00000000000000"), "{html}");
+        assert!(!html.contains("cd000000") && !html.contains("ef000000"), "somebody else's, or one already gone");
+        assert!(html.contains("at once") && html.contains("name=\"confirm\""));
+        let (_, html) = get("kc-carol").await;
+        assert!(html.contains("No signed topologies"));
+        let r = app.oneshot(Request::get("/portal/account/delete").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "no session, no page");
     }
 
     fn sample_installation(name: &str) -> crate::installations::InstallationInput {

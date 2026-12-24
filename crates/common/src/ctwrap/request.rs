@@ -116,13 +116,19 @@ pub struct RequestAuth {
 /// binding). `path_and_query` is the request target exactly as sent: the path, and `?query`
 /// if there is one.
 pub fn signing_bytes(method: &str, path_and_query: &str, body: &[u8], timestamp: u64, nonce: &[u8; 16]) -> Vec<u8> {
+    signing_bytes_for_digest(method, path_and_query, &Sha256::digest(body).into(), timestamp, nonce)
+}
+
+/// [`signing_bytes`] for a body known by its SHA-256 only (the check of a signature before the
+/// body is read: the digest is then compared with the body that arrives).
+pub fn signing_bytes_for_digest(method: &str, path_and_query: &str, body_sha256: &[u8; 32], timestamp: u64, nonce: &[u8; 16]) -> Vec<u8> {
     let method = method.to_ascii_uppercase();
     let mut out = Vec::with_capacity(8 + method.len() + path_and_query.len() + 32 + 8 + 16);
     out.extend_from_slice(&(method.len() as u32).to_le_bytes());
     out.extend_from_slice(method.as_bytes());
     out.extend_from_slice(&(path_and_query.len() as u32).to_le_bytes());
     out.extend_from_slice(path_and_query.as_bytes());
-    out.extend_from_slice(&Sha256::digest(body));
+    out.extend_from_slice(body_sha256);
     out.extend_from_slice(&timestamp.to_le_bytes());
     out.extend_from_slice(nonce);
     out
@@ -203,13 +209,27 @@ impl RequestAuth {
         body: &[u8],
         now: u64,
     ) -> Result<(), RequestAuthError> {
+        self.verify_with_digest(key, purpose, method, path_and_query, &Sha256::digest(body).into(), now)
+    }
+
+    /// [`Self::verify`] with the SHA-256 of the body instead of the body: the signature is
+    /// checked before the body is read, and the caller must then compare the digest with the body.
+    pub fn verify_with_digest(
+        &self,
+        key: &HybridPublicKey,
+        purpose: Purpose,
+        method: &str,
+        path_and_query: &str,
+        body_sha256: &[u8; 32],
+        now: u64,
+    ) -> Result<(), RequestAuthError> {
         if key.fingerprint() != self.key_fingerprint {
             return Err(RequestAuthError::WrongKey);
         }
         if self.timestamp.abs_diff(now) > MAX_SKEW_SECS {
             return Err(RequestAuthError::Skew(self.timestamp, now));
         }
-        let message = signing_bytes(method, path_and_query, body, self.timestamp, &self.nonce);
+        let message = signing_bytes_for_digest(method, path_and_query, body_sha256, self.timestamp, &self.nonce);
         key.verify(purpose.domain(), &message, &self.signature).map_err(|_| RequestAuthError::BadSignature)
     }
 }
@@ -229,6 +249,17 @@ mod tests {
 
     fn signed(k: &HybridSigningKey) -> RequestAuth {
         RequestAuth::sign(k, Purpose::Request, "POST", PATH, BODY, NOW, [7; 16], [9; 32]).unwrap()
+    }
+
+    #[test]
+    fn the_signature_can_be_checked_on_the_digest_before_the_body_is_read() {
+        use sha2::{Digest, Sha256};
+        let k = key(1);
+        let auth = signed(&k);
+        let digest: [u8; 32] = Sha256::digest(BODY).into();
+        assert_eq!(auth.verify_with_digest(k.public(), Purpose::Request, "POST", PATH, &digest, NOW), Ok(()));
+        let other: [u8; 32] = Sha256::digest(b"other").into();
+        assert_eq!(auth.verify_with_digest(k.public(), Purpose::Request, "POST", PATH, &other, NOW), Err(RequestAuthError::BadSignature));
     }
 
     #[test]

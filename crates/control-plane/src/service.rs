@@ -7788,6 +7788,8 @@ pub fn persistent_control_plane_router(
             // same authentication as the channel registry below. Only in a build with the
             // feature.
             .merge(wrap_owner_routes(&channels, &oidc, session_key, &ledger, &admin_audit))
+            // Signed topologies (format 2): only in a build with the feature `ct-wrap`.
+            .merge(crate::topo_v2::router(&channels, &oidc, session_key, db_path))
             // #81 SEC81c-b: authenticated Agent-Fabric channel registry (owner =
             // verified subject), so it carries no unauthenticated write surface.
             .merge(authed_channel_router(
