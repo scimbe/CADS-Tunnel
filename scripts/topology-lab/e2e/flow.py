@@ -13,13 +13,14 @@ def write_topology(name, doc):
     return f"/run/lab/owner/{name}"
 
 
-def create(doc=TOPO_FILE, machine="owner", who="owner", scope="default"):
+def create(doc=TOPO_FILE, machine="owner", who="owner", scope="default", lease_secs=None, grant_secs=None):
     """login (token file), init, backup, approve the first plan. Returns the topology id and the recovery code."""
     f = write_topology("demo.json", doc)
-    rc, out = ct(machine, "topology", "init", "--url", "http://127.0.0.1:8081", "--scope", scope, "--file", f, env=owner_env(who), check=True)
+    extra = (["--lease-secs", str(lease_secs)] if lease_secs else []) + (["--grant-secs", str(grant_secs)] if grant_secs else [])
+    rc, out = ct(machine, "topology", "init", "--url", "http://127.0.0.1:8081", "--scope", scope, "--file", f, *extra, env=owner_env(who), check=True)
     tid = re.search(r"topology ([0-9a-f]{64}) created", out).group(1)
     plan = re.search(r"first plan: ([0-9a-f]{64})", out).group(1)
-    rc, out = ct(machine, "topology", "backup", "--scope", scope, "--file", f"/run/lab/escrow/backup-{scope}.bin", check=True)
+    rc, out = ct(machine, "topology", "backup", "--scope", scope, "--file", f"/run/lab/escrow/backup-{scope}.bin", "--show-code", check=True)
     os.makedirs(f"{RUN}/escrow", exist_ok=True)
     code = re.search(r"^\s+([a-z0-9]{5}(?:-[a-z0-9]{5}){5})\s*$", out, re.M).group(1)
     ct(machine, "topology", "approve", plan, "--scope", scope, "--confirm", plan, check=True)
@@ -33,10 +34,10 @@ def invite_join(node, machine=None, scope="default", label=None, owner="owner"):
     t0 = now()
     rc, out = ct(owner, "topology", "codes", node, "--scope", scope, check=True)
     code = re.search(r"^(ct-join-1\.\S+)$", out, re.M).group(1)
-    args = ["topology", "join", "--scope", scope, "--label", label or f"machine-{machine}"]
+    args = ["topology", "join", "--scope", scope, "--edge", f"{EDGE}:4440", "--edge-cert-file", "/run/lab/edge/edge-cert.hex"]
+    if label: args += ["--label", label]
     rc, out = ct(machine, *args, inp=code + "\n", check=True)
     fp = re.search(r"Fingerprint of this machine: (\S+)", out).group(1)
-    keeper_once(owner)
     rc, lst = ct(owner, "topology", "codes", "list", "--scope", scope)
     m = re.search(rf"claim (\d+): .* for {node}#0 .* fingerprint {re.escape(fp)}", lst)
     if not m: raise RuntimeError(f"claim of {node} not listed: {lst[-300:]}")
@@ -52,7 +53,35 @@ def plan_approve(doc, scope="default", machine="owner", who="owner", name="demo2
     return rc, out
 
 
-def start_nodes(*names, relay_only=False):
+def start_nodes(*names):
     for n in names:
-        machine_settings(n, *(["--relay-only"] if relay_only else []))
         node_start(n)
+
+
+DOC_WITH_C = {"format": "ct-topology/2", "name": "demo",
+              "nodes": {"a": {"kind": "single"}, "b": {"kind": "single", "services": {"web": "203.0.116.30:8080"}}, "c": {"kind": "single"}},
+              "connections": {"c": {"from": "a", "to": "b", "use": ["web"]}, "d": {"from": "c", "to": "b", "use": ["web"]}}}
+
+
+def base(lease_secs=None, grant_secs=None, keeper=True):
+    """create, invite and join a and b, start both nodes; a reaches web on 127.0.0.1:18080. Returns seconds to the first 200."""
+    open(f"{RUN}/edge/edge-cert.hex", "w").write(open(f"{RUN}/edge/edge-cert.der", "rb").read().hex())
+    create(lease_secs=lease_secs, grant_secs=grant_secs)
+    invite_join("a"); invite_join("b")
+    fix_relay("a"); fix_relay("b")
+    if keeper: keeper_start()
+    node_start("b"); node_start("a", "--forward", "web=18080")
+    t = wait_for(lambda: curl_via("a", "http://127.0.0.1:18080/").startswith("200"), 90, 1)
+    if t is None: raise RuntimeError("base: a does not reach the service")
+    return t
+
+
+def add_c(doc=DOC_WITH_C, port=18080):
+    """plan + approve the revision with c, c joins and runs. Returns (seconds from approve to first 200 on c, approve output)."""
+    t0 = now()
+    rc, out = plan_approve(doc)
+    if rc: raise RuntimeError("approve failed: " + out[-300:])
+    invite_join("c"); fix_relay("c")
+    node_start("c", "--forward", f"web={port}")
+    t = wait_for(lambda: curl_via("c", f"http://127.0.0.1:{port}/").startswith("200"), 90, 1)
+    return (None if t is None else now() - t0), out

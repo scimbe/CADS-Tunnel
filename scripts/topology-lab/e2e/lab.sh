@@ -25,14 +25,15 @@ common=(--user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileg
 case "$cmd" in
   up)
     docker image inspect "$IMAGE" >/dev/null 2>&1 || docker tag topo-ap09-base:1 "$IMAGE"
-    mkdir -p "$RUN_DIR"/{cp,edge,proxy,owner,a,b,c,k,web,logs}; chmod 700 "$RUN_DIR"
+    mkdir -p "$RUN_DIR"/{cp,edge,proxy,owner,a,b,c,k,web,logs,escrow}; chmod 700 "$RUN_DIR"
     docker network create --internal --subnet "$SUBNET" $NET >/dev/null
     docker network create --internal --subnet "$WEBSUBNET" $WEB >/dev/null
     run() { local n=$1 ip=$2; shift 2; docker run -d --name $P-$n --hostname $n --ip "$ip" --network $NET "${common[@]}" --cpus 2 --memory 2g "$@" >/dev/null; }
     run cp $IP_CP --sysctl net.ipv4.ip_unprivileged_port_start=0 "$IMAGE" bash /repo/scripts/topology-lab/e2e/cp.sh /run/lab $IP_CP
     for _ in $(seq 100); do [ -s "$RUN_DIR/cp/owner.jwt" ] && break; sleep 0.2; done
-    run edge $IP_EDGE --sysctl net.ipv4.ip_unprivileged_port_start=0 "$IMAGE" bash /repo/scripts/topology-lab/e2e/edge.sh /run/lab $IP_EDGE $IP_CP
-    run proxy $IP_PROXY "$IMAGE" python3 /repo/scripts/topology-lab/e2e/proxy.py --listen 0.0.0.0:8081 --upstream $IP_CP:8081 --control /run/lab/proxy/mode.json
+    # two instances: :8081 serves the nodes (mode.json), :8082 serves the edge (edge-mode.json); the provider is control plane and edge together
+    run proxy $IP_PROXY "$IMAGE" bash -c "python3 /repo/scripts/topology-lab/e2e/proxy.py --listen 0.0.0.0:8081 --upstream $IP_CP:8081 --control /run/lab/proxy/mode.json & exec python3 /repo/scripts/topology-lab/e2e/proxy.py --listen 0.0.0.0:8082 --upstream $IP_CP:8081 --control /run/lab/proxy/edge-mode.json"
+    run edge $IP_EDGE --sysctl net.ipv4.ip_unprivileged_port_start=0 "$IMAGE" bash /repo/scripts/topology-lab/e2e/edge.sh /run/lab $IP_EDGE $IP_PROXY:8082
     for n in owner a b c k; do eval "ip=\$IP_$(echo $n | tr a-z A-Z)"; run $n $ip "$IMAGE" sleep infinity; done
     # each machine reaches the control plane on its own 127.0.0.1:8081 (the agent takes plain http only there);
     # the owner goes straight to the control plane, the nodes through the proxy

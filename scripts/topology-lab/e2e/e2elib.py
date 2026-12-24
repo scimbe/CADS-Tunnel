@@ -62,7 +62,7 @@ def machine_settings(n, *extra):
 
 
 def proc_count(c, pat):
-    r = subprocess.run(["docker", "exec", f"{P}-{c}", "sh", "-c", f"ps -eo args | grep -F '{pat}' | grep -v grep | wc -l"], capture_output=True, text=True)
+    r = subprocess.run(["docker", "exec", f"{P}-{c}", "sh", "-c", f"ps -eo args | grep -c '{pat}'"], capture_output=True, text=True)
     return int(r.stdout.strip() or 0)
 
 
@@ -85,3 +85,63 @@ def wait_for(fn, secs, step=1.0):
         if v: return now() - t0
         time.sleep(step)
     return None
+
+
+def blob_sha(n):
+    """SHA-256 of the n bytes web.py serves at /blob/<n> (the same generator, so a transfer can be checked)."""
+    import hashlib
+    block = hashlib.sha256(b"topo-e2e").digest() * 2048
+    h = hashlib.sha256(); out = 0
+    while out < n:
+        c = block[: min(len(block), n - out)]; h.update(c); out += len(c)
+    return h.hexdigest()
+
+
+def longget(machine, port, nbytes, rate="200k", name="lg"):
+    """Start a slow download of /blob/<nbytes> in the machine (one TCP connection, a whole-run checksum)."""
+    f = f"/run/lab/{machine}/{name}.out"; st = f"/run/lab/{machine}/{name}.rc"
+    subprocess.run(["docker", "exec", "-d", f"{P}-{machine}", "sh", "-c",
+                    f"rm -f {f} {st}; curl -sS --limit-rate {rate} -m 3000 -o {f} http://127.0.0.1:{port}/blob/{nbytes}; echo $? > {st}"], check=True)
+
+
+def longget_state(machine, nbytes, name="lg"):
+    """('running'|'ok'|'broken', bytes so far)"""
+    f = f"{RUN}/{machine}/{name}.out"; st = f"{RUN}/{machine}/{name}.rc"
+    size = os.path.getsize(f) if os.path.exists(f) else 0
+    if not os.path.exists(st): return "running", size
+    rc = open(st).read().strip()
+    if rc == "0":
+        import hashlib
+        h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+        return ("ok" if h == blob_sha(nbytes) else "corrupt"), size
+    return "broken", size
+
+
+def children(n):
+    """Number of channel child processes of the node on machine n."""
+    return proc_count(n, "[n]ode run --channel-child")
+
+
+def fix_relay(n):
+    """Workaround for defect D6 (join --edge stores the broker port as the relay port): while the join
+    command has no relay option, set the relay port the edge really uses. A no-op once the agent does it."""
+    p = f"{RUN}/{n}/state/topology/default/node/node.json"
+    j = json.load(open(p)); s = dict((k, v) for k, v in j["channel_settings"])
+    if s.get("CT_CHANNEL_RELAY") == s.get("CT_CHANNEL_BROKER"):
+        j["channel_settings"] = [[k, v.rsplit(":", 1)[0] + ":4441" if k == "CT_CHANNEL_RELAY" else v] for k, v in j["channel_settings"]]
+        json.dump(j, open(p, "w"), indent=2)
+        return True
+    return False
+
+
+def keeper_start(machine="owner", scope="default", who="owner"):
+    """The resident keeper (renews the freshness proof and the grants), as a service would run it; a pid file and a log."""
+    R = f"/run/lab/{machine}"
+    subprocess.run(["docker", "exec", "-d", f"{P}-{machine}", "bash", "-c",
+        f"echo $$ > {R}/keeper.pid; HOME={R}/home CT_AGENT_STATE_DIR={R}/state CT_OIDC_TOKEN_FILE=/run/lab/cp/{who}.jwt "
+        f"exec {AGENT} topology keeper --scope {scope} > >(python3 /repo/scripts/topology-lab/e2e/stamp.py >> {R}/keeper.log) 2>&1"], check=True)
+
+
+def keeper_stop(machine="owner", kill="TERM"):
+    R = f"/run/lab/{machine}"
+    return subprocess.run(["docker", "exec", f"{P}-{machine}", "sh", "-c", f"kill -{kill} $(cat {R}/keeper.pid)"], capture_output=True, text=True)
