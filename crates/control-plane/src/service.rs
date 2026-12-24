@@ -905,6 +905,8 @@ pub struct AuthedState {
     /// Caps `/me/issue` requests per authenticated subject per fixed window, so
     /// a single account cannot exhaust the control plane with issuance calls.
     issue_limiter: Arc<Mutex<KeyedRateLimiter<String>>>,
+    /// Where the limiter's windows come from: the wall clock, fixed in tests.
+    clock: ct_common::ratelimit::Clock,
 }
 
 /// Build the **authenticated** billing router (M19.3): the account is derived
@@ -920,6 +922,16 @@ pub fn authed_billing_router(
     verifier: OidcVerifierHandle,
     max_issues_per_window: u32,
 ) -> Router {
+    authed_billing_router_with_clock(ledger, verifier, max_issues_per_window, ct_common::ratelimit::Clock::real())
+}
+
+/// [`authed_billing_router`] with the clock its limiter's windows come from.
+pub fn authed_billing_router_with_clock(
+    ledger: Arc<SqliteLedger>,
+    verifier: OidcVerifierHandle,
+    max_issues_per_window: u32,
+    clock: ct_common::ratelimit::Clock,
+) -> Router {
     Router::new()
         .route("/me/account", get(me_account))
         .route("/me/issue", post(me_issue))
@@ -927,6 +939,7 @@ pub fn authed_billing_router(
             ledger,
             verifier,
             issue_limiter: Arc::new(Mutex::new(KeyedRateLimiter::new(max_issues_per_window))),
+            clock,
         })
 }
 
@@ -5083,10 +5096,7 @@ async fn me_issue(
         let sub = authed_subject(&state, &headers)?;
         // Per-subject rate limit (M23.1): reject over-limit callers before touching
         // the ledger, so a throttled request spends no credit.
-        let window = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() / ISSUE_WINDOW_SECS)
-            .unwrap_or(0);
+        let window = state.clock.window(ISSUE_WINDOW_SECS);
         if !state.issue_limiter.lock_safe().allow(&sub, window) {
             note_issue_rate_limited(); // #561
             return Err((
@@ -7160,6 +7170,7 @@ fn client_addr_probe_if_configured() -> Router {
 struct UnauthWriteLimit {
     plain: Arc<Mutex<KeyedRateLimiter<IpAddr>>>,
     framed: Arc<Mutex<crate::client_addr::ClientBudget>>,
+    clock: ct_common::ratelimit::Clock,
 }
 
 /// Wrap `app` so that each unauthenticated DB-writing `POST` (see
@@ -7170,9 +7181,15 @@ struct UnauthWriteLimit {
 /// client IP comes from the connection (`ConnectInfo`); if it can't be determined
 /// the request fails **open** (passes through) rather than erroring.
 pub(crate) fn with_unauth_write_limit(app: Router, per_window: u32) -> Router {
+    with_unauth_write_limit_clock(app, per_window, ct_common::ratelimit::Clock::real())
+}
+
+/// [`with_unauth_write_limit`] with the clock its windows come from (one clock for both tables).
+pub(crate) fn with_unauth_write_limit_clock(app: Router, per_window: u32, clock: ct_common::ratelimit::Clock) -> Router {
     let state = UnauthWriteLimit {
         plain: Arc::new(Mutex::new(KeyedRateLimiter::new(per_window))),
         framed: Arc::new(Mutex::new(crate::client_addr::ClientBudget::new(per_window, UNAUTH_WRITE_MAX_KEYS))),
+        clock,
     };
     // #572: record that the limiter is armed, and at what, so `/status` can say so.
     // This is the ONLY place the layer is installed, so the published value cannot
@@ -7190,10 +7207,7 @@ async fn limit_unauth_writes(
     let metered =
         req.method() == Method::POST && UNAUTH_WRITE_PATHS.contains(&req.uri().path());
     if let (true, Some(ConnectInfo(addr))) = (metered, peer) {
-        let window = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() / UNAUTH_WRITE_WINDOW_SECS)
-            .unwrap_or(0);
+        let window = state.clock.window(UNAUTH_WRITE_WINDOW_SECS);
         // A client address the edge handed over (`crate::client_addr`) has its own, bounded
         // budget; anything else is counted by its connection's address as it always was.
         let allowed = if crate::client_addr::came_in_a_frame(addr) {
@@ -9527,12 +9541,13 @@ mod tests {
         use axum::body::Body;
         use tower::ServiceExt;
 
-        let app = with_unauth_write_limit(
+        let app = with_unauth_write_limit_clock(
             Router::new()
                 .route("/accounts/open", post(|| async { StatusCode::OK }))
                 .route("/other", post(|| async { StatusCode::OK }))
                 .route("/registry/resolve/x", get(|| async { StatusCode::OK })),
             2,
+            ct_common::ratelimit::Clock::fixed(1_000_020_000),
         );
 
         let a: SocketAddr = "203.0.113.5:5000".parse().unwrap();
@@ -9578,7 +9593,7 @@ mod tests {
     async fn unauthenticated_writer_limit_counts_ipv6_per_64_and_survives_a_key_flood() {
         use axum::body::Body;
         use tower::ServiceExt;
-        let app = with_unauth_write_limit(Router::new().route("/accounts/open", post(|| async { StatusCode::OK })), 2);
+        let app = with_unauth_write_limit_clock(Router::new().route("/accounts/open", post(|| async { StatusCode::OK })), 2, ct_common::ratelimit::Clock::fixed(1_000_020_000));
         async fn call(app: &Router, peer: &str) -> StatusCode {
             let mut req = Request::builder().method(Method::POST).uri("/accounts/open").body(Body::empty()).unwrap();
             req.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
@@ -9912,7 +9927,7 @@ mod tests {
         let account = ledger.account_for_subject("user-1").unwrap();
         ledger.credit(&account, 5).unwrap();
 
-        let app = authed_billing_router(ledger.clone(), OidcVerifierHandle::new(Some(verifier)), 100);
+        let app = authed_billing_router_with_clock(ledger.clone(), OidcVerifierHandle::new(Some(verifier)), 100, ct_common::ratelimit::Clock::fixed(1_000_020_000));
 
         // No token -> 401.
         let resp = app
@@ -9981,7 +9996,7 @@ mod tests {
 
         let handle = OidcVerifierHandle::empty();
         assert!(!handle.is_ready());
-        let app = authed_billing_router(ledger.clone(), handle.clone(), 100);
+        let app = authed_billing_router_with_clock(ledger.clone(), handle.clone(), 100, ct_common::ratelimit::Clock::fixed(1_000_020_000));
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let claims = serde_json::json!({ "sub": "user-1", "iss": issuer, "exp": now + 3600 });
@@ -12328,7 +12343,7 @@ mod tests {
         let acct = ledger.account_for_subject("user-1").unwrap();
         ledger.credit(&acct, 2).unwrap();
         // Cap issuance at 2 per window for each subject.
-        let app = authed_billing_router(ledger, OidcVerifierHandle::new(Some(verifier)), 2);
+        let app = authed_billing_router_with_clock(ledger, OidcVerifierHandle::new(Some(verifier)), 2, ct_common::ratelimit::Clock::fixed(1_000_020_000));
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -12353,7 +12368,7 @@ mod tests {
             )
         };
 
-        // All three requests land in the same wall-clock window.
+        // The clock is fixed, so all three requests land in the same window.
         assert_eq!(issue().await.unwrap().status(), StatusCode::OK, "1st allowed");
         assert_eq!(issue().await.unwrap().status(), StatusCode::OK, "2nd allowed");
         assert_eq!(
@@ -12385,7 +12400,7 @@ mod tests {
         let acct = ledger.account_for_subject("user-1").unwrap();
         ledger.credit(&acct, 10).unwrap();
         // Cap issuance at 1 per window, so the 2nd request is the one under test.
-        let app = authed_billing_router(ledger.clone(), OidcVerifierHandle::new(Some(verifier)), 1);
+        let app = authed_billing_router_with_clock(ledger.clone(), OidcVerifierHandle::new(Some(verifier)), 1, ct_common::ratelimit::Clock::fixed(1_000_020_000));
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let claims = serde_json::json!({ "sub": "user-1", "iss": issuer, "exp": now + 3600 });
@@ -12440,7 +12455,7 @@ mod tests {
         let acct = ledger.account_for_subject("user-1").unwrap();
         ledger.credit(&acct, 100).unwrap();
         // High rate cap: this test isolates idempotency/debit races, not the rate limiter.
-        let app = authed_billing_router(ledger.clone(), OidcVerifierHandle::new(Some(verifier)), 1000);
+        let app = authed_billing_router_with_clock(ledger.clone(), OidcVerifierHandle::new(Some(verifier)), 1000, ct_common::ratelimit::Clock::fixed(1_000_020_000));
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let claims = serde_json::json!({ "sub": "user-1", "iss": issuer, "exp": now + 3600 });
@@ -12507,7 +12522,7 @@ mod tests {
         let acct = ledger.account_for_subject("payer").unwrap();
         ledger.credit(&acct, 5).unwrap();
         let probe = ledger.clone();
-        let app = authed_billing_router(ledger, OidcVerifierHandle::new(Some(verifier)), 100);
+        let app = authed_billing_router_with_clock(ledger, OidcVerifierHandle::new(Some(verifier)), 100, ct_common::ratelimit::Clock::fixed(1_000_020_000));
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let claims = serde_json::json!({ "sub": "payer", "iss": issuer, "exp": now + 3600 });

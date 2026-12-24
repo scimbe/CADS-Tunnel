@@ -95,12 +95,9 @@ impl Fx {
     }
 
     fn on(channels: Arc<SqliteChannelStore>, limits: Limits, owner_seed: u8) -> Fx {
-        // The budgets count in windows of a minute that start on the clock: a test that counts
-        // requests must not straddle the turn of a minute (it would get a fresh budget).
-        while now() % 60 > 40 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        let cfg = Config::new(&channels, &verifier(), KEY, Mailbox::open_in_memory().unwrap(), limits).unwrap();
+        // The budgets count in windows that start on the clock; the clock of the budgets stands
+        // still, so a test that counts requests cannot straddle the turn of a minute.
+        let cfg = Config::new_with_clock(&channels, &verifier(), KEY, Mailbox::open_in_memory().unwrap(), limits, ct_common::ratelimit::Clock::fixed(1_000_020_000)).unwrap();
         let app = routes::router(cfg.clone());
         let owner = hkey(owner_seed);
         let genesis = Genesis::new(owner.public().clone(), [owner_seed; 32]);
@@ -1516,7 +1513,7 @@ async fn reports_of_an_erased_topology_are_swept_when_the_module_starts() {
     mb.put(&alice.id.0, &[7; 32], b"r", 1, 8, 8).unwrap();
     assert_eq!(mb.since(&alice.id.0, 0, 10).unwrap().len(), 1);
     alice.channels.purge_signed_topologies_of("alice").unwrap();
-    let cfg = Config::new(&alice.channels, &verifier(), KEY, mb, open_limits()).unwrap();
+    let cfg = Config::new_with_clock(&alice.channels, &verifier(), KEY, mb, open_limits(), ct_common::ratelimit::Clock::fixed(1_000_020_000)).unwrap();
     assert!(cfg.mailbox.since(&alice.id.0, 0, 10).unwrap().is_empty());
 }
 
