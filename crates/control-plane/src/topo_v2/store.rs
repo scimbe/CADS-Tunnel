@@ -43,6 +43,32 @@ pub(super) use super::purge::CHANNEL_DEPENDENT_TABLES;
 
 pub type Wanted = BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>;
 
+/// One item of a page of the chain: a revision bundle or the owner's checkpoint, as stored.
+pub struct ChainItem {
+    pub kind: &'static str,
+    pub number: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub struct ChainPage {
+    pub epoch: u64,
+    pub number: u64,
+    pub head: [u8; 32],
+    pub items: Vec<ChainItem>,
+    pub more: bool,
+}
+
+/// The signed freshness proof for the head, as it was verified when it was stored.
+pub struct StoredLease {
+    pub epoch: u64,
+    pub number: u64,
+    pub head: [u8; 32],
+    pub until: u64,
+    pub lease: Vec<u8>,
+    pub delegation: Vec<u8>,
+    pub renewal: Option<Vec<u8>>,
+}
+
 /// One topology as stored.
 #[derive(Clone, Debug)]
 pub struct TopoRow {
@@ -454,6 +480,7 @@ impl TopoStore {
         tx.execute("DELETE FROM topo2_slices WHERE topology = ?1", params![&id.0[..]])?;
         tx.execute("INSERT INTO topo2_slices (topology, slot, number, sealed) SELECT topology, slot, ?2, sealed FROM topo2_staged WHERE topology = ?1 AND author = ?3", params![&id.0[..], i(new.number()), &author[..]])?;
         tx.execute("DELETE FROM topo2_staged WHERE topology = ?1", params![&id.0[..]])?;
+        tx.execute("DELETE FROM topo2_lease WHERE topology = ?1", params![&id.0[..]])?;
         let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM topo2_log WHERE topology = ?1", params![&id.0[..]], |r| r.get(0))?;
         tx.execute("INSERT INTO topo2_log (topology, seq, kind, number, bytes) VALUES (?1, ?2, 'r', ?3, ?4)", params![&id.0[..], seq, i(new.number()), bundle_bytes])?;
         let moved = tx.execute(
@@ -500,7 +527,7 @@ impl TopoStore {
             return Err(TopoError::unauthorized("replay", "this signed request was already accepted once"));
         }
         let removed = reconcile(&tx, &id.0, &Wanted::new(), None, i(now))?;
-        for t in ["topo2_admissions", "topo2_slices", "topo2_slots", "topo2_authors", "topo2_staged"] {
+        for t in ["topo2_admissions", "topo2_slices", "topo2_slots", "topo2_authors", "topo2_staged", "topo2_lease"] {
             tx.execute(&format!("DELETE FROM {t} WHERE topology = ?1"), params![&id.0[..]])?;
         }
         // What was staged under the old line is gone; a staging in flight must not be taken for current.
@@ -551,6 +578,19 @@ impl TopoStore {
         }
         let until = if cur.lease_head == Some(cur.head_hash) { cur.lease_until.max(ok.until) } else { ok.until };
         tx.execute("UPDATE topo2 SET lease_head = ?2, lease_until = ?3 WHERE id = ?1", params![&id.0[..], &cur.head_hash[..], i(until)])?;
+        // Keep the proof itself, the one that reaches furthest, so a reader can fetch and check it.
+        let old = tx
+            .query_row("SELECT head, until, renewal FROM topo2_lease WHERE topology = ?1", params![&id.0[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<Vec<u8>>>(2)?)))
+            .optional()?;
+        let same_head = old.as_ref().filter(|(h, ..)| *h == cur.head_hash);
+        // A later proof without a renewal keeps the renewal already stored for this head.
+        let renewal_bytes = renewal.map(|r| r.encode()).or_else(|| same_head.and_then(|(_, _, r)| r.clone()));
+        if same_head.is_none_or(|(_, u, _)| *u < i(ok.until)) {
+            tx.execute(
+                "INSERT OR REPLACE INTO topo2_lease (topology, head, until, lease, delegation, renewal) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&id.0[..], &cur.head_hash[..], i(ok.until), lease.encode(), delegation.encode(), renewal_bytes],
+            )?;
+        }
         sweep_tx(&tx, &id.0, now)?;
         event(&tx, &id.0, "lease", cur.head_rev, now)?;
         tx.commit()?;
@@ -677,6 +717,57 @@ impl TopoStore {
         tx.execute("INSERT INTO topo2_staged_gen (topology, author, gen) VALUES (?1, ?2, 1) ON CONFLICT(topology, author) DO UPDATE SET gen = gen + 1", params![&id.0[..], &author[..]])?;
         tx.commit()?;
         Ok(())
+    }
+
+    // ---------------------------------------------------------------- reads of members
+
+    /// What a reader at (`number`, `epoch`) needs to reach the head: the owner's checkpoint if it
+    /// is ahead of the reader (a higher number, or a higher epoch whatever the number), then the
+    /// stored revisions after that point, in order. At most `max_items` and about `max_bytes`
+    /// (always one item when there is one). `more` says the page ended before the head.
+    pub fn chain_page(&self, id: &TopologyId, after: u64, epoch: Option<u64>, max_items: usize, max_bytes: usize) -> TopoResult<ChainPage> {
+        let conn = self.ch.wrap_reader_strict()?;
+        let row = read_row(&conn, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        let cp: Option<(i64, Vec<u8>)> = conn
+            .query_row("SELECT number, bytes FROM topo2_log WHERE topology = ?1 AND kind = 'c'", params![&id.0[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let mut items: Vec<ChainItem> = Vec::new();
+        let mut total = 0usize;
+        let mut from = after;
+        if let Some((number, bytes)) = cp {
+            let c = CheckpointBundle::decode(&bytes).map_err(TopoError::internal)?;
+            if number as u64 > after || epoch.is_some_and(|e| c.checkpoint.body.epoch > e) {
+                total += bytes.len();
+                items.push(ChainItem { kind: "checkpoint", number: number as u64, bytes });
+                from = number as u64;
+            }
+        }
+        let mut q = conn.prepare("SELECT seq, number, LENGTH(bytes) FROM topo2_log WHERE topology = ?1 AND kind = 'r' AND number > ?2 ORDER BY number LIMIT ?3")?;
+        let metas: Vec<(i64, i64, i64)> = q.query_map(params![&id.0[..], i(from), max_items as i64 + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        drop(q);
+        let mut more = false;
+        for (seq, number, len) in metas {
+            if items.len() >= max_items || (!items.is_empty() && total + len as usize > max_bytes) {
+                more = true;
+                break;
+            }
+            let bytes: Vec<u8> = conn.query_row("SELECT bytes FROM topo2_log WHERE topology = ?1 AND seq = ?2", params![&id.0[..], seq], |r| r.get(0))?;
+            total += bytes.len();
+            items.push(ChainItem { kind: "revision", number: number as u64, bytes });
+        }
+        Ok(ChainPage { epoch: row.epoch, number: row.head_rev, head: row.head_hash, items, more })
+    }
+
+    /// The stored freshness proof, only if it is for exactly the current head.
+    pub fn lease_for_head(&self, id: &TopologyId) -> TopoResult<Option<StoredLease>> {
+        let conn = self.ch.wrap_reader_strict()?;
+        let row = read_row(&conn, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        let got = conn
+            .query_row("SELECT head, until, lease, delegation, renewal FROM topo2_lease WHERE topology = ?1", params![&id.0[..]], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<Vec<u8>>>(4)?))
+            })
+            .optional()?;
+        Ok(got.filter(|(h, ..)| *h == row.head_hash).map(|(_, until, lease, delegation, renewal)| StoredLease { epoch: row.epoch, number: row.head_rev, head: row.head_hash, until: u(until), lease, delegation, renewal }))
     }
 
     pub fn claims_after(&self, id: &TopologyId, after: i64, limit: i64) -> TopoResult<Vec<(i64, Vec<u8>)>> {
@@ -1035,6 +1126,15 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
              sealed   BLOB NOT NULL,
              at       INTEGER NOT NULL,
              PRIMARY KEY (topology, slot, author)
+         );
+         -- The freshness proof for the current head, as signed (the one that reaches furthest).
+         CREATE TABLE IF NOT EXISTS topo2_lease (
+             topology   BLOB PRIMARY KEY,
+             head       BLOB NOT NULL,
+             until      INTEGER NOT NULL,
+             lease      BLOB NOT NULL,
+             delegation BLOB NOT NULL,
+             renewal    BLOB
          );
          CREATE TABLE IF NOT EXISTS topo2_staged_gen (
              topology BLOB NOT NULL,

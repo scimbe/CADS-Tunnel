@@ -19,7 +19,9 @@
 //! | `PUT /topology/v2/:id/revisions` | the revision and its delegation (`ct_topology::revision::accept`) **and** a hybrid signed request by the issuer key of that delegation; the slices are the staged ones, which must be exactly those its `slices_root` commits to, and move with the head in one transaction |
 //! | `PUT /topology/v2/:id/checkpoint` | hybrid signed request by the owner key, `apply_checkpoint` |
 //! | `PUT /topology/v2/:id/lease` | the freshness proof itself (`verify_lease`) |
-//! | `GET /topology/v2/:id/head` | knowing the id; answers keys, hashes and times only |
+//! | `GET /topology/v2/:id/head` | knowing the id; answers keys and hashes only (no time, no freshness: a hint from the provider is not a proof) |
+//! | `GET /topology/v2/:id/chain?after=N&epoch=E` | an enrolled holder, the owner or the current issuer; the stored bundles (and the owner's checkpoint) a reader at number N, epoch E needs to reach the head, paged; anyone else gets what an unknown id gets |
+//! | `GET /topology/v2/:id/lease` | the same readers; the stored signed freshness proof for exactly the current head, with its delegation and the issuer's renewal |
 //! | `GET /topology/v2/:id/slices/:slot` | holder (see below), admitted for that place, fresh head |
 //! | `POST /topology/v2/:id/invites` | owner or issuer: the hashes of one-time tickets for invited agents |
 //! | `POST /topology/v2/:id/claims` | a one-time ticket from `invites` (spent by the claim); `GET` and `DELETE ?upto=` (the keeper has read them) need owner or issuer |
@@ -267,6 +269,11 @@ mod common {
         pub public_per_minute: u32,
         pub claims_per_topology_per_minute: u32,
         pub holder_per_minute: u32,
+        /// Reads of the chain and of the proof, per verified key and minute.
+        pub member_reads_per_minute: u32,
+        /// A page of the chain: at most this many items and about this many bytes (one item at least).
+        pub chain_page_items: usize,
+        pub chain_page_bytes: usize,
         pub revisions_per_topology_per_minute: u32,
         pub checkpoints_per_topology_per_minute: u32,
         pub stage_per_topology_per_minute: u32,
@@ -308,6 +315,9 @@ mod common {
                 public_per_minute: 1200,
                 claims_per_topology_per_minute: 30,
                 holder_per_minute: 120,
+                member_reads_per_minute: 120,
+                chain_page_items: 16,
+                chain_page_bytes: 1024 * 1024,
                 revisions_per_topology_per_minute: 30,
                 checkpoints_per_topology_per_minute: 10,
                 stage_per_topology_per_minute: 600,

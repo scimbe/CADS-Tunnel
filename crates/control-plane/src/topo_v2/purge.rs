@@ -31,7 +31,8 @@ pub(crate) const CHANNEL_DEPENDENT_TABLES: [&str; 7] = [
 ];
 
 /// Tables keyed by `topology` that the topology's rows are removed from.
-const TOPOLOGY_TABLES: [&str; 13] = [
+const TOPOLOGY_TABLES: [&str; 14] = [
+    "topo2_lease",
     "topo2_staged",
     "topo2_staged_gen",
     "topo2_invites",

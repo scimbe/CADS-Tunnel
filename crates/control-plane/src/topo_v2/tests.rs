@@ -1049,15 +1049,14 @@ async fn one_holders_report_ring_only_pushes_out_its_own_reports() {
 // ------------------------------------------------------------------------ head, capabilities, long poll
 
 #[tokio::test]
-async fn the_head_shows_keys_hashes_and_times_and_nothing_else() {
+async fn the_head_shows_keys_and_hashes_and_nothing_else() {
     let fx = Fx::ready().await;
     let (st, v) = send(&fx.app, "GET", &fx.path("head"), vec![], vec![]).await;
     assert_eq!(st, StatusCode::OK);
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
     keys.sort();
-    assert_eq!(keys, ["epoch", "fresh", "genesis", "head", "issuer", "lease_until", "number", "state", "topology"]);
+    assert_eq!(keys, ["epoch", "genesis", "head", "issuer", "number", "state", "topology"], "no time and no freshness: a hint of the provider is not a proof");
     assert_eq!(v["number"], 1);
-    assert_eq!(v["fresh"], true);
     let text = v.to_string();
     for secret in [hx(&fx.grant_key()), hx(&fx.holder(0)), hx(&channel_id(1)), hx(&[0xA1; 32])] {
         assert!(!text.contains(&secret), "the head names no channel, place, holder or grant key");
@@ -1999,7 +1998,10 @@ async fn cheap_checks_run_before_any_signature_gets_verified() {
 async fn an_erased_topology_leaves_nothing_in_memory_and_the_mailbox_stays_private() {
     let fx = Fx::ready().await;
     assert_eq!(fx.cfg.store.cached(), 1);
+    let rows = |fx: &Fx| -> i64 { fx.channels.wrap_reader_strict().unwrap().query_row("SELECT COUNT(*) FROM topo2_lease", [], |r| r.get(0)).unwrap() };
+    assert_eq!(rows(&fx), 1, "the signed proof is stored");
     assert_eq!(fx.channels.purge_signed_topologies_of("alice").unwrap(), 1);
+    assert_eq!(rows(&fx), 0, "the erasure takes the signed proof with it");
     assert_eq!(fx.cfg.store.prune_cache().unwrap(), 1);
     assert_eq!(fx.cfg.store.cached(), 0, "the chain of an erased topology stays in no cache");
     #[cfg(unix)]
@@ -2437,4 +2439,227 @@ fn the_module_does_not_start_on_without_a_client_address_it_can_trust() {
     assert!(client_address_configured(true, false).is_err());
     assert!(client_address_configured(true, true).is_ok(), "the explicit test variable");
     assert!(client_address_configured(false, false).is_ok(), "switched off, nothing to refuse");
+}
+
+// ------------------------------------------------------------------------ reads of members
+
+fn member_get(key: &SigningKey, path: &str) -> Vec<(String, String)> {
+    vec![holder_header(key, "GET", path, &[])]
+}
+
+async fn genesis_of(fx: &Fx) -> Vec<u8> {
+    let (_, v) = send(&fx.app, "GET", &fx.path("head"), vec![], vec![]).await;
+    ct_common::hex::decode(v["genesis"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_member_gets_what_it_needs_to_verify_the_chain_and_the_proof_for_its_head() {
+    use ct_topology::lease::verify_lease;
+    use ct_topology::revision::{accept, ChainState};
+    let mut fx = Fx::ready().await;
+    for _ in 0..2 {
+        let b = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    }
+    assert_eq!(fx.lease().await.0, StatusCode::OK);
+    // From nothing but the pinned genesis, a member verifies its way to the head.
+    let p = format!("{}?after=0&epoch=0", fx.path("chain"));
+    let (st, v) = send(&fx.app, "GET", &p, member_get(&fx.holders[0], &p), vec![]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!((v["number"].as_u64(), v["more"].as_bool()), (Some(3), Some(false)));
+    let mut state = ChainState::start(fx.id, &genesis_of(&fx).await).unwrap();
+    for item in v["items"].as_array().unwrap() {
+        assert_eq!(item["kind"], "revision");
+        let b = Bundle::decode(&ct_common::hex::decode(item["bytes"].as_str().unwrap()).unwrap()).unwrap();
+        state = accept(&state, &b, now()).unwrap();
+    }
+    assert_eq!((state.number(), *state.head()), (3, fx.head));
+    // The signed proof for exactly that head, with its delegation, verifies against that state.
+    let p = fx.path("lease");
+    let (st, l) = send(&fx.app, "GET", &p, member_get(&fx.holders[1], &p), vec![]).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert_eq!(l["head"], hx(&fx.head));
+    let lease = SignedLease::decode(&ct_common::hex::decode(l["lease"].as_str().unwrap()).unwrap()).unwrap();
+    let d = SignedDelegation::decode(&ct_common::hex::decode(l["delegation"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(verify_lease(&state, &lease, &d, None, now()).is_ok());
+    // A later page starts after what the reader holds.
+    let p = format!("{}?after=2&epoch=1", fx.path("chain"));
+    let (_, v) = send(&fx.app, "GET", &p, member_get(&fx.holders[2], &p), vec![]).await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["number"], 3);
+    // A new head has no proof yet: nothing is handed out for the old one.
+    let b = fx.next(fx.lines(now() + DAY));
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    let p = fx.path("lease");
+    let (st, v) = send(&fx.app, "GET", &p, member_get(&fx.holders[0], &p), vec![]).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "no_proof"));
+    assert_eq!(fx.lease().await.0, StatusCode::OK);
+    let (st, l) = send(&fx.app, "GET", &p, member_get(&fx.holders[0], &p), vec![]).await;
+    assert_eq!((st, l["head"] == hx(&fx.head)), (StatusCode::OK, true));
+}
+
+#[tokio::test]
+async fn the_chain_comes_in_pages_and_a_checkpoint_comes_first_to_a_reader_behind_it_or_on_an_older_epoch() {
+    let mut fx = Fx::with(Limits { chain_page_items: 2, ..open_limits() }, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    for _ in 0..5 {
+        let b = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    }
+    let get = |after: u64, epoch: u64| {
+        let p = format!("{}?after={after}&epoch={epoch}", fx.path("chain"));
+        let h = member_get(&fx.holders[0], &p);
+        let app = fx.app.clone();
+        async move { send(&app, "GET", &p, h, vec![]).await.1 }
+    };
+    let (a, b, c) = (get(0, 0).await, get(2, 1).await, get(4, 1).await);
+    let numbers = |v: &Value| v["items"].as_array().unwrap().iter().map(|i| i["number"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!((numbers(&a), a["more"].as_bool()), (vec![1, 2], Some(true)));
+    assert_eq!((numbers(&b), b["more"].as_bool()), (vec![3, 4], Some(true)));
+    assert_eq!((numbers(&c), c["more"].as_bool()), (vec![5], Some(false)));
+    // The proof of the head is stored; the owner's checkpoint ends it.
+    assert_eq!(fx.lease().await.0, StatusCode::OK);
+    let lp = fx.path("lease");
+    assert_eq!(send(&fx.app, "GET", &lp, vec![signed_header(&fx.owner, "GET", &lp, &[])], vec![]).await.0, StatusCode::OK);
+    // The owner's checkpoint ends the stored chain at its number.
+    let (doc, path) = checkpoint_doc(&fx, &fx.owner);
+    let (st, v) = send(&fx.app, "PUT", &path, vec![signed_header(&fx.owner, "PUT", &path, &doc)], doc).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // A checkpoint empties the admission list until the next revision names holders again, so
+    // the holders are not enrolled for the moment: the owner reads (and a keeper with it).
+    let get = |after: u64, epoch: u64| {
+        let p = format!("{}?after={after}&epoch={epoch}", fx.path("chain"));
+        let h = vec![signed_header(&fx.owner, "GET", &p, &[])];
+        let app = fx.app.clone();
+        async move { send(&app, "GET", &p, h, vec![]).await.1 }
+    };
+    let (st, v) = send(&fx.app, "GET", &lp, vec![signed_header(&fx.owner, "GET", &lp, &[])], vec![]).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "no_proof"), "a proof from before the checkpoint is not handed out");
+    // Without an epoch the number alone decides, so a reader following `more` always arrives.
+    let no_epoch = |after: u64| {
+        let p = format!("{}?after={after}", fx.path("chain"));
+        let h = vec![signed_header(&fx.owner, "GET", &p, &[])];
+        let app = fx.app.clone();
+        async move { send(&app, "GET", &p, h, vec![]).await.1 }
+    };
+    let (first, second) = (no_epoch(0).await, no_epoch(5).await);
+    assert_eq!((numbers(&first), first["more"].as_bool()), (vec![5], Some(false)));
+    assert!(numbers(&second).is_empty());
+    let ahead = get(5, 1).await;
+    assert_eq!(numbers(&ahead), vec![5], "a reader on epoch 1 takes the checkpoint, though it is at the same number");
+    assert_eq!(ahead["items"][0]["kind"], "checkpoint");
+    let current = get(5, 2).await;
+    assert!(numbers(&current).is_empty(), "a reader on the checkpoint's epoch at its number has everything");
+    let behind = get(2, 1).await;
+    assert_eq!(behind["items"][0]["kind"], "checkpoint");
+}
+
+#[tokio::test]
+async fn nobody_but_an_enrolled_holder_the_owner_and_the_issuer_gets_more_than_what_an_unknown_id_gets() {
+    let fx = Fx::ready().await;
+    // Holder 2 is dropped from the list by the next revision.
+    let mut lines = fx.lines(now() + DAY);
+    lines.retain(|r| r.holder != fx.holder(2));
+    let b = fx.next(lines);
+    let doc = fx.revision_doc(&b, &[(1, 1)], &[]);
+    assert_eq!(fx.put_rev_doc(doc, &fx.issuer).await.0, StatusCode::OK);
+    let unknown = format!("/topology/v2/{}/chain", hx(&[9; 32]));
+    let want = send(&fx.app, "GET", &unknown, member_get(&fx.holders[0], &unknown), vec![]).await;
+    assert_eq!(want.0, StatusCode::NOT_FOUND);
+    let stranger = SigningKey::from_bytes(&[0x42; 32]);
+    let chain = fx.path("chain");
+    let removed = fx.holders[2].clone();
+    for (who, h) in [
+        ("an unenrolled key", member_get(&stranger, &chain)),
+        ("a removed holder", member_get(&removed, &chain)),
+        ("no signature", vec![]),
+        ("a holder header with a signature for another path", vec![holder_header(&fx.holders[0], "GET", "/topology/v2/other", &[])]),
+        ("a hybrid key that is neither owner nor issuer", vec![signed_header(&hkey(0x33), "GET", &chain, &[])]),
+    ] {
+        let got = send(&fx.app, "GET", &chain, h, vec![]).await;
+        assert_eq!(got.0, StatusCode::NOT_FOUND, "{who}");
+        assert_eq!(got.1, want.1, "{who}: the body is the one for an unknown id");
+    }
+    // The same for the proof.
+    let lease = fx.path("lease");
+    let got = send(&fx.app, "GET", &lease, member_get(&removed, &lease), vec![]).await;
+    assert_eq!(got.0, StatusCode::NOT_FOUND);
+    // Who may: the enrolled, the owner, the issuer (for the proof too).
+    for h in [member_get(&fx.holders[0], &chain), vec![signed_header(&fx.owner, "GET", &chain, &[])], vec![signed_header(&fx.issuer, "GET", &chain, &[])]] {
+        assert_eq!(send(&fx.app, "GET", &chain, h, vec![]).await.0, StatusCode::OK);
+    }
+    // A recorded request is no key: the second use is the answer for an unknown id.
+    let h = member_get(&fx.holders[0], &chain);
+    assert_eq!(send(&fx.app, "GET", &chain, h.clone(), vec![]).await.0, StatusCode::OK);
+    assert_eq!(send(&fx.app, "GET", &chain, h, vec![]).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn reading_costs_a_budget_only_after_the_signature_and_never_the_writer() {
+    let fx = Fx::with(Limits { member_reads_per_minute: 3, ..open_limits() }, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let b = fx.next(fx.lines(now() + DAY));
+    let mut fx = fx;
+    assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    let chain = fx.path("chain");
+    // Strangers and forged requests, many: nobody's budget moves.
+    for n in 0..30u8 {
+        let k = SigningKey::from_bytes(&[n.wrapping_add(100); 32]);
+        assert_eq!(send(&fx.app, "GET", &chain, member_get(&k, &chain), vec![]).await.0, StatusCode::NOT_FOUND);
+    }
+    for expect in [StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        assert_eq!(send(&fx.app, "GET", &chain, member_get(&fx.holders[0], &chain), vec![]).await.0, expect);
+    }
+    // No place for a signature check: refused at once, as the other routes do.
+    let normal = Fx::with(open_limits(), 5);
+    assert_eq!(normal.create().await.0, StatusCode::OK);
+    let busy = Fx::on(normal.channels.clone(), Limits { heavy_jobs: 0, ..open_limits() }, 5);
+    let (st, v) = send(&busy.app, "GET", &busy.path("chain"), vec![signed_header(&busy.owner, "GET", &busy.path("chain"), &[])], vec![]).await;
+    assert_eq!((st, code(&v)), (StatusCode::SERVICE_UNAVAILABLE, "busy"));
+}
+
+#[tokio::test]
+async fn a_page_of_the_chain_stops_at_its_byte_cap_after_at_least_one_item() {
+    let mut fx = Fx::with(Limits { chain_page_bytes: 1, ..open_limits() }, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    for _ in 0..3 {
+        let b = fx.next(fx.lines(now() + DAY));
+        assert_eq!(fx.put_rev(b).await.0, StatusCode::OK);
+    }
+    let p = format!("{}?after=0&epoch=1", fx.path("chain"));
+    let (_, v) = send(&fx.app, "GET", &p, member_get(&fx.holders[0], &p), vec![]).await;
+    assert_eq!((v["items"].as_array().unwrap().len(), v["more"].as_bool()), (1, Some(true)), "one item at least, then the cap");
+}
+
+#[tokio::test]
+async fn the_owner_reads_with_its_own_budget_and_a_recorded_request_does_not_work_twice() {
+    let fx = Fx::with(Limits { owner_reads_per_minute: 3, ..open_limits() }, 1);
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let chain = fx.path("chain");
+    let h = vec![signed_header(&fx.owner, "GET", &chain, &[])];
+    assert_eq!(send(&fx.app, "GET", &chain, h.clone(), vec![]).await.0, StatusCode::OK);
+    assert_eq!(send(&fx.app, "GET", &chain, h, vec![]).await.0, StatusCode::NOT_FOUND, "a recorded request");
+    assert_eq!(send(&fx.app, "GET", &chain, vec![signed_header(&fx.owner, "GET", &chain, &[])], vec![]).await.0, StatusCode::OK);
+    assert_eq!(send(&fx.app, "GET", &chain, vec![signed_header(&fx.owner, "GET", &chain, &[])], vec![]).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn the_reads_of_members_use_the_strict_reader_and_answer_busy_without_a_free_reader() {
+    let path = std::env::temp_dir().join(format!("ct-ap13b-{}-{}.db", std::process::id(), now()));
+    let p = path.to_string_lossy().to_string();
+    let channels = Arc::new(SqliteChannelStore::open(&p).unwrap());
+    let store = TopoStore::open(channels.clone()).unwrap();
+    let id = TopologyId([7; 32]);
+    let held: Vec<_> = (0..8).map(|_| channels.wrap_reader_strict().unwrap()).collect();
+    let e = store.chain_page(&id, 0, None, 4, 1 << 20).err().unwrap();
+    assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE, "no reader: busy, and the writer is not used");
+    let e = store.lease_for_head(&id).err().unwrap();
+    assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+    let e = store.chain_page(&id, 0, None, 4, 1 << 20).err().unwrap();
+    assert_eq!(e.status, StatusCode::NOT_FOUND, "with a reader it gets as far as the unknown id");
+    drop((store, channels));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{p}{suffix}"));
+    }
 }
