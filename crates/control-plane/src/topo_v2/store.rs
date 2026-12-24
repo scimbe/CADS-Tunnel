@@ -38,7 +38,6 @@ const NONCE_RETAIN_SECS: u64 = 600;
 /// Channel states a head's cache holds before it is cleared.
 const CACHE_MAX: usize = 512;
 const EVENTS_KEPT: i64 = 500;
-const CLAIM_RETAIN_SECS: u64 = 7 * 24 * 3600;
 
 pub(super) use super::purge::CHANNEL_DEPENDENT_TABLES;
 
@@ -86,7 +85,6 @@ pub struct Accepted {
 pub struct RevisionIn {
     pub bundle: Bundle,
     pub grant_key: [u8; 32],
-    pub slices: Vec<([u8; 32], Vec<u8>)>,
     /// `channel -> name key`: the proof that the issuer's side made the channel's id.
     pub proofs: BTreeMap<[u8; 32], [u8; 32]>,
 }
@@ -103,6 +101,36 @@ fn u(v: i64) -> u64 {
 
 fn arr32(v: Vec<u8>) -> Option<[u8; 32]> {
     <[u8; 32]>::try_from(v.as_slice()).ok()
+}
+
+fn col32_arg(tx: &Connection, sql: &str, v: i64) -> rusqlite::Result<Vec<[u8; 32]>> {
+    let mut q = tx.prepare(sql)?;
+    let rows = q.query_map(params![v], |r| r.get::<_, Vec<u8>>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter_map(arr32).collect())
+}
+
+pub(super) fn staged_generation(conn: &Connection, id: &[u8; 32]) -> rusqlite::Result<i64> {
+    Ok(conn.query_row("SELECT gen FROM topo2_staged_gen WHERE topology = ?1", params![&id[..]], |r| r.get(0)).optional()?.unwrap_or(0))
+}
+
+/// What the account's topologies hold in the database: the chain, the slices (head and staged),
+/// the draft and the unread claims, in bytes. A coarse sum that stops one account from filling
+/// the disk of a shared service.
+pub(super) fn account_bytes(conn: &Connection, owner: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT \
+           COALESCE((SELECT SUM(LENGTH(l.bytes)) FROM topo2_log l JOIN topo2 t ON t.id = l.topology WHERE t.owner = ?1), 0) + \
+           COALESCE((SELECT SUM(LENGTH(l.sealed)) FROM topo2_slices l JOIN topo2 t ON t.id = l.topology WHERE t.owner = ?1), 0) + \
+           COALESCE((SELECT SUM(LENGTH(l.sealed)) FROM topo2_staged l JOIN topo2 t ON t.id = l.topology WHERE t.owner = ?1), 0) + \
+           COALESCE((SELECT SUM(LENGTH(l.sealed)) FROM topo2_drafts l JOIN topo2 t ON t.id = l.topology WHERE t.owner = ?1), 0) + \
+           COALESCE((SELECT SUM(LENGTH(l.sealed)) FROM topo2_claims l JOIN topo2 t ON t.id = l.topology WHERE t.owner = ?1), 0)",
+        params![owner],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn account_full() -> TopoError {
+    TopoError::new(StatusCode::INSUFFICIENT_STORAGE, "account_storage_full", "this account's topologies hold as much as an account may at this provider").action("delete a topology or drafts you no longer need")
 }
 
 fn col32(tx: &Connection, sql: &str, key: &[u8; 32]) -> rusqlite::Result<Vec<[u8; 32]>> {
@@ -131,6 +159,11 @@ impl TopoStore {
         Ok(TopoStore { ch, cache: Mutex::new(HashMap::new()) })
     }
 
+    #[cfg(test)]
+    pub fn cached(&self) -> usize {
+        self.cache().len()
+    }
+
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], ChainState>> {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -138,7 +171,7 @@ impl TopoStore {
     // ---------------------------------------------------------------- reads
 
     pub fn row(&self, id: &TopologyId) -> TopoResult<Option<TopoRow>> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         read_row(&conn, &id.0).map_err(TopoError::from)
     }
 
@@ -146,7 +179,12 @@ impl TopoStore {
     pub fn live_row(&self, id: &TopologyId) -> TopoResult<TopoRow> {
         match self.row(id)? {
             Some(r) if r.active => Ok(r),
-            _ => Err(TopoError::not_found()),
+            _ => {
+                // Erased (by its owner, by a waiting deletion, or by the erasure of the account):
+                // nothing of its chain stays in memory either.
+                self.cache().remove(&id.0);
+                Err(TopoError::not_found())
+            }
         }
     }
 
@@ -157,8 +195,14 @@ impl TopoStore {
                 return Ok(st.clone());
             }
         }
-        let conn = self.ch.wrap_reader();
-        let st = replay(&conn, row)?;
+        // Read the stored chain, give the reader back, and only then spend the CPU on checking it
+        // (a cold replay of a long chain takes about a second): a reader of the shared pool is
+        // held for the read, never for the replay.
+        let log = {
+            let conn = self.ch.wrap_reader_strict()?;
+            read_log(&conn, &row.id)?
+        };
+        let st = replay(&log, row)?;
         let mut cache = self.cache();
         if cache.len() >= CACHE_MAX {
             cache.clear();
@@ -205,29 +249,92 @@ impl TopoStore {
 
     /// The hybrid key an enrolled holder gave for its sealed reports.
     pub fn author_key(&self, id: &TopologyId, holder: &[u8; 32]) -> TopoResult<Option<ct_common::ctwrap::hybrid_sig::HybridPublicKey>> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         let raw: Option<Vec<u8>> = conn.query_row("SELECT key FROM topo2_authors WHERE topology = ?1 AND holder = ?2", params![&id.0[..], &holder[..]], |r| r.get(0)).optional()?;
         Ok(raw.and_then(|b| ct_common::ctwrap::hybrid_sig::HybridPublicKey::decode(&b).ok()))
     }
 
     /// The ids of the tombstones.
     pub fn deleted_ids(&self) -> rusqlite::Result<Vec<[u8; 32]>> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         let mut q = conn.prepare("SELECT id FROM topo2 WHERE state = 'deleted'")?;
         let rows = q.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter_map(arr32).collect())
     }
 
     /// Erase: members, channels, chain and everything else go (see `purge`); the id stays as a
-    /// tombstone and is never free again.
-    pub fn delete(&self, id: &TopologyId, owner: &str, _now: u64) -> TopoResult<()> {
+    /// tombstone and is never free again. The owner key's signature has been checked by the caller.
+    pub fn delete(&self, id: &TopologyId, owner: &str, now: u64) -> TopoResult<()> {
         let mut conn = self.ch.wrap_writer();
         let tx = crate::storage::write_tx(&mut conn)?;
         read_row(&tx, &id.0)?.filter(|r| r.active && r.owner == owner).ok_or_else(TopoError::not_found)?;
         super::purge::purge_topology(&tx, &id.0)?;
+        // What happened, not what it was: the one row an erasure leaves besides the tombstone.
+        event(&tx, &id.0, "deleted", 0, now)?;
         tx.commit()?;
         self.cache().remove(&id.0);
         Ok(())
+    }
+
+    /// Ask for a deletion with the login alone: it happens at `due`, unless it is called off.
+    /// Returns when it will happen (the earlier date if one was already asked for).
+    pub fn schedule_delete(&self, id: &TopologyId, owner: &str, due: u64) -> TopoResult<u64> {
+        let mut conn = self.ch.wrap_writer();
+        let tx = crate::storage::write_tx(&mut conn)?;
+        read_row(&tx, &id.0)?.filter(|r| r.active && r.owner == owner).ok_or_else(TopoError::not_found)?;
+        tx.execute("INSERT OR IGNORE INTO topo2_pending_delete (topology, due) VALUES (?1, ?2)", params![&id.0[..], i(due)])?;
+        let at: i64 = tx.query_row("SELECT due FROM topo2_pending_delete WHERE topology = ?1", params![&id.0[..]], |r| r.get(0))?;
+        event(&tx, &id.0, "delete_requested", 0, due)?;
+        tx.commit()?;
+        Ok(u(at))
+    }
+
+    /// Call a waiting deletion off. `owner` is the login's subject, or `None` when the owner key signed.
+    pub fn cancel_delete(&self, id: &TopologyId, owner: Option<&str>, now: u64) -> TopoResult<bool> {
+        let mut conn = self.ch.wrap_writer();
+        let tx = crate::storage::write_tx(&mut conn)?;
+        let row = read_row(&tx, &id.0)?.filter(|r| r.active && owner.is_none_or(|o| r.owner == o)).ok_or_else(TopoError::not_found)?;
+        let n = tx.execute("DELETE FROM topo2_pending_delete WHERE topology = ?1", params![&id.0[..]])?;
+        if n > 0 {
+            event(&tx, &id.0, "delete_cancelled", row.head_rev, now)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Drop the cached chain of every topology that is no longer live (an erased account's
+    /// topologies are erased by SQL from another path that cannot reach this cache).
+    pub fn prune_cache(&self) -> TopoResult<usize> {
+        let ids: Vec<[u8; 32]> = self.cache().keys().copied().collect();
+        let mut gone = 0;
+        for id in ids {
+            if !matches!(self.row(&TopologyId(id))?, Some(r) if r.active) {
+                self.cache().remove(&id);
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
+
+    pub fn pending_delete(&self, id: &TopologyId) -> TopoResult<Option<u64>> {
+        let conn = self.ch.wrap_reader_strict()?;
+        Ok(conn.query_row("SELECT due FROM topo2_pending_delete WHERE topology = ?1", params![&id.0[..]], |r| r.get::<_, i64>(0)).optional()?.map(u))
+    }
+
+    /// Erase the topologies whose waiting time is over. Returns their ids.
+    pub fn run_due_deletes(&self, now: u64) -> TopoResult<Vec<[u8; 32]>> {
+        let mut conn = self.ch.wrap_writer();
+        let tx = crate::storage::write_tx(&mut conn)?;
+        let ids = col32_arg(&tx, "SELECT topology FROM topo2_pending_delete WHERE due <= ?1", i(now))?;
+        for id in &ids {
+            super::purge::purge_topology(&tx, id)?;
+            event(&tx, id, "deleted", 0, now)?;
+        }
+        tx.commit()?;
+        for id in &ids {
+            self.cache().remove(id);
+        }
+        Ok(ids)
     }
 
     // ---------------------------------------------------------------- revisions
@@ -236,16 +343,26 @@ impl TopoStore {
     /// been parsed, not verified: this verifies it against the key of the delegation the crate
     /// has just accepted, so an old bundle that a member holds cannot be put in again.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_revision(&self, id: &TopologyId, inn: &RevisionIn, auth: &RequestAuth, method: &str, target: &str, body: &[u8], now: u64, limits: &Limits) -> TopoResult<Accepted> {
+    pub fn put_revision(&self, id: &TopologyId, inn: &RevisionIn, auth: &RequestAuth, method: &str, target: &str, body: &[u8], now: u64, limits: &Limits, charge: &dyn Fn() -> TopoResult<()>) -> TopoResult<Accepted> {
         use ct_common::ctwrap::request::Purpose;
         let row = self.live_row(id)?;
-        let st = self.chain_state(&row)?;
         let rev = &inn.bundle.revision.body;
         if rev.number > i64::MAX as u64 || rev.epoch > i64::MAX as u64 || rev.issued_at > i64::MAX as u64 {
             return Err(TopoError::bad("number_too_large", "a number in the revision does not fit"));
         }
+        // What costs nothing comes before what costs a signature: a revision for another
+        // topology, or not the next number, is answered before any key is touched.
+        if rev.topology != *id {
+            return Err(chain_refusal(&ChainError::WrongTopology));
+        }
+        if rev.number != row.head_rev + 1 {
+            return Err(chain_refusal(&ChainError::NumberNotNext { expected: row.head_rev + 1, got: rev.number }));
+        }
+        let st = self.chain_state(&row)?;
         let new = accept(&st, &inn.bundle, now).map_err(|e| chain_refusal(&e))?;
         auth.verify(&inn.bundle.delegation.body.key, Purpose::Request, method, target, body, now).map_err(super::auth_error)?;
+        // The issuer is verified now: only now does the topology's budget for revisions pay.
+        charge()?;
 
         let mut wanted = Wanted::new();
         let mut holders = BTreeSet::new();
@@ -265,27 +382,27 @@ impl TopoStore {
         if ed25519_dalek::VerifyingKey::from_bytes(&inn.grant_key).is_err() {
             return Err(TopoError::bad("bad_grant_key", "grant_key is not an Ed25519 public key"));
         }
+        // The slices of this revision are the ones staged ahead of it (`stage`): all of them,
+        // read once, checked here against the root the issuer signed and against each slice's
+        // header and author, then moved in the same transaction that moves the head. The
+        // transaction re-reads the staging generation, so a slice staged in between sends the
+        // issuer back (409) instead of being missed.
+        let (staged, generation) = self.staged_all(id)?;
         let mut seen = BTreeSet::new();
-        for (slot, bytes) in &inn.slices {
+        for (slot, _) in &staged {
             if !members.contains(slot) || !seen.insert(*slot) {
-                return Err(TopoError::bad("bad_slice", "a slice names a place that is not in the admission list, or twice"));
-            }
-            if bytes.len() > limits.slice_bytes {
-                return Err(TopoError::bad("slice_too_large", "a slice is above the size limit"));
+                return Err(TopoError::bad("bad_slice", "a staged slice names a place that is not in the admission list"));
             }
         }
-
         // The revision commits to the sealed parts it comes with: `ct_topology::revision::slices_root`
-        // is the one definition. The slices written below are exactly the ones the signed root
-        // names; they go in the same transaction as the head.
-        let root = ct_topology::revision::slices_root(&inn.slices).map_err(|_| TopoError::bad("duplicate_slot", "a place has more than one slice"))?;
+        // is the one definition.
+        let root = ct_topology::revision::slices_root(&staged).map_err(|_| TopoError::bad("duplicate_slot", "a place has more than one slice"))?;
         if rev.slices_root != root {
-            return Err(TopoError::new(StatusCode::UNPROCESSABLE_ENTITY, "slices_root_mismatch", "the slices sent are not the ones the revision's slices_root commits to"));
+            return Err(TopoError::new(StatusCode::UNPROCESSABLE_ENTITY, "slices_root_mismatch", "the slices staged are not the ones the revision's slices_root commits to").action("stage the slices the revision commits to, then send it again"));
         }
-
         // A slice is signed by the issuer key of the delegation the chain has just accepted (not
         // by anything the object says about itself) and names this place, epoch and number.
-        for (slot, bytes) in &inn.slices {
+        for (slot, bytes) in &staged {
             let e = Expect { kind: SealedKind::Slice, topology: id, author: Some(&inn.bundle.delegation.body.key), object: Some(*slot), epoch: Some(rev.epoch), serial: Some(rev.number) };
             check_sealed(&e, bytes).map_err(|m| TopoError::forbidden("sealed_refused", m))?;
         }
@@ -297,7 +414,13 @@ impl TopoStore {
         if cur.head_rev != st.number() || cur.head_hash != *st.head() {
             return Err(TopoError::conflict("stale_head", "another revision was accepted first").action("fetch the head and build on it"));
         }
+        if staged_generation(&tx, &id.0)? != generation {
+            return Err(TopoError::conflict("staging_changed", "a slice was staged while the revision was checked").action("send the revision again"));
+        }
         let (rows, bytes): (i64, i64) = tx.query_row("SELECT COUNT(*), COALESCE(SUM(LENGTH(bytes)), 0) FROM topo2_log WHERE topology = ?1", params![&id.0[..]], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if account_bytes(&tx, &row.owner)? + bundle_bytes.len() as i64 > limits.bytes_per_account {
+            return Err(account_full());
+        }
         if rows >= limits.log_rows || bytes + bundle_bytes.len() as i64 > limits.log_bytes {
             return Err(TopoError::conflict("history_full", "the stored chain is at its limit; an owner checkpoint ends it").action("send an owner checkpoint"));
         }
@@ -323,9 +446,8 @@ impl TopoStore {
         // A holder the list no longer names keeps no key for sealed reports.
         tx.execute("DELETE FROM topo2_authors WHERE topology = ?1 AND holder NOT IN (SELECT holder FROM topo2_admissions WHERE topology = ?1)", params![&id.0[..]])?;
         tx.execute("DELETE FROM topo2_slices WHERE topology = ?1", params![&id.0[..]])?;
-        for (slot, bytes) in &inn.slices {
-            tx.execute("INSERT INTO topo2_slices (topology, slot, number, sealed) VALUES (?1, ?2, ?3, ?4)", params![&id.0[..], &slot[..], i(new.number()), bytes])?;
-        }
+        tx.execute("INSERT INTO topo2_slices (topology, slot, number, sealed) SELECT topology, slot, ?2, sealed FROM topo2_staged WHERE topology = ?1", params![&id.0[..], i(new.number())])?;
+        tx.execute("DELETE FROM topo2_staged WHERE topology = ?1", params![&id.0[..]])?;
         let seq: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM topo2_log WHERE topology = ?1", params![&id.0[..]], |r| r.get(0))?;
         tx.execute("INSERT INTO topo2_log (topology, seq, kind, number, bytes) VALUES (?1, ?2, 'r', ?3, ?4)", params![&id.0[..], seq, i(new.number()), bundle_bytes])?;
         let moved = tx.execute(
@@ -347,7 +469,7 @@ impl TopoStore {
     /// with it (everyone is removed until a revision of the new line admits them), and the
     /// rows before it are dropped, which is what lets a long chain end.
     #[allow(clippy::too_many_arguments)] // the signed request's parts travel together with the checkpoint
-    pub fn put_checkpoint(&self, id: &TopologyId, cp: &CheckpointBundle, auth: &RequestAuth, method: &str, target: &str, body: &[u8], now: u64) -> TopoResult<Accepted> {
+    pub fn put_checkpoint(&self, id: &TopologyId, cp: &CheckpointBundle, auth: &RequestAuth, method: &str, target: &str, body: &[u8], now: u64, charge: &dyn Fn() -> TopoResult<()>) -> TopoResult<Accepted> {
         use ct_common::ctwrap::request::Purpose;
         let row = self.live_row(id)?;
         let st = self.chain_state(&row)?;
@@ -358,6 +480,9 @@ impl TopoStore {
         let new = ct_topology::revision::apply_checkpoint(&st, cp, now).map_err(|e| chain_refusal(&e))?;
         let owner = Genesis::decode(&row.genesis).map_err(TopoError::internal)?.owner;
         auth.verify(&owner, Purpose::Request, method, target, body, now).map_err(super::auth_error)?;
+        // Both the checkpoint's signatures and the request's are the owner's: only now does the
+        // topology's budget for checkpoints pay, so nobody else can use it up.
+        charge()?;
         let bytes = cp.encode();
         let mut conn = self.ch.wrap_writer();
         let tx = crate::storage::write_tx(&mut conn)?;
@@ -397,10 +522,16 @@ impl TopoStore {
 
     /// Store a freshness proof the crate accepts for the current head. Self-authenticating: a
     /// replayed old proof is refused by the crate or changes nothing (the stored end only moves forward).
-    pub fn put_lease(&self, id: &TopologyId, lease: &SignedLease, delegation: &SignedDelegation, renewal: Option<&SignedDelegation>, now: u64) -> TopoResult<u64> {
+    pub fn put_lease(&self, id: &TopologyId, lease: &SignedLease, delegation: &SignedDelegation, renewal: Option<&SignedDelegation>, now: u64, charge: &dyn Fn() -> TopoResult<()>) -> TopoResult<u64> {
         let row = self.live_row(id)?;
         let st = self.chain_state(&row)?;
         let ok = verify_lease(&st, lease, delegation, renewal, now).map_err(|e| TopoError::new(StatusCode::UNPROCESSABLE_ENTITY, "lease_refused", e.to_string()))?;
+        // A proof that is genuine but moves nothing (a copy of one already stored) costs the
+        // topology's budget nothing: whoever captured one cannot use it to crowd out the next.
+        if row.lease_head == Some(row.head_hash) && row.lease_until >= ok.until {
+            return Ok(row.lease_until);
+        }
+        charge()?;
         if ok.until > i64::MAX as u64 {
             return Err(TopoError::bad("number_too_large", "the proof's end does not fit"));
         }
@@ -420,14 +551,25 @@ impl TopoStore {
 
     // ---------------------------------------------------------------- claims and drafts
 
-    pub fn add_claim(&self, id: &TopologyId, sealed: &[u8], max_pending: i64, now: u64) -> TopoResult<i64> {
+    /// File a claim against a one-time ticket: the ticket is spent in the same transaction, so
+    /// the places for claims are as many as the issuer handed out tickets, not as many as
+    /// anonymous requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_claim(&self, id: &TopologyId, tag: &[u8; 32], sealed: &[u8], limits: &Limits, now: u64) -> TopoResult<i64> {
         let mut conn = self.ch.wrap_writer();
         let tx = crate::storage::write_tx(&mut conn)?;
-        read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
-        tx.execute("DELETE FROM topo2_claims WHERE topology = ?1 AND created_at < ?2", params![&id.0[..], i(now.saturating_sub(CLAIM_RETAIN_SECS))])?;
+        let row = read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        tx.execute("DELETE FROM topo2_claims WHERE topology = ?1 AND created_at < ?2", params![&id.0[..], i(now.saturating_sub(limits.claim_retain_secs))])?;
+        tx.execute("DELETE FROM topo2_invites WHERE topology = ?1 AND expires <= ?2", params![&id.0[..], i(now)])?;
         let pending: i64 = tx.query_row("SELECT COUNT(*) FROM topo2_claims WHERE topology = ?1", params![&id.0[..]], |r| r.get(0))?;
-        if pending >= max_pending {
+        if pending >= limits.claims_pending {
             return Err(TopoError::limit("claims_full", "this topology holds as many unread claims as it may").action("the issuer collects them; try later"));
+        }
+        if account_bytes(&tx, &row.owner)? + sealed.len() as i64 > limits.bytes_per_account {
+            return Err(account_full());
+        }
+        if tx.execute("DELETE FROM topo2_invites WHERE topology = ?1 AND tag = ?2", params![&id.0[..], &tag[..]])? != 1 {
+            return Err(TopoError::forbidden("ticket_required", "a claim needs a ticket the issuer handed out, and each ticket works once"));
         }
         tx.execute("INSERT INTO topo2_claims (topology, sealed, created_at) VALUES (?1, ?2, ?3)", params![&id.0[..], sealed, i(now)])?;
         let n = tx.last_insert_rowid();
@@ -435,27 +577,111 @@ impl TopoStore {
         Ok(n)
     }
 
+    /// Is there an unspent, unexpired ticket with this tag? (A cheap read before any budget is charged.)
+    pub fn invite_exists(&self, id: &TopologyId, tag: &[u8; 32], now: u64) -> TopoResult<bool> {
+        let conn = self.ch.wrap_reader_strict()?;
+        Ok(conn.query_row("SELECT 1 FROM topo2_invites WHERE topology = ?1 AND tag = ?2 AND expires > ?3", params![&id.0[..], &tag[..], i(now)], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// The issuer hands out tickets: the hashes of what the invited agents will present.
+    pub fn put_invites(&self, id: &TopologyId, tags: &[[u8; 32]], expires: u64, limits: &Limits, now: u64) -> TopoResult<usize> {
+        let mut conn = self.ch.wrap_writer();
+        let tx = crate::storage::write_tx(&mut conn)?;
+        read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        tx.execute("DELETE FROM topo2_invites WHERE topology = ?1 AND expires <= ?2", params![&id.0[..], i(now)])?;
+        let have: i64 = tx.query_row("SELECT COUNT(*) FROM topo2_invites WHERE topology = ?1", params![&id.0[..]], |r| r.get(0))?;
+        if have + tags.len() as i64 > limits.invites_pending {
+            return Err(TopoError::limit("invites_full", "this topology has as many open tickets as it may").action("wait for tickets to be used or to run out"));
+        }
+        let mut n = 0;
+        for t in tags {
+            n += tx.execute("INSERT OR IGNORE INTO topo2_invites (topology, tag, expires) VALUES (?1, ?2, ?3)", params![&id.0[..], &t[..], i(expires)])?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Claims the issuer has read are gone: nothing stays at the provider that nobody needs.
+    pub fn ack_claims(&self, id: &TopologyId, upto: i64) -> TopoResult<usize> {
+        let mut conn = self.ch.wrap_writer();
+        let tx = crate::storage::write_tx(&mut conn)?;
+        read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        let n = tx.execute("DELETE FROM topo2_claims WHERE topology = ?1 AND id <= ?2", params![&id.0[..], upto])?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    // ---------------------------------------------------------------- staged slices
+
+    /// Everything staged for the topology, with the generation it was read at.
+    pub fn staged_all(&self, id: &TopologyId) -> TopoResult<(Vec<([u8; 32], Vec<u8>)>, i64)> {
+        let conn = self.ch.wrap_reader_strict()?;
+        let generation = staged_generation(&conn, &id.0)?;
+        let mut q = conn.prepare("SELECT slot, sealed FROM topo2_staged WHERE topology = ?1")?;
+        let rows = q.query_map(params![&id.0[..]], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (slot, sealed) = r?;
+            if let Some(slot) = arr32(slot) {
+                out.push((slot, sealed));
+            }
+        }
+        Ok((out, generation))
+    }
+
+    /// Stage one sealed slice for the next revision (replacing the one staged for that place).
+    /// The caller has verified the request's signature; `charge` is the budget it pays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage(&self, id: &TopologyId, slot: &[u8; 32], sealed: &[u8], nonce_key: &[u8; 32], nonce: &[u8], limits: &Limits, now: u64) -> TopoResult<()> {
+        let mut conn = self.ch.wrap_writer();
+        let tx = crate::storage::write_tx(&mut conn)?;
+        let row = read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        if !take_nonce_tx(&tx, nonce_key, nonce, now)? {
+            return Err(TopoError::unauthorized("replay", "this signed request was already accepted once"));
+        }
+        let (n, bytes, mine): (i64, i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(sealed)), 0), COALESCE(SUM(CASE WHEN slot = ?2 THEN LENGTH(sealed) ELSE 0 END), 0) FROM topo2_staged WHERE topology = ?1",
+            params![&id.0[..], &slot[..]],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let replacing = mine > 0 || tx.query_row("SELECT 1 FROM topo2_staged WHERE topology = ?1 AND slot = ?2", params![&id.0[..], &slot[..]], |_| Ok(())).optional()?.is_some();
+        if (!replacing && n >= limits.staged_per_topology) || bytes - mine + sealed.len() as i64 > limits.staged_bytes_per_topology {
+            return Err(TopoError::limit("staging_full", "this topology has as many staged slices as it may").action("send the revision, or stage fewer"));
+        }
+        if account_bytes(&tx, &row.owner)? - mine + sealed.len() as i64 > limits.bytes_per_account {
+            return Err(account_full());
+        }
+        tx.execute("INSERT OR REPLACE INTO topo2_staged (topology, slot, sealed, at) VALUES (?1, ?2, ?3, ?4)", params![&id.0[..], &slot[..], sealed, i(now)])?;
+        tx.execute("INSERT INTO topo2_staged_gen (topology, gen) VALUES (?1, 1) ON CONFLICT(topology) DO UPDATE SET gen = gen + 1", params![&id.0[..]])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn claims_after(&self, id: &TopologyId, after: i64, limit: i64) -> TopoResult<Vec<(i64, Vec<u8>)>> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         let mut q = conn.prepare("SELECT id, sealed FROM topo2_claims WHERE topology = ?1 AND id > ?2 ORDER BY id LIMIT ?3")?;
         let rows = q.query_map(params![&id.0[..], after, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn get_draft(&self, id: &TopologyId) -> TopoResult<Option<(String, Vec<u8>)>> {
-        let conn = self.ch.wrap_reader();
+        let conn = self.ch.wrap_reader_strict()?;
         Ok(conn.query_row("SELECT etag, sealed FROM topo2_drafts WHERE topology = ?1", params![&id.0[..]], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     /// Replace the draft. `if_match` is the etag the writer saw (`None` for a first draft); a
     /// mismatch is `412`. The etag is the hash of the bytes the provider holds, nothing from inside them.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_draft(&self, id: &TopologyId, if_match: Option<&str>, sealed: &[u8], nonce_key: &[u8; 32], nonce: &[u8], now: u64) -> TopoResult<String> {
+    pub fn put_draft(&self, id: &TopologyId, if_match: Option<&str>, sealed: &[u8], by_owner: bool, nonce_key: &[u8; 32], nonce: &[u8], limits: &Limits, now: u64) -> TopoResult<String> {
         use sha2::{Digest, Sha256};
         let etag = ct_common::hex::encode(&Sha256::digest(sealed)[..16]);
         let mut conn = self.ch.wrap_writer();
         let tx = crate::storage::write_tx(&mut conn)?;
-        read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        let row = read_row(&tx, &id.0)?.filter(|r| r.active).ok_or_else(TopoError::not_found)?;
+        let owner_made: Option<i64> = tx.query_row("SELECT by_owner FROM topo2_drafts WHERE topology = ?1", params![&id.0[..]], |r| r.get(0)).optional()?;
+        if owner_made == Some(1) && !by_owner {
+            return Err(TopoError::forbidden("owner_draft", "the draft was written by the owner; only the owner replaces it"));
+        }
         let have: Option<String> = tx.query_row("SELECT etag FROM topo2_drafts WHERE topology = ?1", params![&id.0[..]], |r| r.get(0)).optional()?;
         let ok = match (&have, if_match) {
             (None, None) => true,
@@ -468,7 +694,11 @@ impl TopoStore {
         if !take_nonce_tx(&tx, nonce_key, nonce, now)? {
             return Err(TopoError::unauthorized("replay", "this signed request was already accepted once"));
         }
-        tx.execute("INSERT OR REPLACE INTO topo2_drafts (topology, etag, sealed, updated_at) VALUES (?1, ?2, ?3, ?4)", params![&id.0[..], &etag, sealed, i(now)])?;
+        let mine: i64 = tx.query_row("SELECT COALESCE(LENGTH(sealed), 0) FROM topo2_drafts WHERE topology = ?1", params![&id.0[..]], |r| r.get(0)).optional()?.unwrap_or(0);
+        if account_bytes(&tx, &row.owner)? - mine + sealed.len() as i64 > limits.bytes_per_account {
+            return Err(account_full());
+        }
+        tx.execute("INSERT OR REPLACE INTO topo2_drafts (topology, etag, sealed, updated_at, by_owner) VALUES (?1, ?2, ?3, ?4, ?5)", params![&id.0[..], &etag, sealed, i(now), i64::from(by_owner)])?;
         tx.commit()?;
         Ok(etag)
     }
@@ -524,17 +754,21 @@ pub(super) fn event(tx: &Connection, id: &[u8; 32], kind: &str, number: u64, now
 }
 
 /// Rebuild the chain state from what is stored.
-fn replay(conn: &Connection, row: &TopoRow) -> TopoResult<ChainState> {
-    let mut st = ChainState::start(TopologyId(row.id), &row.genesis).map_err(TopoError::internal)?;
+fn read_log(conn: &Connection, id: &[u8; 32]) -> TopoResult<Vec<(String, Vec<u8>)>> {
     let mut q = conn.prepare("SELECT kind, bytes FROM topo2_log WHERE topology = ?1 ORDER BY seq")?;
-    let rows = q.query_map(params![&row.id[..]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
-    for item in rows {
-        let (kind, bytes) = item?;
+    let rows = q.query_map(params![&id[..]], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn replay(log: &[(String, Vec<u8>)], row: &TopoRow) -> TopoResult<ChainState> {
+    let mut st = ChainState::start(TopologyId(row.id), &row.genesis).map_err(TopoError::internal)?;
+    for (kind, bytes) in log {
+        let bytes = bytes.as_slice();
         st = if kind == "r" {
-            let b = Bundle::decode(&bytes).map_err(TopoError::internal)?;
+            let b = Bundle::decode(bytes).map_err(TopoError::internal)?;
             accept(&st, &b, REPLAY_NOW).map_err(TopoError::internal)?
         } else {
-            let c = CheckpointBundle::decode(&bytes).map_err(TopoError::internal)?;
+            let c = CheckpointBundle::decode(bytes).map_err(TopoError::internal)?;
             apply_checkpoint_with(&st, &c, REPLAY_NOW, u64::MAX / 2).map_err(TopoError::internal)?
         };
     }
@@ -561,6 +795,7 @@ pub(super) fn reconcile(tx: &Transaction, id: &[u8; 32], wanted: &Wanted, regist
     }
     if let Some((grant_key, proofs)) = register {
         let mut preclaimed: Vec<[u8; 32]> = Vec::new();
+        let mut unproven: Vec<[u8; 32]> = Vec::new();
         for c in wanted.keys() {
             let row_owner: Option<String> = tx.query_row("SELECT owner FROM channels WHERE channel = ?1", params![&c[..]], |r| r.get(0)).optional()?;
             let registered: Option<Vec<u8>> = tx.query_row("SELECT topology FROM topo2_channels WHERE channel = ?1", params![&c[..]], |r| r.get(0)).optional()?;
@@ -589,7 +824,15 @@ pub(super) fn reconcile(tx: &Transaction, id: &[u8; 32], wanted: &Wanted, regist
                     }
                     drop_channel(tx, c)?;
                 }
-                None => {}
+                None => {
+                    // Nobody has the id yet, and still the issuer must have made it: whoever
+                    // registers first would otherwise own it, and the id is the one thing a
+                    // topology cannot change later.
+                    if !proofs.get(c).map(|k| ref_of(k) == *c).unwrap_or(false) {
+                        unproven.push(*c);
+                        continue;
+                    }
+                }
             }
             tx.execute("INSERT INTO channels (channel, operator, owner) VALUES (?1, ?2, ?3)", params![&c[..], &grant_key[..], &tag])?;
             tx.execute("INSERT OR REPLACE INTO topo2_channels (channel, topology) VALUES (?1, ?2)", params![&c[..], &id[..]])?;
@@ -597,6 +840,11 @@ pub(super) fn reconcile(tx: &Transaction, id: &[u8; 32], wanted: &Wanted, regist
         if let Some(first) = preclaimed.first() {
             return Err(TopoError::conflict("channel_preclaimed", format!("{} channel id(s) are already registered by another row; prove the id with its name key", preclaimed.len()))
                 .action("repeat the revision with channel_proofs for these channels")
+                .object(ct_common::hex::encode(first)));
+        }
+        if let Some(first) = unproven.first() {
+            return Err(TopoError::new(StatusCode::UNPROCESSABLE_ENTITY, "channel_proof_required", format!("{} channel id(s) come without the name key they are made from", unproven.len()))
+                .action("send channel_proofs: the name key of every channel the revision admits")
                 .object(ct_common::hex::encode(first)));
         }
     }
@@ -749,6 +997,30 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
              key      BLOB NOT NULL,
              PRIMARY KEY (topology, holder)
          );
+         -- Sealed slices uploaded ahead of the revision that commits to them, one per place.
+         CREATE TABLE IF NOT EXISTS topo2_staged (
+             topology BLOB NOT NULL,
+             slot     BLOB NOT NULL,
+             sealed   BLOB NOT NULL,
+             at       INTEGER NOT NULL,
+             PRIMARY KEY (topology, slot)
+         );
+         CREATE TABLE IF NOT EXISTS topo2_staged_gen (
+             topology BLOB PRIMARY KEY,
+             gen      INTEGER NOT NULL
+         );
+         -- One-time tickets of the claims door: the hash of what an invited agent presents.
+         CREATE TABLE IF NOT EXISTS topo2_invites (
+             topology BLOB NOT NULL,
+             tag      BLOB NOT NULL,
+             expires  INTEGER NOT NULL,
+             PRIMARY KEY (topology, tag)
+         );
+         -- A deletion asked for with the login alone, waiting out its delay.
+         CREATE TABLE IF NOT EXISTS topo2_pending_delete (
+             topology BLOB PRIMARY KEY,
+             due      INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS topo2_claims (
              id         INTEGER PRIMARY KEY AUTOINCREMENT,
              topology   BLOB NOT NULL,
@@ -760,7 +1032,8 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
              topology   BLOB PRIMARY KEY,
              etag       TEXT NOT NULL,
              sealed     BLOB NOT NULL,
-             updated_at INTEGER NOT NULL
+             updated_at INTEGER NOT NULL,
+             by_owner   INTEGER NOT NULL DEFAULT 0
          );
          -- What happened, never what it was about: kind and number.
          CREATE TABLE IF NOT EXISTS topo2_events (
@@ -779,6 +1052,12 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_topo2_nonces_seen ON topo2_nonces (seen_at);",
     )
     .map_err(err)?;
+    // A drafts table made by an earlier build of this module has no `by_owner`: add it (a draft
+    // of unknown origin counts as the issuer's, which the owner may always replace).
+    let has: bool = conn.query_row("SELECT 1 FROM pragma_table_info('topo2_drafts') WHERE name = 'by_owner'", [], |_| Ok(())).optional().map_err(err)?.is_some();
+    if !has {
+        conn.execute_batch("ALTER TABLE topo2_drafts ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;").map_err(err)?;
+    }
     conn.execute("INSERT OR IGNORE INTO schema_meta (component, version, min_reader) VALUES ('topo2', ?1, ?1)", params![SCHEMA_VERSION]).map_err(err)?;
     Ok(())
 }

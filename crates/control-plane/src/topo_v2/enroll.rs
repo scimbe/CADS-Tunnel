@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, Uri};
 use axum::Json;
@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use super::store::{event, read_row, remove_member_rows, sweep_tx, TopoRow, TopoStore};
 use super::{
-    check_sealed, client_key, holder_auth, holder_nonce_key, unix_now, Config, Expect, HolderProof, Req, SealedKind, TopoError, TopoResult,
+    check_sealed, declared_size, read_body, holder_auth, holder_nonce_key, unix_now, Config, Expect, HolderProof, Req, SealedKind, TopoError, TopoResult,
 };
 
 fn i(v: u64) -> i64 {
@@ -239,10 +239,28 @@ pub(super) fn target_of(uri: &Uri) -> String {
     uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| uri.path().to_string())
 }
 
-/// Run a blocking store call off the async workers.
+/// Run a store call off the async workers, on a bounded pool: over the bound the request is
+/// refused at once (503), nothing queues behind it.
 pub(super) async fn blocking<T: Send + 'static>(cfg: &Arc<Config>, f: impl FnOnce(&Config) -> TopoResult<T> + Send + 'static) -> TopoResult<T> {
+    let permit = cfg.work.clone().try_acquire_owned().map_err(|_| TopoError::busy())?;
     let cfg = cfg.clone();
-    tokio::task::spawn_blocking(move || f(&cfg)).await.map_err(|_| TopoError::internal("join"))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(&cfg)
+    })
+    .await
+    .map_err(|_| TopoError::internal("join"))?
+}
+
+/// The same for work that verifies hybrid signatures or replays a chain: a smaller pool, since
+/// each job costs milliseconds of CPU, and a failed take is a 503 as well.
+pub(super) async fn heavy<T: Send + 'static>(cfg: &Arc<Config>, f: impl FnOnce(&Config) -> TopoResult<T> + Send + 'static) -> TopoResult<T> {
+    let permit = cfg.heavy.clone().try_acquire_owned().map_err(|_| TopoError::busy())?;
+    blocking(cfg, move |c| {
+        let _permit = permit;
+        f(c)
+    })
+    .await
 }
 
 /// Verify the holder's signed request: parse, window, signature. The nonce is the caller's, after admission.
@@ -278,10 +296,14 @@ pub(super) async fn enroll_route(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     uri: Uri,
-    body: Bytes,
+    body: Body,
 ) -> TopoResult<Json<Count>> {
     let id = id_of(&id)?;
-    cfg.rate("enrol-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
+    let limit = cfg.limits.small_body_bytes;
+    declared_size(&headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    let body = read_body(&cfg, &headers, body, limit).await?;
     let proof = holder_of_request(&headers, "POST", &uri, &body)?;
     cfg.rate("holder", &ct_common::hex::encode(&proof.holder), cfg.limits.holder_per_minute, 60)?;
     let input: EnrollIn = serde_json::from_slice(&body).map_err(|_| TopoError::bad("bad_body", "the body is not the enrolment document"))?;
@@ -310,10 +332,14 @@ pub(super) async fn withdraw_route(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     uri: Uri,
-    body: Bytes,
+    body: Body,
 ) -> TopoResult<Json<Count>> {
     let id = id_of(&id)?;
-    cfg.rate("withdraw-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
+    let limit = cfg.limits.small_body_bytes;
+    declared_size(&headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    let body = read_body(&cfg, &headers, body, limit).await?;
     let proof = holder_of_request(&headers, "POST", &uri, &body)?;
     cfg.rate("holder", &ct_common::hex::encode(&proof.holder), cfg.limits.holder_per_minute, 60)?;
     let n = blocking(&cfg, move |c| c.store.withdraw(&id, &proof.holder, &proof.nonce, unix_now())).await?;
@@ -343,7 +369,7 @@ pub(super) async fn slice_route(
 ) -> TopoResult<Json<SliceResp>> {
     let id = id_of(&id)?;
     let slot = ct_common::hex::decode_32(&slot).ok_or_else(|| TopoError::bad("bad_slot", "malformed place name"))?;
-    cfg.rate("slice-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
+    cfg.client(peer.map(|c| c.0))?;
     let proof = holder_of_request(&headers, "GET", &uri, &[])?;
     cfg.rate("holder", &ct_common::hex::encode(&proof.holder), cfg.limits.holder_per_minute, 60)?;
     let holder = proof.holder;
@@ -384,10 +410,14 @@ pub(super) async fn report_post(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     uri: Uri,
-    body: Bytes,
+    body: Body,
 ) -> TopoResult<Json<Seq>> {
     let id = id_of(&id)?;
-    cfg.rate("report-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
+    let limit = cfg.limits.report_bytes * 2 + 4096;
+    declared_size(&headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    let body = read_body(&cfg, &headers, body, limit).await?;
     let proof = holder_of_request(&headers, "POST", &uri, &body)?;
     cfg.rate("holder", &ct_common::hex::encode(&proof.holder), cfg.limits.holder_per_minute, 60)?;
     let holder = proof.holder;

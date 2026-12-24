@@ -25,9 +25,29 @@ pub struct Stored {
 
 impl Mailbox {
     pub fn open(path: &str) -> rusqlite::Result<Self> {
+        // The file is made readable by its owner only, before SQLite writes a byte to it, and
+        // runs in WAL mode like the control plane's own database: reports are sealed, but who
+        // deposited how many, and when, is not for other users of the machine.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Self::init(conn)
+        conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        let mb = Self::init(conn)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [path.to_string(), format!("{path}-wal"), format!("{path}-shm")] {
+                if std::path::Path::new(&p).exists() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        Ok(mb)
     }
 
     pub fn open_in_memory() -> rusqlite::Result<Self> {

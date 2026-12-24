@@ -14,13 +14,15 @@
 //! | route | proof |
 //! |---|---|
 //! | `POST /me/topology/v2` `{genesis}` | login **and** a hybrid signed request by the owner key the genesis names |
-//! | `DELETE /me/topology/v2/:id` | login of the owning account; tombstones, never frees the id |
-//! | `PUT /topology/v2/:id/revisions` | the revision and its delegation (`ct_topology::revision::accept`) **and** a hybrid signed request by the issuer key of that delegation |
+//! | `DELETE /me/topology/v2/:id` | login **and** the owner key's signed request: erased at once, the id stays a tombstone and is never free again. With the login alone it is only *asked for*: it happens after `delete_delay_secs` (7 days), `head` shows `delete_after`, and `POST /topology/v2/:id/keep` (owner key) or `POST /me/topology/v2/:id/keep` (login) calls it off |
+//! | `PUT /topology/v2/:id/staged/:slot` | a hybrid signed request by an issuer key whose delegation (signed by the owner) comes with it; one sealed slice per place, kept until the revision that commits to them |
+//! | `PUT /topology/v2/:id/revisions` | the revision and its delegation (`ct_topology::revision::accept`) **and** a hybrid signed request by the issuer key of that delegation; the slices are the staged ones, which must be exactly those its `slices_root` commits to, and move with the head in one transaction |
 //! | `PUT /topology/v2/:id/checkpoint` | hybrid signed request by the owner key, `apply_checkpoint` |
 //! | `PUT /topology/v2/:id/lease` | the freshness proof itself (`verify_lease`) |
 //! | `GET /topology/v2/:id/head` | knowing the id; answers keys, hashes and times only |
 //! | `GET /topology/v2/:id/slices/:slot` | holder (see below), admitted for that place, fresh head |
-//! | `POST /topology/v2/:id/claims` | none, bounded; `GET` needs owner or issuer |
+//! | `POST /topology/v2/:id/invites` | owner or issuer: the hashes of one-time tickets for invited agents |
+//! | `POST /topology/v2/:id/claims` | a one-time ticket from `invites` (spent by the claim); `GET` and `DELETE ?upto=` (the keeper has read them) need owner or issuer |
 //! | `POST /topology/v2/:id/enroll` | holder + grant + a line of the current admission list + Noise attestation |
 //! | `POST/GET /topology/v2/:id/reports` | holder; owner or issuer |
 //! | `POST /topology/v2/:id/withdraw` | holder |
@@ -75,8 +77,25 @@
 //! | draft | the owner key of the stored genesis or the issuer key of the stored delegation, whichever the request's signature proves it was made with (the key is never taken from the request) | this topology |
 //! | claim | none exists before enrolment: only the shape (`unverified_header`) is checked | this topology |
 //!
-//! A claim is therefore the one object whose header nobody has verified; nothing reads more of
+//! A claim is therefore the one object whose header nobody has verified, and the door it comes in by takes a ticket; nothing reads more of
 //! it than its kind and topology, it is ordered by arrival and bounded by count and rate.
+
+//!
+//! ## What an anonymous client can cost
+//!
+//! The order of work in every route is the same, cheapest first: the declared size against the
+//! route's limit; a coarse budget per client address (the peer address of the connection, as the
+//! control plane's other unauthenticated limiter takes it: there is **no trusted-proxy handling**
+//! anywhere in the control plane, so behind a proxy this is the proxy's address and the net is
+//! wide on purpose); whether the topology exists; the shape of the signature header; only then
+//! the body, from one budget of bytes for the whole module; parsing and signatures on a bounded
+//! pool that answers `503 busy` instead of queueing. The budgets of a topology and of a key
+//! (revisions, leases, checkpoints, staging, claims) are charged **after** the signature that
+//! says whose they are has verified, and the owner's checkpoint has a budget of its own. Reads
+//! use pooled reader connections and never the writer.
+//!
+//! The limiter is a fixed table indexed by a keyed hash: it never grows, never turns a new key
+//! away and never gives a used-up key a fresh budget (colliding keys only share a count).
 
 pub(crate) mod purge;
 #[cfg(feature = "ct-wrap")]
@@ -127,7 +146,13 @@ pub(crate) fn router_if(on: bool, channels: &Arc<SqliteChannelStore>, oidc: &Oid
         return Router::new();
     }
     match common::Config::production(channels, oidc, session_key, db_path) {
-        Ok(cfg) => routes::router(cfg),
+        Ok(cfg) => {
+            // A deletion asked for with the login alone that has waited out its delay (also
+            // while the control plane was down) happens now, and then every quarter hour.
+            routes::run_due(&cfg);
+            routes::spawn_due_deletes(&cfg);
+            routes::router(cfg)
+        }
         Err(_) => Router::new(),
     }
 }
@@ -137,7 +162,6 @@ pub(crate) use common::*;
 
 #[cfg(feature = "ct-wrap")]
 mod common {
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -174,6 +198,26 @@ mod common {
         pub channels_per_topology: usize,
         pub entries_per_enrol: usize,
         pub revision_body_bytes: usize,
+        /// Slices staged ahead of a revision, per topology: how many, and their bytes.
+        pub staged_per_topology: i64,
+        pub staged_bytes_per_topology: i64,
+        /// What one account's topologies may hold in the database, in bytes (a coarse sum of the
+        /// stored chain, slices, staged slices, drafts and unread claims).
+        pub bytes_per_account: i64,
+        /// One-time claim tickets an issuer may have outstanding, and how long a claim is kept.
+        pub invites_pending: i64,
+        pub claim_retain_secs: u64,
+        /// Work the module lets run at once: any store call, the calls that verify hybrid
+        /// signatures, and the bytes of request bodies held in memory. Over it a request gets 503
+        /// at once instead of queueing.
+        pub work_jobs: usize,
+        pub heavy_jobs: usize,
+        pub body_bytes_in_flight: usize,
+        /// A coarse net per client address: a university NAT puts hundreds of agents behind one.
+        /// The limits per key, charged after the signature verified, do the real work.
+        pub client_per_minute: u32,
+        /// A deletion with the login alone waits this long (the owner key deletes at once).
+        pub delete_delay_secs: u64,
         pub small_body_bytes: usize,
         pub slice_bytes: usize,
         pub claim_bytes: usize,
@@ -190,6 +234,8 @@ mod common {
         pub claims_per_topology_per_minute: u32,
         pub holder_per_minute: u32,
         pub revisions_per_topology_per_minute: u32,
+        pub checkpoints_per_topology_per_minute: u32,
+        pub stage_per_topology_per_minute: u32,
         pub create_per_account_per_hour: u32,
     }
 
@@ -200,7 +246,17 @@ mod common {
                 agents_per_topology: 200,
                 channels_per_topology: 1000,
                 entries_per_enrol: 64,
-                revision_body_bytes: 16 * 1024 * 1024,
+                revision_body_bytes: 512 * 1024,
+                staged_per_topology: 400,
+                staged_bytes_per_topology: 48 * 1024 * 1024,
+                bytes_per_account: 256 * 1024 * 1024,
+                invites_pending: 256,
+                claim_retain_secs: 24 * 3600,
+                work_jobs: 48,
+                heavy_jobs: 6,
+                body_bytes_in_flight: 24 * 1024 * 1024,
+                client_per_minute: 1200,
+                delete_delay_secs: 7 * 24 * 3600,
                 small_body_bytes: 80 * 1024,
                 slice_bytes: 128 * 1024,
                 claim_bytes: 32 * 1024,
@@ -213,10 +269,12 @@ mod common {
                 reports_per_topology: 4096,
                 long_poll_secs: 25,
                 long_pollers: 256,
-                public_per_minute: 120,
+                public_per_minute: 1200,
                 claims_per_topology_per_minute: 30,
                 holder_per_minute: 120,
                 revisions_per_topology_per_minute: 30,
+                checkpoints_per_topology_per_minute: 10,
+                stage_per_topology_per_minute: 600,
                 create_per_account_per_hour: 10,
             }
         }
@@ -314,6 +372,10 @@ mod common {
         pub fn limit(code: &'static str, message: impl Into<String>) -> Self {
             Self::new(StatusCode::TOO_MANY_REQUESTS, code, message)
         }
+        /// The module is busy with other work: refused at once, nothing queued.
+        pub fn busy() -> Self {
+            Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the service is busy; try again shortly").action("wait and retry")
+        }
         /// A storage error: the client learns that, and nothing about what failed.
         pub fn internal(_e: impl std::fmt::Display) -> Self {
             Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "storage error")
@@ -322,6 +384,10 @@ mod common {
 
     impl From<rusqlite::Error> for TopoError {
         fn from(e: rusqlite::Error) -> Self {
+            // A reader that was not free in time is a busy service, not a broken one.
+            if matches!(e, rusqlite::Error::SqliteFailure(ref f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy) {
+                return TopoError::busy();
+            }
             TopoError::internal(e)
         }
     }
@@ -349,31 +415,34 @@ mod common {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
     }
 
-    /// A fixed-window counter per key, bounded: a table that is full of current keys refuses
-    /// new keys instead of growing.
+    /// Fixed-window counters in a table of fixed size, indexed by a keyed hash of the key. The
+    /// table never grows and never refuses a key for being new: a full table is only a table
+    /// where some keys share a counter, which can only make a budget stricter, never reset one
+    /// that is used up. The hash is keyed per process, so nobody can aim at another's slot.
     pub struct Limiter {
-        slots: Mutex<HashMap<String, (u64, u32)>>,
+        hasher: std::collections::hash_map::RandomState,
+        slots: Mutex<Vec<(u64, u32)>>,
     }
 
-    const LIMITER_KEYS: usize = 20_000;
+    const LIMITER_SLOTS: usize = 1 << 16;
 
     impl Limiter {
         pub fn new() -> Self {
-            Limiter { slots: Mutex::new(HashMap::new()) }
+            Self::with_slots(LIMITER_SLOTS)
+        }
+
+        pub fn with_slots(n: usize) -> Self {
+            Limiter { hasher: Default::default(), slots: Mutex::new(vec![(0, 0); n.max(1)]) }
         }
 
         /// One more hit of `key` in the window of `window_secs` containing `now`; `false` if
         /// that is above `limit`.
-        pub fn allow(&self, key: String, limit: u32, window_secs: u64, now: u64) -> bool {
-            let window = now / window_secs.max(1);
-            let mut map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
-            if map.len() >= LIMITER_KEYS && !map.contains_key(&key) {
-                map.retain(|_, (w, _)| *w == window);
-                if map.len() >= LIMITER_KEYS {
-                    return false;
-                }
-            }
-            let slot = map.entry(key).or_insert((window, 0));
+        pub fn allow(&self, key: &str, limit: u32, window_secs: u64, now: u64) -> bool {
+            use std::hash::BuildHasher;
+            let window = now / window_secs.max(1) + 1;
+            let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            let at = (self.hasher.hash_one(key) as usize) % slots.len();
+            let slot = &mut slots[at];
             if slot.0 != window {
                 *slot = (window, 0);
             }
@@ -388,6 +457,10 @@ mod common {
         pub store: TopoStore,
         pub mailbox: Mailbox,
         pub limiter: Limiter,
+        /// Permits: any store call, calls that verify signatures, bytes of bodies in memory.
+        pub work: Arc<tokio::sync::Semaphore>,
+        pub heavy: Arc<tokio::sync::Semaphore>,
+        pub body_budget: Arc<tokio::sync::Semaphore>,
         pub pollers: AtomicUsize,
         pub verifier: OidcVerifierHandle,
         pub session_key: Arc<[u8]>,
@@ -432,6 +505,7 @@ mod common {
             mailbox: Mailbox,
             limits: Limits,
         ) -> Result<Arc<Config>, String> {
+            let (limits_work, limits_heavy, limits_body) = (limits.work_jobs, limits.heavy_jobs, limits.body_bytes_in_flight.min(u32::MAX as usize));
             let store = TopoStore::open(channels.clone())?;
             // Reports of topologies that were erased while this module was off.
             for id in store.deleted_ids().map_err(|e| e.to_string())? {
@@ -441,6 +515,9 @@ mod common {
                 limits,
                 store,
                 mailbox,
+                work: Arc::new(tokio::sync::Semaphore::new(limits_work)),
+                heavy: Arc::new(tokio::sync::Semaphore::new(limits_heavy)),
+                body_budget: Arc::new(tokio::sync::Semaphore::new(limits_body)),
                 limiter: Limiter::new(),
                 pollers: AtomicUsize::new(0),
                 verifier: oidc.clone(),
@@ -450,12 +527,57 @@ mod common {
 
         /// Hit of a rate bucket; `429` when over.
         pub fn rate(&self, bucket: &str, who: &str, limit: u32, window_secs: u64) -> TopoResult<()> {
-            if self.limiter.allow(format!("{bucket}:{who}"), limit, window_secs, unix_now()) {
+            if self.limiter.allow(&format!("{bucket}:{who}"), limit, window_secs, unix_now()) {
                 Ok(())
             } else {
                 Err(TopoError::limit("rate_limited", "too many requests; try again later").action("wait and retry"))
             }
         }
+    }
+
+    impl Config {
+        /// The coarse net: one budget per client address, charged first, before anything else
+        /// is looked at. The address is the peer address of the connection, as the control
+        /// plane's other unauthenticated limiter takes it (`with_unauth_write_limit`): the
+        /// control plane has no trusted-proxy handling, so behind a proxy the address is the
+        /// proxy's and the net is shared. That is why it is wide and why nothing else relies on it.
+        pub fn client(&self, peer: Option<std::net::SocketAddr>) -> TopoResult<()> {
+            self.rate("client", &client_key(peer), self.limits.client_per_minute, 60)
+        }
+    }
+
+    /// Refuse a body that declares itself larger than the route allows, before anything else.
+    pub fn declared_size(headers: &HeaderMap, limit: usize) -> TopoResult<()> {
+        let declared = headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+        if declared.is_some_and(|n| n > limit) {
+            return Err(TopoError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body of this route is at most {limit} bytes")));
+        }
+        Ok(())
+    }
+
+    /// Bytes of a body held in memory, returned to the module's budget when dropped.
+    pub struct Held {
+        pub bytes: axum::body::Bytes,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    }
+
+    impl std::ops::Deref for Held {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    /// Read a body: only now, after the checks that need no body. The bytes it may hold are
+    /// taken from one budget for the whole module first (the declared length, or the route's
+    /// limit when none is declared); a request that does not fit gets 503 at once.
+    pub async fn read_body(cfg: &Arc<Config>, headers: &HeaderMap, body: axum::body::Body, limit: usize) -> TopoResult<Held> {
+        declared_size(headers, limit)?;
+        let declared = headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+        let reserve = declared.unwrap_or(limit).clamp(1, limit.max(1)) as u32;
+        let permit = cfg.body_budget.clone().try_acquire_many_owned(reserve).map_err(|_| TopoError::busy())?;
+        let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| TopoError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body of this route is at most {limit} bytes")))?;
+        Ok(Held { bytes, _permit: permit })
     }
 
     // ------------------------------------------------------------------ signed requests

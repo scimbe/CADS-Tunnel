@@ -1,43 +1,77 @@
 //! The routes of format 2 (see the module documentation of `topo_v2` for what each proves).
+//!
+//! **The order of work in every route is the same, cheapest first, and nothing an anonymous
+//! client can do costs more than it can be made to pay for:** the declared size against the
+//! route's limit; the address budget (a coarse net); whether the topology exists; the shape of
+//! the signature header; only then the body, from one budget of bytes for the whole module;
+//! parsing and every signature on a bounded pool that refuses (503) instead of queueing; and
+//! the per-topology and per-key budgets last, **after** the signature verified, so that only
+//! the holder of a key can use up what is that key's.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ct_common::ctwrap::hybrid_sig::HybridPublicKey;
-use ct_common::ctwrap::request::{Purpose, RequestAuth};
-use ct_topology::genesis::{Genesis, SignedDelegation, TopologyId};
+use ct_common::ctwrap::request::{Purpose, RequestAuth, AUTH_HEADER};
+use ct_topology::genesis::{Genesis, KeyRole, SignedDelegation, TopologyId};
 use ct_topology::lease::SignedLease;
 use ct_topology::revision::{Bundle, CheckpointBundle};
 use serde::{Deserialize, Serialize};
 
-use super::enroll::{blocking, enroll_route, id_of, report_post, slice_route, target_of, withdraw_route};
+use super::enroll::{blocking, enroll_route, heavy, id_of, report_post, slice_route, target_of, withdraw_route};
 use super::store::{RevisionIn, TopoRow};
-use super::{auth_error, check_sealed, client_key, hybrid_auth, unix_now, Config, Expect, Req, SealedKind, TopoError, TopoResult, SCHEMA_VERSION};
+use super::{auth_error, check_sealed, declared_size, hybrid_auth, read_body, unix_now, Config, Expect, Req, SealedKind, TopoError, TopoResult, SCHEMA_VERSION};
 
 pub(super) fn router(cfg: Arc<Config>) -> Router {
-    let small = DefaultBodyLimit::max(cfg.limits.small_body_bytes);
-    let revision = DefaultBodyLimit::max(cfg.limits.revision_body_bytes);
-    let draft = DefaultBodyLimit::max(cfg.limits.draft_bytes * 2 + 4096);
     Router::new()
-        .route("/me/topology/v2", post(create).layer(small))
+        .route("/me/topology/v2", post(create))
         .route("/me/topology/v2/:id", axum::routing::delete(delete_topology))
+        .route("/me/topology/v2/:id/keep", post(keep_by_login))
         .route("/topology/v2/capabilities", get(capabilities))
         .route("/topology/v2/:id/head", get(head))
-        .route("/topology/v2/:id/revisions", put(put_revision).layer(revision))
-        .route("/topology/v2/:id/checkpoint", put(put_checkpoint).layer(DefaultBodyLimit::max(cfg.limits.revision_body_bytes)))
-        .route("/topology/v2/:id/lease", put(put_lease).layer(small))
+        .route("/topology/v2/:id/revisions", put(put_revision))
+        .route("/topology/v2/:id/staged/:slot", put(put_staged))
+        .route("/topology/v2/:id/checkpoint", put(put_checkpoint))
+        .route("/topology/v2/:id/lease", put(put_lease))
+        .route("/topology/v2/:id/keep", post(keep_by_owner))
         .route("/topology/v2/:id/slices/:slot", get(slice_route))
-        .route("/topology/v2/:id/claims", post(post_claim).layer(small).get(get_claims))
-        .route("/topology/v2/:id/enroll", post(enroll_route).layer(small))
-        .route("/topology/v2/:id/reports", post(report_post).layer(small).get(get_reports))
-        .route("/topology/v2/:id/withdraw", post(withdraw_route).layer(small))
-        .route("/topology/v2/:id/draft", put(put_draft).layer(draft).get(get_draft))
+        .route("/topology/v2/:id/claims", post(post_claim).get(get_claims).delete(ack_claims))
+        .route("/topology/v2/:id/invites", post(post_invites))
+        .route("/topology/v2/:id/enroll", post(enroll_route))
+        .route("/topology/v2/:id/reports", post(report_post).get(get_reports))
+        .route("/topology/v2/:id/withdraw", post(withdraw_route))
+        .route("/topology/v2/:id/draft", put(put_draft).get(get_draft))
         .with_state(cfg)
+}
+
+/// Erase what has waited out its delay, now and then. Nothing here is a second code path: it
+/// is the same erasure the owner's signed delete runs.
+pub(super) fn spawn_due_deletes(cfg: &Arc<Config>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+    let cfg = cfg.clone();
+    handle.spawn(async move {
+        loop {
+            let c = cfg.clone();
+            let _ = tokio::task::spawn_blocking(move || run_due(&c)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+        }
+    });
+}
+
+pub(super) fn run_due(cfg: &Config) {
+    // The module writes no log line (it is told so by a test): a failure is tried again with
+    // the next round, a quarter of an hour later.
+    let _ = cfg.store.prune_cache();
+    if let Ok(ids) = cfg.store.run_due_deletes(unix_now()) {
+        for id in ids {
+            let _ = cfg.mailbox.forget(&id);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -48,9 +82,27 @@ struct Caps<'a> {
 }
 
 async fn capabilities(State(cfg): State<Arc<Config>>, peer: Option<ConnectInfo<SocketAddr>>) -> TopoResult<Json<serde_json::Value>> {
-    cfg.rate("public-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
+    cfg.client(peer.map(|c| c.0))?;
     let caps = Caps { format: "ct-topology/2", schema: SCHEMA_VERSION, limits: &cfg.limits };
     Ok(Json(serde_json::to_value(caps).map_err(TopoError::internal)?))
+}
+
+/// A signed request checked on the bounded pool for hybrid work: whose key, and the key itself.
+/// Owns what it needs, so it can leave the async worker.
+struct Signed {
+    method: &'static str,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+}
+
+impl Signed {
+    fn new(method: &'static str, uri: &Uri, headers: &HeaderMap, body: axum::body::Bytes) -> Self {
+        Signed { method, uri: uri.clone(), headers: headers.clone(), body }
+    }
+    fn req(&self) -> Req<'_> {
+        Req { method: self.method, target: target_of(&self.uri), headers: &self.headers, body: &self.body }
+    }
 }
 
 // ---------------------------------------------------------------------------- create, delete
@@ -65,20 +117,27 @@ struct Created {
     id: String,
 }
 
-async fn create(State(cfg): State<Arc<Config>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Bytes) -> TopoResult<Json<Created>> {
-    cfg.rate("public-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
-    let input: CreateIn = serde_json::from_slice(&body).map_err(|_| TopoError::bad("bad_body", "the body is not {genesis}"))?;
-    let genesis_bytes = ct_common::hex::decode(&input.genesis).ok_or_else(|| TopoError::bad("bad_genesis", "genesis is not hex"))?;
-    let genesis = Genesis::decode(&genesis_bytes).map_err(|e| TopoError::bad("bad_genesis", e.to_string()))?;
-    let now = unix_now();
-    let req = Req { method: "POST", target: target_of(&uri), headers: &headers, body: &body };
-    let auth = hybrid_auth(&req)?;
-    auth.verify(&genesis.owner, Purpose::Request, "POST", &req.target, &body, now).map_err(auth_error)?;
-    // The login says which account the topology counts against; it is not enough by itself.
+async fn create(State(cfg): State<Arc<Config>>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<Json<Created>> {
+    let limit = cfg.limits.small_body_bytes;
+    declared_size(&headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    // The login first: it is cheap, and it says which account the topology counts against.
     let subject = crate::service::subject_of_channel(&cfg.session_key, &cfg.verifier, &headers).map_err(|(s, m)| TopoError::new(s, "login_required", m))?;
-    cfg.rate("create", &subject, cfg.limits.create_per_account_per_hour, 3600)?;
+    hybrid_auth(&Req { method: "POST", target: String::new(), headers: &headers, body: &[] })?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let now = unix_now();
+    let signed = Signed::new("POST", &uri, &headers, held.bytes.clone());
     let max = cfg.limits.topologies_per_account;
-    let id = blocking(&cfg, move |c| {
+    let per_hour = cfg.limits.create_per_account_per_hour;
+    let id = heavy(&cfg, move |c| {
+        let input: CreateIn = serde_json::from_slice(&signed.body).map_err(|_| TopoError::bad("bad_body", "the body is not {genesis}"))?;
+        let genesis_bytes = ct_common::hex::decode(&input.genesis).ok_or_else(|| TopoError::bad("bad_genesis", "genesis is not hex"))?;
+        let genesis = Genesis::decode(&genesis_bytes).map_err(|e| TopoError::bad("bad_genesis", e.to_string()))?;
+        let req = signed.req();
+        let auth = hybrid_auth(&req)?;
+        auth.verify(&genesis.owner, Purpose::Request, "POST", &req.target, &signed.body, now).map_err(auth_error)?;
+        // The owner's signature and the login both hold: now the account's budget pays.
+        c.rate("create", &subject, per_hour, 3600)?;
         c.store.take_nonce_checked(&auth.key_fingerprint, &auth.nonce, now)?;
         c.store.create(&subject, &genesis_bytes, max, now)
     })
@@ -86,16 +145,78 @@ async fn create(State(cfg): State<Arc<Config>>, peer: Option<ConnectInfo<SocketA
     Ok(Json(Created { id: ct_common::hex::encode(&id.0) }))
 }
 
-async fn delete_topology(State(cfg): State<Arc<Config>>, Path(id): Path<String>, headers: HeaderMap) -> TopoResult<StatusCode> {
+#[derive(Serialize)]
+struct DeleteOut {
+    /// When the deletion happens if nobody calls it off; `0` when it has happened.
+    delete_after: u64,
+}
+
+/// `DELETE /me/topology/v2/:id`. With the owner key's signature (and the login) the topology is
+/// erased at once. With the login alone it is only *asked for*: it happens after
+/// `delete_delay_secs`, shows in `head` as `delete_after`, and is called off by the owner key or
+/// by the login (`keep`). A stolen portal session therefore cannot destroy a topology for good
+/// before its owner has had the time to notice.
+async fn delete_topology(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<(StatusCode, Json<DeleteOut>)> {
     let id = id_of(&id)?;
+    cfg.client(peer.map(|c| c.0))?;
     let subject = crate::service::subject_of_channel(&cfg.session_key, &cfg.verifier, &headers).map_err(|(s, m)| TopoError::new(s, "login_required", m))?;
     cfg.rate("delete", &subject, cfg.limits.create_per_account_per_hour, 3600)?;
-    blocking(&cfg, move |c| {
-        c.store.delete(&id, &subject, unix_now())?;
-        c.mailbox.forget(&id.0).map_err(TopoError::internal)
+    let now = unix_now();
+    let row = blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    if row.owner != subject {
+        return Err(TopoError::not_found());
+    }
+    if headers.contains_key(AUTH_HEADER) {
+        let signed = Signed::new("DELETE", &uri, &headers, Default::default());
+        heavy(&cfg, move |c| {
+            let a = owner_key_only(&row, &signed.req(), now)?;
+            c.store.take_nonce_checked(&a.key_fingerprint, &a.nonce, now)?;
+            c.store.delete(&id, &subject, now)?;
+            c.mailbox.forget(&id.0).map_err(TopoError::internal)
+        })
+        .await?;
+        return Ok((StatusCode::OK, Json(DeleteOut { delete_after: 0 })));
+    }
+    let due = now + cfg.limits.delete_delay_secs;
+    let at = blocking(&cfg, move |c| c.store.schedule_delete(&id, &subject, due)).await?;
+    Ok((StatusCode::ACCEPTED, Json(DeleteOut { delete_after: at })))
+}
+
+/// Call a waiting deletion off with the login.
+async fn keep_by_login(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap) -> TopoResult<StatusCode> {
+    let id = id_of(&id)?;
+    cfg.client(peer.map(|c| c.0))?;
+    let subject = crate::service::subject_of_channel(&cfg.session_key, &cfg.verifier, &headers).map_err(|(s, m)| TopoError::new(s, "login_required", m))?;
+    blocking(&cfg, move |c| c.store.cancel_delete(&id, Some(&subject), unix_now())).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Call a waiting deletion off with the owner key.
+async fn keep_by_owner(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<StatusCode> {
+    let id = id_of(&id)?;
+    cfg.client(peer.map(|c| c.0))?;
+    let now = unix_now();
+    let row = blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    hybrid_auth(&Req { method: "POST", target: String::new(), headers: &headers, body: &[] })?;
+    let signed = Signed::new("POST", &uri, &headers, Default::default());
+    heavy(&cfg, move |c| {
+        let auth = owner_key_only(&row, &signed.req(), now)?;
+        c.store.take_nonce_checked(&auth.key_fingerprint, &auth.nonce, now)?;
+        c.store.cancel_delete(&id, None, now)
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The owner key signed this request (not the issuer).
+fn owner_key_only(row: &TopoRow, req: &Req, now: u64) -> TopoResult<RequestAuth> {
+    let auth = hybrid_auth(req)?;
+    let owner = Genesis::decode(&row.genesis).map_err(TopoError::internal)?.owner;
+    if owner.fingerprint() != auth.key_fingerprint {
+        return Err(TopoError::forbidden("wrong_key", "this route takes the owner's key"));
+    }
+    auth.verify(&owner, Purpose::Request, req.method, &req.target, req.body, now).map_err(auth_error)?;
+    Ok(auth)
 }
 
 // ---------------------------------------------------------------------------- head
@@ -113,13 +234,16 @@ struct HeadResp {
     issuer: Option<String>,
     fresh: bool,
     lease_until: u64,
+    /// Set while a deletion asked for with the login alone waits; the owner key or the login calls it off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_after: Option<u64>,
 }
 
 async fn head(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>) -> TopoResult<Json<HeadResp>> {
     let id = id_of(&id)?;
-    cfg.rate("public-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
+    cfg.client(peer.map(|c| c.0))?;
     let now = unix_now();
-    let row = blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    let (row, pending) = blocking(&cfg, move |c| Ok((c.store.live_row(&id)?, c.store.pending_delete(&id)?))).await?;
     let issuer = SignedDelegation::decode(&row.issuer_deleg).ok().map(|d| ct_common::hex::encode(&d.body.key.fingerprint()));
     let fresh = row.lease_ok(now);
     Ok(Json(HeadResp {
@@ -132,16 +256,11 @@ async fn head(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Opti
         issuer,
         fresh,
         lease_until: if fresh { row.lease_until } else { 0 },
+        delete_after: pending,
     }))
 }
 
 // ---------------------------------------------------------------------------- revisions
-
-#[derive(Deserialize)]
-struct SliceIn {
-    slot: String,
-    sealed: String,
-}
 
 #[derive(Deserialize)]
 struct ProofIn {
@@ -154,8 +273,6 @@ struct RevisionBodyIn {
     bundle: String,
     grant_key: String,
     #[serde(default)]
-    slices: Vec<SliceIn>,
-    #[serde(default)]
     channel_proofs: Vec<ProofIn>,
 }
 
@@ -166,40 +283,89 @@ struct Accepted {
     removed: usize,
 }
 
-async fn put_revision(
-    State(cfg): State<Arc<Config>>,
-    Path(id): Path<String>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
-    uri: Uri,
-    body: Bytes,
-) -> TopoResult<Json<Accepted>> {
+/// The common start of a route that takes a signed body: size header, address budget, the
+/// topology exists, the signature header has its shape. Nothing else has been read yet.
+async fn admit(cfg: &Arc<Config>, id: TopologyId, peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap, limit: usize) -> TopoResult<TopoRow> {
+    declared_size(headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    let row = blocking(cfg, move |c| c.store.live_row(&id)).await?;
+    hybrid_auth(&Req { method: "PUT", target: String::new(), headers, body: &[] })?;
+    Ok(row)
+}
+
+async fn put_revision(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<Json<Accepted>> {
     let id = id_of(&id)?;
-    cfg.rate("public-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
-    cfg.rate("revision", &ct_common::hex::encode(&id.0), cfg.limits.revisions_per_topology_per_minute, 60)?;
-    let input: RevisionBodyIn = serde_json::from_slice(&body).map_err(|_| TopoError::bad("bad_body", "the body is not a revision document"))?;
-    let bad = |m: &str| TopoError::bad("bad_revision", m.to_string());
-    let bundle = Bundle::decode(&ct_common::hex::decode(&input.bundle).ok_or_else(|| bad("bundle is not hex"))?).map_err(|e| TopoError::bad("bad_revision", e.to_string()))?;
-    let grant_key = ct_common::hex::decode_32(&input.grant_key).ok_or_else(|| bad("grant_key is not 32 bytes of hex"))?;
-    let mut slices = Vec::new();
-    for s in &input.slices {
-        let slot = ct_common::hex::decode_32(&s.slot).ok_or_else(|| bad("slot is not 32 bytes of hex"))?;
-        let sealed = ct_common::hex::decode(&s.sealed).ok_or_else(|| bad("sealed is not hex"))?;
-        slices.push((slot, sealed));
-    }
-    let mut proofs = std::collections::BTreeMap::new();
-    for p in &input.channel_proofs {
-        let c = ct_common::hex::decode_32(&p.channel).ok_or_else(|| bad("proof channel is not 32 bytes of hex"))?;
-        let k = ct_common::hex::decode_32(&p.key).ok_or_else(|| bad("proof key is not 32 bytes of hex"))?;
-        proofs.insert(c, k);
-    }
-    let req = Req { method: "PUT", target: target_of(&uri), headers: &headers, body: &body };
-    let auth = hybrid_auth(&req)?;
-    let target = req.target.clone();
+    let limit = cfg.limits.revision_body_bytes;
+    admit(&cfg, id, peer, &headers, limit).await?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
     let limits = cfg.limits.clone();
-    let inn = RevisionIn { bundle, grant_key, slices, proofs };
-    let acc = blocking(&cfg, move |c| c.store.put_revision(&id, &inn, &auth, "PUT", &target, &body, unix_now(), &limits)).await?;
+    let acc = heavy(&cfg, move |c| {
+        let input: RevisionBodyIn = serde_json::from_slice(&signed.body).map_err(|_| TopoError::bad("bad_body", "the body is not a revision document"))?;
+        let bad = |m: &str| TopoError::bad("bad_revision", m.to_string());
+        let bundle = Bundle::decode(&ct_common::hex::decode(&input.bundle).ok_or_else(|| bad("bundle is not hex"))?).map_err(|e| TopoError::bad("bad_revision", e.to_string()))?;
+        let grant_key = ct_common::hex::decode_32(&input.grant_key).ok_or_else(|| bad("grant_key is not 32 bytes of hex"))?;
+        let mut proofs = std::collections::BTreeMap::new();
+        for p in &input.channel_proofs {
+            let ch = ct_common::hex::decode_32(&p.channel).ok_or_else(|| bad("proof channel is not 32 bytes of hex"))?;
+            let k = ct_common::hex::decode_32(&p.key).ok_or_else(|| bad("proof key is not 32 bytes of hex"))?;
+            proofs.insert(ch, k);
+        }
+        let req = signed.req();
+        let auth = hybrid_auth(&req)?;
+        let inn = RevisionIn { bundle, grant_key, proofs };
+        let key = hex(&id.0);
+        let per_min = limits.revisions_per_topology_per_minute;
+        c.store.put_revision(&id, &inn, &auth, "PUT", &req.target, &signed.body, unix_now(), &limits, &|| c.rate("revision", &key, per_min, 60))
+    })
+    .await?;
     Ok(Json(Accepted { number: acc.number, head: ct_common::hex::encode(&acc.head), removed: acc.removed }))
+}
+
+fn hex(b: &[u8]) -> String {
+    ct_common::hex::encode(b)
+}
+
+#[derive(Deserialize)]
+struct StageIn {
+    /// The issuer's delegation (signed by the owner): it says whose request this is.
+    delegation: String,
+    slice: String,
+}
+
+/// Stage one sealed slice for the next revision. Before the first revision the provider knows
+/// no issuer, so the request carries the delegation; the owner's signature on it is checked
+/// against the stored genesis, and the request is then verified against the key it names.
+async fn put_staged(State(cfg): State<Arc<Config>>, Path((id, slot)): Path<(String, String)>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<StatusCode> {
+    let id = id_of(&id)?;
+    let slot = ct_common::hex::decode_32(&slot).ok_or_else(|| TopoError::bad("bad_slot", "malformed place name"))?;
+    let limit = cfg.limits.slice_bytes * 2 + 16 * 1024;
+    let row = admit(&cfg, id, peer, &headers, limit).await?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
+    let limits = cfg.limits.clone();
+    heavy(&cfg, move |c| {
+        let now = unix_now();
+        let input: StageIn = serde_json::from_slice(&signed.body).map_err(|_| TopoError::bad("bad_body", "the body is not {delegation, slice}"))?;
+        let bad = |m: &str| TopoError::bad("bad_slice", m.to_string());
+        let sealed = ct_common::hex::decode(&input.slice).ok_or_else(|| bad("the slice is not hex"))?;
+        if sealed.is_empty() || sealed.len() > limits.slice_bytes {
+            return Err(TopoError::bad("slice_too_large", "a slice is above the size limit"));
+        }
+        let delegation = SignedDelegation::decode(&ct_common::hex::decode(&input.delegation).ok_or_else(|| bad("the delegation is not hex"))?).map_err(|e| TopoError::bad("bad_slice", e.to_string()))?;
+        let genesis = Genesis::decode(&row.genesis).map_err(TopoError::internal)?;
+        delegation.verify(&genesis, KeyRole::Issuer, now).map_err(|e| TopoError::forbidden("delegation_refused", e.to_string()))?;
+        let req = signed.req();
+        let auth = hybrid_auth(&req)?;
+        auth.verify(&delegation.body.key, Purpose::Request, "PUT", &req.target, &signed.body, now).map_err(auth_error)?;
+        // The issuer is verified: now the topology's budget for staging pays.
+        c.rate("stage", &hex(&id.0), limits.stage_per_topology_per_minute, 60)?;
+        let e = Expect { kind: SealedKind::Slice, topology: &id, author: Some(&delegation.body.key), object: Some(slot), epoch: None, serial: None };
+        check_sealed(&e, &sealed).map_err(|m| TopoError::forbidden("sealed_refused", m))?;
+        c.store.stage(&id, &slot, &sealed, &auth.key_fingerprint, &auth.nonce, &limits, now)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -207,24 +373,25 @@ struct CheckpointIn {
     checkpoint: String,
 }
 
-async fn put_checkpoint(
-    State(cfg): State<Arc<Config>>,
-    Path(id): Path<String>,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
-    uri: Uri,
-    body: Bytes,
-) -> TopoResult<Json<Accepted>> {
+async fn put_checkpoint(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<Json<Accepted>> {
     let id = id_of(&id)?;
-    cfg.rate("public-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
-    cfg.rate("revision", &ct_common::hex::encode(&id.0), cfg.limits.revisions_per_topology_per_minute, 60)?;
-    let input: CheckpointIn = serde_json::from_slice(&body).map_err(|_| TopoError::bad("bad_body", "the body is not {checkpoint}"))?;
-    let cp = CheckpointBundle::decode(&ct_common::hex::decode(&input.checkpoint).ok_or_else(|| TopoError::bad("bad_checkpoint", "the checkpoint is not hex"))?)
-        .map_err(|e| TopoError::bad("bad_checkpoint", e.to_string()))?;
-    let req = Req { method: "PUT", target: target_of(&uri), headers: &headers, body: &body };
-    let auth = hybrid_auth(&req)?;
-    let target = req.target.clone();
-    let acc = blocking(&cfg, move |c| c.store.put_checkpoint(&id, &cp, &auth, "PUT", &target, &body, unix_now())).await?;
+    let limit = cfg.limits.revision_body_bytes;
+    admit(&cfg, id, peer, &headers, limit).await?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
+    let per_min = cfg.limits.checkpoints_per_topology_per_minute;
+    let acc = heavy(&cfg, move |c| {
+        let input: CheckpointIn = serde_json::from_slice(&signed.body).map_err(|_| TopoError::bad("bad_body", "the body is not {checkpoint}"))?;
+        let cp = CheckpointBundle::decode(&ct_common::hex::decode(&input.checkpoint).ok_or_else(|| TopoError::bad("bad_checkpoint", "the checkpoint is not hex"))?)
+            .map_err(|e| TopoError::bad("bad_checkpoint", e.to_string()))?;
+        let req = signed.req();
+        let auth = hybrid_auth(&req)?;
+        // Its own budget, charged only once the owner's signature holds: neither an anonymous
+        // client nor the issuer (who has the revisions' budget) can use it up.
+        let key = hex(&id.0);
+        c.store.put_checkpoint(&id, &cp, &auth, "PUT", &req.target, &signed.body, unix_now(), &|| c.rate("checkpoint", &key, per_min, 60))
+    })
+    .await?;
     Ok(Json(Accepted { number: acc.number, head: ct_common::hex::encode(&acc.head), removed: acc.removed }))
 }
 
@@ -240,19 +407,29 @@ struct LeaseOut {
     until: u64,
 }
 
-async fn put_lease(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, body: Bytes) -> TopoResult<Json<LeaseOut>> {
+async fn put_lease(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, body: Body) -> TopoResult<Json<LeaseOut>> {
     let id = id_of(&id)?;
-    cfg.rate("public-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
-    cfg.rate("revision", &ct_common::hex::encode(&id.0), cfg.limits.revisions_per_topology_per_minute, 60)?;
-    let input: LeaseIn = serde_json::from_slice(&body).map_err(|_| TopoError::bad("bad_body", "the body is not a lease document"))?;
-    let bad = |m: &str| TopoError::bad("bad_lease", m.to_string());
-    let lease = SignedLease::decode(&ct_common::hex::decode(&input.lease).ok_or_else(|| bad("lease is not hex"))?).map_err(|e| TopoError::bad("bad_lease", e.to_string()))?;
-    let delegation = SignedDelegation::decode(&ct_common::hex::decode(&input.delegation).ok_or_else(|| bad("delegation is not hex"))?).map_err(|e| TopoError::bad("bad_lease", e.to_string()))?;
-    let renewal = match &input.issuer_renewal {
-        Some(r) => Some(SignedDelegation::decode(&ct_common::hex::decode(r).ok_or_else(|| bad("issuer_renewal is not hex"))?).map_err(|e| TopoError::bad("bad_lease", e.to_string()))?),
-        None => None,
-    };
-    let until = blocking(&cfg, move |c| c.store.put_lease(&id, &lease, &delegation, renewal.as_ref(), unix_now())).await?;
+    let limit = cfg.limits.small_body_bytes;
+    declared_size(&headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let bytes = held.bytes.clone();
+    let per_min = cfg.limits.revisions_per_topology_per_minute;
+    let until = heavy(&cfg, move |c| {
+        let input: LeaseIn = serde_json::from_slice(&bytes).map_err(|_| TopoError::bad("bad_body", "the body is not a lease document"))?;
+        let bad = |m: &str| TopoError::bad("bad_lease", m.to_string());
+        let lease = SignedLease::decode(&ct_common::hex::decode(&input.lease).ok_or_else(|| bad("lease is not hex"))?).map_err(|e| TopoError::bad("bad_lease", e.to_string()))?;
+        let delegation = SignedDelegation::decode(&ct_common::hex::decode(&input.delegation).ok_or_else(|| bad("delegation is not hex"))?).map_err(|e| TopoError::bad("bad_lease", e.to_string()))?;
+        let renewal = match &input.issuer_renewal {
+            Some(r) => Some(SignedDelegation::decode(&ct_common::hex::decode(r).ok_or_else(|| bad("issuer_renewal is not hex"))?).map_err(|e| TopoError::bad("bad_lease", e.to_string()))?),
+            None => None,
+        };
+        // The proof is verified inside `put_lease`; the budget is charged after that.
+        let key = hex(&id.0);
+        c.store.put_lease(&id, &lease, &delegation, renewal.as_ref(), unix_now(), &|| c.rate("lease", &key, per_min, 60))
+    })
+    .await?;
     Ok(Json(LeaseOut { until }))
 }
 
@@ -276,18 +453,26 @@ fn owner_side(row: &TopoRow, req: &Req, now: u64) -> TopoResult<(RequestAuth, Hy
     Err(TopoError::forbidden("wrong_key", "this route takes the owner's key or the current issuer's"))
 }
 
-async fn owner_side_checked(cfg: &Arc<Config>, id: TopologyId, req: &Req<'_>) -> TopoResult<RequestAuth> {
-    let now = unix_now();
+/// An owner-side request, verified off the async worker, with its nonce taken. Returns the
+/// topology's row, the request's key and that the owner (not the issuer) signed.
+async fn owner_side_checked(cfg: &Arc<Config>, id: TopologyId, signed: Signed) -> TopoResult<(TopoRow, HybridPublicKey, bool, Signed)> {
     let row = blocking(cfg, move |c| c.store.live_row(&id)).await?;
-    let (auth, _) = owner_side(&row, req, now)?;
-    let (fp, nonce) = (auth.key_fingerprint, auth.nonce);
-    blocking(cfg, move |c| c.store.take_nonce_checked(&fp, &nonce, now)).await?;
-    Ok(auth)
+    hybrid_auth(&signed.req())?;
+    heavy(cfg, move |c| {
+        let now = unix_now();
+        let (auth, key) = owner_side(&row, &signed.req(), now)?;
+        let by_owner = Genesis::decode(&row.genesis).map(|g| g.owner.fingerprint() == auth.key_fingerprint).unwrap_or(false);
+        c.store.take_nonce_checked(&auth.key_fingerprint, &auth.nonce, now)?;
+        Ok((row, key, by_owner, signed))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
 struct ClaimIn {
     claim: String,
+    /// What the invited agent was handed with its invitation; the provider holds only its hash.
+    ticket: String,
 }
 
 #[derive(Serialize)]
@@ -295,26 +480,95 @@ struct ClaimNo {
     id: i64,
 }
 
-/// The open door: no proof, bounded by size, by count and by rate.
-async fn post_claim(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, body: Bytes) -> TopoResult<Json<ClaimNo>> {
+const TICKET_DOMAIN: &[u8] = b"ct-topology/2 claim ticket";
+
+/// What the provider stores of a ticket, bound to the topology.
+pub(super) fn ticket_tag(id: &TopologyId, ticket: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    // Domain, then each part with its length in front: the tag cannot be read two ways.
+    let mut h = Sha256::new();
+    for part in [TICKET_DOMAIN, &id.0[..], &ticket[..]] {
+        h.update((part.len() as u32).to_le_bytes());
+        h.update(part);
+    }
+    h.finalize().into()
+}
+
+/// The door for an invited agent: it must hold a ticket the issuer registered (`invites`), each
+/// ticket works once, and a claim is kept for hours, not days. Anyone else is refused before
+/// anything is written and before the topology's budget is touched.
+async fn post_claim(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, body: Body) -> TopoResult<Json<ClaimNo>> {
     let id = id_of(&id)?;
-    cfg.rate("claim-ip", &client_key(peer.map(|c| c.0)), cfg.limits.public_per_minute, 60)?;
-    cfg.rate("claim", &ct_common::hex::encode(&id.0), cfg.limits.claims_per_topology_per_minute, 60)?;
-    let input: ClaimIn = serde_json::from_slice(&body).map_err(|_| TopoError::bad("bad_body", "the body is not {claim}"))?;
+    let limit = cfg.limits.claim_bytes * 2 + 4096;
+    declared_size(&headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let input: ClaimIn = serde_json::from_slice(&held).map_err(|_| TopoError::bad("bad_body", "the body is not {claim, ticket}"))?;
     let sealed = ct_common::hex::decode(&input.claim).ok_or_else(|| TopoError::bad("bad_claim", "the claim is not hex"))?;
     if sealed.is_empty() || sealed.len() > cfg.limits.claim_bytes {
         return Err(TopoError::bad("claim_size", format!("a claim is between 1 and {} bytes", cfg.limits.claim_bytes)));
     }
+    let ticket = ct_common::hex::decode_32(&input.ticket).ok_or_else(|| TopoError::bad("bad_ticket", "the ticket is 32 bytes of hex"))?;
+    let tag = ticket_tag(&id, &ticket);
+    let limits = cfg.limits.clone();
+    let claim_max = limits.claims_per_topology_per_minute;
+    // The shape of the sealed object, before any database is asked.
     check_sealed(&Expect { kind: SealedKind::Claim, topology: &id, author: None, object: None, epoch: None, serial: None }, &sealed).map_err(|m| TopoError::forbidden("sealed_refused", m))?;
-    let max = cfg.limits.claims_pending;
-    let n = blocking(&cfg, move |c| c.store.add_claim(&id, &sealed, max, unix_now())).await?;
+    let n = blocking(&cfg, move |c| {
+        let now = unix_now();
+        if !c.store.invite_exists(&id, &tag, now)? {
+            return Err(TopoError::forbidden("ticket_required", "a claim needs a ticket the issuer handed out, and each ticket works once"));
+        }
+        // A ticket is something only an invited agent has: only now does the budget pay.
+        c.rate("claim", &hex(&id.0), claim_max, 60)?;
+        c.store.add_claim(&id, &tag, &sealed, &limits, now)
+    })
+    .await?;
     Ok(Json(ClaimNo { id: n }))
+}
+
+#[derive(Deserialize)]
+struct InvitesIn {
+    /// `sha256`-style tags, as `ticket_tag` makes them from the tickets (32 bytes of hex each).
+    tags: Vec<String>,
+    /// Seconds from now the tickets stay valid (capped at the provider's claim window).
+    #[serde(default)]
+    valid_secs: u64,
+}
+
+#[derive(Serialize)]
+struct InvitesOut {
+    added: usize,
+}
+
+async fn post_invites(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<Json<InvitesOut>> {
+    let id = id_of(&id)?;
+    let limit = cfg.limits.small_body_bytes;
+    admit(&cfg, id, peer, &headers, limit).await?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let signed = Signed::new("POST", &uri, &headers, held.bytes.clone());
+    let (_, _, _, signed) = owner_side_checked(&cfg, id, signed).await?;
+    let input: InvitesIn = serde_json::from_slice(&signed.body).map_err(|_| TopoError::bad("bad_body", "the body is not {tags, valid_secs}"))?;
+    let mut tags = Vec::new();
+    for t in &input.tags {
+        tags.push(ct_common::hex::decode_32(t).ok_or_else(|| TopoError::bad("bad_ticket", "a tag is 32 bytes of hex"))?);
+    }
+    if tags.is_empty() || tags.len() > 64 {
+        return Err(TopoError::bad("bad_tickets", "between 1 and 64 tags at a time"));
+    }
+    let now = unix_now();
+    let valid = if input.valid_secs == 0 { cfg.limits.claim_retain_secs } else { input.valid_secs.min(7 * 24 * 3600) };
+    let limits = cfg.limits.clone();
+    let added = blocking(&cfg, move |c| c.store.put_invites(&id, &tags, now + valid, &limits, now)).await?;
+    Ok(Json(InvitesOut { added }))
 }
 
 #[derive(Deserialize)]
 struct Cursor {
     after: Option<i64>,
     since: Option<i64>,
+    upto: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -328,13 +582,23 @@ struct ClaimOut {
     claim: String,
 }
 
-async fn get_claims(State(cfg): State<Arc<Config>>, Path(id): Path<String>, Query(q): Query<Cursor>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<ClaimsOut>> {
+async fn get_claims(State(cfg): State<Arc<Config>>, Path(id): Path<String>, Query(q): Query<Cursor>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<ClaimsOut>> {
     let id = id_of(&id)?;
-    let req = Req { method: "GET", target: target_of(&uri), headers: &headers, body: &[] };
-    owner_side_checked(&cfg, id, &req).await?;
+    cfg.client(peer.map(|c| c.0))?;
+    owner_side_checked(&cfg, id, Signed::new("GET", &uri, &headers, Default::default())).await?;
     let after = q.after.unwrap_or(0);
     let rows = blocking(&cfg, move |c| c.store.claims_after(&id, after, 64)).await?;
     Ok(Json(ClaimsOut { claims: rows.into_iter().map(|(id, b)| ClaimOut { id, claim: ct_common::hex::encode(&b) }).collect() }))
+}
+
+/// The keeper has read the claims up to `upto`: they are deleted, nothing stays that nobody needs.
+async fn ack_claims(State(cfg): State<Arc<Config>>, Path(id): Path<String>, Query(q): Query<Cursor>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<StatusCode> {
+    let id = id_of(&id)?;
+    cfg.client(peer.map(|c| c.0))?;
+    owner_side_checked(&cfg, id, Signed::new("DELETE", &uri, &headers, Default::default())).await?;
+    let upto = q.upto.ok_or_else(|| TopoError::bad("bad_cursor", "upto is the number of the last claim read"))?;
+    blocking(&cfg, move |c| c.store.ack_claims(&id, upto)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]
@@ -350,10 +614,10 @@ struct ReportOut {
     report: String,
 }
 
-async fn get_reports(State(cfg): State<Arc<Config>>, Path(id): Path<String>, Query(q): Query<Cursor>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<ReportsOut>> {
+async fn get_reports(State(cfg): State<Arc<Config>>, Path(id): Path<String>, Query(q): Query<Cursor>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<ReportsOut>> {
     let id = id_of(&id)?;
-    let req = Req { method: "GET", target: target_of(&uri), headers: &headers, body: &[] };
-    owner_side_checked(&cfg, id, &req).await?;
+    cfg.client(peer.map(|c| c.0))?;
+    owner_side_checked(&cfg, id, Signed::new("GET", &uri, &headers, Default::default())).await?;
     let since = q.since.unwrap_or(0);
     let rows = blocking(&cfg, move |c| c.mailbox.since(&id.0, since, 64).map_err(TopoError::internal)).await?;
     Ok(Json(ReportsOut {
@@ -372,10 +636,10 @@ struct DraftOut {
     draft: String,
 }
 
-async fn get_draft(State(cfg): State<Arc<Config>>, Path(id): Path<String>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<DraftOut>> {
+async fn get_draft(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri) -> TopoResult<Json<DraftOut>> {
     let id = id_of(&id)?;
-    let req = Req { method: "GET", target: target_of(&uri), headers: &headers, body: &[] };
-    owner_side_checked(&cfg, id, &req).await?;
+    cfg.client(peer.map(|c| c.0))?;
+    owner_side_checked(&cfg, id, Signed::new("GET", &uri, &headers, Default::default())).await?;
     let d = blocking(&cfg, move |c| c.store.get_draft(&id)).await?;
     match d {
         Some((etag, sealed)) => Ok(Json(DraftOut { etag, draft: ct_common::hex::encode(&sealed) })),
@@ -383,21 +647,32 @@ async fn get_draft(State(cfg): State<Arc<Config>>, Path(id): Path<String>, heade
     }
 }
 
-async fn put_draft(State(cfg): State<Arc<Config>>, Path(id): Path<String>, headers: HeaderMap, uri: Uri, body: Bytes) -> TopoResult<Json<serde_json::Value>> {
+async fn put_draft(State(cfg): State<Arc<Config>>, Path(id): Path<String>, peer: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap, uri: Uri, body: Body) -> TopoResult<Json<serde_json::Value>> {
     let id = id_of(&id)?;
-    let input: DraftDoc = serde_json::from_slice(&body).map_err(|_| TopoError::bad("bad_body", "the body is not {draft}"))?;
-    let sealed = ct_common::hex::decode(&input.draft).ok_or_else(|| TopoError::bad("bad_draft", "the draft is not hex"))?;
-    if sealed.is_empty() || sealed.len() > cfg.limits.draft_bytes {
-        return Err(TopoError::bad("draft_size", format!("a draft is between 1 and {} bytes", cfg.limits.draft_bytes)));
-    }
-    let req = Req { method: "PUT", target: target_of(&uri), headers: &headers, body: &body };
-    let now = unix_now();
-    let row = blocking(&cfg, move |c| c.store.live_row(&id)).await?;
-    let (auth, key) = owner_side(&row, &req, now)?;
-    // Signed by the owner or issuer key that signed this request, and made for this topology.
-    check_sealed(&Expect { kind: SealedKind::Draft, topology: &id, author: Some(&key), object: None, epoch: None, serial: None }, &sealed).map_err(|m| TopoError::forbidden("sealed_refused", m))?;
+    let limit = cfg.limits.draft_bytes * 2 + 4096;
+    declared_size(&headers, limit)?;
+    cfg.client(peer.map(|c| c.0))?;
+    blocking(&cfg, move |c| c.store.live_row(&id)).await?;
+    hybrid_auth(&Req { method: "PUT", target: String::new(), headers: &headers, body: &[] })?;
+    let held = read_body(&cfg, &headers, body, limit).await?;
+    let signed = Signed::new("PUT", &uri, &headers, held.bytes.clone());
     let if_match = headers.get("if-match").and_then(|v| v.to_str().ok()).map(|s| s.trim_matches('"').to_string());
-    let (fp, nonce) = (auth.key_fingerprint, auth.nonce);
-    let etag = blocking(&cfg, move |c| c.store.put_draft(&id, if_match.as_deref(), &sealed, &fp, &nonce, now)).await?;
+    let limits = cfg.limits.clone();
+    let etag = heavy(&cfg, move |c| {
+        let now = unix_now();
+        let row = c.store.live_row(&id)?;
+        let req = signed.req();
+        let (auth, key) = owner_side(&row, &req, now)?;
+        let by_owner = Genesis::decode(&row.genesis).map(|g| g.owner.fingerprint() == auth.key_fingerprint).unwrap_or(false);
+        let input: DraftDoc = serde_json::from_slice(&signed.body).map_err(|_| TopoError::bad("bad_body", "the body is not {draft}"))?;
+        let sealed = ct_common::hex::decode(&input.draft).ok_or_else(|| TopoError::bad("bad_draft", "the draft is not hex"))?;
+        if sealed.is_empty() || sealed.len() > limits.draft_bytes {
+            return Err(TopoError::bad("draft_size", format!("a draft is between 1 and {} bytes", limits.draft_bytes)));
+        }
+        // Signed by the owner or issuer key that signed this request, and made for this topology.
+        check_sealed(&Expect { kind: SealedKind::Draft, topology: &id, author: Some(&key), object: None, epoch: None, serial: None }, &sealed).map_err(|m| TopoError::forbidden("sealed_refused", m))?;
+        c.store.put_draft(&id, if_match.as_deref(), &sealed, by_owner, &auth.key_fingerprint, &auth.nonce, &limits, now)
+    })
+    .await?;
     Ok(Json(serde_json::json!({ "etag": etag })))
 }

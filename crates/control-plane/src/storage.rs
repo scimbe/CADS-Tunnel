@@ -7439,6 +7439,20 @@ impl SqliteChannelStore {
         self.read()
     }
 
+    /// A reader for the signed-topology module that never turns into the writer: when no pooled
+    /// reader is free within the pool's short wait the answer is `DatabaseBusy` (the module
+    /// turns it into 503), so a burst of reads cannot queue behind a write transaction of the
+    /// writer every other route shares. A store without a pool (in memory) has one connection.
+    #[cfg(feature = "ct-wrap")]
+    pub(crate) fn wrap_reader_strict(&self) -> rusqlite::Result<ReadConn<'_>> {
+        match self.readers.as_ref() {
+            None => Ok(ReadConn::Direct(self.writer.lock_safe())),
+            Some(pool) => pool.get().map(ReadConn::Pooled).map_err(|_| {
+                rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), Some("no reader free".into()))
+            }),
+        }
+    }
+
     fn from_connection(conn: Connection) -> rusqlite::Result<Self> {
         // ct-wrap: the tables of the `legacy-forward` profile (additive). A build without
         // the feature creates none and never reads one.
