@@ -49,6 +49,8 @@ def keeper_once(c="owner"): return ct(c, "topology", "keeper", "--once")
 
 
 def node_start(n, *extra):
+    # the service machine must be told it may dial the service's (non-loopback) address: `--allow-target` (a place a user gets stuck)
+    if n == "b" and os.environ.get("E2E_JOIN", "v2") == "v2" and "--allow-target" not in extra: extra = (*extra, "--allow-target", "203.0.116.30")
     subprocess.run([os.path.join(HERE, "node.sh"), "start", n, *extra], check=True)
 
 

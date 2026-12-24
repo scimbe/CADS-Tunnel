@@ -15,7 +15,7 @@ s = classic("start", CHAN_SECS="150"); assert '"started"' in s.stdout, s.stderr[
 probe("before topology")
 base(); probe("topology up")
 add_c(); probe("c added")
-rc, out = plan_approve(TOPO_FILE, name="back.json"); probe("c removed")
+rc, out = plan_approve(TOPO_FILE, name="back.json", removed=("c", "gone")); probe("c removed")
 subprocess.run(["docker", "restart", "-t", "1", f"{P}-cp"], check=True); time.sleep(5); probe("control plane restarted")
 subprocess.run(["docker", "restart", "-t", "1", f"{P}-edge"], check=True); time.sleep(10)
 tun_after_edge = wait_for(lambda: probe("edge restarted"), 60, 5)

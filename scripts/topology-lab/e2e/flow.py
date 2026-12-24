@@ -82,9 +82,21 @@ def invite_join(node, machine=None, scope="default", label=None, owner="owner", 
     return now() - t0, out.strip()
 
 
-def plan_approve(doc, scope="default", machine="owner", who="owner", name="demo2.json"):
+_NEWK = []
+
+
+def keeper_asks_removal():
+    """True when `plan` has the --lost / --no-longer-needed choice (keeper f8f5cc1 and later): a removed place then needs one of them"""
+    if not _NEWK: _NEWK.append("--lost" in ct("owner", "topology", "plan", "--help")[1])
+    return _NEWK[0]
+
+
+def plan_approve(doc, scope="default", machine="owner", who="owner", name="demo2.json", plan_args=None, removed=None):
+    """removed: the place names that this plan takes out and how: ("c", "lost"|"gone") -> only passed to keepers that ask"""
+    plan_args = list(plan_args or [])
+    if removed and keeper_asks_removal(): plan_args += ["--lost" if removed[1] == "lost" else "--no-longer-needed", removed[0]]
     f = write_topology(name, doc)
-    rc, out = ct(machine, "topology", "plan", "--scope", scope, "--file", f, env=owner_env(who), check=True)
+    rc, out = ct(machine, "topology", "plan", "--scope", scope, "--file", f, *plan_args, env=owner_env(who), check=True)
     d = re.search(r"approve ([0-9a-f]{64})", out).group(1)
     rc, out = ct(machine, "topology", "approve", d, "--scope", scope, "--confirm", d, env=owner_env(who))
     return rc, out

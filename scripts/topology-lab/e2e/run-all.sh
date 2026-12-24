@@ -7,7 +7,7 @@
 # Exit status: 0 when every scenario that decides PASS/FAIL says PASS, 1 otherwise. Only containers and networks named topo-e2e-* are touched.
 set -u
 E2E=${E2E:-$HOME/scratch/topo/e2e}; HERE=$(cd "$(dirname "$0")" && pwd)
-ONLY="s01 s02 s03:normal s03:withheld s03:slice s04:expired s05:short s05:long s06 s07 s08 s09 s10"; BUILD=0; KEEP=0; LONG=0
+ONLY="s01 s02 s03:normal s03:lost s03:withheld s03:slice s04:expired s05:short s05:long s05:longer s06 s07 s08 s09 s10 s11:honest s11:ignoring"; BUILD=0; KEEP=0; LONG=0
 while [ $# -gt 0 ]; do case $1 in --build) BUILD=1;; --keep) KEEP=1;; --long) LONG=1;; --only) ONLY=$2; shift;; *) echo "unknown option $1" >&2; exit 2;; esac; shift; done
 export BIN_DIR=$E2E/bin RUN_DIR=$E2E/run RUN=$E2E/run
 # the scripts and the lab are mounted from a copy so a running lab never sees a half-edited file
@@ -15,6 +15,8 @@ rm -rf "$E2E/.scripts.new"; mkdir -p "$E2E/.scripts.new"; cp -R "$HERE" "$E2E/.s
 rm -rf "$E2E/repo/scripts/topology-lab"; mkdir -p "$E2E/repo/scripts/topology-lab"; mv "$E2E/.scripts.new/e2e" "$E2E/repo/scripts/topology-lab/e2e"; rmdir "$E2E/.scripts.new"
 # the lab mounts the CP-side test helpers too, when the repo has them
 [ -d "$HERE/../../ct-wrap-e2e" ] && { mkdir -p "$E2E/repo/scripts"; cp -R "$HERE/../../ct-wrap-e2e" "$E2E/repo/scripts/" 2>/dev/null; }
+# the classic-channel scenario (s10) runs the measure rig`s node.py and the channel-ops provisioning script from the repo
+for d in topology-lab/measure channel-ops; do for base in "$HERE/../.." "$E2E/extra"; do [ -d "$base/$d" ] && { mkdir -p "$E2E/repo/scripts/$(dirname $d)"; rm -rf "$E2E/repo/scripts/$d"; cp -R "$base/$d" "$E2E/repo/scripts/$d"; break; }; done; done   # in a checkout from ../.., else from $E2E/extra
 export REPO_DIR=$E2E/repo
 S=$E2E/repo/scripts/topology-lab/e2e; OUT=$E2E/results; rm -rf "$OUT"; mkdir -p "$OUT"
 if [ $BUILD = 1 ]; then
