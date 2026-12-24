@@ -39,7 +39,7 @@ def case(name, rules, restart=False, wait=30, pre=None):
     ok = bool(lies) and not new_peers and bool(said)
     res[name] = {"result": "PASS" if ok else ("NOT-DELIVERED" if not lies else ("SILENT" if not new_peers else "FAIL")), "a_log_window": window, "approve_rc": rc, "lies_delivered": len(lies),
                  "lie_tags": sorted({x[5] for x in lies}), "lie_paths": sorted({x[3][-40:] for x in lies})[:4], "wrong_peer_sessions": len(new_peers),
-                 "node_said": said, "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/", 5)}
+                 "node_said": said, "lie_lines": [(round(x[0] - t0, 1),) + tuple(x[1:]) for x in lies][:6], "a_log_full": [l[:200] for _, l in node_events("a", t0) if "status uptime" not in l and "forward_" not in l][:40], "flip_info": [l[:200] for l in subprocess.run(["docker", "logs", f"{P}-proxy"], capture_output=True, text=True).stderr.splitlines() if "FLIPINFO" in l][-3:], "proxy_a_requests": [(round(x[0] - t0, 1), x[2], x[3][-48:], x[4], x[5]) for x in plog()[n0:] if x[1] == IP["a"]][:40], "a_still_reaches_web": curl_via("a", "http://127.0.0.1:18080/", 5)}
     time.sleep(8)
 def a_rule(extra): return {"client": IP["a"], **extra}
 T = f"/topology/v2/{tid}"
@@ -54,7 +54,8 @@ if t2:
 # 4. one changed byte, in the slice, the chain, the lease
 for what in ("slice", "chain", "lease"):
     path_re = (re.escape(SL["a"]) + "$") if what == "slice" else rf"{T}/{what}"
-    case(f"4_changed_byte_{what}", [a_rule({"path_re": path_re, "flip_byte": 40})])
+    for pos in (40, 300, 10**6):         # near the start, in the middle (if long enough), the very last byte
+        case(f"4_changed_byte_{what}" + ("" if pos == 40 else f"_at{pos if pos < 10**6 else 'end'}"), [a_rule({"path_re": path_re, "flip_byte": pos})])
 # 2. an older revision: snapshot now, let a adopt a newer one, then replay the snapshot (head, slice, lease, chain) to a restarted a
 subprocess.run(["docker", "exec", f"{P}-k", "curl", "-s", f"http://{PROXY}:8081/__proxy/snapshot"], capture_output=True)
 rc, out = plan_approve(doc_n(), name="s07-new.json"); time.sleep(20)

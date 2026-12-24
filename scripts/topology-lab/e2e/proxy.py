@@ -90,7 +90,10 @@ class H(BaseHTTPRequestHandler):
         hd = {k: v for k, v in r.getheaders() if k.lower() in ("content-type", "x-ct-head", "etag")}
         tag = mode if mode != "freeze" else "freeze-MISS(forwarded)"
         for i in flips:
-            if data: j = min(i, len(data) - 1); data = data[:j] + bytes([data[j] ^ 1]) + data[j + 1:]; tag = "lie:flip"
+            if data:
+                j = min(i, len(data) - 1); old = data[max(0, j - 6): j + 7]
+                data = data[:j] + bytes([data[j] ^ 1]) + data[j + 1:]; tag = "lie:flip"
+                sys.stderr.write(f"{time.time():.3f} {self.client_address[0]} FLIPINFO len={len(data)} at={j} was={old!r} now={data[max(0, j - 6): j + 7]!r}\n")
         if self.command in ("GET", "POST") and r.status == 200 and mode == "pass" and not flips:
             with LOCK: CACHE[key] = (r.status, hd, data); LATEST[me] = (r.status, hd, data)
         self.reply(r.status, data, hd, tag)

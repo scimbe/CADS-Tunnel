@@ -12,6 +12,6 @@ a table and removes the lab (`--keep` leaves it; `--long` adds two 30-minute gra
 nothing else is touched.
 
 Scenarios: s01 first connection, s02 add a machine, s03 remove one (`normal`; `withheld` = nothing new reaches nodes or edge; `slice` = only the slice is withheld; `leak` = the old leaky freeze), s04 grants (`expired`; `renewal <grant secs> <run secs>`),
-s05 control plane down (`short`, `long`), s06 kill and restart, s07 hostile provider, s08 stolen login, s09 backup and restore,
-s10 classic tunnel and channel in parallel. `proxy.py` sits in front of the control plane for the nodes (port 8081) and the edge
+s05 control plane down (`short`, `long`, `longer` = 900 s), s06 kill and restart, s07 hostile provider, s08 stolen login, s09 backup and restore,
+s10 classic tunnel and channel in parallel, s11 a machine whose keys were revoked (`plan --lost`): its peers must drop it (`honest`, `ignoring`); s03 `lost` is the same removal seen from the removed machine. `extra/` next to the scripts (or a checkout) must hold `topology-lab/measure` and `channel-ops` for s10. `proxy.py` sits in front of the control plane for the nodes (port 8081) and the edge
 (port 8082) and the owner (port 8083) and can withhold, replay, change or hold answers (`mode.json`, `edge-mode.json`, `owner-mode.json`; every lie is logged as `lie:*`). `sampler.sh` records CPU and memory.
