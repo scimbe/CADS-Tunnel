@@ -526,6 +526,8 @@ mod common {
         pub pollers: AtomicUsize,
         pub verifier: OidcVerifierHandle,
         pub session_key: Arc<[u8]>,
+        /// Where the limiters' windows come from: the wall clock, fixed in tests.
+        pub clock: ct_common::ratelimit::Clock,
     }
 
     /// Counts a long-poller for as long as it lives.
@@ -567,6 +569,18 @@ mod common {
             mailbox: Mailbox,
             limits: Limits,
         ) -> Result<Arc<Config>, String> {
+            Self::new_with_clock(channels, oidc, session_key, mailbox, limits, ct_common::ratelimit::Clock::real())
+        }
+
+        /// [`Config::new`] with the clock the rate budgets' windows come from.
+        pub fn new_with_clock(
+            channels: &Arc<SqliteChannelStore>,
+            oidc: &OidcVerifierHandle,
+            session_key: &[u8],
+            mailbox: Mailbox,
+            limits: Limits,
+            clock: ct_common::ratelimit::Clock,
+        ) -> Result<Arc<Config>, String> {
             let (limits_work, limits_heavy, limits_body) = (limits.work_jobs, limits.heavy_jobs, limits.body_bytes_in_flight.min(u32::MAX as usize));
             let lane_bytes = 2 * limits.revision_body_bytes.min(u32::MAX as usize / 4);
             let store = TopoStore::open(channels.clone())?;
@@ -589,12 +603,13 @@ mod common {
                 pollers: AtomicUsize::new(0),
                 verifier: oidc.clone(),
                 session_key: Arc::from(session_key),
+                clock,
             }))
         }
 
         /// Hit of a rate bucket; `429` when over.
         pub fn rate(&self, bucket: &str, who: &str, limit: u32, window_secs: u64) -> TopoResult<()> {
-            if self.limiter.allow(&format!("{bucket}:{who}"), limit, window_secs, unix_now()) {
+            if self.limiter.allow(&format!("{bucket}:{who}"), limit, window_secs, self.clock.now_secs()) {
                 Ok(())
             } else {
                 Err(TopoError::limit("rate_limited", "too many requests; try again later").action("wait and retry"))
@@ -611,7 +626,7 @@ mod common {
         /// The net is wide, and nothing else relies on it.
         pub fn client(&self, peer: Option<std::net::SocketAddr>) -> TopoResult<()> {
             let key = bucket_key(peer, crate::client_addr::enabled());
-            if self.client_limiter.allow(&key, self.limits.client_per_minute, 60, unix_now()) {
+            if self.client_limiter.allow(&key, self.limits.client_per_minute, 60, self.clock.now_secs()) {
                 Ok(())
             } else {
                 Err(TopoError::limit("rate_limited", "too many requests from this address; try again later").action("wait and retry"))
