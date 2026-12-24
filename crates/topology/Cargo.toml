@@ -38,3 +38,8 @@ required-features = ["ct-wrap"]
 name = "seal_vectors"
 path = "tests/seal_vectors.rs"
 required-features = ["ct-wrap"]
+
+[[test]]
+name = "slices_root"
+path = "tests/slices_root.rs"
+required-features = ["ct-wrap"]

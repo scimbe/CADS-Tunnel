@@ -204,10 +204,10 @@ impl Fx {
         self.bundle_with(self.number + 1, self.head, lines, vec![], 1, &self.issuer)
     }
 
-    /// The next revision, committing to these slices the way `slices_root_of` says.
+    /// The next revision, committing to these slices the way `ct_topology::revision::slices_root` says.
     fn next_sliced(&self, lines: Vec<AdmissionRecord>, slices: &[([u8; 32], &[u8])]) -> Bundle {
         let owned: Vec<([u8; 32], Vec<u8>)> = slices.iter().map(|(s, b)| (*s, b.to_vec())).collect();
-        self.bundle_root(self.number + 1, self.head, lines, vec![], 1, &self.issuer, store::slices_root_of(&owned))
+        self.bundle_root(self.number + 1, self.head, lines, vec![], 1, &self.issuer, ct_topology::revision::slices_root(&owned).unwrap())
     }
 
     fn revision_doc(&self, b: &Bundle, proofs: &[(u8, u8)], slices: &[([u8; 32], &[u8])]) -> Vec<u8> {
@@ -1211,6 +1211,17 @@ async fn a_revision_gets_stored_only_with_the_slices_its_root_commits_to() {
     assert_eq!(fx.put_rev_doc(fx.revision_doc(&none, &[], &slices), &fx.issuer).await.1["code"], "slices_root_mismatch");
     let swapped = [slices[1], slices[0]];
     assert_eq!(fx.put_rev_doc(fx.revision_doc(&good, &[], &swapped), &fx.issuer).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn two_slices_for_one_place_get_refused() {
+    let fx = Fx::new();
+    assert_eq!(fx.create().await.0, StatusCode::OK);
+    let (s1, s2) = (fx.sl([0xA1; 32], b"one"), fx.sl([0xA1; 32], b"two"));
+    let b = fx.next_sliced(fx.lines(now() + DAY), &[([0xA1; 32], &s1)]);
+    let (st, v) = fx.put_rev_doc(fx.revision_doc(&b, &[], &[([0xA1; 32], &s1), ([0xA1; 32], &s2)]), &fx.issuer).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(fx.cfg.store.row(&fx.id).unwrap().unwrap().head_rev, 0);
 }
 
 // ------------------------------------------------------------------------ the switch

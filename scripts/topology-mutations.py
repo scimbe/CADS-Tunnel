@@ -54,6 +54,13 @@ for old in [
     "if holders.len() > MAX_HOLDERS {",
 ]:
     m(rev, old, "if false {")
+m(rev, "order.sort_by_key(|s| s.0);", "let _ = 0;", "slices root depends on the order the slices come in")
+m(rev, "if let Some(w) = order.windows(2).find(|w| w[0].0 == w[1].0) {", "if let Some(w) = order.windows(2).find(|w| false && w[0].0 == w[1].0) {", "a place may hold two slices")
+m(rev, "let count = (order.len() as u64).to_le_bytes();", "let count = 0u64.to_le_bytes();", "slices root without the count")
+m(rev, "sha(SLICE_LEAF_DOMAIN, &[b.as_ref()])", "sha(SLICE_LEAF_DOMAIN, &[&b.as_ref()[..b.as_ref().len().min(8)]])", "slices root over a prefix of each object")
+m(rev, "parts.push(&s.0);", "let _ = &s.0;", "slices root without the places")
+m(rev, "    if slices.is_empty() {\n        return Ok([0; 32]);", "    if slices.is_empty() {\n        return Ok([1; 32]);", "empty case moved")
+m(rev, "Ok(sha(SLICES_ROOT_DOMAIN, &parts))", "Ok(sha(ADMISSIONS_DOMAIN, &parts))", "slices root without its own domain")
 m(rev, "let Some(next) = state.number.checked_add(1) else { return Err(ChainError::NumberOverflow) };", "let next = state.number.wrapping_add(1);")
 m(rev, "let now = state.clock(now).map_err(ChainError::ClockBehind)?;\n\n    // Who signed", "let now = now;\n\n    // Who signed", "accept forgets the highest time seen")
 m(rev, "if now.saturating_add(MAX_SKEW_SECS) < self.seen {", "if false {", "a clock set back past signed time is served")

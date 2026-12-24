@@ -26,7 +26,6 @@ use ct_topology::genesis::{Genesis, SignedDelegation, TopologyId};
 use ct_topology::lease::{verify_lease, SignedLease};
 use ct_topology::revision::{accept, apply_checkpoint_with, ref_of, AdmissionRecord, Bundle, ChainError, ChainState, CheckpointBundle};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use sha2::Digest as _;
 
 use super::{check_sealed, Expect, Limits, SealedKind, TopoError, TopoResult, SCHEMA_VERSION};
 use crate::storage::SqliteChannelStore;
@@ -93,22 +92,6 @@ pub struct RevisionIn {
 }
 
 pub use super::purge::owner_tag;
-
-/// The root a revision's `slices_root` has to equal for the slices uploaded with it: all zeros
-/// for none, else SHA-256 over a domain, the count and, in order of place, each place with the
-/// SHA-256 of its sealed bytes. Whoever builds a revision (the issuer's tool) computes the same.
-pub fn slices_root_of(slices: &[([u8; 32], Vec<u8>)]) -> [u8; 32] {
-    if slices.is_empty() {
-        return [0; 32];
-    }
-    let mut sorted: Vec<&([u8; 32], Vec<u8>)> = slices.iter().collect();
-    sorted.sort_by_key(|s| s.0);
-    let mut p = ct_common::preimage::Preimage::new(b"ct-topology/2 slices root v1").u64(sorted.len() as u64);
-    for (slot, bytes) in sorted {
-        p = p.fixed(slot).fixed(&sha2::Sha256::digest(bytes));
-    }
-    sha2::Sha256::digest(p.finish()).into()
-}
 
 fn i(v: u64) -> i64 {
     v.min(i64::MAX as u64) as i64
@@ -292,11 +275,11 @@ impl TopoStore {
             }
         }
 
-        // The revision commits to the sealed parts it comes with. The crate keeps the root opaque
-        // (revision.rs: "opaque here", AP-12), ADR-0029 does not define a construction, so the
-        // check is this provider's own: the slices written below are exactly the ones the
-        // signed root names. They go in the same transaction as the head.
-        if rev.slices_root != slices_root_of(&inn.slices) {
+        // The revision commits to the sealed parts it comes with: `ct_topology::revision::slices_root`
+        // is the one definition. The slices written below are exactly the ones the signed root
+        // names; they go in the same transaction as the head.
+        let root = ct_topology::revision::slices_root(&inn.slices).map_err(|_| TopoError::bad("duplicate_slot", "a place has more than one slice"))?;
+        if rev.slices_root != root {
             return Err(TopoError::new(StatusCode::UNPROCESSABLE_ENTITY, "slices_root_mismatch", "the slices sent are not the ones the revision's slices_root commits to"));
         }
 
