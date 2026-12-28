@@ -38,10 +38,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub use crate::mcp_schema::{Prop, Schema};
+
 /// The JSON-RPC protocol version every message carries.
 const JSONRPC_VERSION: &str = "2.0";
-/// The MCP protocol version this dispatcher advertises at `initialize`.
+/// The MCP protocol version this dispatcher advertises at `initialize` when the client names
+/// none (every peer before version negotiation, which keeps the answer it always got).
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Every MCP protocol version this dispatcher speaks, newest first. `initialize` answers with the
+/// version the client asked for when it is one of these, with the newest when it asked for
+/// another (the client then decides whether it can go on), and with [`MCP_PROTOCOL_VERSION`]
+/// when it asked for none. What the versions differ in that a tools-only server touches —
+/// `tools/list` carrying `inputSchema`, `tools/call`, `ping`, notifications without an answer —
+/// this dispatcher does the same way in all of them; JSON-RPC batches (2025-03-26 only) are not
+/// spoken, so that version is not claimed.
+pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", MCP_PROTOCOL_VERSION];
 
 // Standard JSON-RPC 2.0 error codes.
 const PARSE_ERROR: i64 = -32700;
@@ -128,6 +139,9 @@ type ToolHandler = Box<dyn Fn(&CallContext, &Value) -> Result<Value, String> + S
 
 struct Tool {
     description: String,
+    /// `None` only for a tool registered through the deprecated [`ToolRegistry::register`] /
+    /// [`ToolRegistry::register_ctx`], which declare no parameters.
+    schema: Option<Schema>,
     handler: ToolHandler,
 }
 
@@ -144,41 +158,85 @@ impl ToolRegistry {
         Self { tools: BTreeMap::new() }
     }
 
-    /// Register a tool by `name`, with a human `description` and a `handler(arguments) -> result`. The
-    /// handler ignores the caller's identity — the shape every existing tool uses. Identity-aware tools
-    /// (#163) use [`register_ctx`](Self::register_ctx) instead.
+    /// Register a tool by `name`, with a human `description`, the [`Schema`] of its arguments and a
+    /// `handler(arguments) -> result`. The handler runs only for arguments the schema admits, and
+    /// `tools/list` advertises the schema as the tool's `inputSchema`. The handler ignores the
+    /// caller's identity — the shape most tools use. Identity-aware tools (#163) use
+    /// [`register_tool_ctx`](Self::register_tool_ctx) instead.
+    pub fn register_tool(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        schema: Schema,
+        handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.register_tool_ctx(name, description, schema, move |_ctx, args| handler(args))
+    }
+
+    /// Register an **identity-aware** tool whose handler also receives the [`CallContext`] — the
+    /// channel-authenticated peer making the call (#163). Used by tools that must key on the
+    /// unspoofable authenticated identity (rate-limiting `chat`, binding a `propose` decision to its
+    /// proposer) rather than a caller-supplied field. The schema is held as in
+    /// [`register_tool`](Self::register_tool).
+    pub fn register_tool_ctx(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        schema: Schema,
+        handler: impl Fn(&CallContext, &Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.insert(name.into(), description.into(), Some(schema), Box::new(handler))
+    }
+
+    /// Register a tool **without** a parameter schema. It is advertised with the open
+    /// `inputSchema` `{"type":"object"}` (MCP requires one; this one says nothing), and its
+    /// arguments reach the handler unchecked.
+    #[deprecated(note = "declare the arguments: use register_tool with a Schema")]
     pub fn register(
         &mut self,
         name: impl Into<String>,
         description: impl Into<String>,
         handler: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> &mut Self {
-        self.register_ctx(name, description, move |_ctx, args| handler(args))
+        self.insert(name.into(), description.into(), None, Box::new(move |_ctx: &CallContext, args: &Value| handler(args)))
     }
 
-    /// Register an **identity-aware** tool whose handler also receives the [`CallContext`] — the
-    /// channel-authenticated peer making the call (#163). Used by tools that must key on the
-    /// unspoofable authenticated identity (rate-limiting `chat`, binding a `propose` decision to its
-    /// proposer) rather than a caller-supplied field.
+    /// The identity-aware form of the deprecated [`register`](Self::register).
+    #[deprecated(note = "declare the arguments: use register_tool_ctx with a Schema")]
     pub fn register_ctx(
         &mut self,
         name: impl Into<String>,
         description: impl Into<String>,
         handler: impl Fn(&CallContext, &Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> &mut Self {
-        self.tools.insert(
-            name.into(),
-            Tool { description: description.into(), handler: Box::new(handler) },
-        );
+        self.insert(name.into(), description.into(), None, Box::new(handler))
+    }
+
+    fn insert(&mut self, name: String, description: String, schema: Option<Schema>, handler: ToolHandler) -> &mut Self {
+        self.tools.insert(name, Tool { description, schema, handler });
         self
     }
 
-    /// The `tools/list` payload — each tool's `name` + `description`.
+    /// Whether every registered tool declares its parameters (none came through the deprecated
+    /// [`register`](Self::register) or [`register_ctx`](Self::register_ctx)).
+    pub fn all_declared(&self) -> bool {
+        self.tools.values().all(|t| t.schema.is_some())
+    }
+
+    /// The registered tools' names, in `tools/list` order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tools.keys().map(String::as_str)
+    }
+
+    /// The `tools/list` payload — each tool's `name`, `description` and `inputSchema`.
     fn list(&self) -> Value {
         let tools: Vec<Value> = self
             .tools
             .iter()
-            .map(|(name, t)| json!({ "name": name, "description": t.description }))
+            .map(|(name, t)| {
+                let schema = t.schema.as_ref().map_or_else(|| json!({ "type": "object" }), Schema::to_json);
+                json!({ "name": name, "description": t.description, "inputSchema": schema })
+            })
             .collect();
         json!({ "tools": tools })
     }
@@ -187,15 +245,23 @@ impl ToolRegistry {
     fn route(&self, ctx: &CallContext, req: JsonRpcRequest) -> JsonRpcResponse {
         let id = req.id;
         match req.method.as_str() {
-            // Minimal MCP handshake — advertise the protocol version + that we serve tools.
-            "initialize" => JsonRpcResponse::ok(
-                id,
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "ct-agent", "version": env!("CARGO_PKG_VERSION") }
-                }),
-            ),
+            // Minimal MCP handshake — the protocol version both sides speak + that we serve tools.
+            "initialize" => {
+                let version = match req.params.get("protocolVersion").and_then(Value::as_str) {
+                    None => MCP_PROTOCOL_VERSION,
+                    Some(asked) => MCP_PROTOCOL_VERSIONS.iter().copied().find(|v| *v == asked).unwrap_or(MCP_PROTOCOL_VERSIONS[0]),
+                };
+                JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "ct-agent", "version": env!("CARGO_PKG_VERSION") }
+                    }),
+                )
+            }
+            // MCP liveness request (either side may send it): an empty result.
+            "ping" => JsonRpcResponse::ok(id, json!({})),
             "tools/list" => JsonRpcResponse::ok(id, self.list()),
             "tools/call" => {
                 let name = match req.params.get("name").and_then(Value::as_str) {
@@ -206,9 +272,14 @@ impl ToolRegistry {
                 };
                 let arguments = req.params.get("arguments").cloned().unwrap_or(Value::Null);
                 match self.tools.get(name) {
-                    Some(tool) => match (tool.handler)(ctx, &arguments) {
-                        Ok(result) => JsonRpcResponse::ok(id, result),
-                        Err(msg) => JsonRpcResponse::err(id, TOOL_ERROR, msg),
+                    // The schema is checked here, once, for every tool: a handler never sees
+                    // arguments its advertised schema does not admit.
+                    Some(tool) => match tool.schema.as_ref().map_or(Ok(()), |s| s.check(&arguments)) {
+                        Err(msg) => JsonRpcResponse::err(id, INVALID_PARAMS, format!("{name}: {msg}")),
+                        Ok(()) => match (tool.handler)(ctx, &arguments) {
+                            Ok(result) => JsonRpcResponse::ok(id, result),
+                            Err(msg) => JsonRpcResponse::err(id, TOOL_ERROR, msg),
+                        },
                     },
                     None => JsonRpcResponse::err(id, INVALID_PARAMS, format!("unknown tool `{name}`")),
                 }
@@ -240,6 +311,18 @@ impl ToolRegistry {
         };
         self.route(ctx, req).into_bytes()
     }
+
+    /// Dispatch one JSON-RPC **message** the way a stream transport (MCP over stdio) needs it: a
+    /// request gets its response, a notification (a message without `id`, such as
+    /// `notifications/initialized`) gets none — JSON-RPC 2.0 forbids answering one. The
+    /// request/response channel path keeps [`dispatch_ctx`](Self::dispatch_ctx), where every
+    /// body is a request.
+    pub fn dispatch_message(&self, ctx: &CallContext, message: &[u8]) -> Option<Vec<u8>> {
+        match serde_json::from_slice::<Value>(message) {
+            Ok(Value::Object(obj)) if !obj.contains_key("id") && obj.contains_key("method") => None,
+            _ => Some(self.dispatch_ctx(ctx, message)),
+        }
+    }
 }
 
 /// Encode a JSON-RPC 2.0 request **body** (#135 L2.3, client side) — the bytes a caller frames and
@@ -265,7 +348,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<JsonRpcResponse, String> {
 /// `pong`). A real agent extends this with its own capability tools.
 pub fn default_registry() -> ToolRegistry {
     let mut r = ToolRegistry::new();
-    r.register("ping", "liveness check → returns pong", |_| Ok(json!({ "reply": "pong" })));
+    r.register_tool("ping", "liveness check → returns pong", Schema::empty(), |_| Ok(json!({ "reply": "pong" })));
     r
 }
 
@@ -287,9 +370,10 @@ pub fn register_settlement_tools(
     chain: std::sync::Arc<std::sync::Mutex<crate::settlement::Chain>>,
 ) {
     let accept = std::sync::Arc::clone(&chain);
-    reg.register(
+    reg.register_tool(
         "settlement/block",
         "accept a gossiped settlement block (hex-encoded) into the ledger",
+        Schema::object(vec![("block", Prop::string().min_len(2).describe("the encoded block, hex"))], &["block"]),
         move |args| {
             let hex = args.get("block").and_then(Value::as_str).ok_or("missing hex `block`")?;
             let bytes = from_hex(hex).ok_or("`block` is not valid hex")?;
@@ -300,9 +384,10 @@ pub fn register_settlement_tools(
         },
     );
     let query = std::sync::Arc::clone(&chain);
-    reg.register(
+    reg.register_tool(
         "settlement/balance",
         "query a settlement account balance (32-byte hex account)",
+        Schema::object(vec![("account", Prop::string().min_len(64).max_len(64).describe("the account, 32 bytes as 64 hex digits"))], &["account"]),
         move |args| {
             let hex = args.get("account").and_then(Value::as_str).ok_or("missing hex `account`")?;
             let account: [u8; 32] = from_hex(hex)
@@ -341,9 +426,10 @@ pub fn register_auction_tools(
     window_secs: u64,
 ) {
     let offer_for_get = offer.clone();
-    reg.register(
+    reg.register_tool(
         "auction/offer",
         "the agent's holder-signed CapacityOffer — its advertised idle capacity + floor terms",
+        Schema::empty(),
         move |_| serde_json::to_value(&offer_for_get).map_err(|e| e.to_string()),
     );
     let limiter = std::sync::Arc::new(std::sync::Mutex::new(
@@ -353,9 +439,10 @@ pub fn register_auction_tools(
     // its `units_available` (match_offer alone is a stateless preview and would double-book).
     let commitments =
         std::sync::Arc::new(std::sync::Mutex::new(crate::channel::OfferCommitments::new()));
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "auction/bid",
         "submit a signed CapacityBid; returns the cleared CapacityMatch, or a no-match tool error",
+        Schema::object(vec![("bid", Prop::any_object().describe("the holder-signed CapacityBid, as its JSON profile"))], &["bid"]),
         move |ctx, args| {
             // #268: key the rate limiter on the channel-authenticated peer (the
             // unspoofable Noise/holder key), never `bid.bidder` -- that field is
@@ -499,9 +586,13 @@ pub fn register_service_tools(
             continue;
         }
         let h = std::sync::Arc::clone(&handler);
-        reg.register(
+        reg.register_tool(
             format!("service/{slug}"),
             format!("typed {slug} service — fixed {{input:string}} -> {{output:string}} shape"),
+            Schema::object(
+                vec![("input", Prop::string().describe(format!("the task text (at most {MAX_SERVICE_INPUT_BYTES} bytes, UTF-8)")))],
+                &["input"],
+            ),
             move |args| {
                 let input = args
                     .get("input")
@@ -565,9 +656,13 @@ pub fn register_chat_tool(
     let limiter = std::sync::Arc::new(std::sync::Mutex::new(
         crate::ratelimit::KeyedRateLimiter::<[u8; 32]>::with_max_tracked_keys(max_msgs_per_window, MAX_TRACKED_RATE_LIMIT_PEERS),
     ));
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "chat",
         "send an inert text message to this agent (surfaced to its operator/logged, NEVER auto-acted-upon) — {message:string} -> {ack:bool}",
+        Schema::object(
+            vec![("message", Prop::string().describe(format!("the message (at most {MAX_CHAT_MESSAGE_BYTES} bytes, UTF-8)")))],
+            &["message"],
+        ),
         move |ctx, args| {
             let peer = ctx.peer.ok_or("chat requires an authenticated channel peer")?;
             let message = args
@@ -628,9 +723,19 @@ pub fn register_propose_tool(
         + Sync
         + 'static,
 ) {
-    reg.register_ctx(
+    reg.register_tool_ctx(
         "propose",
         "make a design/coordination proposal; returns the agent's holder-signed SignedAcceptance (accept/reject/counter) — {proposal:string, requires_response_by:u64} -> SignedAcceptance",
+        Schema::object(
+            vec![
+                ("proposal", Prop::string().describe(format!("the proposal (at most {MAX_PROPOSAL_BYTES} bytes, UTF-8)"))),
+                (
+                    "requires_response_by",
+                    Prop::integer().min(0).describe(format!("the deadline, Unix seconds, in the future and at most {MAX_PROPOSAL_HORIZON_SECS} s ahead")),
+                ),
+            ],
+            &["proposal", "requires_response_by"],
+        ),
         move |ctx, args| {
             let proposer = ctx.peer.ok_or("propose requires an authenticated channel peer")?;
             let proposal = args
@@ -677,9 +782,10 @@ pub fn register_propose_tool(
 /// URL). `card_json` is the card's JSON profile (`serde_json::to_value(&card)`).
 pub fn registry_with_card(card_json: Value) -> ToolRegistry {
     let mut r = default_registry();
-    r.register(
+    r.register_tool(
         "agent/card",
         "the agent's holder-signed AgentCard — identity over the authenticated channel",
+        Schema::empty(),
         move |_| Ok(card_json.clone()),
     );
     r
@@ -720,11 +826,12 @@ mod tests {
 
     fn registry() -> ToolRegistry {
         let mut r = ToolRegistry::new();
-        r.register("ping", "liveness check → pong", |_args| Ok(json!({ "reply": "pong" })));
-        r.register("echo", "echo the `text` argument", |args| {
+        r.register_tool("ping", "liveness check → pong", Schema::empty(), |_args| Ok(json!({ "reply": "pong" })));
+        r.register_tool("echo", "echo the `text` argument", Schema::object(vec![("text", Prop::string())], &["text"]), |args| {
             let text = args.get("text").and_then(Value::as_str).ok_or("missing `text`")?;
             Ok(json!({ "text": text }))
         });
+        r.register_tool("fail", "always fails in its handler", Schema::empty(), |_args| Err("the handler failed".to_string()));
         r
     }
 
@@ -765,16 +872,109 @@ mod tests {
 
     #[test]
     fn tools_call_reports_a_tool_error_without_wedging() {
-        // A handler that fails on bad args returns a JSON-RPC tool error (not a panic / dropped request).
+        // A handler that fails returns a JSON-RPC tool error (not a panic / dropped request).
         let resp = call(
             &registry(),
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": { "name": "echo", "arguments": {} } }),
+                    "params": { "name": "fail", "arguments": {} } }),
         );
         let err = resp.error.expect("a failing tool yields an error object");
         assert_eq!(err.code, TOOL_ERROR);
-        assert!(err.message.contains("text"), "the handler's message is surfaced: {}", err.message);
+        assert!(err.message.contains("handler failed"), "the handler's message is surfaced: {}", err.message);
         assert!(resp.result.is_none());
+    }
+
+    #[test]
+    fn tools_list_advertises_each_tools_input_schema() {
+        // MCP requires `inputSchema` per tool; without it a client has to guess the arguments.
+        let resp = call(&registry(), json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
+        assert!(!tools.is_empty());
+        for tool in &tools {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{tool}");
+            assert_eq!(schema["additionalProperties"], false, "{tool}");
+            assert!(schema["properties"].is_object(), "{tool}");
+        }
+        let echo = tools.iter().find(|t| t["name"] == "echo").unwrap();
+        assert_eq!(echo["inputSchema"]["properties"]["text"]["type"], "string");
+        assert_eq!(echo["inputSchema"]["required"], json!(["text"]));
+    }
+
+    #[test]
+    fn arguments_the_schema_does_not_admit_never_reach_the_handler() {
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reg = ToolRegistry::new();
+        let flag = std::sync::Arc::clone(&reached);
+        reg.register_tool("count", "takes a small n", Schema::object(vec![("n", Prop::integer().min(1).max(9))], &["n"]), move |_| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({}))
+        });
+        for args in [json!({}), json!({"n": "3"}), json!({"n": 10}), json!({"n": 3, "extra": true}), json!([3])] {
+            let resp = call(&reg, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "count", "arguments": args } }));
+            let err = resp.error.unwrap_or_else(|| panic!("{args} must be refused"));
+            assert_eq!(err.code, INVALID_PARAMS, "{args}: a schema violation is invalid params");
+            assert!(err.message.starts_with("count: "), "the message names the tool: {}", err.message);
+        }
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "the handler never ran");
+        let ok = call(&reg, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "count", "arguments": {"n": 3} } }));
+        assert!(ok.error.is_none() && reached.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn initialize_negotiates_the_protocol_version() {
+        let ask = |v: Value| {
+            let resp = call(&registry(), json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": v } }));
+            resp.result.unwrap()["protocolVersion"].as_str().unwrap().to_string()
+        };
+        assert_eq!(ask(json!("2025-06-18")), "2025-06-18");
+        assert_eq!(ask(json!("2024-11-05")), "2024-11-05");
+        assert_eq!(ask(json!("2031-01-01")), MCP_PROTOCOL_VERSIONS[0], "an unknown version gets the newest we speak");
+        let none = call(&registry(), json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize" }));
+        assert_eq!(none.result.unwrap()["protocolVersion"], MCP_PROTOCOL_VERSION, "no version asked: the answer peers always got");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_tool_registered_without_a_schema_says_so_and_is_not_checked() {
+        // The deprecated form stays for callers that have not declared their tools yet: MCP still
+        // gets an `inputSchema`, the open one, which claims nothing about the parameters.
+        let mut reg = ToolRegistry::new();
+        reg.register("legacy", "declares nothing", |args| Ok(args.clone()));
+        assert!(!reg.all_declared());
+        let listed = call(&reg, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        assert_eq!(listed.result.unwrap()["tools"][0]["inputSchema"], json!({ "type": "object" }));
+        let resp = call(&reg, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "legacy", "arguments": { "any": 1 } } }));
+        assert_eq!(resp.result.unwrap(), json!({ "any": 1 }));
+    }
+
+    #[test]
+    fn every_tool_this_crate_registers_declares_its_parameters() {
+        use crate::channel::{CapacityKind, CapacityOffer, ServiceType};
+        use ed25519_dalek::SigningKey;
+        use std::sync::{Arc, Mutex};
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let mut reg = registry_with_card(json!({}));
+        register_settlement_tools(&mut reg, Arc::new(Mutex::new(crate::settlement::Chain::new(std::collections::BTreeMap::new()))));
+        let offer = CapacityOffer::sign_new(&key, CapacityKind::CloudApiQuota, vec!["m".into()], 1, 1, "c".into(), 0, 10);
+        register_auction_tools(&mut reg, offer, || 0, 1, 0);
+        register_service_tools(&mut reg, &[ServiceType::TextGeneration], |_, _| Ok(String::new()));
+        register_chat_tool(&mut reg, || 0, 1, 0, |_, _| {});
+        register_propose_tool(&mut reg, key, || 0, |_, _, _| crate::channel::ProposalDecision::Accept);
+        assert!(reg.names().count() >= 9, "{:?}", reg.names().collect::<Vec<_>>());
+        assert!(reg.all_declared(), "a tool of ct-common came without a schema");
+    }
+
+    #[test]
+    fn ping_is_answered_and_a_notification_is_not() {
+        let reg = registry();
+        let pong = call(&reg, json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }));
+        assert_eq!(pong.result.unwrap(), json!({}));
+        let note = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert!(reg.dispatch_message(&CallContext::default(), note).is_none(), "JSON-RPC forbids answering a notification");
+        let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        assert!(reg.dispatch_message(&CallContext::default(), req).is_some());
+        assert!(reg.dispatch_message(&CallContext::default(), b"not json").is_some(), "garbage still gets a parse error");
     }
 
     #[test]
