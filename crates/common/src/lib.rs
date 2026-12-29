@@ -64,6 +64,8 @@ pub mod keyhost;
 /// #936: once-per-caller deprecation notices for the token-in-URL request forms.
 pub mod legacy_token;
 pub mod mcp;
+/// The argument schemas MCP tools advertise as `inputSchema` and are held to.
+pub mod mcp_schema;
 pub mod metrics;
 pub mod noise;
 pub mod overlay;
