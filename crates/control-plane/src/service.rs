@@ -4206,13 +4206,31 @@ struct GrantStatusReq {
     ts: u64,
     /// Holder signature over `grant_status_signing_bytes` (hex).
     sig: String,
+    /// Hold a `valid` answer for up to this many seconds (at most [`GRANT_STATUS_MAX_WAIT_SECS`])
+    /// and answer at once when the grant is revoked or the member removed meanwhile. 0 (and an
+    /// agent that does not send it): answer at once, as before.
+    #[serde(default)]
+    wait_secs: u64,
 }
+
+/// The longest a `/channel/grant-status` answer is held: well under the read timeouts of the
+/// proxies in front of the control plane (60 s), so a held request is never cut as idle.
+const GRANT_STATUS_MAX_WAIT_SECS: u64 = 25;
 
 #[derive(Serialize, Deserialize)]
 struct GrantStatusResp {
     /// `valid`, `revoked` or `not-member`.
     state: String,
     checked_at: u64,
+    /// How long this control plane was willing to hold the answer, seconds. Present (and not
+    /// 0) only when the request asked to wait: it tells the agent it may ask again at once
+    /// instead of after its re-check interval. Absent from an older control plane.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    wait_secs: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn holder_authorized(
@@ -4252,34 +4270,53 @@ async fn channel_grant_status(
     if !ct_common::channel::verify_holder_possession(&asker, &msg, &sig) {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
-    let st = state.clone();
-    let state_name = tokio::task::spawn_blocking(move || {
-        if st.channels.channel_owner(&channel)?.is_none() {
-            return Ok::<_, rusqlite::Error>(None);
+    let wait_secs = req.wait_secs.min(GRANT_STATUS_MAX_WAIT_SECS);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    // Subscribed before the first answer is computed: a removal between the two is not lost.
+    let mut narrowed = crate::membership_changes::subscribe();
+    let state_name = loop {
+        let st = state.clone();
+        let state_name = tokio::task::spawn_blocking(move || {
+            if st.channels.channel_owner(&channel)?.is_none() {
+                return Ok::<_, rusqlite::Error>(None);
+            }
+            if !holder_authorized(&st.channels, &st.topologies, &channel, &asker)? {
+                return Ok(Some("asker-not-member"));
+            }
+            if !holder_authorized(&st.channels, &st.topologies, &channel, &peer)? {
+                return Ok(Some("not-member"));
+            }
+            if st.channels.is_grant_revoked(&channel, &digest)? {
+                return Ok(Some("revoked"));
+            }
+            Ok(Some("valid"))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        if state_name != Some("valid") || wait_secs == 0 {
+            break state_name;
         }
-        if !holder_authorized(&st.channels, &st.topologies, &channel, &asker)? {
-            return Ok(Some("asker-not-member"));
+        // Still valid: wait for a removal anywhere, or the end of the hold.
+        tokio::select! {
+            changed = narrowed.changed() => {
+                if changed.is_err() {
+                    break state_name;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => break state_name,
         }
-        if !holder_authorized(&st.channels, &st.topologies, &channel, &peer)? {
-            return Ok(Some("not-member"));
-        }
-        if st.channels.is_grant_revoked(&channel, &digest)? {
-            return Ok(Some("revoked"));
-        }
-        Ok(Some("valid"))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    };
+    let now = now_secs();
     match state_name {
         // A body, so that an agent can tell "this control plane has the endpoint and no such
         // channel" (the channel is gone: its sessions end) from the bare 404 of an older control
         // plane that has no such endpoint at all (its sessions keep running, with a warning).
-        None => Err((StatusCode::NOT_FOUND, Json(GrantStatusResp { state: "unknown-channel".to_string(), checked_at: now })).into_response()),
+        None => Err((StatusCode::NOT_FOUND, Json(GrantStatusResp { state: "unknown-channel".to_string(), checked_at: now, wait_secs })).into_response()),
         // Also with a body, for the same reason: a proxy in front of the control plane can answer
         // a bare 403, and an agent must only end its sessions at once on the control plane's own word.
-        Some("asker-not-member") => Err((StatusCode::FORBIDDEN, Json(GrantStatusResp { state: "asker-not-member".to_string(), checked_at: now })).into_response()),
-        Some(s) => Ok(Json(GrantStatusResp { state: s.to_string(), checked_at: now })),
+        Some("asker-not-member") => Err((StatusCode::FORBIDDEN, Json(GrantStatusResp { state: "asker-not-member".to_string(), checked_at: now, wait_secs })).into_response()),
+        Some(s) => Ok(Json(GrantStatusResp { state: s.to_string(), checked_at: now, wait_secs })),
     }
 }
 
@@ -13883,6 +13920,83 @@ mod tests {
             StatusCode::CONFLICT,
             "a pair whose derived channel is already owned by someone else is rejected, not silently taken over"
         );
+    }
+
+    /// A held `/channel/grant-status` answer: `valid` only at the end of the hold, `revoked` the
+    /// moment the grant is revoked (or the peer removed) while it is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_grant_status_answers_at_once_when_the_grant_is_revoked() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use ed25519_dalek::{Signer, SigningKey};
+        use tower::ServiceExt;
+
+        let op_sk = SigningKey::from_bytes(&[0x51u8; 32]);
+        let asker_sk = SigningKey::from_bytes(&[0x52u8; 32]);
+        let peer = [0x53u8; 32];
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+        let ch = ChannelId([0xD7u8; 32]);
+        assert!(channels.register_channel(&ch, &op_sk.verifying_key().to_bytes(), "alice").unwrap());
+        let asker = asker_sk.verifying_key().to_bytes();
+        assert!(channels.add_member(&ch, "alice", &asker, &[0u8; 32], &[0u8; 64]).unwrap());
+        assert!(channels.add_member(&ch, "alice", &peer, &[0u8; 32], &[0u8; 64]).unwrap());
+        let signed = grant_signed_router(channels.clone(), topologies.clone());
+        let ask = |digest: [u8; 32], wait: u64| {
+            let ts = now_secs();
+            let sig = asker_sk.sign(&ct_common::channel::grant_status_signing_bytes(&ch, &peer, &digest, ts)).to_bytes();
+            let body = format!(
+                r#"{{"channel":"{}","asker":"{}","peer":"{}","grant_digest":"{}","ts":{ts},"sig":"{}","wait_secs":{wait}}}"#,
+                hex_encode(&ch.0),
+                hex_encode(&asker),
+                hex_encode(&peer),
+                hex_encode(&digest),
+                hex_encode(&sig)
+            );
+            let router = signed.clone();
+            async move {
+                let r = router
+                    .oneshot(Request::post("/channel/grant-status").header("content-type", "application/json").body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                let b = to_bytes(r.into_body(), 1 << 16).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&b).unwrap()
+            }
+        };
+
+        // Without wait: answered at once, and without the field (as an older control plane).
+        let started = std::time::Instant::now();
+        let v = ask([0x01; 32], 0).await;
+        assert_eq!(v["state"], "valid");
+        assert!(v.get("wait_secs").is_none(), "{v}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // Held: a revocation 300 ms in ends the hold with `revoked`, long before its end.
+        let digest = [0x02; 32];
+        let held = tokio::spawn(ask(digest, 20));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        assert!(channels.revoke_grant(&ch, &digest, now_secs() + 3_600, now_secs()).unwrap().is_some());
+        let v = tokio::time::timeout(std::time::Duration::from_secs(5), held).await.expect("answered within 5 s").unwrap();
+        assert_eq!(v["state"], "revoked", "{v}");
+        assert_eq!(v["wait_secs"], 20);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+
+        // A change elsewhere wakes the hold, which goes on waiting while the grant is valid; the
+        // removal of the peer then ends it with `not-member`.
+        let held = tokio::spawn(ask([0x03; 32], 20));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(channels.revoke_grant(&ch, &[0x04; 32], now_secs() + 3_600, now_secs()).unwrap().is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!held.is_finished(), "an unrelated revocation does not end the hold");
+        assert!(channels.remove_member(&ch, "alice", &peer).unwrap());
+        let v = tokio::time::timeout(std::time::Duration::from_secs(5), held).await.expect("answered within 5 s").unwrap();
+        assert_eq!(v["state"], "not-member", "{v}");
+
+        // A wait beyond the bound is cut to it.
+        let v = tokio::time::timeout(std::time::Duration::from_secs(5), ask([0x05; 32], 10_000)).await.unwrap();
+        assert_eq!(v["state"], "not-member");
+        assert_eq!(v["wait_secs"], GRANT_STATUS_MAX_WAIT_SECS);
     }
 
     /// Per-grant revocation end to end over the HTTP surface: operator-signed revoke,

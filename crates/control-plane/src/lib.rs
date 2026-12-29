@@ -43,6 +43,7 @@ pub(crate) mod legacy_token_layer;
 pub mod installer;
 pub mod issuance;
 pub mod key_rotation;
+pub mod membership_changes;
 pub mod keycloak_admin;
 pub mod oidc;
 pub mod paddle;
