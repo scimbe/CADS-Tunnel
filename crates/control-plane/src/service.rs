@@ -4182,6 +4182,8 @@ async fn record_grant_revocation(
 struct GrantSignedState {
     channels: Arc<SqliteChannelStore>,
     topologies: Arc<SqliteTopologyStore>,
+    /// ADR-0031: the members' signed superpeer reports (soft state).
+    superpeers: Arc<crate::superpeer_board::SuperpeerBoard>,
 }
 
 /// Allowed clock skew for `/channel/grant-status` timestamps, seconds.
@@ -4192,7 +4194,96 @@ fn grant_signed_router(channels: Arc<SqliteChannelStore>, topologies: Arc<Sqlite
         .route("/channel/grant-status", post(channel_grant_status))
         .route("/channel/:channel/grant-revoke", post(channel_grant_revoke_signed))
         .route("/channel/:channel/leave", post(channel_leave_signed))
-        .with_state(GrantSignedState { channels, topologies })
+        .route("/channel/superpeer/report", post(channel_superpeer_report))
+        .route("/channel/superpeer/view", post(channel_superpeer_view))
+        .with_state(GrantSignedState { channels, topologies, superpeers: Default::default() })
+}
+
+/// `POST /channel/superpeer/report` (ADR-0031): a member's holder-signed statement of its
+/// reachability class and the relay address it offers. Kept for its TTL, given only to members
+/// of the same channel; the control plane cannot change it (the signature covers every field).
+async fn channel_superpeer_report(
+    State(state): State<GrantSignedState>,
+    Json(wire): Json<ct_common::superpeer::ReportWire>,
+) -> Result<Json<serde_json::Value>, (StatusCode, &'static str)> {
+    let report = wire.parse().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let now = now_secs();
+    if !report.current(now) {
+        return Err((StatusCode::UNAUTHORIZED, "bad signature or stale timestamp"));
+    }
+    let (channel, holder) = (report.channel, report.holder);
+    let st = state.clone();
+    let known = tokio::task::spawn_blocking(move || {
+        if st.channels.channel_owner(&channel)?.is_none() {
+            return Ok::<_, rusqlite::Error>(None);
+        }
+        holder_authorized(&st.channels, &st.topologies, &channel, &holder).map(Some)
+    })
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "internal"))?
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+    match known {
+        None => return Err((StatusCode::NOT_FOUND, "unknown channel")),
+        Some(false) => return Err((StatusCode::FORBIDDEN, "not a member")),
+        Some(true) => {}
+    }
+    state.superpeers.put(report, now).map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "superpeer board full"))?;
+    Ok(Json(serde_json::json!({ "stored": true, "ttl_secs": ct_common::superpeer::REPORT_TTL_SECS })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuperpeerViewReq {
+    channel: String,
+    asker: String,
+    ts: u64,
+    sig: String,
+}
+
+/// `POST /channel/superpeer/view` (ADR-0031): the current signed reports of the asker's channel,
+/// for its own election. Only a member may ask (holder-signed, as `/channel/grant-status`), and
+/// only reports of holders that are members now are handed out: a removed member's report is
+/// gone with its membership.
+async fn channel_superpeer_view(
+    State(state): State<GrantSignedState>,
+    Json(req): Json<SuperpeerViewReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, &'static str)> {
+    let channel = ChannelId(hex_decode_32(&req.channel).ok_or((StatusCode::BAD_REQUEST, "malformed channel"))?);
+    let asker = hex_decode_32(&req.asker).ok_or((StatusCode::BAD_REQUEST, "malformed asker"))?;
+    let sig = ct_common::hex::decode_array::<64>(&req.sig).ok_or((StatusCode::BAD_REQUEST, "malformed sig"))?;
+    let now = now_secs();
+    if req.ts.abs_diff(now) > GRANT_STATUS_SKEW_SECS {
+        return Err((StatusCode::UNAUTHORIZED, "stale timestamp"));
+    }
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&asker).map_err(|_| (StatusCode::BAD_REQUEST, "malformed asker"))?;
+    let msg = ct_common::superpeer::view_signing_bytes(&channel, &asker, req.ts);
+    ed25519_dalek::Verifier::verify(&vk, &msg, &ed25519_dalek::Signature::from_bytes(&sig))
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "bad signature"))?;
+    let held = state.superpeers.current(&channel, now);
+    let st = state.clone();
+    let reports = tokio::task::spawn_blocking(move || {
+        if st.channels.channel_owner(&channel)?.is_none() {
+            return Ok::<_, rusqlite::Error>(None);
+        }
+        if !holder_authorized(&st.channels, &st.topologies, &channel, &asker)? {
+            return Ok(Some(Err(())));
+        }
+        let mut out = Vec::with_capacity(held.len());
+        for r in held {
+            if holder_authorized(&st.channels, &st.topologies, &channel, &r.holder)? {
+                out.push(r.to_wire());
+            }
+        }
+        Ok(Some(Ok(out)))
+    })
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "internal"))?
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+    match reports {
+        None => Err((StatusCode::NOT_FOUND, "unknown channel")),
+        Some(Err(())) => Err((StatusCode::FORBIDDEN, "asker not a member")),
+        Some(Ok(reports)) => Ok(Json(serde_json::json!({ "reports": reports, "now": now }))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -13997,6 +14088,84 @@ mod tests {
         let v = tokio::time::timeout(std::time::Duration::from_secs(5), ask([0x05; 32], 10_000)).await.unwrap();
         assert_eq!(v["state"], "not-member");
         assert_eq!(v["wait_secs"], GRANT_STATUS_MAX_WAIT_SECS);
+    }
+
+    /// ADR-0031 over HTTP: members report and read signed superpeer reports; outsiders,
+    /// forged reports and removed members get nothing in or out.
+    #[tokio::test]
+    async fn superpeer_reports_are_stored_signed_and_given_only_to_members() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use ct_common::superpeer::{ReachClass, SuperpeerReport};
+        use ed25519_dalek::{Signer, SigningKey};
+        use tower::ServiceExt;
+
+        let op = SigningKey::from_bytes(&[0x61u8; 32]);
+        let a = SigningKey::from_bytes(&[0x62u8; 32]);
+        let b = SigningKey::from_bytes(&[0x63u8; 32]);
+        let outsider = SigningKey::from_bytes(&[0x64u8; 32]);
+        let channels = Arc::new(SqliteChannelStore::open_in_memory().unwrap());
+        let topologies = Arc::new(SqliteTopologyStore::open_in_memory().unwrap());
+        let ch = ChannelId([0xE1u8; 32]);
+        assert!(channels.register_channel(&ch, &op.verifying_key().to_bytes(), "alice").unwrap());
+        for k in [&a, &b] {
+            assert!(channels.add_member(&ch, "alice", &k.verifying_key().to_bytes(), &[0u8; 32], &[0u8; 64]).unwrap());
+        }
+        let router = grant_signed_router(channels.clone(), topologies);
+        let post = |path: &'static str, body: String| {
+            let r = router.clone();
+            async move {
+                let resp = r
+                    .oneshot(Request::post(path).header("content-type", "application/json").body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                let code = resp.status();
+                (code, to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+            }
+        };
+        let report = |k: &SigningKey, relay: Option<&str>| {
+            let r = SuperpeerReport::sign(ch, ReachClass::Public, relay.map(|x| x.parse().unwrap()), now_secs(), k);
+            serde_json::to_string(&r.to_wire()).unwrap()
+        };
+        let view = |k: &SigningKey| {
+            let ts = now_secs();
+            let asker = k.verifying_key().to_bytes();
+            let sig = k.sign(&ct_common::superpeer::view_signing_bytes(&ch, &asker, ts)).to_bytes();
+            format!(
+                r#"{{"channel":"{}","asker":"{}","ts":{ts},"sig":"{}"}}"#,
+                hex_encode(&ch.0),
+                hex_encode(&asker),
+                hex_encode(&sig)
+            )
+        };
+        let reports_of = |body: &[u8]| -> Vec<SuperpeerReport> {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            v["reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| serde_json::from_value::<ct_common::superpeer::ReportWire>(w.clone()).unwrap().parse().unwrap())
+                .collect()
+        };
+
+        assert_eq!(post("/channel/superpeer/report", report(&a, Some("203.0.113.7:4433"))).await.0, StatusCode::OK);
+        assert_eq!(post("/channel/superpeer/report", report(&outsider, Some("203.0.113.8:4433"))).await.0, StatusCode::FORBIDDEN);
+        let mut forged: serde_json::Value = serde_json::from_str(&report(&b, Some("203.0.113.9:4433"))).unwrap();
+        forged["relay"] = "198.51.100.66:4433".into();
+        assert_eq!(post("/channel/superpeer/report", forged.to_string()).await.0, StatusCode::UNAUTHORIZED);
+
+        let (code, body) = post("/channel/superpeer/view", view(&b)).await;
+        assert_eq!(code, StatusCode::OK);
+        let got = reports_of(&body);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].verify(), "handed out exactly as signed");
+        assert_eq!(got[0].holder, a.verifying_key().to_bytes());
+        assert_eq!(post("/channel/superpeer/view", view(&outsider)).await.0, StatusCode::FORBIDDEN);
+
+        // A removed member's report is not handed out any more.
+        assert!(channels.remove_member(&ch, "alice", &a.verifying_key().to_bytes()).unwrap());
+        let (_, body) = post("/channel/superpeer/view", view(&b)).await;
+        assert!(reports_of(&body).is_empty());
     }
 
     /// Per-grant revocation end to end over the HTTP surface: operator-signed revoke,

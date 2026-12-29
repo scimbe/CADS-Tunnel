@@ -44,6 +44,7 @@ pub mod installer;
 pub mod issuance;
 pub mod key_rotation;
 pub mod membership_changes;
+pub mod superpeer_board;
 pub mod keycloak_admin;
 pub mod oidc;
 pub mod paddle;

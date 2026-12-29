@@ -80,6 +80,8 @@ pub mod rotation;
 pub mod receipt;
 pub mod replay;
 pub mod settlement;
+/// ADR-0031: automatic superpeer election from holder-signed reachability reports.
+pub mod superpeer;
 pub mod sync;
 pub mod time;
 #[cfg(not(target_arch = "wasm32"))]
