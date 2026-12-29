@@ -7803,6 +7803,7 @@ impl SqliteChannelStore {
     /// its allow-list — the account-deletion cascade's per-channel teardown. Returns
     /// `false` (no-op) if `owner` doesn't own `channel`.
     pub fn delete_channel(&self, owner: &str, channel: &ChannelId) -> rusqlite::Result<bool> {
+        let _narrowed = crate::membership_changes::Bump;
         // One transaction: channel ids are client-chosen and first-come, so leftover
         // member rows would make a later re-registrant of the same id inherit them as
         // authorized holders.
@@ -7830,6 +7831,7 @@ impl SqliteChannelStore {
     /// channel rows it wrote, in one transaction, and the sealed reports of the erased topologies after it (`topo_v2::purge`). Works whether or not the
     /// operator switch for the module is on, and on a database that never had its tables.
     pub fn purge_signed_topologies_of(&self, subject: &str) -> rusqlite::Result<usize> {
+        let _narrowed = crate::membership_changes::Bump;
         let mut guard = self.writer.lock_safe();
         crate::topo_v2::purge::purge_subject(&mut guard, subject)
     }
@@ -8240,6 +8242,7 @@ impl SqliteChannelStore {
         expires_at: u64,
         now: u64,
     ) -> rusqlite::Result<Option<bool>> {
+        let _narrowed = crate::membership_changes::Bump;
         let mut guard = self.writer.lock_safe();
         let tx = write_tx(&mut guard)?;
         let known: bool = tx
@@ -8293,6 +8296,7 @@ impl SqliteChannelStore {
         owner: &str,
         holder: &[u8; 32],
     ) -> rusqlite::Result<bool> {
+        let _narrowed = crate::membership_changes::Bump;
         let mut guard = self.writer.lock_safe();
         let tx = write_tx(&mut guard)?;
         let is_owner: bool = tx
@@ -9531,6 +9535,7 @@ impl SqliteTopologyStore {
     /// Delete `owner`'s topology `id` (owner-scoped); returns whether a row was removed.
     /// A non-owner's delete is a no-op (`false`), so one subject can't drop another's.
     pub fn delete_topology(&self, owner: &str, id: &str) -> rusqlite::Result<bool> {
+        let _narrowed = crate::membership_changes::Bump;
         let mut guard = self.writer.lock_safe();
         let tx = write_tx(&mut guard)?;
         let removed = Self::delete_topology_tx(&tx, owner, id)?;
@@ -9580,6 +9585,7 @@ impl SqliteTopologyStore {
     /// lands or none of it does, and no concurrent writer can observe or create a
     /// half-deleted state.
     pub fn delete_all_owned_by(&self, owner: &str) -> rusqlite::Result<usize> {
+        let _narrowed = crate::membership_changes::Bump;
         let mut guard = self.writer.lock_safe();
         let tx = write_tx(&mut guard)?;
         let ids: Vec<String> = {
@@ -9653,6 +9659,7 @@ impl SqliteTopologyStore {
     /// Remove the undirected edge `a—b` from `owner`'s topology (owner-scoped, canonical).
     /// Returns whether a row was removed.
     pub fn remove_edge(&self, owner: &str, topology: &str, a: &str, b: &str) -> rusqlite::Result<bool> {
+        let _narrowed = crate::membership_changes::Bump;
         // #405: see add_edge's comment — must lowercase identically, or a remove using
         // different casing than the original add silently deletes nothing while
         // topology_authorizes' lower()-based check keeps authorizing the surviving row.
@@ -9864,6 +9871,7 @@ impl SqliteTopologyStore {
     /// releases), returning it to its owner's control. Persisted so exclusivity survives
     /// a restart. [`crate::topology::AssignError::NotAssigned`] if it is not in a topology.
     pub fn revoke(&self, by: &str, agent: &str) -> Result<(), TopologyError> {
+        let _narrowed = crate::membership_changes::Bump;
         let conn = self.writer.lock_safe();
         let mut a = Self::load(&conn, agent)?.ok_or(crate::topology::AssignError::NotAssigned)?;
         a.revoke(by)?;
@@ -9985,6 +9993,7 @@ impl SqliteTopologyStore {
         a: &str,
         b: &str,
     ) -> rusqlite::Result<bool> {
+        let _narrowed = crate::membership_changes::Bump;
         // #405: see add_edge's comment — same case-normalization requirement.
         let a = a.to_ascii_lowercase();
         let b = b.to_ascii_lowercase();
@@ -10038,6 +10047,7 @@ impl SqliteTopologyStore {
     /// `false` (no-op) if the caller does not own the topology or `agent` is not assigned
     /// into it.
     pub fn remove_agent_from_topology(&self, owner: &str, topology: &str, agent: &str) -> rusqlite::Result<bool> {
+        let _narrowed = crate::membership_changes::Bump;
         let mut guard = self.writer.lock_safe();
         let tx = write_tx(&mut guard)?;
         if !Self::owns_topology(&tx, owner, topology)? {
