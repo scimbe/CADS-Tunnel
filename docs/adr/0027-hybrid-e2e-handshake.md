@@ -362,6 +362,143 @@ classical channel wire is untouched (fixture `classic_wire_v1.txt`).
   error, the payload is the grant). The PING is the one message an existing
   end accepts with content it does not interpret.
 
+#### 7.4 In-band renewal of mesh sessions (`mesh-pq`)
+
+Added on 2026-12-24 (AP-17). 7.1 to 7.3 describe the forward protocol of a ct-wrap channel. This
+section states what holds for the channel sessions of profile `mesh-pq` (`ctwrap/mesh.rs`,
+`ctwrap/mesh_rekey.rs`; `ct-agent` `mesh_pq_renew.rs`), where the capability travels in the
+handshake payload and records carry a tag, two things 7.3 rejects for the other suite.
+
+**What applies.** A `mesh-pq` session whose two ends both announced the capability changes keys
+inside the session, as in 7.1: a complete `ct-e2e/1` handshake (fresh X25519 and ML-KEM-768
+ephemerals, both static encapsulations, key confirmation), prologue
+`"CTK" ‖ version ‖ suite ‖ channel_id ‖ ct_static ‖ previous_handshake_hash`, then the move of the
+record stream by switch records (`rekey.rs`, unchanged). The bound, the first offer at three
+quarters of it, and the one answer per second are those of 7.1. What differs:
+
+- **Announcement.** The capability is bit `0x0002` of the capability payload (`CTC`,
+  `SessionCaps`) that both ends already exchange, encrypted, in handshake messages 1 and 2. The
+  initiator keeps what the responder answered and it offered; the responder keeps what it was
+  offered and owns. The payload is part of the handshake hash, so removing the bit on the wire
+  gives different keys and the handshake fails. The classic handshake never carries the bit.
+- **A session that agreed it is no longer, byte for byte, what it was.** Every record of such a
+  session starts with a tag byte: data (0), offer (3), answer (4), refuse (5); the empty plaintext
+  stays the switch record. A session that did not agree the capability has no tag byte and is
+  byte for byte what it was (the classic golden bytes are unchanged; a `mesh-pq` session with an
+  end that does not offer it is the old record stream). The tag is one byte per record of
+  overhead, and the stream of such a session cannot be read by an end that does not know it:
+  this is why the agreement happens inside the authenticated handshake and nowhere else.
+- **Authorization: the control-plane check replaces the grant re-read.** A mesh session carries no
+  grant in its handshake; the grants are checked on the application stream by the peer-grant gate.
+  A rebuilt session got a fresh look at the grants. A renewed one does not rebuild, so the
+  question moves into the renewal: before the initiator offers and before the responder answers,
+  the end asks the control plane (`/channel/grant-status`) about the peer's grant. Only `valid`
+  renews. `revoked` and loss of membership end the session. An answer that cannot be read refuses
+  this renewal; it is asked again later (see "stalls"), and the session ends at its bound as it
+  always did if the control plane stays away. A session that cannot ask (no usable
+  `CT_AGENT_CP_URL`, a kind other than a forward) does not announce the capability at all. The
+  answer is reused for five seconds, so a peer cannot make the control plane work more often.
+- **Both ends of a session that renews poll.** In addition the initiator of a forward runs the
+  same revocation watch as the acceptor (default every 30 s, grace 90 s,
+  `CT_CHANNEL_GRANT_RECHECK_SECS`, floor 5 s), **but only for a session that agreed in-session
+  renewal.** An initiator whose session did not agree it (a classic session, an older peer, no
+  usable control plane) behaves exactly as before AP-17: it does not poll, and an absent control
+  plane ends nothing. This is a choice: a classic forward must survive a control-plane outage as
+  it always did, and such a session has a rebuild at which a revoked grant is found. Without a
+  usable `CT_AGENT_CP_URL` (also with `CT_CHANNEL_REVOCATION=require`, or a malformed value) an
+  initiator is not refused: it prints one warning and does not offer the capability, so its
+  sessions end at the key limit as before. Before AP-17 only the acceptor polled and the
+  initiator learnt of a removed acceptor at the next rebuild, which with renewal would be about
+  45 minutes or never. How fast a removal
+  acts is now: the next poll, at most one interval, plus the answer's time and the local teardown.
+  With the defaults that is about 30 s; with the interval of the profile of ADR-0028 N4 (5 s) it
+  is about 5 s, and about 10 s when one query is lost. **The "about 10 s" of ADR-0028 N4 can be met
+  only with the 5-second interval and a control plane that answers every query; the default of
+  30 s does not meet it.** If no valid answer arrives for the grace period, the session ends. The
+  grace is 90 s unless set otherwise; ADR-0029 D9 asks 24 h for topologies, which the node process
+  already sets per channel through `CT_CHANNEL_GRANT_RECHECK_GRACE_SECS`, so the two do not
+  conflict: the default of 90 s holds for everything else.
+- **Stalls and back-pressure.** Only the question to the control plane and the confirmation that
+  follows the initiator's switch record in the same write have a deadline (20 s). An offer has
+  none: the peer answers or refuses each offer exactly once and in order, so the one answer that
+  arrives while an offer is outstanding is that offer's; a consumer that is slow delays an answer
+  and fails nothing. Reading of records is decoupled from delivery to the local side by a queue of
+  16 chunks of at most 64 KiB (256 KiB with an honest peer, 1 MiB at most, plus the chunk in hand). That bounds memory, not time:
+  with an honest peer control records wait behind data only as long as the stream's own buffers
+  take to drain, but a peer that holds the keys and stops reading can hold them for as long as it
+  likes. The real upper limit is the bound of the keys: the session ends at B, or at B plus one
+  eighth of it (60 s at most for the time bound) when a renewal is in flight. A refused offer is a failure; the initiator offers again after a pause
+  that doubles from 2 s to 60 s, until the bound ends the session. Nothing but the bound ends a
+  session whose peer stalls elsewhere: what a stalled peer gains is limited by the bound and its
+  grace (one eighth of it, or 60 s). Offers that cannot be right (they do not verify, name another
+  peer or payload) are verified before the control plane is asked and counted; 16 of them without
+  a renewal between end the session. Refusals for want of an answer of the control plane are not
+  counted.
+- **Half-closed directions.** A session with a half-closed direction cannot renew: an answer, a
+  switch or a confirmation would have to travel the closed way. When an end sees the other's end
+  of stream, or closes its own sending direction, a renewal in flight is dropped or completed on
+  the direction that is open, and none is offered; the session goes on to its bound unharmed.
+- **Clock.** The time bound is measured in the larger of the monotonic clock and the wall clock
+  since the session began, and never goes back: a machine that slept does not extend it. A wall
+  clock set forward beyond the remaining bound makes the bound arrive: the session then ends
+  instead of renewing; set back, it changes nothing.
+- **Binding.** The `binding` input of the channel context is the channel id when
+  `CT_MESH_PQ_CHANNEL_ID` is set, and a join whose grant names another channel does not start. A
+  bound and an unbound end, or two ends with different ids, share no handshake.
+- **Fallback.** A session without the capability, and one that cannot renew before its bound, ends
+  there (`REKEY_REASON`, exit status 75) and is rebuilt by its caller as 7.2 describes for the
+  other suite. Pipe and MCP sessions, the opt-in relay-to-direct upgrade, the libp2p hole-punch
+  session and `ct-client` tunnels are not covered and end at 1 GiB as before.
+
+**Why the reasons of 7.3 do not hold here.**
+
+- *"Announcing the capability in the handshake payload or the HELLO ... the payload is the
+  grant."* That is true of the `ct-wrap` handshake. In `mesh-pq` the payload already is a
+  capability set: an end reads the set it knows, takes anything else as the empty set, and keeps
+  unknown bits out by intersecting with its own. An end that does not know the bit answers without
+  it and is sent nothing it does not understand (0.8.2, 0.8.3 and 0.9.0-ctwrap.rc.3 against the
+  new agent, in both roles: the report of AP-17).
+- *"The PING is the one message an existing end accepts."* There is no forward protocol under a
+  mesh session; its pumps carry raw bytes, and a PING would be data. The place an existing end
+  accepts content it does not interpret is the capability payload.
+- *"Typed records would need a flag day."* The tags exist only after both ends authenticated the
+  agreement. An end that did not agree never sees one.
+- *"A revoked or expired grant would keep its session."* This is why the authorization above is
+  not optional, and why a session that cannot ask does not offer the capability.
+
+**What is modelled and what is only tested.** `formal/ct-wrap/mesh_renewal_pq.spthy` (11 lemmas,
+all proved with Tamarin 1.10.0, `scripts/ct-wrap-e2e/formal.sh`) models the handshake of one
+generation: the key schedule, the channel context derived from the binding, and the capability
+payloads. It proves agreement on binding and on the offered payload, authentication of both ends
+against the static ML-KEM keys, injective agreement (no replay), secrecy of a generation's key
+unless the static ML-KEM key it was encapsulated to is broken, forward secrecy per generation,
+and that an initiator and a responder that hold the same key started from the same previous
+handshake hash and context. The adversary is the active one of `renewal_pq.spthy` (no X25519).
+The previous hash is a public name in the model: the lemmas hold for whatever previous hash an end
+is given. **Not proved, and therefore not claimed:** that this value is the hash of the previous
+generation's transcript and starts at a fixed constant (a model with a derived chain did not
+finish the secrecy lemmas within the time budget), and the secrecy of generation n+1 after the
+keys of generation n were revealed (a model with a reveal rule did not finish either; the two
+tries ran 20 minutes and more). What the model shows for that case is structural: no value
+derived from a transport key enters any later handshake, the only link between generations is a
+public value. The chain and the behaviour after a reveal are covered by tests, not by a proof.
+The earlier lemmas that claimed no downgrade to the classic suite, and `one_key_one_generation`,
+were true of any implementation (no key of the two suites can be the same term) and are gone;
+that a `pq-required` end never completes a classic handshake is enforced by the code and tested.
+Only tested (`mesh_rekey/tests.rs`, `mesh_pq_renew_tests.rs`, `ctwrap_mesh.rs`, with mutations of
+every check): the move of the record stream and the order of the two directions, the typed
+records, the timers, the rate limit and the refusal counters, the authorization and its answer,
+the half-close cases, the bound and the clock. The agreement on the payload of message 2 is
+conditional on an unbroken KEM. The overwriting of retired keys is best effort (`snow` has no
+zeroize; copies on the stack are not reached).
+
+**What an adversary that holds one generation's keys gains.** If it also sits on the path, it can
+inject `refuse` records under those keys and so block every renewal, however often the initiator
+tries. The session then ends at the bound with its grace, and the compromised generation stays
+readable until then, whereas dropping the connection would lead to fresh keys. It cannot lengthen a generation's life beyond that, cannot make an end accept an offer for
+another generation, channel or peer, and cannot learn the next generation's key from the old one (no value derived from it enters a later
+handshake; a proof of that statement under a reveal is not part of the model, see above). What is left is the denial of renewal until the bound, with the readability of the compromised generation for that time.
+
 ### 8. Load
 
 The responder decapsulates before the initiator is authenticated. Three things
