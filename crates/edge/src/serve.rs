@@ -459,9 +459,24 @@ fn route_host_miss_reason(state: &EdgeState<Connection>, host: &str) -> String {
     }
 }
 
-pub async fn serve_sni_passthrough<S>(
+/// The refusal for a restricted hostname. The source address is left out of the log.
+fn source_refused(host: &str) -> BoxError {
+    format!("host '{}' does not answer to this source network (CT_EDGE_HOST_SOURCE_ALLOW)", crate::sni::log_safe(host)).into()
+}
+
+pub async fn serve_sni_passthrough<S>(inbound: S, state: &EdgeState<Connection>) -> Result<(), BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_sni_passthrough_from(inbound, state, None).await
+}
+
+/// [`serve_sni_passthrough`] for a connection whose source address is known: a hostname that is
+/// restricted to source networks (`source_allow`) is relayed only from inside them.
+pub(crate) async fn serve_sni_passthrough_from<S>(
     mut inbound: S,
     state: &EdgeState<Connection>,
+    source: Option<std::net::IpAddr>,
 ) -> Result<(), BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -475,6 +490,9 @@ where
     .await
     .map_err(|_| "sni passthrough: ClientHello read timed out")?
     .ok_or("no SNI in the TLS ClientHello")?;
+    if !state.source_admitted(&sni, source) {
+        return Err(source_refused(&sni));
+    }
     let token = state
         .route_host(&sni)
         .ok_or_else(|| route_host_miss_reason(state, &sni))?;
@@ -2052,6 +2070,10 @@ pub(crate) async fn serve_front_door_guarded(
                 ),
                 None => None,
             };
+            // Before the mesh lookup and the certificate tier: those legs do not see the client.
+            if !state.source_admitted(&host, Some(observed.ip())) {
+                return Err(source_refused(&host));
+            }
             let joined = Prepend {
                 pre: hello,
                 pos: 0,
@@ -2089,7 +2111,7 @@ pub(crate) async fn serve_front_door_guarded(
                 Some(wildcard) if state.is_gelb(&host) => {
                     serve_gelb_terminated(joined, &host, state, wildcard).await
                 }
-                _ => serve_sni_passthrough(joined, state).await,
+                _ => serve_sni_passthrough_from(joined, state, Some(observed.ip())).await,
             }
         }
         // #106 frontdoor-wire: a channel member whose network blocks the channel port
@@ -4204,6 +4226,13 @@ where
                     stream.flush().await?;
                     return Err("mesh-relay auth rejected".into());
                 }
+                // The peer edge relays blind, so a hostname restricted to source networks
+                // cannot be checked here and is refused.
+                if !state.source_admitted(&host, None) {
+                    stream.write_all(b"NO").await?;
+                    stream.flush().await?;
+                    return Err(source_refused(&host));
+                }
                 let Some(token) = state.route_host(&host) else {
                     stream.write_all(b"NO").await?;
                     stream.flush().await?;
@@ -4761,6 +4790,15 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
     save_cert(cert_out, &ca_root)?;
 
     let state = Arc::new(EdgeState::<Connection>::new());
+    // Before any listener: a restricted hostname is never open for a moment after a restart.
+    let (source_allow, problems) = crate::source_allow::SourceAllow::parse(std::env::var("CT_EDGE_HOST_SOURCE_ALLOW").ok().as_deref());
+    for p in &problems {
+        eprintln!("ct-edge: CT_EDGE_HOST_SOURCE_ALLOW: {p}");
+    }
+    if !source_allow.is_empty() {
+        eprintln!("ct-edge: {} hostname(s) answer to named source networks only", source_allow.len());
+    }
+    state.set_source_allow(source_allow);
     // trace: INC-20261011-305, INC-20261011-004, AUF-20261011-049 (N4/N7): the
     // agent-key policy goes in force before the first connection is served.
     // `agent_key_config_from_env` fails closed ONLY where enforcement actually
@@ -5416,7 +5454,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                         None,
                         shutdown.clone(),
                         Some(browser_health),
-                        move |tcp, _addr, permit| {
+                        move |tcp, addr, permit| {
                             let state = bstate.clone();
                             let browser_tunnel_cap = browser_tunnel_cap_bl.clone();
                             async move {
@@ -5429,7 +5467,7 @@ pub async fn run_edge(config: &EdgeConfig, cert_out: &str) -> Result<(), BoxErro
                                 };
                                 let _permit = permit;
                                 let _sub_permit = sub_permit;
-                                let _ = serve_sni_passthrough(tcp, &state).await;
+                                let _ = serve_sni_passthrough_from(tcp, &state, Some(addr.ip())).await;
                             }
                         },
                     ));
@@ -6882,6 +6920,56 @@ mod tests {
         }
     }
 
+    /// A hostname restricted to source networks: relayed from inside them, closed without a
+    /// byte to the agent from outside or where the source is not known; other hosts unchanged.
+    #[tokio::test]
+    async fn a_restricted_hostname_is_relayed_from_its_source_networks_only() {
+        use tokio::io::AsyncWriteExt;
+        for (host, source, relayed) in [
+            ("office.test", Some("198.51.100.7"), true),
+            ("OFFICE.test", Some("203.0.113.9"), false),
+            ("office.test", None, false),
+            ("open.test", Some("203.0.113.9"), true),
+            ("open.test", None, true),
+        ] {
+            let state = Arc::new(EdgeState::<Connection>::new());
+            state.set_source_allow(crate::source_allow::SourceAllow::parse(Some("office.test=198.51.100.0/24")).0);
+            let token = RoutingToken([0x56; 32]);
+            let _ = state.register_host(&host.to_ascii_lowercase(), token.clone());
+            let mut park = state.park_tcp_agent(token.clone());
+            let (mut browser, edge_end) = tokio::io::duplex(8192);
+            browser.write_all(&crate::sni::synth_client_hello(Some(host), &[])).await.unwrap();
+            let res = serve_sni_passthrough_from(edge_end, &state, source.map(|s| s.parse().unwrap())).await;
+            assert_eq!(res.is_ok(), relayed, "{host} from {source:?}: {res:?}");
+            assert_eq!(park.try_recv().is_ok(), relayed, "{host} from {source:?}: the agent's side");
+            if let Err(e) = res {
+                assert!(!e.to_string().contains("203.0.113.9"), "the client's address is not logged: {e}");
+            }
+        }
+    }
+
+    /// The same on the real `:443` front door, where the source is the accepted socket's peer.
+    #[tokio::test]
+    async fn the_front_door_checks_the_source_of_a_restricted_hostname() {
+        use tokio::io::AsyncWriteExt;
+        for (allow, relayed) in [("office.test=198.51.100.0/24", false), ("office.test=127.0.0.0/8", true)] {
+            let state = Arc::new(EdgeState::<Connection>::new());
+            state.set_source_allow(crate::source_allow::SourceAllow::parse(Some(allow)).0);
+            let token = RoutingToken([0x57; 32]);
+            let _ = state.register_host("office.test", token.clone());
+            let mut park = state.park_tcp_agent(token.clone());
+            let (listener, acceptor, _cert) =
+                crate::transport::build_tcp_tls_listener_at("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let mut browser = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            browser.write_all(&crate::sni::synth_client_hello(Some("office.test"), &[])).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let challenge = Challenge { nonce: [0; 16], difficulty: 0 };
+            let res = serve_front_door(tcp, &state, &acceptor, &Default::default(), None, &challenge, None, None, None, None, None, None, None).await;
+            assert_eq!(res.is_ok(), relayed, "{allow}: {res:?}");
+            assert_eq!(park.try_recv().is_ok(), relayed, "{allow}: the agent's side");
+        }
+    }
+
     /// #505: stale DEAD TCP-fallback parks (an edge-flap leftover: agents fall back,
     /// park, then recover to QUIC — the dead parks linger) must not brick delivery.
     /// The old code took the first park and errored terminally when it was dead
@@ -7870,6 +7958,34 @@ mod tests {
         let result = relay_via_peer_edge(edge_a_inbound, addr_b, host, cert_b, [0x42u8; 32]).await;
         let err = result.expect_err("an expired access window must refuse the mesh relay");
         assert!(err.to_string().contains("refused"), "refused with NO, not a transport error: {err}");
+    }
+
+    #[tokio::test]
+    async fn mesh_relay_is_refused_for_a_hostname_restricted_to_source_networks() {
+        // The ingress edge relays blind, so the owning edge cannot see where the browser is.
+        let (listener_b, acceptor_b, cert_b) =
+            crate::transport::build_tcp_tls_listener_at("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let state_b: Arc<EdgeState<Connection>> = Arc::new(EdgeState::new());
+        state_b.set_admin_token([0x42u8; 32]);
+        // Everything is allowed as a source, so only "not known" can be the reason.
+        state_b.set_source_allow(crate::source_allow::SourceAllow::parse(Some("app.example.test=0.0.0.0/0,::/0")).0);
+        let token = RoutingToken([0x78; 32]);
+        let _ = state_b.register_host("app.example.test", token.clone());
+        let mut park = state_b.park_tcp_agent(token);
+        tokio::spawn(async move {
+            let (tcp, _) = listener_b.accept().await.unwrap();
+            if let Ok(tls) = acceptor_b.accept(tcp).await {
+                let challenge = Challenge { nonce: [0u8; 16], difficulty: 0 };
+                let _ = serve_tcp_connection(tls, &state_b, &challenge, None, test_peer_ip()).await;
+            }
+        });
+        let (_client_side, inbound) = tokio::io::duplex(4096);
+        let err = relay_via_peer_edge(inbound, addr_b, "app.example.test", cert_b, [0x42u8; 32])
+            .await
+            .expect_err("a restricted hostname must refuse the mesh relay");
+        assert!(err.to_string().contains("refused"), "refused with NO, not a transport error: {err}");
+        assert!(park.try_recv().is_err(), "nothing reached the agent");
     }
 
     #[test]

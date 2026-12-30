@@ -31,6 +31,7 @@ pub mod relay;
 pub mod relay_gate;
 pub mod serve;
 pub mod shutdown;
+pub mod source_allow;
 pub mod source_guard;
 #[cfg(test)]
 mod edge_limits_tests;
