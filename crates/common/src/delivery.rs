@@ -92,6 +92,12 @@ pub const CAPS_VERSION: u8 = 1;
 /// Capability bit: end-to-end delivery confirmation ([`noise_pump_v2`]).
 pub const CAP_DELIVERY_ACK: u16 = 0x0001;
 
+/// Capability bit: in-band key renewal of a `ct-e2e/1` mesh session
+/// ([`crate::ctwrap::mesh_rekey`]). Only a `ct-e2e/1` handshake offers it; the classic
+/// handshake never carries it (`mesh_initiate` and `mesh_respond_verified` strip it, so the
+/// classic bytes stay what they were).
+pub const CAP_REKEY_INBAND: u16 = 0x0002;
+
 /// What the two ends of an A2A session agreed to run on top of the Noise transport. Negotiated
 /// in the handshake (see the module doc); [`SessionCaps::NONE`] is the legacy session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,6 +110,9 @@ impl SessionCaps {
     pub const NONE: SessionCaps = SessionCaps { flags: 0 };
     /// End-to-end delivery confirmation ([`noise_pump_v2`]).
     pub const DELIVERY_ACK: SessionCaps = SessionCaps { flags: CAP_DELIVERY_ACK };
+
+    /// In-band key renewal of a `ct-e2e/1` session ([`CAP_REKEY_INBAND`]).
+    pub const REKEY_INBAND: SessionCaps = SessionCaps { flags: CAP_REKEY_INBAND };
 
     /// The raw flag bits. Bits this crate does not know are kept as received; the intersection
     /// with this side's own set removes them.
@@ -119,6 +128,16 @@ impl SessionCaps {
     /// Whether the session runs [`noise_pump_v2`].
     pub const fn delivery_ack(self) -> bool {
         self.flags & CAP_DELIVERY_ACK != 0
+    }
+
+    /// Whether the session renews its keys in-band.
+    pub const fn rekey_inband(self) -> bool {
+        self.flags & CAP_REKEY_INBAND != 0
+    }
+
+    /// The same set without [`CAP_REKEY_INBAND`]: what a classic handshake may carry.
+    pub const fn without_rekey_inband(self) -> SessionCaps {
+        Self { flags: self.flags & !CAP_REKEY_INBAND }
     }
 
     /// The capabilities both sets contain.
