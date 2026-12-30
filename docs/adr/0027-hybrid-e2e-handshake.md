@@ -4,7 +4,8 @@ trace: ct-wrap build order 2026-12-05 (decisions 1-9, 16, 20), AP-03, AP-04, AP-
 
 ## Status
 
-Proposed. This ADR changes a core component (the end-to-end handshake in
+Accepted by the CTO on 2026-12-23 (decision E1 of the topology plan, ADR-0029).
+Original text: Proposed. This ADR changes a core component (the end-to-end handshake in
 `ct-common`) and sits in the immutable zone: the decision is the CTO's, by
 merging this pull request. Until then nothing here is in force.
 
