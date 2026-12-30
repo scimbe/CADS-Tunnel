@@ -1,7 +1,7 @@
 # Tamarin prover for the ct-wrap models. Used by scripts/ct-wrap-e2e/formal.sh when no
 # tamarin-prover is on the PATH. Maude 3.4 comes from the distribution, Tamarin from the
 # upstream release, pinned by SHA-256.
-FROM debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+FROM debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
 ARG TAMARIN_VERSION=1.10.0
 ARG TAMARIN_SHA256=538fe055b65f419aac4710015948f0e6a2253d2f61958c136e2d2bd67981028c
 RUN apt-get update -qq \
