@@ -979,6 +979,9 @@ pub struct EdgeState<H> {
     /// (`CT_EDGE_CLIENT_ADDR_TO_CP`, off by default). Set once at start; empty means the edge
     /// connects to every upstream exactly as before.
     client_addr_emit: std::sync::OnceLock<std::sync::Arc<crate::client_addr::ClientAddrEmit>>,
+    /// Hostnames that answer to named source networks only (`CT_EDGE_HOST_SOURCE_ALLOW`). Set
+    /// once at start; empty means no hostname is restricted.
+    source_allow: std::sync::OnceLock<crate::source_allow::SourceAllow>,
     /// Hostname-ownership authorization (#23 BP4b). `None` = not required (legacy
     /// binds allowed, subject to BP4a takeover-safety). `Some(map)` = required:
     /// a hostname may only be bound by the token the control plane authorized for
@@ -1299,6 +1302,7 @@ impl<H: Clone> EdgeState<H> {
             admin_token_previous: Mutex::new(None),
             audit_log: Mutex::new(None),
             client_addr_emit: std::sync::OnceLock::new(),
+            source_allow: std::sync::OnceLock::new(),
             host_auth: RwLock::new(None),
             gelb_hosts: RwLock::new(HashSet::new()),
             access_policies: RwLock::new(HashMap::new()),
@@ -2914,6 +2918,17 @@ impl<H: Clone> EdgeState<H> {
     /// Arm the client-address frame toward the control plane's upstreams (once, at start).
     pub fn set_client_addr_emit(&self, emit: std::sync::Arc<crate::client_addr::ClientAddrEmit>) {
         let _ = self.client_addr_emit.set(emit);
+    }
+
+    /// Restrict hostnames to source networks (once, at start).
+    pub fn set_source_allow(&self, allow: crate::source_allow::SourceAllow) {
+        let _ = self.source_allow.set(allow);
+    }
+
+    /// Whether a browser connection for `host` from `source` may be relayed (`None`: the leg
+    /// does not know the client's address).
+    pub fn source_admitted(&self, host: &str, source: Option<std::net::IpAddr>) -> bool {
+        self.source_allow.get().is_none_or(|a| a.admits(host, source))
     }
 
     /// The client-address frame writer, when the operator turned the feature on.
